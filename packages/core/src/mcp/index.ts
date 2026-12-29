@@ -182,6 +182,8 @@ type ServerEntry = {
   reconnect?: Fiber.Fiber<void>
   // codepuppy(I-01): the scope a 403 insufficient_scope asked for; the next login requests it (codepuppy-step-up.ts).
   stepUpScope?: string
+  // codepuppy(I-01): whether the service confirmed that it took back what the last explicit disconnect logged out of.
+  takenBack?: boolean
   // codepuppy(#2000 F9): a local process that waits for its first use (codepuppy-first-use.ts); `demanded` once a use asked for it.
   firstUse?: boolean
   demanded?: boolean
@@ -2228,12 +2230,13 @@ export const layer = (options?: Options) =>
               entry.stepUpScope = undefined
               const remote = remoteTarget(entry)
               const credential = entry.identity ? undefined : yield* currentCredential(entry)
+              entry.takenBack = credential?.value.type !== "oauth"
               if (remote && credential?.value.type === "oauth") {
                 const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
-                yield* McpOAuth.revoke({ name, target: remote, credential: credential.value }).pipe(
+                yield* credentials.remove(credential.id)
+                entry.takenBack = yield* McpOAuth.revoke({ name, target: remote, credential: credential.value }).pipe(
                   Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch(name, remote.config.url, fetch)),
                 )
-                yield* credentials.remove(credential.id)
               }
               yield* bus.publish(McpEvent.StatusChanged, { server: name })
             }).pipe(locks.withLock(name)),
@@ -2592,6 +2595,7 @@ export const layer = (options?: Options) =>
       // codepuppy ── end
       const unpublishRuntime = publishMcpRuntime({
         directory: location.directory,
+        isTakenBack: (server) => Promise.resolve(entries.get(ServerName.make(server))?.takenBack ?? false),
         tasks: {
           list: (sessionID) => tasks.list({ sessionID }).then((items) => items.map(McpTasks.viewOf)),
           cancel: (owner) => tasks.cancel(owner),

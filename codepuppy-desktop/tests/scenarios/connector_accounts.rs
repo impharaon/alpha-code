@@ -33,7 +33,7 @@ use asking::*;
 use candidate::ENGINE_PATIENCE;
 use codepuppy_desktop::{Place, Surface, WindowShell};
 use codepuppy_ui::Message;
-use codepuppy_ui::components::{StepDetail, TextField, TurnStep, open_key};
+use codepuppy_ui::components::{SettingRow, StepDetail, TextField, TurnStep, open_key};
 use codepuppy_ui::host::{Key, KeyEvent, Mods, Runtime};
 use entrypoints::*;
 use feature_customization::sign_in::{SIGN_IN, SIGN_IN_ADDRESS};
@@ -57,6 +57,8 @@ struct Service {
     takes: Vec<String>,
     /// The keys it was given back.
     taken_back: Vec<String>,
+    /// It takes none back now.
+    keeps: bool,
     /// The key of every call of its tool.
     calls: Vec<String>,
 }
@@ -129,6 +131,7 @@ impl Service {
                 )
             }
             "POST /notes/token" => Reply::Json(400, json!({ "error": "invalid_grant" })),
+            "POST /notes/revoke" if self.keeps => Reply::Json(503, json!({ "error": "temporarily_unavailable" })),
             "POST /notes/revoke" => {
                 let key = field(&form, "token");
                 self.takes.retain(|taken| *taken != key);
@@ -357,8 +360,36 @@ fn a_user_signs_in_to_a_connector_takes_another_account_there_and_leaves_it() {
     comes(&mut run, ":authorize");
     assert!(ending(&run.chat, ":account").is_none());
     assert!(notes.did().taken_back.iter().any(|key| key.ends_with("-2")), "{:?}", notes.did().taken_back);
+    let row = menu.strip_suffix(":account").unwrap();
+    let says = |run: &Run<'_>| {
+        let page = host_of(&run.chat).page(id_of(&run.chat)).unwrap();
+        page.component::<SettingRow>(row).unwrap().description.as_ref().map(words_of)
+    };
+    let purpose = says(&run);
     assert!(!adds(&mut run, "gone").contains("it is noted"));
     assert_eq!(notes.did().calls.len(), 3);
+
+    // The service does not answer as they leave it once more: nothing of the key is left here all the same, and the row
+    // says that the service did not confirm it, until they are signed in again.
+    let signs_in = |run: &mut Run<'_>| {
+        shows_it(run);
+        let sign_in = comes(run, ":authorize");
+        let page = page_after(run, |rt| press_only(rt, &sign_in));
+        assert_eq!(goes_to(&agreed(&page)), Some(200));
+        until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the sign-in", |rt| !is_open(rt));
+        comes(run, ":account");
+    };
+    signs_in(&mut run);
+    notes.did().keeps = true;
+    choose_in(&mut run.chat, &menu, Message::AccountSignOut);
+    comes(&mut run, ":authorize");
+    assert_eq!(says(&run).as_deref(), Some(Message::ConnectorAccountUnconfirmed.key()));
+    assert!(!adds(&mut run, "gone too").contains("it is noted"));
+    assert_eq!(notes.did().calls.len(), 3);
+    signs_in(&mut run);
+    assert_eq!(says(&run), purpose);
+    choose_in(&mut run.chat, &menu, Message::AccountSignOut);
+    comes(&mut run, ":authorize");
 
     let words = run.chat.elements().into_iter().filter_map(|info| info.text).collect::<String>();
     assert!(!words.contains(KEY));

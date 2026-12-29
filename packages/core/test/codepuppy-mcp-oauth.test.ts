@@ -78,7 +78,8 @@ const connectProvider = (config: typeof ConfigMCP.Remote.Type, store: ReturnType
   )
 
 // Serves authorization server metadata with the given capabilities and records DCR + token requests.
-const authorizationServer = (metadata: Record<string, unknown>) => {
+/** `refused` are the tokens it does not take back. */
+const authorizationServer = (metadata: Record<string, unknown>, refused: ReadonlyArray<string> = []) => {
   const registrations: unknown[] = []
   const tokenRequests: URLSearchParams[] = []
   const revocations: URLSearchParams[] = []
@@ -105,8 +106,9 @@ const authorizationServer = (metadata: Record<string, unknown>) => {
         return Response.json({ access_token: "access", token_type: "Bearer" })
       }
       if (request.method === "POST" && url.pathname === "/revoke") {
-        revocations.push(new URLSearchParams(await request.text()))
-        return new Response(null, { status: 200 })
+        const revocation = new URLSearchParams(await request.text())
+        revocations.push(revocation)
+        return new Response(null, { status: refused.includes(revocation.get("token") ?? "") ? 503 : 200 })
       }
       return new Response(null, { status: 404 })
     },
@@ -408,21 +410,31 @@ describe("Code Puppy MCP OAuth", () => {
       if (new URL(String(input)).pathname === "/revoke") headers.push(new Headers(init?.headers))
       return fetch(input, init)
     }, { preconnect: fetch.preconnect })
-    await Effect.runPromise(McpOAuth.revoke({
+    const confirmed = await Effect.runPromise(McpOAuth.revoke({
       name: "test", target: target(new ConfigMCP.Remote({ type: "remote", url: server.url.href, oauth: { client_id: "client", ...(method === "none" ? {} : { client_secret: "s+e:cret" }) } })),
       credential: credential({ access: "access-only", refresh: "", url: server.url.href }).value as Credential.OAuth,
     }).pipe(Effect.provideService(FetchHttpClient.Fetch, send))).finally(() => server.stop(true))
+    expect(confirmed).toBe(true)
     expect(revocations).toHaveLength(1)
     expect(revocations[0]?.get("token_type_hint")).toBe("access_token")
     expect(headers[0]?.get("authorization")).toBe(method === "client_secret_basic" ? `Basic ${Buffer.from("client:s%2Be%3Acret").toString("base64")}` : null)
     expect(revocations[0]?.get("client_secret")).toBe(method === "client_secret_post" ? "s+e:cret" : null)
   })
 
-  test.each(["unadvertised", "unreachable"] as const)("an %s revocation endpoint does not fail logout", async (mode) => {
+  // Everything there is counts: one key the service keeps is still the user's access there.
+  test.each([[[], true], [["r"], false], [["a"], false], [["a", "r"], false]] as const)("a service that refuses to take back %j has confirmed: %p", async (refused, confirmed) => {
+    const { server, revocations } = authorizationServer({}, refused)
+    const answer = await Effect.runPromise(McpOAuth.revoke({ name: "test", target: target(remote(server.url.href)), credential: credential({ access: "a", refresh: "r", url: server.url.href }).value as Credential.OAuth }))
+      .finally(() => server.stop(true))
+    expect(answer).toBe(confirmed)
+    expect(revocations.map((body) => body.get("token"))).toEqual(["r", "a"])
+  })
+
+  test.each(["unadvertised", "unreachable"] as const)("an %s revocation endpoint does not fail logout and confirms nothing", async (mode) => {
     const { server, revocations } = authorizationServer({ revocation_endpoint: mode === "unreachable" ? "http://127.0.0.1:1/revoke" : undefined })
     const exit = await Effect.runPromise(McpOAuth.revoke({ name: "test", target: target(remote(server.url.href)), credential: credential({ access: "a", refresh: "r", url: server.url.href }).value as Credential.OAuth }).pipe(Effect.exit))
       .finally(() => server.stop(true))
-    expect(Exit.isSuccess(exit)).toBe(true)
+    expect(exit).toEqual(Exit.succeed(false))
     expect(revocations).toHaveLength(0)
   })
 

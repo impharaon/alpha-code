@@ -394,12 +394,13 @@ const registeredPort = (client: typeof Client.Type | undefined, path: string) =>
 // codepuppy(I-01): one RFC 7009 path for explicit disconnect and a completed replacement login.
 // Use the same discovery and host-private fetch as login. Failure must not strand disconnect or discard a new login;
 // logs carry only server/status, never the token, client secret, response body or a fetch exception containing them.
+// Succeeds with whether the service confirmed that it took back everything there was.
 export const revoke = (input: {
   readonly name: string
   readonly target: McpTarget.Remote
   readonly credential: Credential.OAuth
 }) => Effect.gen(function* () {
-  if (!input.credential.access && !input.credential.refresh) return
+  if (!input.credential.access && !input.credential.refresh) return true
   const send = yield* sender(input.target)
   // The SDK's OIDC schema strips RFC 7009 fields. Retain only the validated extensions, keyed by issuer.
   const revocationMetadata = OAuthMetadataSchema.pick({ issuer: true, revocation_endpoint: true, revocation_endpoint_auth_methods_supported: true }).strip()
@@ -416,7 +417,7 @@ export const revoke = (input: {
   const client = clientFromCredential(input.credential) ?? (oauth?.client_id
     ? { client_id: oauth.client_id, client_secret: oauth.client_secret }
     : undefined)
-  if (!client) return
+  if (!client) return false
   const issuer = metadataOf(input.credential).issuer ?? clientFromCredential(input.credential)?.issuer
   const discovery = yield* Effect.tryPromise(() => configuredDiscovery({ target: input.target, fetchFn }))
   // A resource may expose its AS only in an authentication challenge; saved tokens already identify that issuer.
@@ -424,22 +425,22 @@ export const revoke = (input: {
     ? yield* Effect.tryPromise(() => discoverMetadata(issuer, fetchFn))
     : (yield* Effect.tryPromise(() => discover(input.target.url, { fetchFn }))).authorizationServerMetadata)
   const metadata = discovered && { ...discovered, ...documents.get(discovered.issuer) }
-  if (!metadata || !("revocation_endpoint" in metadata) || !metadata.revocation_endpoint) return
+  if (!metadata || !("revocation_endpoint" in metadata) || !metadata.revocation_endpoint) return false
   if (issuer && issuer !== metadata.issuer) {
     yield* Effect.logWarning("mcp oauth revocation issuer changed", { server: input.name })
-    return
+    return false
   }
   const endpoint = assertSecureTokenEndpoint(metadata.revocation_endpoint)
   if (endpoint.protocol !== "https:") {
-    if (endpoint.protocol !== "http:") return
+    if (endpoint.protocol !== "http:") return false
     // Reuse the SDK's loopback policy even when the issuer itself uses HTTPS.
     const issuerEndpoint = new URL(metadata.issuer)
     issuerEndpoint.protocol = "http:"
     assertSecureTokenEndpoint(issuerEndpoint)
   }
   const method = selectClientAuthMethod(client, metadata.revocation_endpoint_auth_methods_supported ?? [])
-  if ((method === "client_secret_basic" || method === "client_secret_post") && !client.client_secret) return
-  yield* Effect.forEach([
+  if ((method === "client_secret_basic" || method === "client_secret_post") && !client.client_secret) return false
+  const answers = yield* Effect.forEach([
     { token: input.credential.refresh, token_type_hint: "refresh_token" },
     { token: input.credential.access, token_type_hint: "access_token" },
   ].filter((value) => value.token), (value) => Effect.gen(function* () {
@@ -453,10 +454,12 @@ export const revoke = (input: {
     if (method === "client_secret_post") body.set("client_secret", client.client_secret!)
     const response = yield* Effect.tryPromise((signal) => send(endpoint, { method: "POST", headers, body, signal, redirect: "manual" }))
     if (!response.ok) yield* Effect.logWarning("mcp oauth revocation rejected", { server: input.name, status: response.status })
-  }), { discard: true })
+    return response.ok
+  }))
+  return answers.every(Boolean)
 }).pipe(
   Effect.timeout("5 seconds"),
-  Effect.catchCause(() => Effect.logWarning("mcp oauth revocation failed", { server: input.name })),
+  Effect.catchCause(() => Effect.logWarning("mcp oauth revocation failed", { server: input.name }).pipe(Effect.as(false))),
 )
 
 const toCredential = (input: {

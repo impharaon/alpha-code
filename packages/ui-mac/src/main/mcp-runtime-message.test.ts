@@ -25,6 +25,7 @@ const view = (directory: string): McpTaskView => ({
 function location(directory: string, seen: string[]) {
   const runtime: McpLocationRuntime = {
     directory,
+    isTakenBack: async (server) => server === `Reports ${directory}`,
     tasks: {
       list: async () => [view(directory)],
       cancel: async (asked) => {
@@ -67,6 +68,8 @@ test("requests reach the published Locations: tasks from all of them, app calls 
   const { client, server } = wired()
   expect((await client.request<McpTaskView[]>({ op: "tasks.list", sessionID: "ses_1" })).map((task) => task.owner.serverKey)).toEqual(["key-/a", "key-/b"])
   expect(await client.request({ op: "apps.toolView", directory: "/b", server: "Reports", tool: "show" })).toEqual({ serverKey: "key-/b", resourceUri: "ui://reports/view" })
+  const takenBack = (directory: string) => client.request({ op: "servers.isTakenBack", directory, server: "Reports /b" })
+  expect([await takenBack("/a"), await takenBack("/b")]).toEqual([false, true])
   await client.request({ op: "tasks.cancel", owner: owner("/b") })
   expect(seen).toEqual(["view:/b:Reports:show", "cancel:/b"])
   await expect(client.request({ op: "apps.toolView", directory: "/elsewhere", server: "Reports", tool: "show" })).rejects.toThrow("not open in the engine")

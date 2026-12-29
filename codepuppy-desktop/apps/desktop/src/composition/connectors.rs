@@ -942,7 +942,7 @@ fn ended(words: &str) -> AuthorizationFailure {
 }
 
 impl ConnectorAuthorizerPort for EngineConnectors {
-    fn sign_out(&self, request: &AuthorizationRequest) -> Result<(), SignInFailure> {
+    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, SignInFailure> {
         let is_out = self.on_engine(|engine| {
             let (connector, was_off_at) = self.to_sign_in(engine, request)?;
             let is_out = engine.sign_out(&connector);

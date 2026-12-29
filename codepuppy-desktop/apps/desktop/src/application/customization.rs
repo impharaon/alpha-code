@@ -2779,7 +2779,7 @@ pub(super) mod tests {
         /// How the next ones end instead, in order.
         ends: Mutex<VecDeque<AuthorizationFailure>>,
         /// How the next ways out end instead, in order.
-        outs: Mutex<VecDeque<SignInFailure>>,
+        outs: Mutex<VecDeque<Result<bool, SignInFailure>>>,
         /// What was wanted of them, in order.
         heard: Mutex<Vec<&'static str>>,
         turn: std::sync::atomic::AtomicU64,
@@ -2848,10 +2848,10 @@ pub(super) mod tests {
             }
         }
 
-        fn sign_out(&self, _: &AuthorizationRequest) -> Result<(), SignInFailure> {
+        fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, SignInFailure> {
             std::thread::sleep(ENDS_WITHIN);
             self.hears("signed out");
-            self.outs.lock().unwrap().pop_front().map_or(Ok(()), Err)
+            self.outs.lock().unwrap().pop_front().unwrap_or(Ok(true))
         }
     }
 
@@ -4517,16 +4517,25 @@ pub(super) mod tests {
             (vec![ConnectionState::Ready], None, None, says(Message::CustomizationStatusEnabled))
         );
         // What could not be left stays, and the page says so.
-        desk.user.outs.lock().unwrap().push_back(SignInFailure::new(SignInFault::OutOfReach));
+        let outs = [Err(SignInFailure::new(SignInFault::OutOfReach)), Ok(false), Ok(true)];
+        desk.user.outs.lock().unwrap().extend(outs);
+        let row = menu.strip_suffix(":account").unwrap();
+        let about = |rt: &Runtime<WindowShell>| page(rt).component::<SettingRow>(row).unwrap().description.clone();
+        let purpose = about(&rt);
         choose_in(&mut rt, &menu, Message::AccountSignOut);
         assert_eq!(failure(&rt), Some(Message::ConnectorAccountNotLeft.key()));
         assert_eq!(
             (accounts(&desk), status(&rt)),
             (vec![ConnectionState::Ready], says(Message::CustomizationStatusEnabled))
         );
-        choose_in(&mut rt, &menu, Message::AccountSignOut);
-        assert_eq!((error(&rt), notice(&rt), accounts(&desk)), (None, None, vec![ConnectionState::Disconnected]));
-        assert_eq!(status(&rt), says(Message::CustomizationWordSignIn));
+        // They are out here whatever the service says. That it did not confirm it stands there until they are in again.
+        for told in [Some(Message::ConnectorAccountUnconfirmed.into()), purpose.clone()] {
+            choose_in(&mut rt, &menu, Message::AccountSignOut);
+            assert_eq!((error(&rt), notice(&rt), accounts(&desk)), (None, None, vec![ConnectionState::Disconnected]));
+            assert_eq!((status(&rt), about(&rt)), (says(Message::CustomizationWordSignIn), told));
+            press(&mut rt, "customization/detail:authorize");
+            assert_eq!((about(&rt), accounts(&desk)), (purpose.clone(), vec![ConnectionState::Ready]));
+        }
     }
 
     /// Nor does it go on where the change that ends it could not be published, or for a service the package is not at

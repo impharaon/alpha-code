@@ -908,6 +908,7 @@ fn what_is_asked_of_the_connectors_is_answered_refused_or_given_up() {
            const { id, request } = data
            const says = (answer) => port.postMessage({ type: 'codepuppy.mcp-runtime.reply', id, ...answer })
            if (request?.op === 'apps.toolVisibility') says({ ok: false, detail: 'That project is not open in the engine.' })
+           if (request?.op === 'servers.isTakenBack') says({ ok: true, value: request.server === 'notes' })
            if (request?.op !== 'apps.resource') return
            const csp = { connectDomains: ['https://a.example', 7] }
            const html = request.uri === 'ui://docs/large' ? 'x'.repeat(8 * 1024 * 1024) : '<p>'
@@ -932,6 +933,11 @@ fn what_is_asked_of_the_connectors_is_answered_refused_or_given_up() {
 
     let large = answer(&view("ui://docs/large")).unwrap_err();
     assert!(matches!(&large, ConnectorFault::Refused(why) if why.contains("larger than one frame")), "{large:?}");
+    let is_taken_back = ["notes", "docs"].map(|server| {
+        let question = ConnectorQuestion::IsTakenBack { directory: String::from("/w"), server: server.to_owned() };
+        answer(&question).unwrap().read_as::<bool>().unwrap()
+    });
+    assert_eq!(is_taken_back, [true, false]);
     let (directory, server_key) = (String::from("/w"), String::from("docs"));
     let whom = ConnectorQuestion::WhoMayCall { directory: directory.clone(), server_key, name: String::from("redraw") };
     let refused = ConnectorFault::Refused(String::from("That project is not open in the engine."));
@@ -943,9 +949,9 @@ fn what_is_asked_of_the_connectors_is_answered_refused_or_given_up() {
     let call = ask(&ConnectorQuestion::Call { directory, owner, name: String::from("redraw"), args });
     assert_eq!(call.wait(Duration::from_millis(50)), None, "the user is still asked");
     call.give_up();
-    eventually("the end of the question", || said(&process).len() == 5);
+    eventually("the end of the question", || said(&process).len() == 7);
     let heard = said(&process);
-    let (asked, given_up) = (&heard[3], &heard[4]);
+    let (asked, given_up) = (&heard[5], &heard[6]);
     assert_eq!(
         asked["request"],
         json!({ "op": "apps.callTool", "directory": "/w", "name": "redraw", "args": { "points": 4 },

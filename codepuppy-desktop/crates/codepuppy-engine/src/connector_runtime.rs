@@ -177,6 +177,9 @@ pub enum ConnectorQuestion {
     /// Has the connector end one. Done once the connector was told: the task says itself when it is over.
     #[serde(rename = "tasks.cancel")]
     CancelTask { owner: TaskOwner },
+    /// Whether the service of `server` confirmed that it took back what the last sign-out there was from.
+    #[serde(rename = "servers.isTakenBack")]
+    IsTakenBack { directory: String, server: String },
     /// The icons of the tools of `server`, which is what the engine calls the connector, answered by those of each tool by
     /// its name. One it does not know has none.
     #[serde(rename = "apps.toolIcons")]

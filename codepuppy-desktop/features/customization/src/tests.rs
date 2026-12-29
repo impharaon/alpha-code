@@ -48,6 +48,7 @@ fn part(kind: PartKind, name: &str) -> PartView {
             status: RuntimeStatus::Enabled,
             needs: None,
             is_signed_in: false,
+            is_unconfirmed: false,
             failed_at: None,
         }),
     }
@@ -954,7 +955,8 @@ fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
         };
         let failed_at = (status == RuntimeStatus::Failed).then_some(Message::CustomizationFailureProgram);
         let transport = ConnectorTransport::Http;
-        let connector = ConnectorView { transport, status, needs, is_signed_in: false, failed_at };
+        let connector =
+            ConnectorView { transport, status, needs, is_signed_in: false, is_unconfirmed: false, failed_at };
         PartView { connector: Some(connector), ..part(PartKind::Connector, name) }
     };
     let parts = vec![
@@ -1009,13 +1011,16 @@ fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
 /// Before anybody is signed in to a connector, and once its service asks for that again, it is as any other.
 #[test]
 fn whoever_is_signed_in_to_a_connector_changes_the_account_there_or_leaves_it() {
-    let shown = |needs, is_signed_in| {
+    let of = |needs, is_signed_in| {
         let (transport, status) = (ConnectorTransport::Http, RuntimeStatus::Ready);
-        let connector = ConnectorView { transport, status, needs, is_signed_in, failed_at: None };
+        ConnectorView { transport, status, needs, is_signed_in, is_unconfirmed: false, failed_at: None }
+    };
+    let page = |connector| {
         let connector = PartView { connector: Some(connector), ..part(PartKind::Connector, "库") };
         let installed = vec![installed("package:kit", "工具箱", vec![connector])];
         runtime(ViewProps { shown: Shown::Package(item("package:kit")), installed, ..ViewProps::default() })
     };
+    let shown = |needs, is_signed_in| page(of(needs, is_signed_in));
     let row = "customization/installed/all/package:kit/mcp:库";
     let menu = format!("{row}:account");
     let mut rt = shown(None, true);
@@ -1034,6 +1039,21 @@ fn whoever_is_signed_in_to_a_connector_changes_the_account_there_or_leaves_it() 
     for (needs, is_signed_in, button) in [(None, false, "test"), (Some(ConnectorNeed::SignIn), true, "authorize")] {
         let rt = shown(needs, is_signed_in);
         assert!(absent(&rt, &menu) && !absent(&rt, &format!("{row}:{button}")), "{needs:?}");
+    }
+
+    // What a test failed at comes first, which one that is off has not.
+    let left = ConnectorView { is_unconfirmed: true, ..of(Some(ConnectorNeed::SignIn), false) };
+    let why = Some(Message::CustomizationFailureProgram);
+    let text = |words: &str| ChoiceLabel::from(words.to_owned());
+    for (connector, words) in [
+        (left, Message::ConnectorAccountUnconfirmed.into()),
+        (ConnectorView { failed_at: why, ..left }, text("本次测试失败：缺少启动它需要的程序")),
+        (of(Some(ConnectorNeed::SignIn), false), text("库 的用途")),
+    ] {
+        let rt = page(connector);
+        let told = view(&rt.state.props).component::<SettingRow>(row).unwrap().description.clone();
+        assert_eq!(told, Some(words));
+        assert!(!absent(&rt, &format!("{row}:authorize")), "they can sign in again");
     }
 }
 

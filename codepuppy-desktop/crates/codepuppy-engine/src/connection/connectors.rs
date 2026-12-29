@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use super::EngineConnectionHandle;
 use super::history::{EngineReadError, at, find_in_folder, read, read_list};
 use crate::client::{EngineRequest, EngineResponse};
+use crate::connector_runtime::ConnectorQuestion;
 use crate::session_shapes::text;
 
 /// What the engine takes for the wish that a sign-in registers with the service anew (`register` of
@@ -24,6 +25,8 @@ const ANEW: &str = "codepuppy.anew";
 /// How long the engine may take to store what the user finished as they gave it up.
 const STORED_WITHIN: Duration = Duration::from_secs(10);
 const STORED_POLL: Duration = Duration::from_millis(50);
+/// How long the engine may take to say what it knows already.
+const SAID_WITHIN: Duration = Duration::from_secs(5);
 
 /// Where one connector of an engine stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,17 +332,30 @@ impl EngineConnectionHandle {
 
     /// Has the engine sign out of the service of `connector`: it ends what it runs of it, has the service take back what
     /// it gave, and forgets that. The connector asks for a sign-in afterwards, in every folder. `Refused` when something
-    /// of the sign-in is still there. Nothing of another service goes.
-    pub fn sign_out(&self, connector: &EngineConnector) -> Result<(), EngineReadError> {
+    /// of the sign-in is still there. Nothing of another service goes. Returns whether the service confirmed that it took
+    /// everything back.
+    pub fn sign_out(&self, connector: &EngineConnector) -> Result<bool, EngineReadError> {
         self.has("disconnect", connector)?;
-        // That was the one in use. An older one would take its place.
-        for held in self.sign_ins_of(connector, false)? {
-            self.done(&EngineRequest::delete(&["api", "credential", &held])).ok();
+        let is_confirmed = self.is_taken_back(connector);
+        // That was the one in use. An older one would take its place, and no service is told of it.
+        let older = self.sign_ins_of(connector, false)?;
+        for held in &older {
+            self.done(&EngineRequest::delete(&["api", "credential", held])).ok();
         }
         let is_left = !self.sign_ins_of(connector, false)?.is_empty();
         // In that folder it is switched off now, which nobody asked for. Whether its service answers changes nothing.
         self.connect_connector(connector).ok();
-        if is_left { Err(EngineReadError::Refused) } else { Ok(()) }
+        if is_left { Err(EngineReadError::Refused) } else { Ok(is_confirmed && older.is_empty()) }
+    }
+
+    /// Whether the service of `connector` confirmed that it took back what the engine just signed out of. An engine that
+    /// does not say so says that nobody knows.
+    fn is_taken_back(&self, connector: &EngineConnector) -> bool {
+        let own = || self.directories().to_engine(self.default_directory()?).ok();
+        let Some(directory) = connector.folder.clone().or_else(own) else { return false };
+        let question = ConnectorQuestion::IsTakenBack { directory, server: connector.name.clone() };
+        let said = self.ask_connectors(&question).ok().and_then(|asked| asked.wait(SAID_WITHIN));
+        matches!(said, Some(Ok(said)) if said.read_as() == Some(true))
     }
 
     /// Starts a sign-in with the service of `connector`. `anew` has the engine register there as a new client, for another

@@ -18,6 +18,8 @@ pub struct HeldConnector {
     pub transport: ConnectorTransport,
     /// It is on and allowed as its package is, and waits, works and is signed in to by itself.
     pub standing: Standing,
+    /// Its service did not confirm that the user signed out.
+    pub is_unconfirmed: bool,
 }
 
 /// A connector as it was on when somebody asked for it, and the one instance of it.
@@ -93,6 +95,7 @@ impl ExtensionsHost {
                 host_name: entry.and_then(|entry| entry.host_name.clone()),
                 transport: transport_of(&connector.endpoint),
                 standing,
+                is_unconfirmed: self.accounts.is_unconfirmed(key, &connector),
                 entry_id: connector.entry_id,
             }
         });

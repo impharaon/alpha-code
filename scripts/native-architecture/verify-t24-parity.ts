@@ -1927,9 +1927,9 @@ export const T24_MUTATIONS: Mutation[] = [
   {
     name: "an unserved channel is passed off as verified",
     change: (manifest) => {
-      entryOf(manifest.ipc, "ipc.wipe").status = "verified"
+      entryOf(manifest.ipc, "ipc.hub-install").status = "verified"
     },
-    expects: "IPC capability ipc.wipe is verified and leaves storage-usage unserved",
+    expects: "IPC capability ipc.hub-install is verified and leaves ext-curation-blob unserved",
   },
   {
     name: "a missing feature is given a native level",

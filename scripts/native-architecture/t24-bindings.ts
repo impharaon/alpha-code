@@ -53,7 +53,6 @@ export const SURFACES: Record<string, Binding> = {
       ],
     },
     seen: ["NoWorkspace", "CONFIGURATION"],
-    says: { gap: "首页" },
   },
   "route.directory": {
     action: "DeepLinkRoute",
@@ -159,7 +158,7 @@ export const SURFACES: Record<string, Binding> = {
         'assert!(sent.starts_with("read the notes") && sent.contains("the notes say friday")',
       ],
     },
-    seen: ["TIER_BUTTON", "attachment_input"],
+    seen: ["TIER_BUTTON", "attachment_input", "QueuedPromptView", "conversation/no-platform"],
     says: { gap: "四档权限" },
   },
   "overlay.model-picker": {
@@ -629,7 +628,7 @@ export const IPC: Record<string, Binding> = {
         'assert_eq!(written, "你好 vim\\n\\tpasted\\n  as it is\\n");',
       ],
     },
-    seen: ["WayOut", "PtySize", "terminal(&mut rt)"],
+    seen: ["WayOut", "PtySize", "terminal(&mut rt)", "OpenLink"],
     says: { gap: "macOS 的规定" },
     published: /\/terminal-rail-panel\.tsx$/,
   },
@@ -660,7 +659,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.office": {
     action: "OfficeRendition",
-    unserved: 2,
+    unserved: 1,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
@@ -668,7 +667,7 @@ export const IPC: Record<string, Binding> = {
         'assert!(text.contains("First bold & plain text")',
       ],
     },
-    seen: ["convert_office", "docx", "deck.pptx", "workspace/preview-pages", "OfficeLayout"],
+    seen: ["convert_office", "docx", "deck.pptx", "workspace/preview-pages", "OfficeLayout", "chromiumRender"],
     says: { gap: "LibreOffice" },
     published: /^(rail-preview-(plan|open-high-fidelity)|ext-office-runtime)$/,
   },
@@ -681,7 +680,7 @@ export const IPC: Record<string, Binding> = {
         '"it is not black");',
       ],
     },
-    seen: ["PreviewPicture", "RasterImage", "workspace/preview-picture"],
+    seen: ["PreviewPicture", "RasterImage", "workspace/preview-picture", "MediaFormat"],
     says: { gap: "GIF" },
     published: /^(image-action|write-clipboard)$/,
   },
@@ -728,7 +727,7 @@ export const IPC: Record<string, Binding> = {
         "installed(machine) == with_the_kit",
       ],
     },
-    seen: ["customization/request", "CatalogSource", "CHECK", "UPDATE_ALL", "install_request"],
+    seen: ["customization/request", "CatalogSource", "CHECK", "UPDATE_ALL", "install_request", "Checked::Newer"],
     says: { gap: "目录验签", justification: "只在当前项目" },
     published:
       /^(ext-hub-.+|ext-remote-catalog|ext-install-(package|catalog)|extensions-install|ext-package-(installed|detail)|ext-seed-browse|ext-curation-blob|ext-check-package-updates)$/,
@@ -782,6 +781,8 @@ export const IPC: Record<string, Binding> = {
       "Obstacle",
       "CustomizationFailureFolder",
       "look_into",
+      "CustomizationWrittenReady",
+      "END_TASK",
     ],
     says: { gap: "OAuth", justification: "登录由宿主" },
     published:
@@ -859,7 +860,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.wipe": {
     action: "DataRootWiper",
-    unserved: 1,
     proof: {
       says: [
         'ask_to_clear(&mut rt, ClearLevel::Data);',
@@ -867,9 +867,7 @@ export const IPC: Record<string, Binding> = {
         "assert!(!composition.layout.path(LayoutKey::Settings).exists());",
       ],
     },
-    seen: ["ClearLevel"],
-    absent: ["storage_usage"],
-    says: { gap: "清空数据根" },
+    seen: ["ClearLevel", "settings/storage-usage"],
     published: /^storage-usage$|\/data-clear(-boot)?\.ts$/,
   },
   "ipc.feedback": {

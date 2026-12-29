@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, AccountId, AutomationRunId, CanonicalDirectory, RequestId, SessionId,
+    AccountEpoch, AccountId, AutomationRunId, CanonicalDirectory, ProjectId, RequestId, SessionId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -266,6 +266,7 @@ impl TaskForm {
             resend_of: None,
             folder: None,
             changes: if self.takes_changes() { Changes::Unread { asked_before: None } } else { Changes::None },
+            project: None,
         })
     }
 
@@ -324,6 +325,7 @@ impl TaskForm {
                 resend_of: Some(run.request_id.clone()),
                 folder: run.order.as_ref().map(|order| order.folder.clone()),
                 changes: Changes::None,
+                project: None,
             });
         }
         self.prepare(values, current)
@@ -341,6 +343,9 @@ pub struct PreparedTask {
     resend_of: Option<RequestId>,
     folder: Option<CanonicalDirectory>,
     changes: Changes,
+    /// The project what it has is of. It leaves with that only where the user agreed for the project
+    /// ([`UploadConsentLedger::agree`](crate::UploadConsentLedger::agree)).
+    project: Option<ProjectId>,
 }
 
 /// What a task has of a project: its changes, or files of it.
@@ -369,12 +374,13 @@ impl PreparedTask {
         matches!(self.changes, Changes::Unread { .. })
     }
 
-    /// The task with the `changes` of the project `folder`. The same changes of the same project as the cloud never
-    /// answered for are the same wish, which is not paid for twice.
-    pub fn with_changes(mut self, changes: &str, folder: &CanonicalDirectory) -> Option<Self> {
+    /// The task with the `changes` of `project`, which is in `folder`. The same changes of the same project as the cloud
+    /// never answered for are the same wish, which is not paid for twice.
+    pub fn with_changes(mut self, changes: &str, project: ProjectId, folder: &CanonicalDirectory) -> Option<Self> {
         let Changes::Unread { asked_before } = std::mem::replace(&mut self.changes, Changes::None) else {
             return Some(self);
         };
+        self.project = Some(project);
         let mut task: Value = serde_json::from_slice(&self.task).ok()?;
         task["input"][CHANGES] = json!(changes);
         let is_the_same = |before: &AskedBefore| {
@@ -388,11 +394,12 @@ impl PreparedTask {
         Some(self)
     }
 
-    /// The task with `files` of the project `folder`, where its results go, and what the user reads before it leaves.
+    /// The task with `files` of `project` in `folder`, where its results go, and what the user reads before it leaves.
     /// `created_at` is now, as RFC 3339 has it. The same files as the cloud never answered for are the same wish.
     pub fn with_files(
         mut self,
         files: Vec<ChosenFile>,
+        project: ProjectId,
         folder: &CanonicalDirectory,
         created_at: &str,
         limits: &CheckedLimits,
@@ -413,7 +420,7 @@ impl PreparedTask {
                 self.task = task.to_string().into_bytes();
             }
         }
-        self.folder = Some(folder.clone());
+        (self.folder, self.project) = (Some(folder.clone()), Some(project));
         let sealed = envelope::seal(&self.task, &IdempotencyKey::of(""), true).map_err(|_| FilesRefusal::TooLarge)?;
         let size = u64::try_from(sealed.len()).unwrap_or(u64::MAX);
         if size > most { Err(FilesRefusal::TooLarge) } else { Ok((self, preview)) }
@@ -429,6 +436,18 @@ impl PreparedTask {
 
     pub fn kind(&self) -> &str {
         &self.kind
+    }
+
+    /// The project what it has is of, if it has something of one.
+    pub const fn project(&self) -> Option<&ProjectId> {
+        self.project.as_ref()
+    }
+
+    /// The task whose results are saved in `folder`, unless it had a folder when it was sent first.
+    #[must_use]
+    pub fn saved_in(mut self, folder: CanonicalDirectory) -> Self {
+        self.folder.get_or_insert(folder);
+        self
     }
 
     /// Whether a result folder still needs to be chosen before sending: false when asking again for
@@ -461,7 +480,7 @@ impl PreparedTask {
         let order = TaskOrder { kind: Some(self.kind), folder, session: None, run: None };
         let has_files = envelope::has_files(&self.task);
         let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, self.task);
-        let call = CloudToolCall { order: Some(order), has_files, ..call };
+        let call = CloudToolCall { order: Some(order), has_files, project: self.project, ..call };
         Ok((self.account, call))
     }
 }
@@ -496,7 +515,7 @@ impl CloudJobService {
         }
     }
 
-    /// Sends a re-asked `prepared` task that already carries its result folder from the first send.
+    /// Sends `prepared`, which has the folder its results are saved in ([`PreparedTask::saved_in`]).
     pub fn send_task_kept(
         &self,
         prepared: PreparedTask,

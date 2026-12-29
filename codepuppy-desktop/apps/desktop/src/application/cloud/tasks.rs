@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use codepuppy_cloud::chosen_files::FilesRefusal;
 use codepuppy_cloud::{
     FormPage, FormSent, PreparedTask, Retry, RunActivity, Stopping, TaskAdmission, TaskControl, TaskForm,
 };
@@ -15,6 +16,7 @@ use codepuppy_platform::filesystem::{ReviewOf, WorkspaceGit};
 use codepuppy_platform::network::cloud::chosen::chosen_files;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
 use codepuppy_ui::{I18nCatalog, Message};
+use codepuppy_workspace::project_of_folder;
 use feature_account::WebPage;
 pub(crate) use feature_customization::cloud_task::CloudTaskId as TaskKey;
 use feature_customization::cloud_task::{
@@ -77,16 +79,13 @@ fn with_changes(
     let found = WorkspaceGit::new(folder.clone()).and_then(|git| git.to_review());
     let (of, changes) =
         found.map_err(|error| binding::no_changes(Some(&error)))?.ok_or_else(|| binding::no_changes(None))?;
-    let prepared = prepared.with_changes(&changes, folder).ok_or_else(|| binding::no_changes(None))?;
+    let project = project_of_folder(folder).map_err(|_| binding::no_folder())?;
+    let prepared = prepared.with_changes(&changes, project, folder).ok_or_else(|| binding::no_changes(None))?;
     Ok((prepared, Some(of)))
 }
 
-impl CloudDesk {
-    /// Sends `prepared`, which has all that goes with it: of a project that is what `went`.
-    fn send_kept(&self, prepared: PreparedTask, went: Option<binding::Went>, catalog: &I18nCatalog) -> binding::Sent {
-        binding::sent(self.run(|jobs, planner, ctx| jobs.send_task_kept(prepared, planner, ctx)), went, catalog)
-    }
-}
+/// The task with all that goes with it and what of a project that is, or what the form says instead.
+type Complete = Result<(PreparedTask, Option<binding::Went>), FormSent<CloudTaskFailure, binding::Went>>;
 
 fn task_send_job(
     window: WindowId,
@@ -283,33 +282,33 @@ impl HostCore {
     fn send_task(&mut self, window: WindowId, key: TaskKey, folder: Option<PathBuf>) -> Result<(), HostError> {
         let task = self.own::<CloudScope>().on_task(window, &key, |page| page.chosen(folder.is_some())).flatten();
         let Some(prepared) = task else { return Ok(()) };
-        self.send_prepared(window, key, prepared, |prepared, desk, catalog| {
-            let Some(folder) = folder else { return desk.send_kept(prepared, None, catalog) };
-            let Ok(folder) = ProjectFolder::open(&folder).and_then(|p| p.canonical_directory()) else {
-                return Ok(FormSent::Failed(binding::no_folder()));
-            };
-            let (prepared, reviewed) = match with_changes(prepared, &folder) {
-                Ok(prepared) => prepared,
-                Err(failure) => return Ok(FormSent::Failed(failure)),
-            };
-            let sent = desk.run(|jobs, planner, ctx| jobs.send_task(prepared, folder, planner, ctx));
-            binding::sent(sent, reviewed.map(binding::Went::Changes), catalog)
+        self.send_prepared(window, key, prepared, |prepared, _| {
+            let Some(folder) = folder else { return Ok((prepared, None)) };
+            let folder = ProjectFolder::open(&folder).and_then(|found| found.canonical_directory());
+            let folder = folder.map_err(|_| FormSent::Failed(binding::no_folder()))?;
+            let (prepared, reviewed) = with_changes(prepared, &folder).map_err(FormSent::Failed)?;
+            Ok((prepared.saved_in(folder), reviewed.map(binding::Went::Changes)))
         })
     }
 
-    /// Sends the task `prepared` of the form `key` as `work` does, for the account it was prepared for.
+    /// Sends the task `prepared` of the form `key` with what `complete` adds, for the account it was prepared for.
     fn send_prepared(
         &mut self,
         window: WindowId,
         key: TaskKey,
         prepared: PreparedTask,
-        work: impl FnOnce(PreparedTask, &CloudDesk, &I18nCatalog) -> binding::Sent + Send + 'static,
+        complete: impl FnOnce(PreparedTask, &CloudDesk) -> Complete + Send + 'static,
     ) -> Result<(), HostError> {
         let current = AccountNow { epoch: self.account.epoch(), id: self.cloud_account() };
         prepared.check_current(&current).map_err(HostError::Cloud)?;
         let (account, desk) = (prepared.account().clone(), self.cloud_desk()?);
-        let catalog = I18nCatalog::new(self.kernel.locale);
-        let work = move |desk: &CloudDesk| work(prepared, desk, &catalog);
+        let (cloud, catalog) = (Arc::clone(self.cloud.host()), I18nCatalog::new(self.kernel.locale));
+        let send = move |(prepared, went), desk: &CloudDesk| {
+            let consents = cloud.held().consents.agree(&prepared);
+            let planner = CloudRequestPlanner::new(&desk.limits, &consents);
+            binding::sent(desk.run(|jobs, _, ctx| jobs.send_task_kept(prepared, &planner, ctx)), went, &catalog)
+        };
+        let work = move |desk: &CloudDesk| complete(prepared, desk).map_or_else(Ok, |task| send(task, desk));
         self.submit(task_send_job(window, Some(key.clone()), account, desk, work))?;
         self.own::<CloudScope>().on_task(window, &key, FormPage::sends);
         Ok(())
@@ -319,14 +318,15 @@ impl HostCore {
     fn send_files(&mut self, window: WindowId, key: TaskKey, of: (PathBuf, Vec<PathBuf>)) -> Result<(), HostError> {
         let task = self.own::<CloudScope>().on_task(window, &key, |page| page.chosen(true)).flatten();
         let Some(prepared) = task else { return Ok(()) };
-        self.send_prepared(window, key, prepared, move |prepared, desk, catalog| {
-            let with_files = chosen_files(&of.0, &of.1).and_then(|(project, files)| {
-                prepared.with_files(files, &project, &format_iso_utc(desk.clock.now_utc()), &desk.limits)
+        self.send_prepared(window, key, prepared, move |prepared, desk| {
+            let with_files = chosen_files(&of.0, &of.1).and_then(|(folder, files)| {
+                let project = project_of_folder(&folder).map_err(|_| FilesRefusal::Unread)?;
+                prepared.with_files(files, project, &folder, &format_iso_utc(desk.clock.now_utc()), &desk.limits)
             });
             match with_files {
-                Ok((prepared, preview)) if preview.asks() => Ok(FormSent::Asks(Box::new(prepared), preview)),
-                Ok((prepared, _)) => desk.send_kept(prepared, Some(binding::Went::Files), catalog),
-                Err(refusal) => Ok(FormSent::Failed(binding::no_files(refusal))),
+                Ok((prepared, preview)) if preview.asks() => Err(FormSent::Asks(Box::new(prepared), preview)),
+                Ok((prepared, _)) => Ok((prepared, Some(binding::Went::Files))),
+                Err(refusal) => Err(FormSent::Failed(binding::no_files(refusal))),
             }
         })
     }
@@ -335,7 +335,7 @@ impl HostCore {
     fn files_answered(&mut self, window: WindowId, key: TaskKey, is_agreed: bool) -> Result<(), HostError> {
         let task = self.own::<CloudScope>().on_task(window, &key, |page| page.answered(is_agreed)).flatten();
         let Some(prepared) = task else { return Ok(()) };
-        self.send_prepared(window, key, prepared, |prepared, desk, catalog| desk.send_kept(prepared, None, catalog))
+        self.send_prepared(window, key, prepared, |prepared, _| Ok((prepared, None)))
     }
 
     /// Asks the platform about the kinds of work whose forms are shown. Returns whether it asked.

@@ -65,6 +65,28 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     let transport = ScriptedTransport::new(vec![PromptAdmission::Admitted], Vec::new());
     let prompts: Arc<dyn codepuppy_session::Ports> = transport.clone();
 
+    // The other channel is open beside it, and its user set the same two things to something else.
+    let beta = TempRoot::new("beta", BuildChannel::Beta);
+    let beta_composition = beta.compose();
+    let beta_path = beta_composition.layout.path(LayoutKey::Settings).to_path_buf();
+    let beta_document = serde_json::json!({
+        "v": 1,
+        "ui": { "general": { "followup": "queue" }, "appearance": { "fontSize": 18 } },
+        "updater": { "ready": { "version": "0.4.0-beta.1" } },
+    });
+    let beta_bytes = serde_json::to_vec(&beta_document).unwrap();
+    write(&beta_path, &beta_bytes);
+    let beta_host = file_host(&beta_composition, None, config(Locale::ZhCn));
+    let beta_window = beta_host.open_window(Surface::Settings);
+    let beta_id = beta_window.window();
+    let mut beta_rt = runtime(beta_window, false);
+    let shows_in_beta = |rt: &mut Runtime<WindowShell>| {
+        refresh(rt);
+        let shown = beta_host.presented(beta_id).unwrap();
+        (shown.followup, shown.font_size)
+    };
+    assert_eq!(shows_in_beta(&mut beta_rt), (PromptDelivery::Queue, 18));
+
     let host = file_host(&composition, Some(prompts), config(Locale::ZhCn));
     let w1 = host.open_window(Surface::Settings);
     let w2 = host.open_window(Surface::Settings);
@@ -138,15 +160,34 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     assert!(!prod.path.join("state/ui").exists(), "no second preference store is written");
     assert!(!restarted.layout.path(LayoutKey::Ui).exists());
 
-    // Another channel on the same machine sees none of it.
-    let beta = TempRoot::new("beta", BuildChannel::Beta);
-    let beta_composition = beta.compose();
-    let beta_host = file_host(&beta_composition, None, config(Locale::ZhCn));
-    let beta_snapshot = beta_host.settings_snapshot();
-    assert_eq!(beta_snapshot.state, DocumentState::Missing);
-    let beta_ui = beta_snapshot.ui.unwrap().value;
-    assert_eq!((beta_ui.general.followup, beta_ui.appearance.font_size), (PromptDelivery::Queue, 14));
-    assert!(!beta_composition.layout.path(LayoutKey::Settings).exists());
+    // The other channel has what its user set, byte for byte, in the window that was open all the while and in a new
+    // start. What is changed there now does not come here either.
+    let prod_bytes = fs::read(&settings_path).unwrap();
+    beta_host.settings_service().reload().unwrap();
+    assert_eq!(shows_in_beta(&mut beta_rt), (PromptDelivery::Queue, 18));
+    assert_eq!(fs::read(&beta_path).unwrap(), beta_bytes);
+    type_font_size(&mut beta_rt, 12);
+    settle_writes(&mut beta_rt);
+    assert_eq!(shows_in_beta(&mut beta_rt), (PromptDelivery::Queue, 12));
+    drop((beta_rt, beta_host));
+    let beta_host = file_host(&beta.compose(), None, config(Locale::ZhCn));
+    let beta_ui = beta_host.settings_snapshot().ui.unwrap().value;
+    assert_eq!((beta_ui.general.followup, beta_ui.appearance.font_size), (PromptDelivery::Queue, 12));
+    assert_eq!(read_json(&beta_path)["updater"], beta_document["updater"]);
+    host.settings_service().reload().unwrap();
+    let ui = host.settings_snapshot().ui.unwrap().value;
+    assert_eq!((ui.general.followup, ui.appearance.font_size), (PromptDelivery::Steer, 16));
+    assert_eq!(fs::read(&settings_path).unwrap(), prod_bytes);
+
+    // One nobody set anything in starts with the defaults, and gets no document from the others.
+    let dev = TempRoot::new("dev", BuildChannel::Dev);
+    let dev_composition = dev.compose();
+    let dev_host = file_host(&dev_composition, None, config(Locale::ZhCn));
+    let dev_snapshot = dev_host.settings_snapshot();
+    assert_eq!(dev_snapshot.state, DocumentState::Missing);
+    let dev_ui = dev_snapshot.ui.unwrap().value;
+    assert_eq!((dev_ui.general.followup, dev_ui.appearance.font_size), (PromptDelivery::Queue, 14));
+    assert!(!dev_composition.layout.path(LayoutKey::Settings).exists());
     let (a, b) = (&restarted.engine_storage.database, &beta_composition.engine_storage.database);
     assert_ne!(a, b);
     assert!(a.starts_with(&prod.path) && b.starts_with(&beta.path));

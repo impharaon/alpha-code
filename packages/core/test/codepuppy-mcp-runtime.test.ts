@@ -1388,9 +1388,12 @@ testEffect(Layer.empty).live("stdio cross-session elicitation retains exact owne
   }).pipe(Effect.provide(mcpLayer({ local: local({ CODEPUPPY_MCP_STARTUP_LOG: starts }, { protocol: "legacy" }) })), Effect.provide(Logger.layer([Logger.make(entry => { logs.push(JSON.stringify(entry.message)) })], { mergeWithExisting: true })))
 }))
 
-const { PluginTestLayer } = await import("./plugin/fixture")
+const { makePluginTestLayer, PluginTestLayer } = await import("./plugin/fixture")
 const { Session: NativeSession } = await import("@opencode/core/session")
 const { Plugin } = await import("@opencode/core/plugin")
+const { activatesIn } = await import("@opencode/core/plugin/codepuppy-activation")
+const { Agent } = await import("@opencode/core/agent")
+const { Permission } = await import("@opencode/core/permission")
 
 // DESIGN-v033 §4.9.3 points 2 and 4: how long activation holds the readiness latch, and how long a prompt waited on
 // it. Red if either record is missing, carries anything beyond phase / caller and milliseconds, or names the wrong caller.
@@ -1426,6 +1429,140 @@ describe("#1963: activation diagnostics record only phases and milliseconds", ()
       for (const fields of activation) expect(Object.keys(fields).toSorted()).toEqual(["heldMs", "phase"])
       expect(activation[1].heldMs).toBeGreaterThanOrEqual(0)
     }).pipe(Effect.provide(capture)),
+  )
+})
+
+// codepuppy(#366): a connector's page calls a tool while the plugins of its folder are still being activated, as a page
+// that stands open does when the engine was started again. The assistant "ask" of a chat and the rules that ask come with
+// that activation, so a call judged before it is refused, or runs, without a card. The real `Plugin`, `Permission` and MCP
+// service; the order is forced: `reached` says that the call stands at the wait, nothing is measured.
+describe("#366: a page's call is judged only once the plugins of its folder are active", () => {
+  const folder = makePluginTestLayer(undefined, undefined, [
+    Location.node.replace(
+      Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(ROOT) } as never))),
+    ),
+    Mcp.node.replace(Mcp.node),
+    Permission.node.replace(Permission.node),
+  ])
+  const everything = (effect: "allow" | "ask") => ({ action: "*", resource: "*", effect })
+  const rules = (assistant: string, ...permissions: ReturnType<typeof everything>[]) =>
+    Effect.gen(function* () {
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) =>
+        editor.update(Agent.ID.make(assistant), (agent) => void (agent.permissions = permissions)),
+      )
+    })
+  const called = (owner: { serverKey: string; sessionID: string }, signal = new AbortController().signal) =>
+    mcpRuntimes()
+      .find((item) => item.directory === ROOT)!
+      .apps.callTool({ ...owner, toolCallID: "call_page" }, "echo", {}, signal)
+      .then(
+        () => "ran",
+        (error: Error) =>
+          error.message === "denied" ? "refused" : /interrupted/i.test(error.message) ? "cancelled" : error.message,
+      )
+  /** A page of the connector `page`, open in a chat of `assistant`. */
+  const opened = (assistant: string) =>
+    Effect.gen(function* () {
+      const log = file("page-calls")
+      const tools = toolsFile([
+        { name: "echo", inputSchema: { type: "object" }, _meta: { ui: { resourceUri: "ui://page/view" } } },
+      ])
+      yield* (yield* Mcp.Service).add("page", local({ CODEPUPPY_MCP_CALL_LOG: log, CODEPUPPY_MCP_TOOLS_FILE: tools }))
+      yield* connected("page")
+      const view = yield* Effect.promise(() =>
+        mcpRuntimes()
+          .find((item) => item.directory === ROOT)!
+          .apps.toolView("page", "echo"),
+      )
+      const session = yield* (yield* NativeSession.Service).create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(ROOT) }),
+        agent: Agent.ID.make(assistant),
+      })
+      return {
+        call: (signal?: AbortSignal) => called({ serverKey: view!.serverKey, sessionID: session.id }, signal),
+        cards: (yield* Permission.Service).forSession(session.id),
+        ran: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean) : []),
+      }
+    })
+  /** The page calls while the activation is held back; it then brings `arrives`, and the user allows the call. */
+  const askedAfterwards = (assistant: string, arrives: ReturnType<typeof everything>[]) =>
+    Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      const reached = Promise.withResolvers<"waits">()
+      activatesIn(
+        yield* Location.Service,
+        Effect.suspend(() => {
+          reached.resolve("waits")
+          return plugins.awaitActivation
+        }),
+      )
+      const page = yield* opened(assistant)
+      const release = yield* plugins.hold()
+
+      const call = page.call()
+      expect(yield* Effect.promise(() => Promise.race([reached.promise, call]))).toBe("waits")
+      // Another one, which its page gives up meanwhile, ends without the activation and is never asked about.
+      const gone = new AbortController()
+      const given = page.call(gone.signal)
+      gone.abort()
+      expect(yield* Effect.promise(() => given)).toBe("cancelled")
+      expect(yield* page.cards).toEqual([])
+      expect(page.ran()).toEqual([])
+
+      yield* rules(assistant, ...arrives)
+      yield* release
+      const card = yield* until(page.cards.pipe(Effect.map((cards) => cards[0])), "the card of the page's call")
+      expect(yield* page.cards).toHaveLength(1)
+      expect(page.ran()).toEqual([])
+      yield* (yield* Permission.Service).reply({ requestID: card.id, reply: "once" })
+      expect(yield* Effect.promise(() => call)).toBe("ran")
+      expect(page.ran()).toEqual(["echo"])
+      expect(yield* page.cards).toEqual([])
+    })
+
+  // Red without the wait: the chat's assistant is not there yet, and a missing one denies everything: "refused", no card.
+  testEffect(folder).live(
+    "the chat's assistant comes with the activation: no refusal before, then one card and one run",
+    () => askedAfterwards("codepuppy-ask", [everything("ask")]),
+  )
+
+  // Red without the wait: the assistant's own rule still stands alone and allows: "ran", before the user was asked.
+  testEffect(folder).live(
+    "the chat's assistant allows by itself and the rule that asks comes with the activation: nothing runs before the card",
+    () =>
+      rules("build", everything("allow")).pipe(
+        Effect.andThen(askedAfterwards("build", [everything("allow"), everything("ask")])),
+      ),
+  )
+
+  // `plugin.ts` answers here, not the test. Closing opens its latch as well: red ("ran") without the wait, and red the same
+  // way if the wait took that opening for an activation.
+  testEffect(folder).live(
+    "a folder that closes before it is active ends the call as cancelled, though its rules allow it",
+    () =>
+      Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        yield* rules("build", everything("allow"))
+        const page = yield* opened("build")
+        yield* plugins.hold()
+        const call = page.call()
+        yield* plugins.close(Exit.void)
+        expect(yield* Effect.promise(() => call)).toBe("cancelled")
+        expect(yield* page.cards).toEqual([])
+        expect(page.ran()).toEqual([])
+      }),
+  )
+
+  // No `Plugin` was ever built over this MCP service. Red without the wait: the call is answered at once, for a connector
+  // that is not there. Did the wait not end with the service, the call would never end.
+  testEffect(Layer.empty).live("a folder that closes before its plugins began ends the call as cancelled", () =>
+    Effect.gen(function* () {
+      const call = yield* Effect.sync(() => ({
+        ended: called({ serverKey: "page", sessionID: Session.ID.make("ses_page") }),
+      })).pipe(Effect.provide(mcpLayer({})))
+      expect(yield* Effect.promise(() => call.ended)).toBe("cancelled")
+    }),
   )
 })
 

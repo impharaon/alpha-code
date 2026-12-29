@@ -3983,7 +3983,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*arrived;
             let guard = lock.lock().unwrap();
-            let (count, _) = cv.wait_timeout_while(guard, Duration::from_secs(5), |c| *c == 0).unwrap();
+            let (count, _) = cv.wait_timeout_while(guard, COMES_WITHIN, |c| *c == 0).unwrap();
             assert!(*count > 0, "server never received attempt 1");
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -4261,7 +4261,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*arrived;
                 let guard = lock.lock().unwrap();
-                let (count, _) = cv.wait_timeout_while(guard, Duration::from_secs(5), |c| *c == 0).unwrap();
+                let (count, _) = cv.wait_timeout_while(guard, COMES_WITHIN, |c| *c == 0).unwrap();
                 assert!(*count > 0, "server never received attempt 1");
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -4365,7 +4365,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*arrived;
                 let guard = lock.lock().unwrap();
-                let (count, _) = cv.wait_timeout_while(guard, Duration::from_secs(5), |c| *c == 0).unwrap();
+                let (count, _) = cv.wait_timeout_while(guard, COMES_WITHIN, |c| *c == 0).unwrap();
                 assert!(*count > 0, "server never received attempt 1");
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -4442,7 +4442,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*arrived;
                 let guard = lock.lock().unwrap();
-                let (count, _) = cv.wait_timeout_while(guard, Duration::from_secs(5), |c| *c < 1).unwrap();
+                let (count, _) = cv.wait_timeout_while(guard, COMES_WITHIN, |c| *c < 1).unwrap();
                 assert!(*count >= 1, "first attempt never arrived");
             }
             let h2 = std::thread::spawn(move || {
@@ -4502,7 +4502,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "gate never released");
                     (200, br#"{"text":"shared cat","model":"qwen","fallback_used":false}"#.to_vec())
                 } else {
@@ -4539,7 +4539,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*gate;
                 let st = lock.lock().unwrap();
-                let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+                let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
                 assert!(st.0, "leader never hit server");
             }
             let (a2, e2, r2) = (answers.clone(), engine.clone(), req_of("turn2"));
@@ -4586,7 +4586,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "gate never released");
                     (200, br#"{"text":"leader stopped follower lives","model":"qwen","fallback_used":false}"#.to_vec())
                 } else {
@@ -4623,7 +4623,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*gate;
                 let st = lock.lock().unwrap();
-                let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+                let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
                 assert!(st.0, "leader never hit server");
             }
             let (a2, e2, r2) = (answers.clone(), engine.clone(), req_of("turn2"));
@@ -4665,7 +4665,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "gate never released");
                     (200, br#"{"text":"kept on frame cancel","model":"qwen","fallback_used":false}"#.to_vec())
                 } else {
@@ -4699,7 +4699,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*gate;
                 let st = lock.lock().unwrap();
-                let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+                let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
                 assert!(st.0);
             }
             answers.answer_request(&engine, 32, &codepuppy_engine::SidecarInbound::CloudCallCancelled { request: 32 });
@@ -4873,7 +4873,7 @@ pub(super) mod tests {
                 let mut st = lock.lock().unwrap();
                 st.0 = true;
                 cv.notify_all();
-                let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                 assert!(next.1, "gate timed out");
                 (200, br#"{"text":"kept after engine exit","model":"qwen","fallback_used":false}"#.to_vec())
             } else {
@@ -4910,7 +4910,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*gate;
             let st = lock.lock().unwrap();
-            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
             assert!(st.0, "POST never reached server");
         }
         // Engine 1 exits BEFORE the 200 OK arrives -> answer cannot be handed over to Engine 1!
@@ -5006,7 +5006,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*gate;
             let st = lock.lock().unwrap();
-            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
             assert!(st.0, "A never hit server");
         }
         let pending_runs = || match live_store.read(CloudStateFile::PendingRuns).unwrap() {
@@ -5278,7 +5278,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "precommit write gate timed out");
                 }
                 codepuppy_cloud::CloudStoragePorts::write(self.inner.as_ref(), file, bytes)
@@ -5333,7 +5333,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*gate;
                 let st = lock.lock().unwrap();
-                let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+                let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
                 assert!(st.0, "{tool:?}: never entered precommit write");
             }
             // Cancel frame arrives WHILE pre-commit storage write is blocked, BEFORE first send!
@@ -5637,7 +5637,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "image gate timed out");
                 }
                 (200, generated(&png_digest()))
@@ -5649,7 +5649,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "vision gate timed out");
                 }
                 (200, br#"{"text":"orphaned paid vision answer","model":"qwen","fallback_used":false}"#.to_vec())
@@ -5691,7 +5691,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*img_gate;
             let st = lock.lock().unwrap();
-            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
             assert!(st.0);
         }
         answers1.answer_request(&engine1, 601, &codepuppy_engine::SidecarInbound::CloudCallCancelled { request: 601 });
@@ -5724,7 +5724,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*vis_gate;
             let st = lock.lock().unwrap();
-            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
             assert!(st.0);
         }
         answers1.engine_broke(
@@ -6077,7 +6077,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "engine artifact download gate timed out");
                 }
                 return (200, PNG.to_vec());
@@ -6110,7 +6110,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*dl_gate;
             let st = lock.lock().unwrap();
-            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
             assert!(st.0, "engine never entered artifact download");
         }
 

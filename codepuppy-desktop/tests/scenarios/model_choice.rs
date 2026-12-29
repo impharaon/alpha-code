@@ -461,36 +461,100 @@ fn a_message_sent_as_soon_as_a_default_is_saved_runs_on_it() {
     assert_eq!(world.engine.state().chats[&session].model["id"], PRO);
 }
 
+/// A service whose models run on a key of the user.
+const OWN: &str = "deepseek-byok";
+
+fn keys_of(world: &World) -> std::path::PathBuf {
+    world.root.compose().layout.path(LayoutKey::ByokKeys).to_path_buf()
+}
+
+/// Enters the key of [`OWN`], the first provider that lacks one.
+fn enter_key(rt: &mut Runtime<WindowShell>, keys: &std::path::Path) {
+    go(rt, Surface::Models);
+    press(rt, "models/picker");
+    let row = (0..).map(|at| format!("models/byok-missing#{at}:edit"));
+    let row = row.take_while(|key| element(rt, key).is_some()).count();
+    assert!(row > 0, "no provider lacks a key");
+    press(rt, "models/byok-missing#0:edit");
+    fill(rt, "models/custom-key", "sk-own-0001");
+    press(rt, "models/byok-save");
+    until(rt, "the saved key", |_| keys.exists());
+    press(rt, "models/picker");
+    go(rt, Surface::Conversation);
+}
+
+/// New chats run on [`OWN`] from now on, by the name that is returned.
+fn save_own_default(rt: &mut Runtime<WindowShell>, keys: &std::path::Path) -> String {
+    enter_key(rt, keys);
+    let own = format!("{OWN}/{PRO}");
+    host_of(rt).providers_action(id_of(rt), ProvidersAction::SetNewChatModel(own.clone())).unwrap();
+    until(rt, "the default", |rt| host_of(rt).settings_snapshot().ui.is_some_and(|ui| ui.value.models.new_chat == own));
+    own
+}
+
+/// The chat is open in two windows. A message on a key of the user was refused and is in the first again; the second
+/// sent on a model of the platform and stopped the answer. That it goes on is pressed in the first, which shows the
+/// service of the user: that is who pays, whoever paid for the answer that was stopped.
+#[test]
+fn a_turn_goes_on_with_the_service_that_is_shown_where_it_is_pressed() {
+    let world = World::new("choice-goes-on");
+    let host = world.start();
+    let mut first = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut first, "acct_a");
+    save_own_default(&mut first, &keys_of(&world));
+    host.shutdown(PATIENCE);
+    drop((first, host));
+
+    // An engine that has the key.
+    world.engine.state().platform.push((OWN.to_owned(), PRO.to_owned()));
+    let host = world.start();
+    let mut first = window(&host, Surface::Conversation);
+    let (chat, _) = sent_on(&world, &mut first, "tell a story");
+    let pays = || world.engine.state().chats[&chat].model["providerID"].as_str().map(str::to_owned);
+    assert_eq!(pays().as_deref(), Some(OWN));
+    let mut second = window(&host, Surface::Conversation);
+    go_back_to(&host, &mut second, &chat);
+    world.engine.state().refuses_next_message = true;
+    fill(&mut first, COMPOSER, "and a longer one");
+    press(&mut first, "conversation/send");
+    until(&mut first, "the refusal", |_| !world.engine.state().refuses_next_message);
+    until(&mut first, "the text again", |rt| value(rt, COMPOSER) == "and a longer one");
+
+    pick(&mut second, FLASH_NAME);
+    send(&world, &mut second, "from the other window");
+    assert_ne!(pays().as_deref(), Some(OWN), "the platform pays for that one");
+    world.engine.say(&chat, "once upon a time");
+    until(&mut second, "the answer", |rt| shows(rt, "once upon a time"));
+    press(&mut second, "conversation/stop");
+    let go_on = |rt: &Runtime<WindowShell>| {
+        rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":go-on"))
+    };
+    until(&mut first, "that it was stopped", |rt| go_on(rt).is_some());
+    go(&mut first, Surface::Models);
+    assert_eq!(text_of(&first, "models/selected").as_deref(), Some(PRO_NAME), "it shows what was picked in the other");
+    go(&mut first, Surface::Conversation);
+
+    let before = world.engine.prompts();
+    let button = go_on(&first).unwrap();
+    press(&mut first, &button);
+    until(&mut first, "that it goes on", |_| world.engine.prompts() > before);
+    assert_eq!(world.engine.state().posted.last().unwrap()["metadata"], json!({ "codepuppyContinue": true }));
+    assert_eq!(pays().as_deref(), Some(OWN), "the platform is paid for what was sent on a key of the user");
+    assert_eq!(value(&first, COMPOSER), "and a longer one");
+    world.nothing_left_this_computer();
+}
+
 /// The keys of the user can no longer be read in the next run, for the keychain was replaced say. The default they
 /// saved is a model of their own service: the new chat stays on it, says that its key is missing and keeps the text,
 /// and the platform, which costs money, is not asked instead.
 #[test]
 fn a_saved_default_whose_key_is_gone_stays_and_never_becomes_a_paid_model() {
-    const OWN: &str = "deepseek-byok";
     let world = World::new("choice-default-key");
-    let keys = world.root.compose().layout.path(LayoutKey::ByokKeys).to_path_buf();
-    let enter_key = |rt: &mut Runtime<WindowShell>| {
-        go(rt, Surface::Models);
-        press(rt, "models/picker");
-        let row = (0..).map(|at| format!("models/byok-missing#{at}:edit"));
-        let row = row.take_while(|key| element(rt, key).is_some()).count();
-        assert!(row > 0, "no provider lacks a key");
-        press(rt, "models/byok-missing#0:edit");
-        fill(rt, "models/custom-key", "sk-own-0001");
-        press(rt, "models/byok-save");
-        until(rt, "the saved key", |_| keys.exists());
-        press(rt, "models/picker");
-        go(rt, Surface::Conversation);
-    };
+    let keys = keys_of(&world);
     let host = world.start();
     let mut rt = window(&host, Surface::Conversation);
     ready_to_chat(&world, &mut rt, "acct_a");
-    enter_key(&mut rt);
-    let own = format!("{OWN}/{PRO}");
-    host.providers_action(id_of(&rt), ProvidersAction::SetNewChatModel(own.clone())).unwrap();
-    until(&mut rt, "the default", |rt| {
-        host_of(rt).settings_snapshot().ui.is_some_and(|ui| ui.value.models.new_chat == own)
-    });
+    let own = save_own_default(&mut rt, &keys);
     host.shutdown(PATIENCE);
     drop((rt, host));
     std::fs::write(&keys, b"sealed by another keychain").unwrap();
@@ -510,7 +574,7 @@ fn a_saved_default_whose_key_is_gone_stays_and_never_becomes_a_paid_model() {
     // With its key it runs there.
     world.engine.state().platform.push((OWN.to_owned(), PRO.to_owned()));
     std::fs::remove_file(&keys).unwrap();
-    enter_key(&mut rt);
+    enter_key(&mut rt, &keys);
     press(&mut rt, "conversation/send");
     until(&mut rt, "the prompt", |_| world.engine.prompts_of(text) > 0);
     let session = world.engine.session_of(text);

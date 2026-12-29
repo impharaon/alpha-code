@@ -393,7 +393,7 @@ fn a_connector_is_started_anew_once_anything_it_is_started_from_is_another() {
         let mut package = video.clone();
         package.entries.iter_mut().for_each(stop);
         assert!(package.connectors().is_empty());
-        assert_eq!(package.connectors_among(|_| true), [connector.clone()], "the user still has it");
+        assert_eq!(package.connectors_among(|_| true), std::slice::from_ref(&connector), "the user still has it");
     }
 }
 

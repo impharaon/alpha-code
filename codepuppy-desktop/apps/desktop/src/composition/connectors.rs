@@ -1080,6 +1080,10 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         self.0.engine.running_generation()
     }
 
+    fn engines(&self) -> Vec<EngineGeneration> {
+        self.0.engine.there()
+    }
+
     fn listed(&self, on: &[ConnectorLaunch], written: &[String]) -> Option<ListedConnectors> {
         self.0.engine.glance(self.present()?, |engine| self.0.listed(engine, on, written))
     }

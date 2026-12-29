@@ -545,6 +545,11 @@ pub trait ConnectorLauncher: Send + Sync {
         None
     }
 
+    /// Every engine that is there, those that still start or end among them. Waits for nothing.
+    fn engines(&self) -> Vec<EngineGeneration> {
+        self.present().into_iter().collect()
+    }
+
     /// How the engine that runs now says each of `on` is, and each connector the user has in the configuration
     /// themselves under a name of `written`. One it has not taken up as it is set now it says nothing of. Runs off the
     /// frame, starts nothing and keeps no engine from ending.

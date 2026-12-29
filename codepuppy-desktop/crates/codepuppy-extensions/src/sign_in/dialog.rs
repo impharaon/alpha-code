@@ -4,20 +4,37 @@
 use codepuppy_contracts::primitives::Redacted;
 
 use super::{SignIn, SignInCourse, SignInStage, SignInWish};
-use crate::connection::AuthorizationFailure;
+use crate::connection::{AuthorizationFailure, ConnectorOf};
 use crate::key::PackageKey;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SignInDialog(Option<ShownSignIn>);
+
+/// Which connector the user asks something of their account with.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SignInTo {
+    /// The one with this id of a package, or without one the first of it that waits for a sign-in.
+    Package(PackageKey, Option<String>),
+    /// The one they wrote into the configuration under this name.
+    Written(String),
+}
+
+impl From<&ConnectorOf> for SignInTo {
+    fn from(of: &ConnectorOf) -> Self {
+        match of {
+            ConnectorOf::Package { package, entry, .. } => Self::Package(package.clone(), Some(entry.clone())),
+            ConnectorOf::Written { name, .. } => Self::Written(name.clone()),
+        }
+    }
+}
 
 /// The sign-in a window shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShownSignIn {
     /// The press it began with.
     press: u64,
-    package: PackageKey,
-    /// The connector of the package it is for, once that is known.
-    part: Option<String>,
+    /// Which one it is for, as far as that is known.
+    to: SignInTo,
     course: SignInCourse,
     /// What the window typed of the address the browser ended at.
     typed: Redacted<String>,
@@ -26,12 +43,8 @@ pub struct ShownSignIn {
 }
 
 impl ShownSignIn {
-    pub const fn package(&self) -> &PackageKey {
-        &self.package
-    }
-
-    pub fn part(&self) -> Option<&str> {
-        self.part.as_deref()
+    pub const fn to(&self) -> &SignInTo {
+        &self.to
     }
 
     /// How it goes.
@@ -53,12 +66,11 @@ impl SignInDialog {
         self.0.as_ref()
     }
 
-    /// The `press` of the window asks for a sign-in to the connector `part` of `package`, or to the first that waits for
-    /// one, which goes as `course` says. The one it showed before is given up.
-    pub fn begin(&mut self, press: u64, package: PackageKey, part: Option<String>, course: SignInCourse) {
+    /// The `press` of the window asks for a sign-in, which goes as `course` says. The one it showed before is given up.
+    pub fn begin(&mut self, press: u64, to: SignInTo, course: SignInCourse) {
         self.leave();
         let typed = Redacted::new(String::new());
-        self.0 = Some(ShownSignIn { press, package, part, course, typed, is_copied: false });
+        self.0 = Some(ShownSignIn { press, to, course, typed, is_copied: false });
     }
 
     /// Gives up the one it shows, and shows it no longer.
@@ -68,10 +80,10 @@ impl SignInDialog {
         }
     }
 
-    /// The one of `press` is with the connector `part`.
-    pub fn is_with(&mut self, press: u64, part: &str) {
+    /// The one of `press` is with this connector.
+    pub fn is_with(&mut self, press: u64, of: &ConnectorOf) {
         if let Some(shown) = self.of(press) {
-            shown.part = Some(part.to_owned());
+            shown.to = of.into();
         }
     }
 
@@ -123,12 +135,12 @@ impl SignInDialog {
 
     /// The one that takes the place of the one that failed, with whom it is: the same once more or, where it `is_anew`,
     /// one this app registers anew for.
-    pub fn once_more(&self, is_anew: bool) -> Option<(PackageKey, Option<String>, SignIn)> {
+    pub fn once_more(&self, is_anew: bool) -> Option<(SignInTo, SignIn)> {
         let shown = self.0.as_ref()?;
         let now = shown.now();
         let is_over = matches!(now.stage(), SignInStage::Failed(_));
         let next = if is_anew { SignIn::anew() } else { now.again() };
-        is_over.then(|| (shown.package.clone(), shown.part.clone(), next))
+        is_over.then(|| (shown.to.clone(), next))
     }
 
     /// Whether the one it shows went on since this was asked last.
@@ -149,15 +161,25 @@ mod tests {
     use codepuppy_contracts::entities::{InstallScope, PackageId};
 
     use super::*;
+    use crate::definition::LoginNeed;
     use crate::sign_in::{SignInFailure, SignInFault};
 
     fn notes() -> PackageKey {
         PackageKey { id: PackageId::new("acme:notes").unwrap(), scope: InstallScope::Global }
     }
 
+    fn part(entry: &str) -> ConnectorOf {
+        let login = LoginNeed { service_id: entry.to_owned(), server_url: String::from("https://notes.example/mcp") };
+        ConnectorOf::Package { package: notes(), entry: entry.to_owned(), login }
+    }
+
+    fn to(entry: Option<&str>) -> SignInTo {
+        SignInTo::Package(notes(), entry.map(str::to_owned))
+    }
+
     fn asked(dialog: &mut SignInDialog, press: u64, sign_in: SignIn) -> SignInCourse {
         let course = SignInCourse::new(sign_in, || {});
-        dialog.begin(press, notes(), None, course.clone());
+        dialog.begin(press, to(None), course.clone());
         course
     }
 
@@ -173,8 +195,8 @@ mod tests {
     fn a_window_shows_the_last_one_it_asked_for_and_hears_nothing_more_of_the_one_before() {
         let mut dialog = SignInDialog::default();
         let first = asked(&mut dialog, 1, SignIn::default());
-        dialog.is_with(1, "mcp:notes");
-        assert_eq!(dialog.shown().unwrap().part(), Some("mcp:notes"));
+        dialog.is_with(1, &part("mcp:notes"));
+        assert_eq!(dialog.shown().unwrap().to(), &to(Some("mcp:notes")));
         dialog.type_address(String::from("http://127.0.0.1:1/callback?code=c"));
 
         let second = asked(&mut dialog, 2, SignIn::anew());
@@ -182,11 +204,11 @@ mod tests {
         let shown = dialog.shown().unwrap();
         assert_eq!((shown.typed(), shown.now().is_anew()), ("", true), "nothing of the first is left");
         // The first comes to its end only now.
-        dialog.is_with(1, "mcp:docs");
+        dialog.is_with(1, &part("mcp:docs"));
         dialog.fail(1, expired());
         dialog.end(1);
         let shown = dialog.shown().expect("the second goes on");
-        assert_eq!((shown.part(), shown.now()), (None, SignIn::anew()));
+        assert_eq!((shown.to(), shown.now()), (&to(None), SignIn::anew()));
         assert!(!dialog.take_news());
 
         dialog.end(2);
@@ -203,14 +225,14 @@ mod tests {
         ] {
             let mut dialog = SignInDialog::default();
             let course = asked(&mut dialog, 1, sign_in);
-            dialog.is_with(1, "mcp:notes");
+            dialog.is_with(1, &part("mcp:notes"));
             assert_eq!((dialog.once_more(is_anew), dialog.diagnosis()), (None, None), "it goes on");
             dialog.fail(1, expired());
             dialog.end(1);
             assert_eq!((dialog.take_news(), dialog.diagnosis().as_deref()), (true, Some("expired")));
             dialog.copied(true);
             assert!(dialog.shown().unwrap().is_copied());
-            assert_eq!(dialog.once_more(is_anew), Some((notes(), Some(String::from("mcp:notes")), next)));
+            assert_eq!(dialog.once_more(is_anew), Some((to(Some("mcp:notes")), next)));
             dialog.leave();
             assert_eq!((dialog.shown(), wants(&course)), (None, Some(SignInWish::GiveUp)));
         }

@@ -147,6 +147,9 @@ fn own_entries() -> Vec<WrittenView> {
         status,
         failed_at: None,
         start: None,
+        wants_sign_in: false,
+        is_signed_in: false,
+        is_unconfirmed: false,
     };
     vec![
         own(Written::Connector, "docs", "", RuntimeStatus::Ready),
@@ -563,7 +566,7 @@ fn a_card_says_what_its_package_waits_for_and_how_to_go_on() {
         assert_eq!(says(&shown(of(status)), &format!("{key}:status")).1, word, "{status:?}");
     }
     let mut rt = shown(of(RuntimeStatus::NeedsAuth));
-    let sign_in = FeatureAction::AuthorizeConnector { item: item("mcp:git"), part: None };
+    let sign_in = FeatureAction::AuthorizeConnector(AccountOf::Package { item: item("mcp:git"), part: None });
     assert_eq!(press(&mut rt, &format!("{key}:authorize")), Some(sign_in));
     let mut rt = shown(of(RuntimeStatus::Quarantined));
     assert_eq!(press(&mut rt, &format!("{key}:reset")), Some(FeatureAction::ResetQuarantine(item("mcp:git"))));
@@ -737,6 +740,39 @@ fn what_the_user_wrote_themselves_stands_with_what_is_installed_and_is_switched_
     assert_eq!(press(&mut rt, &menu_item_key(&menu(&agent("reviewer")), 0)), opened());
     let gone = UiIntent::Choose { listbox: WRITTEN_REMOVE, index: 4 };
     assert_eq!(intent_action(&rt.state.props, gone), None);
+}
+
+/// A service the user added themselves is signed in to in its row, and its menu has the account they are signed in with.
+#[test]
+fn whoever_added_a_connector_themselves_signs_in_to_it_in_its_row_and_sees_to_the_account_in_its_menu() {
+    let key = written_key(&Written::Connector(String::from("docs")));
+    let (menu, authorize) = (format!("{key}:menu"), format!("{key}:authorize"));
+    let shown = |status, wants_sign_in, is_signed_in, is_unconfirmed| {
+        let mut props = with_own(full());
+        let docs = WrittenView { status, wants_sign_in, is_signed_in, is_unconfirmed, ..props.written[0].clone() };
+        props.written[0] = docs;
+        runtime(props)
+    };
+    let of = || AccountOf::Written(String::from("docs"));
+    let mut rt = shown(RuntimeStatus::NeedsAuth, true, false, false);
+    assert_eq!(says(&rt, &format!("{key}:status")).1, "需要登录");
+    assert_eq!(says(&rt, &authorize), (A11yRole::Button, String::from("登录")));
+    assert_eq!(press(&mut rt, &authorize), Some(FeatureAction::AuthorizeConnector(of())));
+    assert_eq!(opened_menu(&mut rt, &menu), ["开启", "移除"]);
+
+    let mut rt = shown(RuntimeStatus::Ready, false, true, false);
+    assert!(absent(&rt, &authorize), "nobody asks for it");
+    for (at, action) in [(1, FeatureAction::ChangeConnectorAccount(of())), (2, FeatureAction::SignOutConnector(of()))] {
+        assert_eq!(opened_menu(&mut rt, &menu), ["开启", "切换账户", "退出登录", "移除"]);
+        assert_eq!(press(&mut rt, &menu_item_key(&menu, at)), Some(action));
+    }
+
+    // They signed out, which its service did not confirm.
+    for (is_unconfirmed, line) in [(true, Some(Message::ConnectorAccountUnconfirmed.into())), (false, None)] {
+        let rt = shown(RuntimeStatus::NeedsAuth, true, false, is_unconfirmed);
+        assert_eq!(view(&rt.state.props).component::<DirectoryRow>(&key).unwrap().description, line);
+        assert!(!absent(&rt, &authorize), "they can sign in again");
+    }
 }
 
 /// How the start of a connector goes is said in its row alone. One that stopped is marked as well, has the button that
@@ -987,9 +1023,10 @@ fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
         assert_eq!(says(&rt, &format!("{}:status", key(name))).1, word, "{name}");
     }
     let (kit, of) = (item("package:kit"), |name: &str| Some(format!("mcp:{name}")));
+    let notes = AccountOf::Package { item: kit.clone(), part: of("笔记") };
     for (name, button, action) in [
         ("库", "test", FeatureAction::TestConnection { item: kit.clone(), part: of("库") }),
-        ("笔记", "authorize", FeatureAction::AuthorizeConnector { item: kit.clone(), part: of("笔记") }),
+        ("笔记", "authorize", FeatureAction::AuthorizeConnector(notes)),
         ("地图", "fill", FeatureAction::OpenOptions(kit.clone())),
         ("视频", "test", FeatureAction::TestConnection { item: kit.clone(), part: of("视频") }),
     ] {
@@ -1027,11 +1064,12 @@ fn whoever_is_signed_in_to_a_connector_changes_the_account_there_or_leaves_it() 
     let mut rt = shown(None, true);
     assert_eq!(says(&rt, &menu), (A11yRole::Button, String::from("库账户操作")));
     assert!(absent(&rt, &format!("{row}:test")), "the menu has that");
-    let (kit, part) = (item("package:kit"), String::from("mcp:库"));
+    let (kit, part) = (item("package:kit"), Some(String::from("mcp:库")));
+    let account = AccountOf::Package { item: kit.clone(), part: part.clone() };
     let does = [
-        FeatureAction::TestConnection { item: kit.clone(), part: Some(part.clone()) },
-        FeatureAction::ChangeConnectorAccount { item: kit.clone(), part: part.clone() },
-        FeatureAction::SignOutConnector { item: kit, part },
+        FeatureAction::TestConnection { item: kit, part },
+        FeatureAction::ChangeConnectorAccount(account.clone()),
+        FeatureAction::SignOutConnector(account),
     ];
     for (at, action) in does.into_iter().enumerate() {
         assert_eq!(opened_menu(&mut rt, &menu), ["连接测试", "切换账户", "退出登录"]);

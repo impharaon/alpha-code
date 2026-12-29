@@ -10,7 +10,7 @@ mod course;
 mod dialog;
 
 pub use self::course::SignInCourse;
-pub use self::dialog::{ShownSignIn, SignInDialog};
+pub use self::dialog::{ShownSignIn, SignInDialog, SignInTo};
 
 /// Why nobody is signed in (`CONNECTOR_AUTH_FAILURE_COPY` of `packages/ui-mac/src/renderer/extensions/package-copy.ts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

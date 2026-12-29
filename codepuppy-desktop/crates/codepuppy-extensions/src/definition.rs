@@ -198,7 +198,7 @@ pub struct ConnectorNeeds {
 }
 
 /// A required sign-in with a remote connector's service.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LoginNeed {
     pub service_id: String,
     pub server_url: String,

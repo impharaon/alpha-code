@@ -3,7 +3,8 @@
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_extensions::called::{KnownConnector, waits_for_sign_in};
-use codepuppy_extensions::sign_in::{AddressRefusal, ShownSignIn, SignInFault, SignInStage};
+use codepuppy_extensions::sign_in::{AddressRefusal, ShownSignIn, SignInFault, SignInStage, SignInTo};
+use codepuppy_extensions::standing::Standing;
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use feature_conversation::StepSignIn;
 use feature_customization::sign_in::{self, SignInStep, SignInView};
@@ -33,12 +34,17 @@ const fn refusal_words(why: AddressRefusal) -> Message {
     }
 }
 
-/// What the connector is called: what its publisher has a page call it, or as its package.
-fn name(shown: &ShownSignIn, known: &ExtensionsView, locale: Locale) -> String {
-    let row = known.package(&shown.package().id, &shown.package().scope);
+/// What the connector is called: what its publisher has a page call it, or as its package. The user's own is called what
+/// they call it.
+fn name(to: &SignInTo, known: &ExtensionsView, locale: Locale) -> String {
+    let (package, entry) = match to {
+        SignInTo::Package(package, entry) => (package, entry),
+        SignInTo::Written(name) => return name.clone(),
+    };
+    let row = known.package(&package.id, &package.scope);
     let mut parts = row.into_iter().flat_map(|row| &row.package.facts.components);
-    let own = parts.find(|part| Some(part.id.as_str()) == shown.part()).and_then(|part| part.title.clone());
-    own.unwrap_or_else(|| package_name(known, &shown.package().id, locale))
+    let own = parts.find(|part| Some(&part.id) == entry.as_ref()).and_then(|part| part.title.clone());
+    own.unwrap_or_else(|| package_name(known, &package.id, locale))
 }
 
 /// The dialog of the sign-in a window shows.
@@ -57,7 +63,7 @@ pub(crate) fn view(shown: &ShownSignIn, known: &ExtensionsView, catalog: &I18nCa
             is_copied: shown.is_copied(),
         },
     };
-    sign_in::view(&SignInView { name: name(shown, known, catalog.locale()), step }, catalog)
+    sign_in::view(&SignInView { name: name(shown.to(), known, catalog.locale()), step }, catalog)
 }
 
 /// The connector the user signs in to so that a step of a chat in `folder` can go on, which failed of those called
@@ -66,14 +72,23 @@ pub(crate) fn of_step(failed: &[String], folder: &CanonicalDirectory, known: &Ex
     let connectors = known.packages.iter().flat_map(|row| {
         row.connectors.iter().filter_map(|connector| {
             Some(KnownConnector {
-                package: &row.package.key,
+                of: Some((&row.package.key, &connector.entry_id)),
                 project: row.package.project_path.as_ref(),
-                entry: &connector.entry_id,
                 name: connector.host_name.as_deref()?,
                 standing: connector.standing,
             })
         })
     });
-    let KnownConnector { package, entry, .. } = waits_for_sign_in(failed, folder, &connectors.collect::<Vec<_>>())?;
-    Some(StepSignIn { package: package.id.clone(), scope: package.scope.clone(), part: entry.to_owned() })
+    let own = known.written.iter().map(|(name, state)| {
+        let standing = Standing::of_written(true, state.in_folder(Some(folder.as_str())).0);
+        KnownConnector { of: None, project: None, name, standing }
+    });
+    let meant = waits_for_sign_in(failed, folder, &connectors.chain(own).collect::<Vec<_>>())?;
+    Some(match meant.of {
+        Some((package, part)) => {
+            let (package, scope) = (package.id.clone(), package.scope.clone());
+            StepSignIn::Package { package, scope, part: part.to_owned() }
+        }
+        None => StepSignIn::Written(meant.name.to_owned()),
+    })
 }

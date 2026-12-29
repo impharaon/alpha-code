@@ -36,7 +36,7 @@ use codepuppy_extensions::change::{
     ListedConnector, PrepareAction, PutNext, SendOutcome,
 };
 use codepuppy_extensions::connection::{
-    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
+    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort, ConnectorOf,
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::definition::ConnectorEndpoint;
@@ -641,7 +641,7 @@ impl EngineConnectors {
     /// What `engine` says of each of `on` as it is set now, by the folders it was told of it in, and of each connector
     /// that is there under a name of `written` and came with no package, by the folders it has open.
     fn listed(&self, engine: &EngineConnectionHandle, on: &[ConnectorLaunch], written: &[String]) -> ListedConnectors {
-        let (mut said, mut own) = (vec![Vec::new(); on.len()], vec![Vec::new(); written.len()]);
+        let (mut said, mut own) = (vec![Vec::new(); on.len()], vec![(Vec::new(), false); written.len()]);
         for folder in self.folders(engine).unwrap_or_default() {
             let is_owned = |launch: &ConnectorLaunch| {
                 let Some(name) = name_of(launch) else { return false };
@@ -670,15 +670,23 @@ impl EngineConnectors {
                     said.push(self.works(engine.generation(), launch, found));
                 }
             }
-            for (name, own) in written.iter().zip(&mut own) {
+            for (name, (said, is_signed_in)) in written.iter().zip(&mut own) {
                 let is_the_users = |found: &&EngineConnector| {
                     self.registrations().is_the_users(&place_of(engine, name, &folder), listed_of(Some(found)))
                 };
-                own.extend(listed.get(name).filter(is_the_users).map(said_by));
+                let Some(found) = listed.get(name).filter(is_the_users) else { continue };
+                said.push(said_by(found));
+                // No ledger has that, and it is so in every folder.
+                let has_account = found.signs_in() && found.state != ConnectorState::NeedsAuth;
+                *is_signed_in = *is_signed_in || has_account && engine.is_signed_in(found) == Ok(true);
             }
         }
-        let works = |said: Vec<Vec<Works>>| said.into_iter().map(Works::of_folders).collect();
-        ListedConnectors { by: engine.generation(), of_packages: works(said), written: works(own) }
+        let own = own.into_iter().map(|(said, is_signed_in)| (Works::of_folders(said), is_signed_in));
+        ListedConnectors {
+            by: engine.generation(),
+            of_packages: said.into_iter().map(Works::of_folders).collect(),
+            written: own.collect(),
+        }
     }
 
     /// How the connector of `launch` is that the engine of `generation` lists as `found`. A program that waits for its
@@ -823,7 +831,8 @@ impl EngineConnectors {
         engine: &EngineConnectionHandle,
         request: &AuthorizationRequest,
     ) -> Result<(EngineConnector, Option<ConnectorPlace>), EngineReadError> {
-        let AuthorizationRequest { name, project, login, .. } = request;
+        let AuthorizationRequest { of, name, project, .. } = request;
+        let ConnectorOf::Package { login, .. } = of else { return Ok((self.of_the_users(engine, name)?, None)) };
         let url = login.server_url.as_str();
         let find = || engine.connector(name, project.as_ref());
         let spec =
@@ -850,6 +859,25 @@ impl EngineConnectors {
             self.registrations().record_confirmed(place, spec);
         }
         Ok((find()?.ok_or(EngineReadError::Refused)?, None))
+    }
+
+    /// The connector the user wrote themselves as `name`, as `engine` has it from the configuration: nothing of it is told to
+    /// it anew. A sign-in counts in every folder; it goes by the first where its service asks for one, and with none open by
+    /// the one it works in when it is told none.
+    fn of_the_users(&self, engine: &EngineConnectionHandle, name: &str) -> Result<EngineConnector, EngineReadError> {
+        let is_the_users = |folder: &CanonicalDirectory, found: &EngineConnector| {
+            self.registrations().is_the_users(&place_of(engine, name, folder), listed_of(Some(found)))
+        };
+        let find = |folder: &CanonicalDirectory| {
+            let found = engine.connector(name, Some(folder))?.filter(EngineConnector::signs_in);
+            found.filter(|found| is_the_users(folder, found)).ok_or(EngineReadError::Refused)
+        };
+        let mut theirs: Vec<_> = self.folders(engine)?.iter().filter_map(|folder| find(folder).ok()).collect();
+        if theirs.is_empty() {
+            return find(engine.default_directory().ok_or(EngineReadError::Refused)?);
+        }
+        let asks = theirs.iter().position(|found| found.state == ConnectorState::NeedsAuth);
+        Ok(theirs.swap_remove(asks.unwrap_or_default()))
     }
 
     /// Shows the page of `sign_in` and waits for the user, and does meanwhile what they want of it in `course`.
@@ -991,10 +1019,10 @@ impl ConnectorAuthorizerPort for EngineConnectors {
         .unwrap_or_else(|| Err(SignInFault::OutOfReach.into()))?;
         Ok(AuthorizedAccount {
             handler_id: HANDLER.to_owned(),
-            service_id: request.login.service_id.clone(),
+            service_id: request.service_id().to_owned(),
             // The engine does not learn who signed in, and keeps one sign-in for each connector.
             account_label: request.connector.clone(),
-            reuse_key: request.login.service_id.clone(),
+            reuse_key: request.service_id().to_owned(),
             expires_at: None,
         })
     }

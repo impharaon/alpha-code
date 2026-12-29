@@ -2244,15 +2244,15 @@ impl DesktopHost {
                     Ok(())
                 })?;
             }
-            CustomizationAction::AuthorizeConnector { item, part } => {
-                core.begin_sign_in(window, key(item), part, SignIn::default())?;
+            CustomizationAction::AuthorizeConnector(of) => {
+                core.begin_sign_in(window, customization_binding::account_of(of), SignIn::default())?;
             }
-            CustomizationAction::ChangeConnectorAccount { item, part } => {
-                core.begin_sign_in(window, key(item), Some(part), SignIn::anew())?;
+            CustomizationAction::ChangeConnectorAccount(of) => {
+                core.begin_sign_in(window, customization_binding::account_of(of), SignIn::anew())?;
             }
-            CustomizationAction::SignOutConnector { item, part } => {
+            CustomizationAction::SignOutConnector(of) => {
                 let press = core.press_in(window)?;
-                let out = core.extensions.sign_out_connector(press, key(item), part);
+                let out = core.extensions.sign_out_connector(press, customization_binding::account_of(of));
                 core.begin_press(press, Awaited::Other, out)?;
             }
             CustomizationAction::TestConnection { item, part } => {
@@ -2424,7 +2424,7 @@ pub(super) mod tests {
     use codepuppy_extensions::catalog_trust::{BUILTIN_CATALOG_KEY, TrustRoot};
     use codepuppy_extensions::connection::{
         AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionState,
-        ConnectorAuthorizerPort,
+        ConnectorAuthorizerPort, ConnectorOf,
     };
     use codepuppy_extensions::connector_accounts::PendingSignIn;
     use codepuppy_extensions::connector_failure::ConnectorFailure;
@@ -2437,7 +2437,9 @@ pub(super) mod tests {
     use codepuppy_extensions::project_extensions::{self, ProjectExtensions};
     use codepuppy_extensions::project_plugin::ProjectPlugin;
     use codepuppy_extensions::reach::ConnectorService;
-    use codepuppy_extensions::sign_in::{AddressRefusal, SignInCourse, SignInFailure, SignInFault, SignInWish};
+    use codepuppy_extensions::sign_in::{
+        AddressRefusal, SignInCourse, SignInFailure, SignInFault, SignInTo, SignInWish,
+    };
     use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
     use codepuppy_extensions::start::{Start, StartState, Starts};
     use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, TripReason};
@@ -2466,10 +2468,10 @@ pub(super) mod tests {
     use codepuppy_ui::list_item_key;
     use feature_customization::sign_in::SIGN_IN_ADDRESS;
     use feature_customization::{
-        ADD_KEY, BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, CALLS_AGAIN, CONSENT_KEY, CallsView, FOREIGN_IMPORT_KEY,
-        FOREIGN_RESCAN_KEY, ForeignPhase, ForeignRowStatus, IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE,
-        OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, TABS_KEY, ToolList, UNREAD_KEY, installed_key, option_input,
-        option_switch, written_key,
+        ADD_KEY, AccountOf, BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, CALLS_AGAIN, CONSENT_KEY, CallsView,
+        FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY, ForeignPhase, ForeignRowStatus, IMPORT_INPUT_KEY, IMPORT_KEY,
+        OPTIONS_SAVE, OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, TABS_KEY, ToolList, UNREAD_KEY, installed_key,
+        option_input, option_switch, written_key,
     };
     use serde_json::{Value, json};
 
@@ -2488,6 +2490,7 @@ pub(super) mod tests {
     mod found;
     mod freed;
     mod made;
+    mod own_accounts;
     mod plugin_code;
     mod search;
     mod sources;
@@ -2838,7 +2841,10 @@ pub(super) mod tests {
             course: &SignInCourse,
         ) -> Result<AuthorizedAccount, AuthorizationFailure> {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            *self.last.lock().unwrap() = Some((request.entry_id.clone(), request.login.server_url.clone()));
+            *self.last.lock().unwrap() = Some(match &request.of {
+                ConnectorOf::Package { entry, login, .. } => (entry.clone(), login.server_url.clone()),
+                ConnectorOf::Written { name, .. } => (name.clone(), String::from("as it is written")),
+            });
             if course.now().is_anew() {
                 self.hears("anew");
             }
@@ -2868,7 +2874,7 @@ pub(super) mod tests {
                 Some(failure) => Err(failure),
                 None => Ok(AuthorizedAccount {
                     handler_id: String::from("mcp-oauth"),
-                    service_id: request.login.service_id.clone(),
+                    service_id: request.service_id().to_owned(),
                     account_label: String::from("someone@example.com"),
                     reuse_key: String::from("supabase:someone"),
                     expires_at: None,
@@ -2915,6 +2921,8 @@ pub(super) mod tests {
         serves: Mutex<Vec<String>>,
         /// What the engine that runs lists of a connector, by its name.
         lists: Mutex<BTreeMap<&'static str, Works>>,
+        /// Those of the user's own it keeps a sign-in for.
+        signed_in: Mutex<BTreeSet<&'static str>>,
         /// Those it is told to end go on running.
         keeps: std::sync::atomic::AtomicBool,
         /// The folders where the user has a connector of their own under every name.
@@ -3036,7 +3044,8 @@ pub(super) mod tests {
             let lists = self.lists.lock().unwrap();
             let works = |name: &str| lists.get(name).copied().unwrap_or(Works::Unseen);
             let of_packages = on.iter().map(|launch| works(launch.entry().unwrap().host_name.as_deref().unwrap()));
-            let written = written.iter().map(|name| works(name));
+            let signed_in = self.signed_in.lock().unwrap();
+            let written = written.iter().map(|name| (works(name), signed_in.contains(name.as_str())));
             Some(ListedConnectors {
                 by: self.present()?,
                 of_packages: of_packages.collect(),
@@ -4519,7 +4528,8 @@ pub(super) mod tests {
         let view = Rc::clone(&host(&rt).core).borrow().extensions.view().packages[0].clone();
         let item = ItemRef { id: view.package.key.id.clone(), scope: InstallScope::Global };
         let part = view.connectors[0].entry_id.clone();
-        let out = CustomizationAction::SignOutConnector { item: item.clone(), part: part.clone() };
+        let of = AccountOf::Package { item, part: Some(part) };
+        let out = CustomizationAction::SignOutConnector(of.clone());
         let another = host(&rt).open_window(Surface::Customization).window();
         host(&rt).customization_action(another, out.clone()).unwrap();
         settle(&mut rt);
@@ -4536,7 +4546,7 @@ pub(super) mod tests {
         );
         // Or they leave there and want another account here before that is done: they have it in the end.
         host(&rt).customization_action(another, out).unwrap();
-        let change = CustomizationAction::ChangeConnectorAccount { item, part };
+        let change = CustomizationAction::ChangeConnectorAccount(of);
         host(&rt).customization_action(rt.state.window(), change).unwrap();
         settle(&mut rt);
         assert_eq!(desk.user.heard()[5..], ["signed out", "anew"]);
@@ -4581,8 +4591,9 @@ pub(super) mod tests {
             desk.web.publish(2, std::slice::from_ref(&elsewhere));
             refresh(&mut rt);
             let key = offer.key();
+            let to = SignInTo::Package(key.clone(), None);
             let ask = |rt: &Runtime<WindowShell>| {
-                host(rt).core.borrow_mut().extensions_inline(|host, _| host.authorization(&key, None, false)).unwrap()
+                host(rt).core.borrow_mut().extensions_inline(|host, _| host.authorization(&to, false)).unwrap()
             };
             let run = |asked: PendingSignIn| asked.run(&SignInCourse::default());
             let [finished, later] = [ask(&rt), ask(&rt)].map(|asked| run(asked).unwrap());
@@ -4640,7 +4651,8 @@ pub(super) mod tests {
             let step = host.request_install((window, ACCOUNT), &open, &key.id, project_at("a", &folder)).unwrap();
             let InstallStep::Fetch(fetch) = step else { panic!("it runs no code") };
             assert_eq!(host.install_files(fetch.run().unwrap(), clock.now_utc()), Ok(true));
-            host.authorization(&key, None, false).unwrap().run(&SignInCourse::default()).unwrap()
+            let to = SignInTo::Package(key.clone(), None);
+            host.authorization(&to, false).unwrap().run(&SignInCourse::default()).unwrap()
         });
         install_for(&rt, LedgerScope::Global, notes_plugin());
         assert_eq!(state(&rt, &key), Some(PackageRuntimeState::NeedsConsent(Unagreed::Project)));
@@ -6694,7 +6706,7 @@ pub(super) mod tests {
         host(&rt).customization_action(window, CustomizationAction::Install(connector.clone())).unwrap();
         settle(&mut rt);
         desk.user.stays.store(true, Ordering::SeqCst);
-        let signs_in = CustomizationAction::AuthorizeConnector { item: connector, part: None };
+        let signs_in = CustomizationAction::AuthorizeConnector(AccountOf::Package { item: connector, part: None });
         host(&rt).customization_action(window, signs_in).unwrap();
         until(&mut rt, "the browser has no page", |rt| rt.find(NOT_BACK).is_some());
         let epoch = host(&rt).account_snapshot().unwrap().epoch;

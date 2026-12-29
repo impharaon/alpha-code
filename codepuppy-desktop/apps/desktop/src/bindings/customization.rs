@@ -20,8 +20,10 @@ use codepuppy_extensions::foreign::{
 use codepuppy_extensions::foreign_import::{
     ForeignBatchOutcome, ForeignConflictKind, ForeignImportPhase, ForeignRowProjection, ForeignRowState,
 };
+use codepuppy_extensions::key::PackageKey;
 use codepuppy_extensions::language_service::LanguageState;
 use codepuppy_extensions::own_connector::OwnConnectorRefusal;
+use codepuppy_extensions::sign_in::SignInTo;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Standing, Unagreed, Works};
 use codepuppy_models::BaseUrlRejection;
@@ -33,7 +35,7 @@ use codepuppy_ui::components::{Status, ToastLook};
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
-    AboutPackage, Builtin, BuiltinChange, BuiltinView, CallView, CallsView, ConnectorNeed, ConnectorView,
+    AboutPackage, AccountOf, Builtin, BuiltinChange, BuiltinView, CallView, CallsView, ConnectorNeed, ConnectorView,
     ConsentPrompt, CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView,
     InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, OwnConnectorField, OwnConnectorView, PartKind,
     PartText, PartView, ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Said, Shown, SkillPrompt, SkillRef,
@@ -289,23 +291,31 @@ fn connector(held: &HeldConnector) -> ConnectorView {
 /// What the user wrote into the configuration themselves, by name. An agent that is called like one of the engine is a
 /// change of that, which is listed as such.
 fn written(known: &Known<'_>, say: &I18nCatalog) -> Vec<WrittenView> {
-    let view = |entry, description: &str, is_on, works, start| WrittenView {
+    let view = |entry, description: &str, is_on, works| WrittenView {
         entry,
         description: first_line(description),
         status: status(Standing::of_written(is_on, works).state()),
         failed_at: works.failure().and_then(failure_words),
-        start,
+        start: None,
+        wants_sign_in: false,
+        is_signed_in: false,
+        is_unconfirmed: false,
     };
     let (own, folder) = (known.written.entries(), known.project.as_ref().map(|(_, folder)| folder.as_str()));
     let connectors = own.connectors.iter().map(|own| {
-        let state = known.view.written.get(&own.name).map(|state| state.in_folder(folder));
-        let (works, start) = state.unwrap_or((Works::Unseen, None));
-        let start = start.and_then(|start| connector_start::view(start, say));
-        view(Written::Connector(own.name.clone()), "", own.is_on, works, start)
+        let entry = Written::Connector(own.name.clone());
+        let Some(state) = known.view.written.get(&own.name) else { return view(entry, "", own.is_on, Works::Unseen) };
+        let (works, start) = state.in_folder(folder);
+        WrittenView {
+            start: start.and_then(|start| connector_start::view(start, say)),
+            wants_sign_in: state.wants_sign_in(folder),
+            is_signed_in: state.is_signed_in,
+            is_unconfirmed: state.is_unconfirmed,
+            ..view(entry, "", own.is_on, works)
+        }
     });
     let agents = own.agents.iter().filter(|own| !is_agent(&own.name));
-    let agents =
-        agents.map(|own| view(Written::Agent(own.name.clone()), &own.description, own.is_on, Works::Unseen, None));
+    let agents = agents.map(|own| view(Written::Agent(own.name.clone()), &own.description, own.is_on, Works::Unseen));
     let mut entries: Vec<_> = connectors.chain(agents).collect();
     entries.sort_by_cached_key(|own| own.entry.name().to_lowercase());
     entries
@@ -334,6 +344,14 @@ fn written_text(agent: &WrittenAgent) -> PartText {
         effort: agent.variant.clone(),
         turns: agent.steps,
         ..PartText::default()
+    }
+}
+
+/// The connector the page asks something of the account with, as the extensions domain names it.
+pub fn account_of(of: AccountOf) -> SignInTo {
+    match of {
+        AccountOf::Package { item: ItemRef { id, scope }, part } => SignInTo::Package(PackageKey { id, scope }, part),
+        AccountOf::Written(name) => SignInTo::Written(name),
     }
 }
 

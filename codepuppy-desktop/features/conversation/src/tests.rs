@@ -904,7 +904,7 @@ fn a_step_that_could_not_use_its_connector_has_the_button_that_signs_in_to_it() 
     let notes = || ToolSourceView::Connector(text("Notes"));
     let of = |scope, part: &str| {
         let package = PackageId::new("acme:notes").unwrap();
-        Some(Box::new(StepSignIn { package, scope, part: text(part) }))
+        Some(Box::new(StepSignIn::Package { package, scope, part: text(part) }))
     };
     let own = InstallScope::Project { project_id: ProjectId::new("shop").unwrap() };
     let step = |part: &str, card: ToolCardView| row(part, TimelineItemView::ToolCard(card));

@@ -6,9 +6,12 @@
 //! earlier has no right of his own: it is asked here right before a connector is started, before a sign-in is booked
 //! and before a result is shown.
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::entities::EngineGeneration;
 use codepuppy_contracts::primitives::Sha256Digest;
 
+use crate::connection::ConnectorOf;
 use crate::connector_verdict::Verdict;
 use crate::definition::LoginNeed;
 use crate::key::PackageKey;
@@ -51,43 +54,48 @@ pub enum BegunStep {
     Start { setup: Sha256Digest },
     /// Whoever runs it said how it works.
     Word(Seen),
-    /// The user is asked to sign in with `login`, in this turn of all sign-ins. They may do so before the package is
-    /// allowed to run.
-    SignIn { login: LoginNeed, turn: u64, was_allowed: bool },
+}
+
+/// A sign-in the user is asked for, in this turn of all sign-ins. They may do so before the package of the connector is
+/// allowed to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AskedSignIn {
+    pub of: ConnectorOf,
+    pub turn: u64,
+    pub was_allowed: bool,
 }
 
 /// The sign-ins the user was asked for and that are not booked yet, the last of which waits for them. One that a change
 /// ended stays so, though its connector is on again by the time the user is done.
 #[derive(Debug, Default)]
-pub(crate) struct SignIns(Vec<Begun>);
+pub(crate) struct SignIns(Vec<AskedSignIn>);
 
 impl SignIns {
-    pub fn asked(&mut self, begun: Begun) {
-        self.0.push(begun);
+    pub fn asked(&mut self, asked: AskedSignIn) {
+        self.0.push(asked);
     }
 
     /// Ends those that nothing can come of as things are `now`. Returns whether the one that waits for the user is
     /// among them.
     pub fn end_what_is_over(&mut self, now: &InUse) -> bool {
-        self.end(|asked| !now.holds(asked))
+        self.end(|asked| !now.wants(asked))
     }
 
-    /// Ends those of the connector `entry` of `package`, which the user signs out of. Returns whether the one that waits
-    /// for them is among them.
-    pub fn end_those_of(&mut self, package: &PackageKey, entry: &str) -> bool {
-        self.end(|asked| asked.package == *package && asked.entry == entry)
+    /// Ends those of the connector the user signs out `of`. Returns whether the one that waits for them is among them.
+    pub fn end_those_of(&mut self, of: &ConnectorOf) -> bool {
+        self.end(|asked| asked.of == *of)
     }
 
-    fn end(&mut self, is_over: impl Fn(&Begun) -> bool) -> bool {
+    fn end(&mut self, is_over: impl Fn(&AskedSignIn) -> bool) -> bool {
         let waits_no_more = self.0.last().is_some_and(&is_over);
         self.0.retain(|asked| !is_over(asked));
         waits_no_more
     }
 
-    /// Whether the one that was `begun` may be booked as things are `now`, which it is once.
-    pub fn book(&mut self, begun: &Begun, now: &InUse) -> bool {
-        let asked = self.0.iter().position(|asked| asked == begun);
-        asked.map(|at| self.0.remove(at)).is_some_and(|asked| now.holds(&asked))
+    /// Whether the `finished` one may be booked as things are `now`, which it is once.
+    pub fn book(&mut self, finished: &AskedSignIn, now: &InUse) -> bool {
+        let asked = self.0.iter().position(|asked| asked == finished);
+        asked.map(|at| self.0.remove(at)).is_some_and(|asked| now.wants(&asked))
     }
 }
 
@@ -95,33 +103,42 @@ impl SignIns {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InUse {
     pub connectors: Vec<ConnectorInUse>,
+    /// Those the user wrote into the configuration themselves, by name, each with all that is written of it.
+    pub written: BTreeMap<String, Sha256Digest>,
     /// The engine that runs.
     pub engine: Option<EngineGeneration>,
 }
 
 impl InUse {
-    /// Whether what was `begun` of a connector is about what is on. A sign-in is of use for as long as its connector is
-    /// at the service it was asked for and allowed what it was then, however that is set up otherwise and whatever else
-    /// it waits for.
+    /// Whether what was `begun` of a connector is about what is on.
     pub fn holds(&self, begun: &Begun) -> bool {
-        self.connector(begun).is_some_and(|on| match &begun.step {
+        self.connector(&begun.package, &begun.entry).is_some_and(|on| match &begun.step {
             BegunStep::Start { setup } => on.may_start() && on.setup == *setup,
             BegunStep::Word(seen) => on.may_start() && seen.is_of(self.engine, &on.setup),
-            BegunStep::SignIn { login, was_allowed, .. } => {
-                on.login.as_ref() == Some(login) && (on.is_allowed || !was_allowed)
-            }
         })
+    }
+
+    /// Whether the sign-in the user was `asked` for is of use: for as long as its connector is at the service it was asked
+    /// for and allowed what it was then, however that is set up otherwise and whatever else it waits for. Where one the
+    /// user wrote goes nobody knows but the engine, so that has to be written as it was.
+    fn wants(&self, asked: &AskedSignIn) -> bool {
+        match &asked.of {
+            ConnectorOf::Package { package, entry, login } => self
+                .connector(package, entry)
+                .is_some_and(|on| on.login.as_ref() == Some(login) && (on.is_allowed || !asked.was_allowed)),
+            ConnectorOf::Written { name, written } => self.written.get(name) == Some(written),
+        }
     }
 
     /// What `verdict`, which asking a connector came to as `word` says, says of it now. One that is not on any more is
     /// not asked any more. Of one that is set to something else since, or that another engine runs, nobody can tell.
     pub fn says(&self, word: &Begun, verdict: Verdict) -> Option<Verdict> {
-        self.connector(word).filter(|on| on.may_start())?;
+        self.connector(&word.package, &word.entry).filter(|on| on.may_start())?;
         Some(if self.holds(word) { verdict } else { Verdict::Unknown })
     }
 
-    fn connector(&self, begun: &Begun) -> Option<&ConnectorInUse> {
-        self.connectors.iter().find(|on| on.package == begun.package && on.entry == begun.entry)
+    fn connector(&self, package: &PackageKey, entry: &str) -> Option<&ConnectorInUse> {
+        self.connectors.iter().find(|on| on.package == *package && on.entry == entry)
     }
 }
 
@@ -157,8 +174,13 @@ mod tests {
         }
     }
 
-    fn sign_in(turn: u64, was_allowed: bool) -> BegunStep {
-        BegunStep::SignIn { login: login("notes"), turn, was_allowed }
+    fn sign_in(turn: u64, was_allowed: bool) -> AskedSignIn {
+        asked_of(&notes(), turn, was_allowed)
+    }
+
+    fn asked_of(on: &ConnectorInUse, turn: u64, was_allowed: bool) -> AskedSignIn {
+        let ConnectorInUse { package, entry, login, .. } = on.clone();
+        AskedSignIn { of: ConnectorOf::Package { package, entry, login: login.unwrap() }, turn, was_allowed }
     }
 
     fn begun(step: BegunStep) -> Begun {
@@ -172,12 +194,13 @@ mod tests {
 
     #[test]
     fn what_was_begun_of_a_connector_holds_only_while_that_is_what_is_on() {
-        let steps = [begun(BegunStep::Start { setup: digest("1") }), word(Some(4), "1"), begun(sign_in(7, true))];
+        let steps = [begun(BegunStep::Start { setup: digest("1") }), word(Some(4), "1")];
+        let holds_of = |now: &InUse| [now.holds(&steps[0]), now.holds(&steps[1]), now.wants(&sign_in(7, true))];
         let now = |on: ConnectorInUse, engine: u64| {
             let of_b = ConnectorInUse { package: of_project("b"), ..notes() };
             let other = ConnectorInUse { entry: "mcp:docs".to_owned(), ..notes() };
-            let now = InUse { connectors: vec![of_b, other, on], engine: Some(EngineGeneration::new(engine)) };
-            [&steps[0], &steps[1], &steps[2]].map(|begun| now.holds(begun))
+            let engine = Some(EngineGeneration::new(engine));
+            holds_of(&InUse { connectors: vec![of_b, other, on], engine, ..InUse::default() })
         };
         for (what, on, engine, holds) in [
             ("it is as it was", notes(), 4, [true, true, true]),
@@ -202,16 +225,16 @@ mod tests {
         ] {
             assert_eq!(now(on, engine), holds, "{what}: a start, a word and a sign-in");
         }
-        assert_eq!(steps.map(|begun| InUse::default().holds(&begun)), [false; 3], "nothing is on");
+        assert_eq!(holds_of(&InUse::default()), [false; 3], "nothing is on");
     }
 
     #[test]
     fn a_sign_in_is_booked_once_and_not_after_a_change_ended_it() {
-        let of_notes = begun(sign_in(1, true));
-        let of_docs = Begun { entry: "mcp:docs".to_owned(), ..begun(sign_in(2, true)) };
+        let docs = ConnectorInUse { entry: "mcp:docs".to_owned(), ..notes() };
+        let (of_notes, of_docs) = (sign_in(1, true), asked_of(&docs, 2, true));
         let on = |entries: &[&str]| {
             let on = |entry: &&str| ConnectorInUse { entry: (*entry).to_owned(), ..notes() };
-            InUse { connectors: entries.iter().map(on).collect(), engine: None }
+            InUse { connectors: entries.iter().map(on).collect(), ..InUse::default() }
         };
         let both = on(&["mcp:notes", "mcp:docs"]);
         let asked = || {
@@ -241,21 +264,19 @@ mod tests {
     /// One window signs out of a connector while others sign in, one of them to the same connector.
     #[test]
     fn a_sign_out_ends_the_sign_ins_of_that_connector_alone() {
-        let of_docs = Begun { entry: "mcp:docs".to_owned(), ..begun(sign_in(2, true)) };
-        let of_b = Begun { package: of_project("b"), ..begun(sign_in(3, true)) };
-        let on =
-            |begun: &Begun| ConnectorInUse { package: begun.package.clone(), entry: begun.entry.clone(), ..notes() };
-        let of_notes = begun(sign_in(1, true));
-        let now = InUse { connectors: [&of_notes, &of_docs, &of_b].map(on).to_vec(), engine: None };
+        let docs = ConnectorInUse { entry: "mcp:docs".to_owned(), ..notes() };
+        let in_b = ConnectorInUse { package: of_project("b"), ..notes() };
+        let (of_notes, of_docs, of_b) = (sign_in(1, true), asked_of(&docs, 2, true), asked_of(&in_b, 3, true));
+        let now = InUse { connectors: vec![notes(), docs, in_b], ..InUse::default() };
         for (asked, waits_no_more) in [
             ([&of_docs, &of_b, &of_notes], true),
             // The user is done with it, and it is not booked yet.
             ([&of_notes, &of_docs, &of_b], false),
         ] {
             let mut sign_ins = SignIns::default();
-            asked.iter().for_each(|begun| sign_ins.asked(Begun::clone(begun)));
-            assert_eq!(sign_ins.end_those_of(&of_project("a"), "mcp:notes"), waits_no_more);
-            let is_booked = [&of_notes, &of_docs, &of_b].map(|begun| sign_ins.book(begun, &now));
+            asked.iter().for_each(|asked| sign_ins.asked(AskedSignIn::clone(asked)));
+            assert_eq!(sign_ins.end_those_of(&of_notes.of), waits_no_more);
+            let is_booked = [&of_notes, &of_docs, &of_b].map(|asked| sign_ins.book(asked, &now));
             assert_eq!(is_booked, [false, true, true]);
         }
     }
@@ -264,12 +285,27 @@ mod tests {
     fn the_user_may_sign_in_before_they_trust_the_project_and_afterwards_only_while_they_do() {
         let now = |is_allowed| InUse {
             connectors: vec![ConnectorInUse { is_allowed, waits: true, ..notes() }],
-            engine: None,
+            ..InUse::default()
         };
         for (was_allowed, is_allowed, holds) in
             [(false, false, true), (false, true, true), (true, true, true), (true, false, false)]
         {
-            assert_eq!(now(is_allowed).holds(&begun(sign_in(1, was_allowed))), holds, "{was_allowed}, {is_allowed}");
+            assert_eq!(now(is_allowed).wants(&sign_in(1, was_allowed)), holds, "{was_allowed}, {is_allowed}");
+        }
+    }
+
+    /// Of one the user wrote nobody but the engine knows where it goes: whatever they write anew, it may go elsewhere.
+    #[test]
+    fn a_sign_in_to_what_the_user_wrote_is_of_use_while_that_is_on_as_it_is_written() {
+        let of = ConnectorOf::Written { name: "docs".to_owned(), written: digest("one") };
+        let asked = AskedSignIn { of, turn: 1, was_allowed: true };
+        let now = |written: &[(&str, &str)]| {
+            let written = written.iter().map(|(name, text)| ((*name).to_owned(), digest(text))).collect();
+            InUse { connectors: vec![ConnectorInUse { entry: "docs".to_owned(), ..notes() }], written, engine: None }
+        };
+        assert!(now(&[("docs", "one"), ("search", "two")]).wants(&asked));
+        for written in [&[][..], &[("docs", "two")], &[("search", "one")]] {
+            assert!(!now(written).wants(&asked), "{written:?}");
         }
     }
 
@@ -278,6 +314,7 @@ mod tests {
         let now = |on: Vec<ConnectorInUse>, engine: Option<u64>| InUse {
             connectors: on,
             engine: engine.map(EngineGeneration::new),
+            ..InUse::default()
         };
         let healthy = Verdict::Healthy;
         let set_anew = ConnectorInUse { setup: digest("2"), ..notes() };

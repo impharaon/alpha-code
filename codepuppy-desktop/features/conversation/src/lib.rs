@@ -385,13 +385,13 @@ pub struct StepProgress {
     pub amount: String,
 }
 
-/// A connector of an installed extension the user has to sign in to.
+/// A connector the user has to sign in to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StepSignIn {
-    pub package: PackageId,
-    pub scope: InstallScope,
-    /// Its id in the extension.
-    pub part: String,
+pub enum StepSignIn {
+    /// The one with the id `part` in an installed extension.
+    Package { package: PackageId, scope: InstallScope, part: String },
+    /// The one they wrote into the configuration under this name.
+    Written(String),
 }
 
 /// One call of a tool.

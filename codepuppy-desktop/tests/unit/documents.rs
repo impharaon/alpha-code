@@ -2,7 +2,7 @@
 //! office program is a file that nobody runs.
 
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -867,11 +867,8 @@ fn slides_are_drawn_with_the_office_program_that_is_there_and_kept() {
 }
 
 /// Its Python has to be one that can be run, and what the connectors are has to lie in the application.
-#[cfg(unix)]
 #[test]
 fn the_document_runtime_is_there_when_its_python_can_be_run_and_the_connectors_are_its_own() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
     let bench = Bench::new(b"an image");
     let (app, data) = (bench.root.join("app"), bench.root.join("data"));
     let root = DataRoot::new(data.to_str().unwrap()).unwrap();

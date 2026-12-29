@@ -1618,7 +1618,8 @@ mod macos {
             assert!(has(180, 40, BLUE), "the head of the arrow: {:?}", pixels[40 * 240 + 180]);
             assert!((90..150).any(|y| (100..220).any(|x| has(x, y, ORANGE))), "the text along the line");
             assert!(has(221, 10, BLUE), "a line of one pixel: {:?}", pixels[10 * 240 + 221]);
-            assert_eq!([220, 222, 239].map(|x| pixels[10 * 240 + x][3]), [0; 3], "and nothing beside it");
+            assert_eq!([220, 222].map(|x| pixels[10 * 240 + x][3]), [0; 2], "and nothing beside it");
+            assert!(!(60..90).any(|y| (200..240).any(|x| has(x, y, GREEN))), "a file of this computer");
         };
         let before = draw(&document("", "")).unwrap();
         is_whole(&before);
@@ -1631,7 +1632,7 @@ mod macos {
             );
             let beside = format!(
                 "<style>@import url('{address}?style');</style><script>document.documentElement.remove()</script>\
-                 <image href='{address}?picture' x='100' width='20' height='20' onerror='{TAKEN}'/>\
+                 <image href='{address}?picture' x='100' y='30' width='20' height='15' onerror='{TAKEN}'/>\
                  <use href='{address}?use'/>"
             );
             is_whole(&draw(&document(&label, &beside)).unwrap());

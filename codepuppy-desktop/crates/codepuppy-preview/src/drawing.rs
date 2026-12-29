@@ -1,7 +1,7 @@
 //! Formulas, diagrams and pictures of an answer. A page of the application draws the first two with the libraries of
 //! the released client, one at a time; the file of a picture is loaded from where the answer says it is, and the page
-//! draws it where the system would leave something of it out. What came out is kept here for as long as somebody looks
-//! at it.
+//! draws it where the system would not, or would leave something of it out. What came out is kept here for as long as
+//! somebody looks at it.
 //!
 //! [`DrawingShelf`] decides what is done next, how long it may take and which pixels are given back. It does nothing
 //! of it and has no clock: who has the page does one [step](DrawingShelf::next_step) after the other, who loads does
@@ -163,16 +163,18 @@ impl DrawingState {
 pub enum PictureFound {
     /// What is shown of it, or that nothing is.
     Shown(DrawingState),
-    /// A drawing (SVG) the system would leave something out of. The page draws this document of it.
+    /// A drawing (SVG) the system does not draw, or would leave something out of. The page draws this document of it.
     ForPage(Arc<str>),
 }
 
 impl PictureFound {
     /// Looks into `file`, as [`DrawingState::of_picture`] does. Where nobody `has_page` nothing is for it.
     pub fn of(file: &Arc<[u8]>, draw: DrawMedia, has_page: bool, cancel: &CancellationToken) -> Self {
-        match has_page.then(|| for_page(file)).flatten() {
+        let state = DrawingState::of_picture(file, draw, cancel);
+        let is_open = has_page && matches!(state, DrawingState::Refused(_));
+        match is_open.then(|| for_page(file)).flatten() {
             Some(document) => Self::ForPage(document.into()),
-            None => Self::Shown(DrawingState::of_picture(file, draw, cancel)),
+            None => Self::Shown(state),
         }
     }
 }
@@ -1069,10 +1071,9 @@ mod tests {
         assert_eq!((work(&mut shelf), shelf.find(&picture("stuck"))), (Vec::new(), DrawingState::Lost));
     }
 
-    /// What is found in `file` where the system draws nothing.
-    fn found(file: &str, has_page: bool) -> PictureFound {
-        let file = Arc::from(file.as_bytes());
-        PictureFound::of(&file, |_, _| None, has_page, &CancellationToken::default())
+    /// What is found in `file` where there is a page and the system draws nothing.
+    fn found(file: &str) -> PictureFound {
+        PictureFound::of(&Arc::from(file.as_bytes()), |_, _| None, true, &CancellationToken::default())
     }
 
     const LABELS: &str = "<svg width='40' height='30'><foreignObject/></svg>";
@@ -1085,7 +1086,7 @@ mod tests {
         assert_eq!(work(&mut shelf), ["load labels"]);
         shelf.loaded(labels.digest("test 1"), Some(PictureFile::new(LABELS.as_bytes())));
         assert_eq!(work(&mut shelf), [format!("decode {}", LABELS.len())]);
-        assert!(shelf.decoded(labels.digest("test 1"), found(LABELS, true)), "now the page has something to draw");
+        assert!(shelf.decoded(labels.digest("test 1"), found(LABELS)), "now the page has something to draw");
         assert_eq!((shelf.find(&labels), shelf.next_step()), (DrawingState::Awaited, PageStep::Open));
         shelf.opened(true);
         let document = r#"<svg width="40" height="30" viewBox="0 0 40 30"><foreignObject/></svg>"#;
@@ -1102,11 +1103,25 @@ mod tests {
         shelf.drawn(Ok(pixels(4)));
         assert_eq!((shelf.find(&labels), next(&mut shelf)), (DrawingState::Drawn(pixels(4)), None));
         assert_eq!(shelf.seen("labels").file.as_deref(), Some(LABELS.as_bytes()), "it is saved as it came");
+    }
 
-        // Without a page its words stand there, and what the system draws whole is for no page.
-        assert_eq!(found(LABELS, false), PictureFound::Shown(DrawingState::Refused("".into())));
-        let whole = "<svg width='40' height='30'><rect/></svg>";
-        assert!(matches!(found(whole, true), PictureFound::Shown(_)));
+    #[test]
+    fn what_the_system_draws_whole_is_for_no_page_and_without_one_the_words_stand_there() {
+        fn white(_: &[u8], _: MediaFormat) -> Option<Vec<u8>> {
+            png_of(&Picture { width: 1, height: 1, rgba: vec![255; 4].into() })
+        }
+        const WHOLE: &str = "<svg width='40' height='30'><!-- <marker/> --><text>marker</text></svg>";
+        let at = |file: &str, draw: DrawMedia, has_page| {
+            PictureFound::of(&Arc::from(file.as_bytes()), draw, has_page, &CancellationToken::default())
+        };
+        assert!(matches!(at(WHOLE, white, true), PictureFound::Shown(DrawingState::Drawn(_))));
+        for part in ["foreignObject", "marker", "s:textPath"] {
+            let document = format!("<svg width='40' height='30'><g><{part}/></g></svg>");
+            assert!(matches!(at(&document, white, true), PictureFound::ForPage(_)), "{part}");
+        }
+        assert!(matches!(found(WHOLE), PictureFound::ForPage(_)), "the system could not draw it");
+        let none = PictureFound::Shown(DrawingState::Refused("".into()));
+        assert_eq!([found("<html/>"), at(LABELS, white, false)], [none.clone(), none]);
     }
 
     #[test]
@@ -1118,7 +1133,7 @@ mod tests {
             assert_eq!(work(&mut shelf), [format!("load {}", drawing.source)]);
             shelf.loaded(drawing.digest("test 1"), Some(PictureFile::new(LABELS.as_bytes())));
             assert_eq!(work(&mut shelf).len(), 1, "it is decoded, whatever the page has to do");
-            assert!(shelf.decoded(drawing.digest("test 1"), found(LABELS, true)));
+            assert!(shelf.decoded(drawing.digest("test 1"), found(LABELS)));
         }
         see(&mut shelf, "last", &all[LOADED_AT_ONCE], Sight::Near);
         assert_eq!(work(&mut shelf), Vec::<String>::new(), "there are as many as may be");
@@ -1139,12 +1154,12 @@ mod tests {
         assert!(shelf.entries.values().all(|entry| entry.document.is_none()));
         assert!(!see(&mut shelf, &all[1].source, &all[1], Sight::OnScreen));
         assert_eq!(work(&mut shelf), [format!("decode {}", LABELS.len())]);
-        assert!(shelf.decoded(all[1].digest("test 1"), found(LABELS, true)));
+        assert!(shelf.decoded(all[1].digest("test 1"), found(LABELS)));
         // One that is gone when it is found is for nobody.
         see(&mut shelf, &all[2].source, &all[2], Sight::OnScreen);
         assert_eq!(work(&mut shelf).len(), 1);
         see(&mut shelf, &all[2].source, &all[2], Sight::Away);
-        assert!(!shelf.decoded(all[2].digest("test 1"), found(LABELS, true)));
+        assert!(!shelf.decoded(all[2].digest("test 1"), found(LABELS)));
     }
 
     #[test]

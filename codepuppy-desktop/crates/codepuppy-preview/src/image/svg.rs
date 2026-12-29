@@ -25,7 +25,8 @@ pub(super) fn small(
     draw: DrawMedia,
 ) -> Option<SmallPicture> {
     let (document, size) = (std::str::from_utf8(source).ok()?, size.unwrap_or(UNSAID));
-    if is_left_out_of(document) {
+    let is_left_out = |event| matches!(event, Event::Open(tag) if LEFT_OUT.contains(&tag.name));
+    if Xml::new(document).any(is_left_out) {
         return None;
     }
     let drawn = draw(resized(document, size, drawn_size(size, rooms))?.as_bytes(), MediaFormat::Svg)?;
@@ -34,18 +35,10 @@ pub(super) fn small(
     is_seen.then_some(SmallPicture { picture, size })
 }
 
-/// The document `source` for a page, which draws all of it in the `size` it says; `None` where the system does as well.
+/// The document `source`, which says it is `size` large, for a page: in that size, or in the largest that is drawn.
 pub(super) fn for_page(source: &[u8], size: Option<(u32, u32)>) -> Option<String> {
     let (document, size) = (std::str::from_utf8(source).ok()?, size.unwrap_or(UNSAID));
-    if !is_left_out_of(document) {
-        return None;
-    }
-    resized(document, size, size)
-}
-
-/// Whether the system leaves something out of `document`.
-fn is_left_out_of(document: &str) -> bool {
-    Xml::new(document).any(|event| matches!(event, Event::Open(tag) if LEFT_OUT.contains(&tag.name)))
+    resized(document, size, drawn_size(size, &[PictureRoom::Whole(size.0, size.1)]))
 }
 
 /// Width and height a drawing of this `size` is drawn in: as large as it is seen in any of the `rooms`.
@@ -139,26 +132,30 @@ mod tests {
     }
 
     #[test]
-    fn a_drawing_the_system_leaves_something_out_of_is_for_a_page_in_the_size_it_says() {
+    fn a_drawing_says_to_a_page_how_large_it_is() {
         for (what, document, expected) in [
             (
-                "text that is written as a page",
+                "it says it itself",
                 "<svg width='40' height='30'><foreignObject><p>A</p></foreignObject></svg>",
                 Some(
                     "<svg width=\"40\" height=\"30\" viewBox=\"0 0 40 30\"><foreignObject><p>A</p></foreignObject></svg>",
                 ),
             ),
             (
-                "the heads of arrows, in one that says only what it shows",
+                "it says only what it shows",
                 "<svg viewBox='0 0 16 8'><s:marker/></svg>",
                 Some(r#"<svg width="16" height="8" viewBox="0 0 16 8"><s:marker/></svg>"#),
             ),
             (
-                "text along a line, in one that says nothing",
+                "it says nothing",
                 "<svg><textPath/></svg>",
                 Some(r#"<svg width="300" height="150" viewBox="0 0 300 150"><textPath/></svg>"#),
             ),
-            ("the system draws all of it", "<svg><!-- <marker/> --><text>marker</text></svg>", None),
+            (
+                "it says that it is longer than any",
+                "<svg width='100000' height='50000'></svg>",
+                Some(r#"<svg width="4096" height="2048" viewBox="0 0 100000 50000"></svg>"#),
+            ),
             ("it is none", "<html><marker/></html>", None),
         ] {
             assert_eq!(crate::image::for_page(document.as_bytes()).as_deref(), expected, "{what}");

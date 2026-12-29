@@ -1,5 +1,5 @@
 //! The threads that have the formulas and diagrams of answers drawn and their pictures loaded. One page of the
-//! application, off the screen, draws the first two and what the system would leave something out of; a picture is
+//! application, off the screen, draws the first two and any picture the system does not, or only in part; a picture is
 //! loaded on a thread of its own. What is done next, how long it may take and what becomes of it is up to
 //! [`DrawingShelf`].
 
@@ -59,7 +59,7 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// The drawings of all windows.
 pub struct DrawingDesk {
-    /// `None` leaves the source of formulas and diagrams, and the words of a picture the system would draw in part.
+    /// `None` leaves the source of formulas and diagrams, and the words of a picture the system does not draw whole.
     page: Option<Arc<dyn DrawingPagePort>>,
     /// `None` leaves the words of pictures.
     pictures: Option<Arc<dyn PictureFilePort>>,

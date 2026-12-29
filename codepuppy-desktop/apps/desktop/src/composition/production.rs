@@ -717,7 +717,12 @@ impl AccountEpochSink for WalletSurface {
     fn account_epoch_changed(&self, epoch: AccountEpoch, owner: WalletOwner) -> EpochWipeReport {
         match owner {
             WalletOwner::Vouched(session) => self.open_with(epoch, session),
-            owner => self.carrier.account_epoch_changed(epoch, owner),
+            owner => {
+                let ended = self.carrier.account_epoch_changed(epoch, owner);
+                // Its window may still be there. The page is not, whatever that said last.
+                lock(&self.pages.open).take_if(|open| self.carrier.policy(open.surface).is_none());
+                ended
+            }
         }
     }
 
@@ -1065,10 +1070,8 @@ mod tests {
         sh("rm -r \"$1\"", base);
     }
 
-    /// A window of the wallet closed before it heard that its page was loaded. The next one, whose page does not come,
-    /// hears nothing of that.
-    #[test]
-    fn a_page_that_was_loaded_is_no_news_of_the_window_after_its_own() {
+    /// A wallet nothing was opened of yet.
+    fn wallet() -> (WalletSurface, Arc<WalletPages>) {
         let views = PlatformWebSurfaceBackend::new(std::env::temp_dir().join("cp-no-wallet"));
         let origin = WebOrigin::parse("https://codepuppy.cn").unwrap();
         let pages = Arc::new(WalletPages {
@@ -1084,6 +1087,30 @@ mod tests {
             website: SignInEndpoints(Arc::default()),
             pages: Arc::clone(&pages),
         };
+        (wallet, pages)
+    }
+
+    /// The account goes before the window of its wallet heard of the page, and the window is still there: it is told of
+    /// no page any more, whatever that said last.
+    #[test]
+    fn a_window_hears_nothing_of_the_page_of_an_account_that_is_gone() {
+        let (wallet, pages) = wallet();
+        let (window, surface) = (WindowId::new(1), WebSurfaceHandle(1));
+        *lock(&pages.open) = Some(OpenWallet { surface, window: Some(window) });
+        pages.came(surface);
+        wallet.account_epoch_changed(AccountEpoch::new(FIRST_EPOCH.get() + 1), WalletOwner::Nobody);
+        // The page may say so only now.
+        pages.titled(surface, "Wallet");
+        pages.failed(surface);
+        let told = (wallet.draw_in(window, None), wallet.take_failure_in(window), wallet.take_title_in(window));
+        assert_eq!(told, (false, false, None));
+    }
+
+    /// A window of the wallet closed before it heard that its page was loaded. The next one, whose page does not come,
+    /// hears nothing of that.
+    #[test]
+    fn a_page_that_was_loaded_is_no_news_of_the_window_after_its_own() {
+        let (wallet, pages) = wallet();
         let [first, second] = [1, 2].map(WindowId::new);
         let opens = |surface, window| {
             *lock(&pages.open) = Some(OpenWallet { surface: WebSurfaceHandle(surface), window: Some(window) });

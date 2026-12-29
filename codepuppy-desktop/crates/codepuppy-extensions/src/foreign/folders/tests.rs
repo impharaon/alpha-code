@@ -144,7 +144,7 @@ impl SourcePorts for Disk {
         panic!("{url} is cloned")
     }
 
-    fn locate(&self, command: &str, _: Duration) -> Result<(String, Vec<u8>), String> {
+    fn locate(&self, command: &str, _: Duration) -> Result<Vec<u8>, String> {
         panic!("{command} is run")
     }
 

@@ -400,6 +400,21 @@ fn shared_corpus_definitions_get_the_kernels_answer_digest_and_findings() {
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// What anybody may run of the files of a package is a program of it, and no folder is.
+#[test]
+fn the_programs_of_a_package_are_its_files_that_can_be_run() {
+    let mut value = crate::tests::corpus::definitions()["bases"]["host-code"].clone();
+    let programs = |value: &Value| {
+        let read = crate::definition::PackageDefinition::read(value).unwrap();
+        read.programs().into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(programs(&value), [""; 0], "a folder says it can be run as well");
+    let files = value["tree"].as_array_mut().unwrap();
+    files.iter_mut().find(|file| file["path"] == "plugin/guard.js").unwrap()["mode"] = json!(0o755);
+    reseal(&mut value);
+    assert_eq!(programs(&value), ["plugin/guard.js"]);
+}
+
 /// The addresses a sign-in may return to are the ones `new URL` reads: its short and hexadecimal IPv4 forms are
 /// addresses, and a name that no domain can have is none.
 #[test]

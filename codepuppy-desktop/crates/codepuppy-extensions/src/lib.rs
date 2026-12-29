@@ -57,6 +57,8 @@
 //! * [`change`]: what a change of the installed packages asks of the engines that run.
 //! * [`language_service`]: what the engines say of the language services packages bring along.
 //! * [`call_log`]: the calls of a package's connectors, as far back as its page shows them.
+//! * [`presses`]: what a window waits for, and where its page says so.
+//! * [`rounds`]: when what runs is looked at again without anybody pressing for it.
 //! * [`written`]: the connectors the user wrote into the configuration themselves, and what engines say of them.
 //!
 //! [`apply_command`] is the only way a [`Command`] changes the installed packages: it checks the
@@ -103,6 +105,7 @@ pub mod own_connector;
 pub mod own_plugin;
 pub mod package_validator;
 pub mod preinstalled;
+pub mod presses;
 pub mod process;
 pub mod programs;
 pub mod project_extensions;
@@ -112,6 +115,7 @@ pub mod published;
 pub mod reach;
 pub mod receiver;
 pub mod recovery;
+pub mod rounds;
 pub mod secrets;
 pub mod settings;
 mod sha256;

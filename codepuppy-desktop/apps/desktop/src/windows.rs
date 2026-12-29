@@ -468,7 +468,7 @@ impl WindowState {
                     Some((PageTextField::Builtin, self.parts.extensions().builtin_text()))
                 }
                 feature_customization::TOOL_SEARCH => {
-                    Some((PageTextField::PackageTools, &self.parts.extensions().tools().query))
+                    Some((PageTextField::PackageTools, &self.parts.extensions().tools.query))
                 }
                 feature_customization::SOURCE_ADDRESS_KEY => {
                     Some((PageTextField::SourceAddress, self.parts.extensions().sources().address()))

@@ -51,7 +51,7 @@ impl ConnectionTest {
                 runtime.lets(&connector.key).then_some(tested)
             });
             let (verdict, by) = tested.unwrap_or((Verdict::Unknown, None));
-            let revision = setup_of(&connector.launch.package, connector.launch.entry()?);
+            let revision = connector.launch.package.setup_of(connector.launch.entry()?);
             Some((connector.begun.entry.clone(), verdict, Seen { by, revision, works: verdict.into() }))
         });
         TestOutcome { key, found: found.collect() }
@@ -64,7 +64,8 @@ impl ExtensionsHost {
         let Some(package) = self.runtime_package(key) else { return Vec::new() };
         let connections = self.committed.connections.of(key);
         let held = self.committed.secrets.of(key).open_ids();
-        connectors_of(package)
+        package
+            .connectors()
             .into_iter()
             .filter_map(|connector| {
                 let needs =
@@ -79,11 +80,11 @@ impl ExtensionsHost {
         let Some(package) = self.runtime_package(key) else { return Vec::new() };
         let read = self.loads.read(key, self.present());
         let (unmet, connections) = (self.unmet(key), self.committed.connections.of(key));
-        let held = connectors_among(package, |_| true).into_iter().map(|connector| {
+        let held = package.connectors_among(|_| true).into_iter().map(|connector| {
             let needs = unmet.iter().find(|(own, _)| own.entry_id == connector.entry_id).map(|(_, needs)| needs);
-            let entry = entry_of(package, &connector);
+            let entry = package.entry_of(&connector);
             let standing = Standing {
-                waits: needs.map(wait_of),
+                waits: needs.map(ConnectorWait::from),
                 is_signed_in: is_signed_in(&connector, &connections, self.last_seen),
                 works: Works::of_package(read, entry.map(|entry| self.works(key, package, entry))),
                 ..of
@@ -125,8 +126,8 @@ impl ExtensionsHost {
         }
         let live = |package: &RuntimePackage| {
             let live = package.entries.iter().filter(|entry| entry.live());
-            let key = key_of(package);
-            live.filter_map(|entry| Some((key.clone()?, id_of(entry)?.to_owned()))).collect::<Vec<_>>()
+            let key = package.key();
+            live.filter_map(|entry| Some((key.clone()?, entry.id()?.to_owned()))).collect::<Vec<_>>()
         };
         let in_use = self.in_use().flat_map(live).collect();
         self.heard.keep(&in_use);
@@ -145,12 +146,12 @@ impl ExtensionsHost {
         login: LoginNeed,
     ) -> Result<AuthorizationRequest, CustomizationError> {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
-        let name = entry_of(package, &connector).and_then(|entry| entry.host_name.clone());
+        let name = package.entry_of(&connector).and_then(|entry| entry.host_name.clone());
         Ok(AuthorizationRequest {
             package: key.id.clone(),
             entry_id: connector.entry_id,
             name: name.ok_or(CustomizationError::NothingToAuthorize)?,
-            project: project_of(package),
+            project: package.project(),
             connector: connector.name,
             login,
         })
@@ -166,7 +167,7 @@ impl ExtensionsHost {
     ) -> Result<PendingSignIn, CustomizationError> {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let mut unmet = self.unmet(key);
-        let meant = connectors_of(package).into_iter();
+        let meant = package.connectors().into_iter();
         let candidates =
             meant.filter(|connector| part.is_none_or(|part| part == connector.entry_id)).map(|connector| {
                 let waits = unmet.iter().position(|(own, _)| *own == connector);
@@ -190,7 +191,7 @@ impl ExtensionsHost {
     }
 
     fn connector_of(&self, key: &PackageKey, entry: &str) -> Option<ConnectorDefinition> {
-        let connectors = connectors_among(self.runtime_package(key)?, |_| true);
+        let connectors = self.runtime_package(key)?.connectors_among(|_| true);
         connectors.into_iter().find(|connector| connector.entry_id == entry)
     }
 
@@ -214,9 +215,9 @@ impl ExtensionsHost {
         self.forget_connectors(|own, part| own == key && part == entry);
         if let Some(connector) = self.connector_of(key, entry).filter(|connector| change.leaves(connector))
             && let Some(package) = self.runtime_package(key)
-            && let Some(part) = entry_of(package, &connector)
+            && let Some(part) = package.entry_of(&connector)
         {
-            let revision = setup_of(package, part);
+            let revision = package.setup_of(part);
             let seen = Seen { by: self.present(), revision, works: Works::NeedsSignIn };
             self.heard.hear((key.clone(), entry.to_owned()), seen, self.present());
         }
@@ -234,7 +235,7 @@ impl ExtensionsHost {
     ) -> Result<ConnectionTest, CustomizationError> {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let (unmet, connections) = (self.unmet(key), self.committed.connections.of(key));
-        let mut connectors = connectors_of(package);
+        let mut connectors = package.connectors();
         connectors.retain(|connector| part.is_none_or(|part| part == connector.entry_id));
         let is_none_meant = connectors.is_empty();
         connectors.retain(|connector| unmet.iter().all(|(waits, _)| waits != connector));
@@ -268,7 +269,7 @@ impl ExtensionsHost {
         account: &str,
         workspace: Option<&WorkspaceId>,
     ) -> Option<ResourceKey> {
-        let setup = setup_of(&launch.package, launch.entry()?);
+        let setup = launch.package.setup_of(launch.entry()?);
         let base = KeyBase {
             config_revision: KeyPart::Known(RevisionToken::from_digest(setup)),
             ..KeyBase::local(crate::BUILD_CHANNEL, DataRootKey::of_path(&self.roots.as_ref()?.data_root))

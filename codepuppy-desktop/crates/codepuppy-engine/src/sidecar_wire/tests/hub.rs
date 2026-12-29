@@ -31,7 +31,7 @@ fn published() -> Vec<Arc<CatalogPackage>> {
     PluginCatalog::read(payload.as_bytes(), &version).unwrap().packages.into_iter().map(Arc::new).collect()
 }
 
-fn package(id: &str) -> Arc<CatalogPackage> {
+pub(super) fn package(id: &str) -> Arc<CatalogPackage> {
     published().into_iter().find(|package| package.definition.id.as_str() == id).unwrap()
 }
 
@@ -521,7 +521,7 @@ fn what_a_package_wants_is_told_of_the_part_it_is_for_by_the_name_the_engine_has
     );
 }
 
-fn standing(change: impl FnOnce(&mut Standing)) -> Standing {
+pub(super) fn standing(change: impl FnOnce(&mut Standing)) -> Standing {
     let mut standing =
         Standing { is_on: true, allowed: Ok(()), waits: None, is_signed_in: false, works: Works::Unseen };
     change(&mut standing);

@@ -2,7 +2,6 @@
 //! about one, how it goes on and what became of it is said by [`codepuppy_extensions::install_desk`] and
 //! [`codepuppy_extensions::chat_install`].
 
-use codepuppy_contracts::entities::SessionId;
 use codepuppy_engine::sidecar_wire::{
     HubRequestQuery, HubRequestRecord, HubRequestReply, InstallSubjectScope, InstalledNow, InstalledPart,
 };
@@ -94,12 +93,10 @@ impl ExtensionsHost {
     ) -> Goes<CustomizationError> {
         let definition = &package.definition;
         let subject = InstallSubject::of(definition, project.as_ref());
-        // The card was for this one, whatever comes of it.
-        let session = SessionId::new(request.session_id.clone()).ok();
-        let agreed = session.and_then(|session| lock(allowed).take(&session, account, &subject));
-        if !subject.was_shown(request.shown.as_deref()) {
+        let shown = request.shown.as_deref();
+        let Ok(agreed) = lock(allowed).agreed(&request.session_id, account, &subject, shown) else {
             return Goes::failed(&CustomizationError::ConsentChanged);
-        }
+        };
         self.settle(self.last_seen).ok();
         let ask = ChatAsk {
             request: request.request_id.clone(),

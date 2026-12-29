@@ -4,7 +4,7 @@
 use codepuppy_session::composer::PLAN_AGENT;
 use codepuppy_ui::I18nCatalog;
 use feature_account::WebPage;
-use feature_conversation::{FolderView, HistoryView, PageAction, PlanView, ViewProps};
+use feature_conversation::{FolderView, HistoryView, PageAction, PlanView, StepSignIn, ViewProps};
 use feature_customization::ItemRef;
 
 use super::*;
@@ -62,8 +62,7 @@ impl ConversationScope {
 impl Own<'_, ConversationScope> {
     /// The form `window` shows says from now on what it lacks.
     fn name_missing(&mut self, window: WindowId) {
-        let session = self.chat(window).and_then(|chat| chat.session.clone());
-        let asked = self.snapshot().elicitation_in(session.as_ref()).map(|asked| asked.prompt.id.clone());
+        let asked = self.elicitation_of(self.chat(window)).map(|asked| asked.prompt.id.clone());
         if let Some(part) = self.window(window) {
             part.unfilled = asked;
         }
@@ -98,7 +97,8 @@ impl HostCore {
             let icon_of = |connector: &str, tool: &str| self.workspace.connector_icon(state, connector, tool);
             conversation_binding::show_icons(&mut props.timeline, icon_of);
         }
-        if let (Some(shown), Some(asked)) = (props.elicitation.as_mut(), self.elicitation_in(window)) {
+        let asked = self.conversation.elicitation_of(state.chat.as_ref());
+        if let (Some(shown), Some(asked)) = (props.elicitation.as_mut(), asked) {
             shown.is_unfilled = state.parts.conversation().unfilled.as_ref() == Some(&asked.prompt.id);
         }
         let list = state.summary.composer_picker_open.then(|| {
@@ -196,7 +196,7 @@ impl DesktopHost {
                 self.core.borrow_mut().ask_for_lists();
                 Ok(())
             }
-            PageAction::TogglePlan => self.core.borrow_mut().turn_plan(window),
+            PageAction::TogglePlan => self.core.borrow_mut().own::<ConversationScope>().turn_plan(window),
             PageAction::OpenFolder(folder) => {
                 self.workspace_action(window, WorkspaceAction::OpenDirectory { path: folder.as_str().to_owned() })
             }
@@ -221,7 +221,11 @@ impl DesktopHost {
                 Ok(())
             }
             PageAction::SolvePackage { package: id, scope } => {
-                self.solve_problem(window, &package_key(&ItemRef { id, scope }))
+                self.solve_problem(window, &package_key(&ItemRef { id, scope }), true)
+            }
+            PageAction::SignInConnector(StepSignIn { package: id, scope, part }) => {
+                let item = ItemRef { id, scope };
+                self.customization_action(window, CustomizationAction::AuthorizeConnector { item, part: Some(part) })
             }
             PageAction::ClearQueue => {
                 let key = self.draft_key(window).ok_or(HostError::NoChatSession)?;

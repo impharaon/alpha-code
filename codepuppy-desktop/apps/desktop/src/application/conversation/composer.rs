@@ -57,6 +57,22 @@ impl OpenOffers {
     }
 }
 
+impl Own<'_, ConversationScope> {
+    /// Has the chat of `window` plan first, or work again. A permission level with an agent of its own keeps it.
+    pub(in crate::application) fn turn_plan(&mut self, window: WindowId) -> Result<(), HostError> {
+        let key = self.draft_key(window).ok_or(HostError::NoWorkspace)?;
+        let tier = self.snapshot().tier(&key).unwrap_or_default();
+        if tier.agent_name().is_none() {
+            let plans = self.session.works_as(&key) == PLAN_AGENT;
+            let agent = if plans { ENGINE_AGENT } else { PLAN_AGENT };
+            let agent = Some(agent.to_owned());
+            self.session.apply(codepuppy_session::Command::SetDraftAgent { key, agent })?;
+            self.redraw(window);
+        }
+        Ok(())
+    }
+}
+
 impl HostCore {
     /// The folder of the chat in `window`.
     pub(in crate::application) fn chat_folder(&self, window: WindowId) -> Option<&CanonicalDirectory> {
@@ -67,7 +83,7 @@ impl HostCore {
     pub(in crate::application) fn open_offers(&self, window: WindowId) -> Option<OpenOffers> {
         let state = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Conversation)?;
         let (key, folder) = (self.draft_key(window)?, self.chat_folder(window)?);
-        let text = self.message_written(&key);
+        let text = self.conversation.message_written(&key);
         let list = &state.parts.conversation().list;
         if list.closed_at.as_deref() == Some(text) {
             return None;
@@ -108,7 +124,7 @@ impl HostCore {
     pub(in crate::application) fn composer_typed(&mut self, window: WindowId) {
         let shown = self.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Conversation);
         let (Some(key), Some(folder)) = (self.draft_key(window), self.chat_folder(window).cloned()) else { return };
-        let text = self.message_written(&key).to_owned();
+        let text = self.conversation.message_written(&key).to_owned();
         let asked = Asked::of(&text).filter(|_| shown);
         let mut own = self.own::<ConversationScope>();
         let Some(list) = own.window(window).map(|part| &mut part.list) else { return };
@@ -121,20 +137,6 @@ impl HostCore {
             self.read_offers(window, folder);
         }
         self.look_for_files(window);
-    }
-
-    /// Has the chat of `window` plan first, or work again. A permission level with an agent of its own keeps it.
-    pub(in crate::application) fn turn_plan(&mut self, window: WindowId) -> Result<(), HostError> {
-        let key = self.draft_key(window).ok_or(HostError::NoWorkspace)?;
-        let tier = self.conversation.snapshot().tier(&key).unwrap_or_default();
-        if tier.agent_name().is_none() {
-            let plans = self.conversation.session.works_as(&key) == PLAN_AGENT;
-            let agent = if plans { ENGINE_AGENT } else { PLAN_AGENT };
-            let agent = Some(agent.to_owned());
-            self.conversation.session.apply(codepuppy_session::Command::SetDraftAgent { key, agent })?;
-            self.windows.redraw(window);
-        }
-        Ok(())
     }
 
     /// Asks the engine what `folder` has. While it does not say, the list has what it had before.
@@ -159,7 +161,7 @@ impl HostCore {
     pub(in crate::application) fn look_for_files(&mut self, window: WindowId) {
         let (Some(key), Some(folder)) = (self.draft_key(window), self.chat_folder(window).cloned()) else { return };
         let Some(engine) = self.server.engine().cloned() else { return };
-        let query = match Asked::of(self.message_written(&key)) {
+        let query = match Asked::of(self.conversation.message_written(&key)) {
             Some(Asked::Mention { query, .. }) if !query.is_empty() => query.to_owned(),
             _ => return,
         };
@@ -205,7 +207,7 @@ impl DesktopHost {
         let marked = match key {
             Key::Escape => {
                 let mut core = self.core.borrow_mut();
-                let text = core.draft_key(window).map(|key| core.message_written(&key).to_owned());
+                let text = core.draft_key(window).map(|key| core.conversation.message_written(&key).to_owned());
                 if let Some(part) = core.own::<ConversationScope>().window(window) {
                     part.list.closed_at = text;
                 }
@@ -251,7 +253,7 @@ impl DesktopHost {
             let key = core.draft_key(window).ok_or(HostError::NoWorkspace)?;
             let folder = core.chat_folder(window).cloned().ok_or(HostError::NoWorkspace)?;
             let address = |path: &str| conversation_binding::address_in(&folder, path);
-            let Some(picked) = pick(core.message_written(&key), offer, address) else { return Ok(()) };
+            let Some(picked) = pick(core.conversation.message_written(&key), offer, address) else { return Ok(()) };
             let then = picked.then.clone();
             core.conversation.session.apply(codepuppy_session::Command::PickOffer { key, picked })?;
             if let Offer::File { path } = offer {

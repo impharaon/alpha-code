@@ -753,7 +753,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.connectors": {
     action: "ConnectionState",
-    unserved: 3,
+    unserved: 2,
     proof: {
       in: "a_connector_asks_the_user",
       says: [
@@ -770,8 +770,11 @@ export const IPC: Record<string, Binding> = {
       "tasks/get",
       "tasks/cancel",
       "connector_calls",
+      "SIGN_IN_ADDRESS",
+      "customization/sign-in:",
+      ":authorize",
+      "ConnectorAccountChange",
     ],
-    absent: ["reset_oauth_client"],
     says: { gap: "OAuth", justification: "登录由宿主" },
     published:
       /^(extensions-(reconnect|track-oauth-attempt|report-oauth-failure|cancel-prerequisite|save-credentials|reset-oauth-client)|connector-launch-.+|ext-(persist|remove)-mcp|mcp-(tasks|task-.+|tool-.+))$/,
@@ -1518,7 +1521,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
-    seen: ["ConnectorState", "EngineConnectors", "bind_plugin_mcp", "mcpServers", "generic-mcp-runtime"],
+    seen: ["ConnectorState", "EngineConnectors", "bind_plugin_mcp", "mcpServers", "generic-mcp-runtime", ":account"],
     says: { hold: "MCP 协议", gap: "MCP 任务" },
     component: "MCP",
     consumers: [
@@ -2040,6 +2043,19 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     },
     seen: ["fence-revision", "UNSANDBOXED_AGENT", "WriteProbe", "SANDBOX_EXEC", "LiveFence", "ApprovalChanged"],
     says: { gap: "FullUnsandboxed" },
+  },
+  "mcp-oauth-client-and-revocation": {
+    action: "start_sign_in",
+    proof: {
+      says: [
+        "let second = page_after(&mut run, |rt| choose_only(rt, &menu, Message::ConnectorAccountChange));",
+        'assert_eq!(notes.did().clients, ["Code Puppy"; 4],',
+        'assert!(notes.did().taken_back.iter().any(|key| key.ends_with("-2")),',
+      ],
+    },
+    seen: ["SignIn::anew()", "sign_out("],
+    says: { gap: "Code Puppy" },
+    crate: "codepuppy-engine",
   },
   "runtime-plugin-admission": {
     action: "prepare_runtime",

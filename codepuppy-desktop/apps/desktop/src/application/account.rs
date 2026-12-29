@@ -669,7 +669,7 @@ impl DesktopHost {
             if !core.windows.contains_key(&window) && !core.account.is_wallet(window) {
                 return Err(HostError::UnknownWindow);
             }
-            core.mark(StartupMilestone::InputReady);
+            core.kernel.mark(StartupMilestone::InputReady);
             let account = core.account.host.as_ref().ok_or(HostError::AccountUnavailable)?;
             let epoch = account.service.current_epoch();
             match action {

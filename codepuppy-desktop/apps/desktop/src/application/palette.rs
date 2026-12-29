@@ -296,7 +296,7 @@ impl DesktopHost {
                 self.customization_action(window, CustomizationAction::SelectChannel(channel))?;
                 self.customization_action(window, CustomizationAction::Show(Shown::Package(item)))?;
             }
-            PaletteTarget::Problem(problem) => self.solve_problem(window, &problem)?,
+            PaletteTarget::Problem(problem) => self.solve_problem(window, &problem, false)?,
             PaletteTarget::Command(command) => self.run_command(window, command)?,
         }
         Ok(())

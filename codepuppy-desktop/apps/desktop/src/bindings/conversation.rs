@@ -53,7 +53,7 @@ use feature_conversation::{
     ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, FileMuch, HelperView, InlineApprovalView,
     InstallView, LateEngine, MadePictureView, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView,
     OfferLineView, OffersView, ParentView, ProviderView, PurseView, QueuedPromptView, RetryView, SendingView,
-    StepProgress, SubagentModelView, SubmissionState, TaskStateView, TaskView, TimeView, TimelineAnchor,
+    StepProgress, StepSignIn, SubagentModelView, SubmissionState, TaskStateView, TaskView, TimeView, TimelineAnchor,
     TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnErrorView,
     TurnFileView, TurnView, ViewProps, WaitsFor,
 };
@@ -313,6 +313,8 @@ pub struct Calls<'a> {
     pub installs: &'a dyn Fn(&InstallCall) -> InstallView,
     /// How it is with a picture the cloud was asked for.
     pub picture: &'a dyn Fn(&MadePicture) -> feature_conversation::PictureStanding,
+    /// The one of the connectors a call failed of, by these names, that the user has to sign in to.
+    pub sign_in: &'a dyn Fn(&[String]) -> Option<StepSignIn>,
 }
 
 /// Display name of `model` from `models`, falling back to its raw id.
@@ -425,6 +427,7 @@ fn tool_card(
         chat: subagent.and_then(|facts| facts.child_session.clone()).map(Box::new),
         install: tool.facts.install.as_deref().map(|call| Box::new((calls.installs)(call))),
         progress: tool.facts.video.as_deref().map(|video| Box::new(video_progress(video))),
+        sign_in: tool.facts.failed_connectors.as_ref().and_then(|failed| (calls.sign_in)(failed)).map(Box::new),
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
         status: match tool_status(tool.status) {
             ToolStatusView::Running if calls.asked.contains(id) => ToolStatusView::Waiting,
@@ -1555,6 +1558,7 @@ mod tests {
                 child_waits: &|_| false,
                 installs: &|_| panic!("no call of it installs anything"),
                 picture: &|_| feature_conversation::PictureStanding::Made,
+                sign_in: &|_| panic!("no connector failed it"),
             };
             let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, None, chat.session_id(), calls, false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
@@ -1705,6 +1709,7 @@ mod tests {
                 child_waits: &|_| false,
                 installs: &|_| panic!("no call of it installs anything"),
                 picture: &|_| feature_conversation::PictureStanding::Made,
+                sign_in: &|_| panic!("no connector failed it"),
             };
             let rows = chat.rows(0..2).into_iter().map(|row| timeline_row(row, None, chat.session_id(), calls, false));
             let mut page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };

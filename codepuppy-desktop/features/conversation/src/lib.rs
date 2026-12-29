@@ -94,6 +94,8 @@ const GIVEN: &str = "conversation/given";
 const OPENS: &str = "conversation/opens";
 /// The buttons on the card of an extension.
 const INSTALLS: &str = "conversation/installs";
+/// The buttons that sign in to the connector a step could not use.
+const SIGN_INS: &str = "conversation/sign-ins";
 /// The messages that wait for the running answer.
 pub const QUEUE: &str = "conversation/queue";
 /// The card of the approval that waits.
@@ -380,6 +382,15 @@ pub struct StepProgress {
     pub amount: String,
 }
 
+/// A connector of an installed extension the user has to sign in to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepSignIn {
+    pub package: PackageId,
+    pub scope: InstallScope,
+    /// Its id in the extension.
+    pub part: String,
+}
+
 /// One call of a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCardView {
@@ -408,6 +419,8 @@ pub struct ToolCardView {
     pub picture: Option<Box<MadePictureView>>,
     /// How far it is, for one that tells it.
     pub progress: Option<Box<StepProgress>>,
+    /// The connector it could not use, for as long as the user has to sign in to that.
+    pub sign_in: Option<Box<StepSignIn>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
@@ -1177,6 +1190,8 @@ pub enum PageAction {
         package: PackageId,
         scope: InstallScope,
     },
+    /// Sign in to the connector a step could not use.
+    SignInConnector(StepSignIn),
     /// Read what was said in the chat again.
     ReadAgain,
     /// Take back every message that waits.
@@ -1211,6 +1226,7 @@ impl PageAction {
             | Self::Write
             | Self::ShowPackage { .. }
             | Self::SolvePackage { .. }
+            | Self::SignInConnector(_)
             | Self::ReadAgain
             | Self::NameMissing
             | Self::OpenConfiguration
@@ -1518,6 +1534,10 @@ fn page_action(props: &ViewProps, intent: UiIntent) -> Option<PageAction> {
         UiIntent::Command(RESTART_ENGINE_COMMAND) => {
             props.late.is_some_and(|late| late.is_stuck).then_some(PageAction::RestartEngine)
         }
+        UiIntent::Choose { listbox: SIGN_INS, index } => match &props.pressed(index)?.0.item {
+            TimelineItemView::ToolCard(card) => card.sign_in.as_deref().cloned().map(PageAction::SignInConnector),
+            _ => None,
+        },
         UiIntent::Choose { listbox: INSTALLS, index } => match props.pressed(index)? {
             (TimelineRowView { item: TimelineItemView::ToolCard(call), .. }, number) => {
                 call.install.as_ref()?.pressed(number)

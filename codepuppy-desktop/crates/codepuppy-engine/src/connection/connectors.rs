@@ -6,6 +6,8 @@
 //! how it ended (`packages/ui-mac/src/renderer/services/engine-mcp-signin.ts` does the same).
 
 use std::collections::BTreeMap;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use serde::Serialize;
@@ -13,8 +15,15 @@ use serde_json::{Value, json};
 
 use super::EngineConnectionHandle;
 use super::history::{EngineReadError, at, find_in_folder, read, read_list};
-use crate::client::EngineRequest;
+use crate::client::{EngineRequest, EngineResponse};
 use crate::session_shapes::text;
+
+/// What the engine takes for the wish that a sign-in registers with the service anew (`register` of
+/// `packages/core/src/mcp/index.ts`).
+const ANEW: &str = "codepuppy.anew";
+/// How long the engine may take to store what the user finished as they gave it up.
+const STORED_WITHIN: Duration = Duration::from_secs(10);
+const STORED_POLL: Duration = Duration::from_millis(50);
 
 /// Where one connector of an engine stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,14 +114,14 @@ pub enum SignInState {
     Expired,
 }
 
-/// Why a sign-in did not begin.
+/// Why a sign-in did not begin, or did not take what was handed in.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SignInRefusal {
     #[error(transparent)]
     Read(#[from] EngineReadError),
-    /// The service wanted none, with what the engine says about that.
-    #[error("the service did not begin the sign-in")]
-    NotBegun(String),
+    /// What the engine says about that.
+    #[error("the engine refused it")]
+    Said(String),
 }
 
 impl EngineConnector {
@@ -126,6 +135,12 @@ impl EngineConnector {
     pub fn why(&self) -> Option<&str> {
         self.why.as_deref()
     }
+}
+
+/// What the engine says to what it was asked about a sign-in and did not do.
+fn refused(answer: &EngineResponse) -> SignInRefusal {
+    let said = answer.json::<Value>();
+    SignInRefusal::Said(said.as_ref().and_then(|said| text(said, "message")).unwrap_or_default().to_owned())
 }
 
 fn listed(name: &str, folder: Option<&str>, answer: &Value) -> Result<Option<EngineConnector>, EngineReadError> {
@@ -196,6 +211,13 @@ impl EngineConnectionHandle {
         placeholder
     }
 
+    /// `connector` as the engine lists it by now, in the folder it was found in.
+    pub fn look_again(&self, connector: &EngineConnector) -> Result<Option<EngineConnector>, EngineReadError> {
+        let folder = connector.folder.as_deref();
+        let connectors = EngineRequest::get(&["api", "mcp"]);
+        find_in_folder(self, connectors, folder, |answer| listed(&connector.name, folder, &answer))
+    }
+
     /// The connectors the engine lists in `directory` now, by name. One it is still opening may not list them yet.
     pub fn connectors(
         &self,
@@ -262,21 +284,20 @@ impl EngineConnectionHandle {
 
     /// Has the engine connect `connector` now. How that ends is in its state afterwards.
     pub fn connect_connector(&self, connector: &EngineConnector) -> Result<(), EngineReadError> {
-        let path = ["api", "experimental", "mcp", &connector.name, "connect"];
-        let request = at(EngineRequest::post(&path, &json!({})), connector.folder.as_deref());
-        self.done(&request)
+        self.has("connect", connector)
+    }
+
+    /// Has the engine do what it calls `verb` with `connector`.
+    fn has(&self, verb: &str, connector: &EngineConnector) -> Result<(), EngineReadError> {
+        let path = ["api", "experimental", "mcp", &connector.name, verb];
+        self.done(&at(EngineRequest::post(&path, &json!({})), connector.folder.as_deref()))
     }
 
     /// Has the engine end the transport of `connector`, which stays switched off until it is connected
-    /// again. An engine takes this for a sign-out where there is a service to sign in with, so
+    /// again. An engine takes this for a [sign-out](Self::sign_out) where there is a service to sign in with, so
     /// `Refused` for one that [signs in](EngineConnector::signs_in).
     pub fn disconnect_connector(&self, connector: &EngineConnector) -> Result<(), EngineReadError> {
-        if connector.signs_in() {
-            return Err(EngineReadError::Refused);
-        }
-        let path = ["api", "experimental", "mcp", &connector.name, "disconnect"];
-        let request = at(EngineRequest::post(&path, &json!({})), connector.folder.as_deref());
-        self.done(&request)
+        if connector.signs_in() { Err(EngineReadError::Refused) } else { self.has("disconnect", connector) }
     }
 
     /// What the engine knows about signing in with the service of `connector`. `Refused` when there is none to
@@ -306,17 +327,24 @@ impl EngineConnectionHandle {
         self.sign_ins_of(connector, true).map(|held| !held.is_empty())
     }
 
-    /// Has the engine forget how it is signed in with the service of `connector`, and with that the client it
-    /// registered there: the next sign-in registers one anew. Nothing of another service goes.
+    /// Has the engine sign out of the service of `connector`: it ends what it runs of it, has the service take back what
+    /// it gave, and forgets that. The connector asks for a sign-in afterwards, in every folder. `Refused` when something
+    /// of the sign-in is still there. Nothing of another service goes.
     pub fn sign_out(&self, connector: &EngineConnector) -> Result<(), EngineReadError> {
+        self.has("disconnect", connector)?;
+        // That was the one in use. An older one would take its place.
         for held in self.sign_ins_of(connector, false)? {
-            self.done(&EngineRequest::delete(&["api", "credential", &held]))?;
+            self.done(&EngineRequest::delete(&["api", "credential", &held])).ok();
         }
-        Ok(())
+        let is_left = !self.sign_ins_of(connector, false)?.is_empty();
+        // In that folder it is switched off now, which nobody asked for. Whether its service answers changes nothing.
+        self.connect_connector(connector).ok();
+        if is_left { Err(EngineReadError::Refused) } else { Ok(()) }
     }
 
-    /// Starts a sign-in with the service of `connector`.
-    pub fn start_sign_in(&self, connector: &EngineConnector) -> Result<ConnectorSignIn, SignInRefusal> {
+    /// Starts a sign-in with the service of `connector`. `anew` has the engine register there as a new client, for another
+    /// account or where the service refuses the one it knows. What is signed in stays until the new sign-in is complete.
+    pub fn start_sign_in(&self, connector: &EngineConnector, anew: bool) -> Result<ConnectorSignIn, SignInRefusal> {
         let folder = connector.folder.as_deref();
         let (id, integration) = self.integration(connector)?;
         let methods = integration.get("methods").and_then(Value::as_array);
@@ -324,12 +352,16 @@ impl EngineConnectionHandle {
         let method = methods.iter().find(|method| text(method, "type") == Some("oauth"));
         let method = method.and_then(|method| text(method, "id")).ok_or(EngineReadError::Refused)?;
         let path = ["api", "integration", &id, "connect", "oauth"];
-        let request = at(EngineRequest::post(&path, &json!({ "methodID": method })), folder);
-        let answer = self.send(&request).map_err(EngineReadError::Unavailable)?;
-        let started = answer.json::<Value>().ok_or(EngineReadError::Malformed)?;
-        if !answer.is_success() {
-            return Err(SignInRefusal::NotBegun(text(&started, "message").unwrap_or_default().to_owned()));
+        let mut wish = json!({ "methodID": method });
+        if anew {
+            wish["answer"] = json!({ ANEW: true });
         }
+        let request = at(EngineRequest::post(&path, &wish), folder);
+        let answer = self.send(&request).map_err(EngineReadError::Unavailable)?;
+        if !answer.is_success() {
+            return Err(refused(&answer));
+        }
+        let started = answer.json::<Value>().ok_or(EngineReadError::Malformed)?;
         let started = started.get("data").ok_or(EngineReadError::Malformed)?;
         let told = |field: &str| text(started, field).map(str::to_owned);
         let (Some(attempt), Some(page)) = (told("attemptID"), told("url")) else {
@@ -340,11 +372,12 @@ impl EngineConnectionHandle {
     }
 
     /// Hands in the address the browser ended `sign_in` at, for one that did not find its way back. How the
-    /// sign-in ends is in its [state](Self::sign_in_state).
-    pub fn hand_in_page(&self, sign_in: &ConnectorSignIn, address: &str) -> Result<(), EngineReadError> {
+    /// sign-in ends is in its [state](Self::sign_in_state): one it does not take leaves that as it is.
+    pub fn hand_in_page(&self, sign_in: &ConnectorSignIn, address: &str) -> Result<(), SignInRefusal> {
         let path = ["api", "integration", &sign_in.integration, "connect", "oauth", &sign_in.attempt, "complete"];
-        let request = EngineRequest::post(&path, &json!({ "code": address }));
-        self.done(&at(request, sign_in.folder.as_deref()))
+        let request = at(EngineRequest::post(&path, &json!({ "code": address })), sign_in.folder.as_deref());
+        let answer = self.send(&request).map_err(EngineReadError::Unavailable)?;
+        if answer.is_success() { Ok(()) } else { Err(refused(&answer)) }
     }
 
     pub fn sign_in_state(&self, sign_in: &ConnectorSignIn) -> Result<SignInState, EngineReadError> {
@@ -359,10 +392,20 @@ impl EngineConnectionHandle {
         }
     }
 
-    /// Gives a sign-in up: the engine stops listening for its callback. What was signed in before
-    /// stays.
-    pub fn cancel_sign_in(&self, sign_in: &ConnectorSignIn) -> Result<(), EngineReadError> {
-        self.done(&sign_in.request(EngineRequest::delete))
+    /// Gives a sign-in up: the engine stops listening for its callback, and what was signed in before stays. Returns
+    /// whether the user had finished it by then, which the engine does not take back: nothing of it is stored after this.
+    pub fn give_up_sign_in(&self, sign_in: &ConnectorSignIn) -> Result<bool, EngineReadError> {
+        self.done(&sign_in.request(EngineRequest::delete))?;
+        let until = Instant::now() + STORED_WITHIN;
+        loop {
+            match self.sign_in_state(sign_in) {
+                Ok(SignInState::Pending) if Instant::now() < until => thread::sleep(STORED_POLL),
+                Ok(state) => return Ok(state == SignInState::Complete),
+                // The engine knows of none it gave up.
+                Err(EngineReadError::Refused) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Has the engine remove every sign-in it keeps, whichever folder it was made in. Whether none is left, as

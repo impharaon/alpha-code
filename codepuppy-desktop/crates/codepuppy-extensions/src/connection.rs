@@ -15,7 +15,9 @@ use serde_json::Value;
 
 use crate::definition::{ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed};
 use crate::encoding::{format_iso_utc, parse_iso_utc};
+use crate::key::PackageKey;
 use crate::settings::name_of;
+use crate::sign_in::{SignInCourse, SignInFailure, SignInFault};
 
 const SCHEMA: &str = "codepuppy.connection-record.v1";
 const MAX_LABEL: usize = 120;
@@ -79,23 +81,40 @@ pub struct AuthorizationRequest {
 }
 
 /// Why nothing was authorized.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AuthorizationFailure {
+    /// The user gave it up, or nothing can come of it any more.
     #[error("the user did not finish the authorization")]
     Cancelled,
-    /// The user never saw the page to sign in on.
-    #[error("the browser did not open")]
-    BrowserFailed,
-    #[error("the service refused the authorization")]
-    Refused,
-    #[error("the service could not be reached")]
-    Unreachable,
+    #[error(transparent)]
+    Failed(#[from] SignInFailure),
 }
 
-/// Asks the user to sign in with a connector's service and keeps the credential it gets.
+impl From<SignInFault> for AuthorizationFailure {
+    fn from(fault: SignInFault) -> Self {
+        Self::Failed(SignInFailure::new(fault))
+    }
+}
+
+/// Has the user sign in with the services of connectors, one at a time, and keeps the credential each gives them.
+/// Nothing of it runs in a frame.
 pub trait ConnectorAuthorizerPort: Send + Sync {
-    /// Runs off the frame and may wait for the user.
-    fn authorize(&self, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure>;
+    /// The turn of a sign-in the user just asked for. One of an earlier turn ends as cancelled, so that a page the user
+    /// closed holds nothing up.
+    fn take_turn(&self) -> u64;
+
+    /// The sign-in of this turn, which waits for the user. It says in `course` how it goes, and does what they want of it
+    /// there.
+    fn authorize_in_turn(
+        &self,
+        turn: u64,
+        request: &AuthorizationRequest,
+        course: &SignInCourse,
+    ) -> Result<AuthorizedAccount, AuthorizationFailure>;
+
+    /// Takes back what the user signed in with to the connector of `request`: its service is told, and nothing of it is
+    /// kept. The connector asks for a sign-in after that. An error when something of it is still there, or nobody knows.
+    fn sign_out(&self, request: &AuthorizationRequest) -> Result<(), SignInFailure>;
 }
 
 /// One connector authorization as the ledger stores it.
@@ -176,6 +195,17 @@ impl ConnectionRecordV1 {
             self.created_at = previous.created_at;
             self.components = sorted(self.components.into_iter().chain(previous.components.iter().cloned()));
         }
+        self
+    }
+
+    /// The same connection once the user signed out with `component`. What else uses it keeps it.
+    #[must_use]
+    fn without(mut self, component: &str, at: UtcTimestamp) -> Self {
+        self.components.retain(|bound| bound != component);
+        if self.components.is_empty() {
+            self.state = ConnectionState::Disconnected;
+        }
+        self.updated_at = at;
         self
     }
 
@@ -269,6 +299,34 @@ impl ConnectionRecordV1 {
     }
 }
 
+/// What the user is connected with to the connectors of all packages, as the ledger has it.
+#[derive(Clone, Debug, Default)]
+pub struct Connections(Vec<(Option<PackageKey>, ConnectionRecordV1)>);
+
+impl Connections {
+    /// Reads its `rows`, each with the installed package it names: none once that was removed. One that this build cannot
+    /// read authorizes nothing, and stays in the ledger as it is.
+    pub fn read(rows: impl IntoIterator<Item = (Option<PackageKey>, String)>) -> Self {
+        let read = |(package, row): (Option<PackageKey>, String)| Some((package, ConnectionRecordV1::read(&row).ok()?));
+        Self(rows.into_iter().filter_map(read).collect())
+    }
+
+    /// Those that were made for the package `key`, also from before it was removed and installed again.
+    pub fn of(&self, key: &PackageKey) -> Vec<ConnectionRecordV1> {
+        let own = |(package, record): &&(Option<PackageKey>, ConnectionRecordV1)| match package {
+            Some(package) => package == key,
+            None => record.was_made_for(&key.id, &key.scope),
+        };
+        self.0.iter().filter(own).map(|(_, record)| record.clone()).collect()
+    }
+
+    /// `record` as it takes the place of the one that is there of the same account.
+    #[must_use]
+    pub(crate) fn renewed(&self, record: ConnectionRecordV1) -> ConnectionRecordV1 {
+        self.0.iter().fold(record, |record, (_, held)| record.renewing(held))
+    }
+}
+
 /// What `connector` signs in with: the service its definition names or, where it announces none, the one at its
 /// address, which may ask for a sign-in all the same.
 pub fn sign_in_of(connector: &ConnectorDefinition) -> Option<LoginNeed> {
@@ -279,13 +337,32 @@ pub fn sign_in_of(connector: &ConnectorDefinition) -> Option<LoginNeed> {
     })
 }
 
+/// Whether the user is signed in with the service of `connector` at `now`, by what they are `connected` with.
+pub fn is_signed_in(connector: &ConnectorDefinition, connected: &[ConnectionRecordV1], now: UtcTimestamp) -> bool {
+    let login = sign_in_of(connector);
+    login.is_some_and(|login| connected.iter().any(|record| record.authorizes(&connector.entry_id, &login, now)))
+}
+
+/// What changes of what the user is `connected` with as they sign out of `component` at the service `login` names.
+pub(crate) fn signed_out(
+    connected: Vec<ConnectionRecordV1>,
+    component: &str,
+    login: &LoginNeed,
+    at: UtcTimestamp,
+) -> Vec<ConnectionRecordV1> {
+    let is_meant = |record: &ConnectionRecordV1| {
+        record.account.service_id == login.service_id && record.components.iter().any(|bound| bound == component)
+    };
+    connected.into_iter().filter(is_meant).map(|record| record.without(component, at)).collect()
+}
+
 /// A connector the user may be asked to sign in for.
 #[derive(Clone, Debug)]
 pub struct SignInCandidate {
     pub connector: ConnectorDefinition,
     /// What it still waits for ([`outstanding`]).
     pub waits_for: ConnectorNeeds,
-    /// Its service refused what is held, or asks for a sign-in nobody announced.
+    /// Its service refused what is held or asks for a sign-in nobody announced.
     pub is_asked: bool,
 }
 
@@ -298,11 +375,15 @@ pub enum NoSignIn {
 }
 
 /// Which of `candidates` the user signs in for, and with what: the first that waits for a sign-in, or else the first
-/// whose service asked for one.
-pub fn next_sign_in(candidates: Vec<SignInCandidate>) -> Result<(ConnectorDefinition, LoginNeed), NoSignIn> {
+/// whose service asked for one. One that `is_anew` takes the place of what they are signed in with, which nobody has to
+/// ask for.
+pub fn next_sign_in(
+    candidates: Vec<SignInCandidate>,
+    is_anew: bool,
+) -> Result<(ConnectorDefinition, LoginNeed), NoSignIn> {
     let waits = candidates.iter().any(|one| !one.waits_for.is_empty());
     let found = candidates.iter().find_map(|one| Some((&one.connector, one.waits_for.login.clone()?)));
-    let asked = || candidates.iter().filter(|one| one.is_asked);
+    let asked = || candidates.iter().filter(|one| is_anew || one.is_asked);
     let found = found.or_else(|| asked().find_map(|one| Some((&one.connector, sign_in_of(&one.connector)?))));
     let (connector, login) = found.ok_or(if waits { NoSignIn::KeysFirst } else { NoSignIn::Nothing })?;
     Ok((connector.clone(), login))
@@ -341,6 +422,7 @@ pub fn missing_keys(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::entities::ProjectId;
     use serde_json::json;
 
     use super::*;
@@ -438,6 +520,46 @@ mod tests {
     }
 
     #[test]
+    fn who_signs_out_of_one_connector_stays_signed_in_with_the_others_and_asks_again_there() {
+        let notes = remote("mcp:notes", "https://notes.example/mcp", Some("notes"));
+        let board = remote("mcp:board", "https://notes.example/mcp", Some("notes"));
+        let first = made(account(), "mcp:notes", NOON).unwrap();
+        let both = made(account(), "mcp:board", NOON).unwrap().renewing(&first);
+        let of = |service: &str| AuthorizedAccount {
+            service_id: service.to_owned(),
+            reuse_key: service.to_owned(),
+            ..account()
+        };
+        // Another account there, from before, and another service.
+        let earlier =
+            made(AuthorizedAccount { reuse_key: String::from("notes:grace"), ..account() }, "mcp:notes", NOON);
+        let connected = vec![both.clone(), earlier.unwrap(), made(of("docs"), "mcp:notes", NOON).unwrap()];
+        assert!(is_signed_in(&notes, &connected, LATER) && is_signed_in(&board, &connected, LATER));
+
+        let [login_of_notes, login_of_board] = [&notes, &board].map(|connector| sign_in_of(connector).unwrap());
+        let changed = signed_out(connected, "mcp:notes", &login_of_notes, LATER);
+        let ids: Vec<_> = changed.iter().map(ConnectionRecordV1::id).collect();
+        assert_eq!((ids.len(), ids[0]), (2, both.id()), "that of the other service stays as it is");
+        assert!(!is_signed_in(&notes, &changed, LATER) && is_signed_in(&board, &changed, LATER));
+        assert_eq!(
+            changed.iter().map(ConnectionRecordV1::state).collect::<Vec<_>>(),
+            [ConnectionState::Ready, ConnectionState::Disconnected]
+        );
+        // It is read as it was written, and nobody is signed in again by it.
+        let kept = ConnectionRecordV1::read(&changed[1].to_json()).unwrap();
+        assert_eq!((&kept, kept.updated_at), (&changed[1], LATER));
+
+        let changed = signed_out(changed, "mcp:board", &login_of_board, LATER);
+        assert_eq!(changed.iter().map(ConnectionRecordV1::state).collect::<Vec<_>>(), [ConnectionState::Disconnected]);
+        // Signing in again does not bring the other connector back.
+        let again = made(account(), "mcp:notes", LATER).unwrap().renewing(&changed[0]);
+        assert_eq!(
+            (again.components.as_slice(), again.state),
+            (&[String::from("mcp:notes")][..], ConnectionState::Ready)
+        );
+    }
+
+    #[test]
     fn another_package_or_scope_never_inherits_the_connection() {
         let record = made(account(), "mcp:notes", NOON).unwrap();
         let project =
@@ -449,6 +571,26 @@ mod tests {
         let elsewhere =
             ConnectionRecordV1::ready(account(), (&package("evil:notes"), &InstallScope::Global), "mcp:notes", LATER);
         assert_ne!(elsewhere.unwrap().id(), record.id(), "it is another row, so neither takes the other's");
+    }
+
+    /// The ledger keeps what was connected when its package is removed, and names no package there any more.
+    #[test]
+    fn a_package_that_comes_back_has_what_was_connected_for_it_and_none_has_what_another_was() {
+        let key = |id: &str, scope: InstallScope| PackageKey { id: package(id), scope };
+        let (notes, docs) = (key("acme:notes", InstallScope::Global), key("acme:docs", InstallScope::Global));
+        let project = InstallScope::Project { project_id: ProjectId::new("prj_1").unwrap() };
+        let made_for_notes = made(account(), "mcp:notes", NOON).unwrap();
+        let row = made_for_notes.to_json();
+        let of = |connections: &Connections, key: &PackageKey| connections.of(key).len();
+
+        let removed = Connections::read([(None, row.clone()), (None, String::from("{}"))]);
+        assert_eq!(removed.of(&notes), [made_for_notes]);
+        assert_eq!((of(&removed, &docs), of(&removed, &key("acme:notes", project))), (0, 0));
+        let named = Connections::read([(Some(docs.clone()), row)]);
+        assert_eq!((of(&named, &notes), of(&named, &docs)), (0, 1), "the ledger says whose it is");
+
+        let again = named.renewed(made(account(), "mcp:extra", LATER).unwrap());
+        assert!(again.authorizes("mcp:notes", &login("notes"), LATER), "what else uses it goes on");
     }
 
     #[test]
@@ -543,9 +685,13 @@ mod tests {
         let none = ConnectorNeeds::default;
         let docs = remote("mcp:docs", "https://docs.example/mcp", None);
         let notes = remote("mcp:notes", "https://notes.example/mcp", Some("notes"));
-        let found =
-            |candidates| next_sign_in(candidates).map(|(connector, login)| (connector.entry_id, login.service_id));
-        assert_eq!(found(vec![candidate(docs.clone(), none(), false)]), Err(NoSignIn::Nothing));
+        let next = |candidates, is_anew| {
+            next_sign_in(candidates, is_anew).map(|(connector, login)| (connector.entry_id, login.service_id))
+        };
+        let found = |candidates| next(candidates, false);
+        let silent = candidate(docs.clone(), none(), false);
+        assert_eq!(found(vec![silent.clone()]), Err(NoSignIn::Nothing));
+        assert!(next(vec![silent], true).unwrap().1.starts_with("server-"), "they want another account there");
         let refused = candidate(docs.clone(), none(), true);
         let waits = candidate(notes.clone(), notes.needs.clone(), false);
         assert_eq!(found(vec![refused.clone(), waits]).unwrap(), (String::from("mcp:notes"), String::from("notes")));

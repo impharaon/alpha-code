@@ -60,7 +60,11 @@ local credential. Ordinary transport teardown and Location shutdown do not log
 the account out. A successful replacement login re-reads the previous credential
 after the exchange, revokes its latest tokens, and removes its local row so a
 later disconnect cannot select it again. Cancellation or a failed exchange leaves
-it alone. Revocation uses
+it alone. A login
+the host asks for with the answer `codepuppy.anew` (another account, or a client the
+provider refuses) registers with the provider anew; what is stored stays until that
+login is complete. The listener of a login may get the redirect of an earlier one,
+whose page is still open: it answers that page and ends nothing. Revocation uses
 the same engine discovery and instance-private fetch as login, honors the
 endpoint's client authentication methods, and logs failures without tokens or
 response bodies. OAuth and OIDC discovery both retain the advertised revocation

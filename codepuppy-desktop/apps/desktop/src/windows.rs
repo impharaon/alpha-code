@@ -180,6 +180,13 @@ pub struct ChatSlot {
     pub session: Option<SessionId>,
 }
 
+impl ChatSlot {
+    /// The draft `window` writes in this chat.
+    pub(crate) fn draft(&self, window: WindowId) -> DraftKey {
+        DraftKey { window, workspace: self.workspace.clone(), session: self.session.clone() }
+    }
+}
+
 /// Something a window was asked to open and has not opened yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Opening {
@@ -234,6 +241,8 @@ pub(crate) enum PageTextField {
     },
     /// The words the user puts in place of those of an ability of the engine.
     Builtin,
+    /// The address the browser ended at, of a sign-in with the service of a connector.
+    SignInAddress,
     /// What the chat is to be called that the dialog asks about.
     ChatName,
     /// The search over everything.
@@ -263,6 +272,7 @@ impl PageTextField {
             Self::Option { field, .. } => feature_customization::option_input(field),
             Self::CloudTask { field, .. } => feature_customization::cloud_task::cloud_task_input(field),
             Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
+            Self::SignInAddress => feature_customization::sign_in::SIGN_IN_ADDRESS,
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
             Self::ToolSearch => feature_settings::tool_rules::TOOL_SEARCH,
@@ -421,6 +431,9 @@ impl WindowState {
         }
         if key == palette::PALETTE {
             return self.parts.palette().query().map(|query| (PageTextField::Palette, query));
+        }
+        if key == feature_customization::sign_in::SIGN_IN_ADDRESS {
+            return self.parts.extensions().sign_in().map(|shown| (PageTextField::SignInAddress, shown.typed()));
         }
         pages.into_iter().find_map(|page| self.text_on(page, key))
     }

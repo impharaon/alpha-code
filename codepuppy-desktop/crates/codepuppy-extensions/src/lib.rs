@@ -18,6 +18,9 @@
 //! * [`host_names`]: what the parts of a package are called on this computer.
 //! * [`provenance`]: where a package came from, what of it does not run here and which others are the same.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
+//! * [`sign_in`]: one sign-in with the service of a connector, from the press to its end, and what a window shows of it.
+//! * [`connector_accounts`]: what the user asks of their accounts with those services, and what the ledger hears of it.
+//! * [`called`]: which connector a step of a chat means that came to nothing, and whether a sign-in helps there.
 //! * [`in_use`]: what is on of the connectors, and whether what was begun of one is about that still.
 //! * [`connector_failure`]: what the engine says a connector failed at.
 //! * [`connector_tools`]: what a page says of a tool of a connector.
@@ -65,12 +68,14 @@ pub mod archive;
 pub mod assistant;
 pub mod builtin;
 pub mod call_log;
+pub mod called;
 pub mod catalog;
 pub mod catalog_shelf;
 pub mod catalog_trust;
 pub mod change;
 pub mod chat_install;
 pub mod connection;
+pub mod connector_accounts;
 pub mod connector_failure;
 pub mod connector_tools;
 pub mod connector_verdict;
@@ -110,6 +115,7 @@ pub mod recovery;
 pub mod secrets;
 pub mod settings;
 mod sha256;
+pub mod sign_in;
 pub mod skill_consent;
 pub mod sources;
 pub mod standing;

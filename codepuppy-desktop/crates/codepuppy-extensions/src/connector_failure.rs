@@ -84,10 +84,18 @@ const NOTHING_SERVES: &str = "Plugin MCP service-unavailable";
 impl ConnectorFailure {
     /// The failure the engine names before its `words`, if it does.
     pub fn in_words(words: &str) -> Option<Self> {
-        let (head, rest) = words.trim_start().strip_prefix("[codepuppy:")?.split_once(']')?;
-        let failure = Self::of_code(head.split_once('|').map_or(head, |(code, _)| code))?;
-        let nothing_serves = failure == Self::Net(NetLayer::Tcp) && rest.contains(NOTHING_SERVES);
-        Some(if nothing_serves { Self::NothingServes } else { failure })
+        Self::split(words).0
+    }
+
+    /// The failure the engine names before its `words`, and what stands after it: all of them where it names none.
+    pub fn split(words: &str) -> (Option<Self>, &str) {
+        let named = || {
+            let (head, rest) = words.trim_start().strip_prefix("[codepuppy:")?.split_once(']')?;
+            let failure = Self::of_code(head.split_once('|').map_or(head, |(code, _)| code))?;
+            let nothing_serves = failure == Self::Net(NetLayer::Tcp) && rest.contains(NOTHING_SERVES);
+            Some((if nothing_serves { Self::NothingServes } else { failure }, rest))
+        };
+        named().map_or((None, words), |(failure, rest)| (Some(failure), rest))
     }
 
     /// What the user mends first when the engine names `said` and the application the connector works in is not as it

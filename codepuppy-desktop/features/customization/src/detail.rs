@@ -64,11 +64,21 @@ pub(crate) fn standing(package: &InstalledPackage, part: &PartView) -> (Message,
     }
 }
 
-/// What gets the connector `part` going, or tests it: the `index`th part of the package, which is the `at`th. One that
-/// is off has its switch.
-pub(crate) fn way_on(package: &InstalledPackage, at: usize, index: usize, part: &PartView) -> Option<Node> {
+/// What gets the connector `part` going, or tests it: the `index`th part of the package, which is the `at`th. Whoever is
+/// signed in to it has the menu of their account there. One that is off has its switch.
+pub(crate) fn way_on(
+    say: &I18nCatalog,
+    package: &InstalledPackage,
+    at: usize,
+    index: usize,
+    part: &PartView,
+) -> Option<Node> {
     let connector = part.connector.filter(|_| part.is_on && package.status.switched_on())?;
     let part_at = part_index(at, index);
+    let row = part_key(&package.item, &part.id);
+    if connector.is_signed_in && connector.needs.is_none() {
+        return Some(account::menu(say, &row, &list::said(say, &part.title), part_at, package.is_busy));
+    }
     let (name, words, press) = match connector.needs {
         Some(ConnectorNeed::Key) if package.has_options => {
             ("fill", Message::CustomizationFillKey, (INSTALLED_OPTIONS, at))
@@ -78,8 +88,7 @@ pub(crate) fn way_on(package: &InstalledPackage, at: usize, index: usize, part: 
         }
         None => ("test", Message::CustomizationTestConnection, (PART_TEST, part_at)),
     };
-    let key = format!("{}:{name}", part_key(&package.item, &part.id));
-    Some(Button::ghost(key, words).sm().busy(package.is_busy).press(press).into())
+    Some(Button::ghost(format!("{row}:{name}"), words).sm().busy(package.is_busy).press(press).into())
 }
 
 /// The connectors of a package: how each is reached and is, what gets it going or tests it, and its switch.
@@ -92,7 +101,7 @@ fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> V
         let switch = Switch::bare(format!("{key}:switch"), name, is_on);
         let switch = switch.busy(package.is_busy).press((PART_SWITCH, part_index(at, index)));
         let mut control = nodes![switch];
-        if let Some(way_on) = way_on(package, at, index, part) {
+        if let Some(way_on) = way_on(&say, package, at, index, part) {
             control.insert(0, way_on);
         }
         let mut badge = Vec::new();

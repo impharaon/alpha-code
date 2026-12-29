@@ -12,8 +12,9 @@ use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node, UiIntent};
 use crate::failure;
 use crate::turns::{item_key, mark, written};
 use crate::{
-    CONNECTOR_TASKS, ConnectorCallView, FeatureAction, LINKS, OPENS, STEPS, SubagentModelView, TaskStateView, TaskView,
-    TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView, VIEWS, WaitsFor,
+    CONNECTOR_TASKS, ConnectorCallView, FeatureAction, LINKS, OPENS, SIGN_INS, STEPS, SubagentModelView, TaskStateView,
+    TaskView, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView, VIEWS,
+    WaitsFor,
 };
 
 /// How many calls stand behind one line at most.
@@ -328,12 +329,16 @@ fn behind((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<StepDetail> {
             .into(),
         )
     });
+    let sign_in = card.sign_in.is_some().then(|| StepDetail::Act {
+        words: Message::CustomizationAuthorize.into(),
+        press: UiIntent::Choose { listbox: SIGN_INS, index: mark(&row.part) },
+    });
     let open = opens(card).map(|(words, _)| StepDetail::Open {
         words: words.into(),
         press: UiIntent::Choose { listbox: OPENS, index: mark(&row.part) },
     });
     let origin = StepDetail::Origin(origin(card, catalog).into());
-    about.into_iter().chain(why).chain(model).chain(hidden).chain(open).chain([origin]).collect()
+    about.into_iter().chain(why).chain(model).chain(hidden).chain(sign_in).chain(open).chain([origin]).collect()
 }
 
 /// What the user answered, at the end of a line: so much of it that the line stays one.

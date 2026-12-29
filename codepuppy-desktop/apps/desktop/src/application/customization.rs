@@ -23,6 +23,7 @@ use codepuppy_extensions::foreign_import::{
 };
 use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::own_connector::{OwnConnector, OwnConnectorRefusal, OwnPackage};
+use codepuppy_extensions::sign_in::{SignIn, SignInDialog};
 use codepuppy_extensions::sources::desk::{Asked, SourceDesk};
 use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_models::{BaseUrlRejection, classify_base_url};
@@ -53,6 +54,7 @@ use crate::shell::SystemAsk;
 use crate::windows::PageTextField;
 
 mod project_trust;
+mod sign_in;
 mod sources;
 
 use self::project_trust::ProjectAsked;
@@ -121,6 +123,8 @@ enum Awaited {
     OwnConnector,
     /// What the window asked of a source outside the catalogue.
     Source(Asked),
+    /// The user, which the sign-in over the page says.
+    SignIn,
     Other,
 }
 
@@ -206,9 +210,17 @@ pub struct CustomizationWindow {
     said_until: Option<MonotonicInstant>,
     /// What the window asks about the project of its chat, whichever page it shows.
     project: ProjectAsked,
+    /// The sign-in with the service of a connector, over whichever page it was asked for on.
+    sign_in: SignInDialog,
 }
 
 impl WindowPart for CustomizationWindow {
+    fn forget(&mut self) -> Self {
+        // Nobody is to be signed in to what goes.
+        self.sign_in.leave();
+        std::mem::take(self)
+    }
+
     fn take_back(&mut self, left: Self, _: bool) {
         put_back(&mut self.import_input, left.import_input);
         // One form as a whole: a key was typed for what stands beside it.
@@ -413,6 +425,7 @@ impl CustomizationWindow {
 
     /// The press `number` came to this. What the window was asked since goes on.
     fn answer(&mut self, number: u64, said: Option<Said>) {
+        self.sign_in.end(number);
         let Some(awaited) = self.waiting.remove(&number) else { return };
         if let Awaited::Source(asked) = awaited {
             self.sources.give_up(asked);
@@ -616,6 +629,17 @@ impl ExtensionsScope {
 
     fn asked(&self) -> MutexGuard<'_, CatalogFreshness> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the catalogue is read now, by itself or for one of `windows`.
+    fn is_checking_catalog(&self, windows: &WindowManager) -> bool {
+        self.reads_catalog || windows.values().any(|state| state.parts.extensions().is_checking())
+    }
+
+    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke before it judges any
+    /// more. The last of these is what counts.
+    pub(super) const fn tell_supervisor(&mut self, change: PowerChange) {
+        self.power = Some(change);
     }
 
     /// The installs the user allowed on their cards in chats.
@@ -1002,23 +1026,6 @@ impl ExtensionsScope {
             },
         );
         ask.if_lost(|own, _, _| own.catalog_read(false))
-    }
-
-    /// Asks the user to sign in with the service of the connector `part`, or of the first that waits
-    /// for it, and records what they connected, for the account that was signed in as they were asked.
-    fn authorize_connector(&self, press: Press, key: PackageKey, part: Option<String>) -> Job<Self> {
-        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.authorization(&key, part.as_deref());
-        self.step(press, ask, move |_, pending, effects| {
-            let sign_in = move || pending.run();
-            effects.go_on(press.outside(LaneName::ConnectorSignIn, sign_in, move |own, granted, effects| {
-                let record = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
-                    host.record_authorization(granted, clock.now_utc())
-                };
-                effects.go_on(own.step(press, record, |_, (), _| Step::Ends(None)));
-                Step::GoesOn
-            }));
-            Step::GoesOn
-        })
     }
 
     /// Has the connector `part`, or all of the package, start and answer, and says what came of it.
@@ -1421,6 +1428,7 @@ impl HostCore {
                 for window in self.windows.ids() {
                     if let Some(page) = self.own::<ExtensionsScope>().window(window) {
                         page.clear_said();
+                        page.sign_in.leave();
                     }
                 }
                 self.extensions.follow_account(epoch, previous, current);
@@ -1589,7 +1597,7 @@ impl HostCore {
         }
         let is_drawn = self.kernel.timeline.elapsed_nanos(StartupMilestone::FirstFrame).is_some();
         let is_due = self.extensions.asked().is_due(is_opened, self.kernel.clock.monotonic());
-        if !is_drawn || !is_due || self.is_checking_catalog() {
+        if !is_drawn || !is_due || self.extensions.is_checking_catalog(&self.windows) {
             return;
         }
         // A lane that is full is asked again with the next turn.
@@ -1598,10 +1606,6 @@ impl HostCore {
             self.extensions.reads_catalog = true;
             self.kernel.redraw();
         }
-    }
-
-    fn is_checking_catalog(&self) -> bool {
-        self.extensions.reads_catalog || self.windows.values().any(|state| state.parts.extensions().is_checking())
     }
 
     /// Takes back what the pages told long enough. Whether there was something.
@@ -1702,7 +1706,7 @@ impl HostCore {
         self.run_connectors_in_opened_folders();
         self.keep_catalog();
         self.ask_engine();
-        let settled = self.forget_told() | settled;
+        let settled = self.forget_told() | self.own::<ExtensionsScope>().follow_sign_ins() | settled;
         let now = self.kernel.clock.monotonic();
         if self.extensions.swept.is_some_and(|last| now.saturating_elapsed_since(last) < SWEEP_NANOS) {
             return settled;
@@ -1861,12 +1865,6 @@ impl HostCore {
         result
     }
 
-    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke before it judges any
-    /// more. The last of these is what counts.
-    pub(super) const fn tell_supervisor(&mut self, change: PowerChange) {
-        self.extensions.power = Some(change);
-    }
-
     /// Looks once in a while whether the code of a package in the engine that runs is still being loaded long after
     /// that began: the chats of its folder wait for it. Such an engine makes room for one without that code. What the
     /// ledger did not take so far of how the code went is told again, and that such an engine is to go for as long as it
@@ -1980,7 +1978,7 @@ impl HostCore {
     /// Begins the install or the update of the package `item` for `press`.
     fn install(&mut self, press: Press, item: ItemRef) -> Result<(), HostError> {
         let open = self.windows.ids().into_iter().collect();
-        let scope = self.ledger_scope(press.window, item.scope.clone())?;
+        let scope = ledger_scope(item.scope.clone(), self.chat_project(press.window))?;
         let installing = self.extensions.installing(&item, self.kernel.locale);
         let by = (press.window, press.account);
         let begin = move |host: &mut ExtensionsHost| host.request_install(by, &open, &item.id, scope);
@@ -1996,19 +1994,6 @@ impl HostCore {
         let awaited = Awaited::Package(installing.item.id.clone());
         let install = self.extensions.install_job(press, installing, begin);
         self.begin_press(press, awaited, install)
-    }
-
-    /// Where a package of `scope` is installed from `window`: a project scope is the project open
-    /// there, never another one.
-    fn ledger_scope(&self, window: WindowId, scope: InstallScope) -> Result<LedgerScope, HostError> {
-        match scope {
-            InstallScope::Global => Ok(LedgerScope::Global),
-            InstallScope::Project { project_id } => self
-                .chat_project(window)
-                .filter(|(open, ..)| *open == project_id)
-                .map(|(project, _, path)| LedgerScope::Project { project, path })
-                .ok_or(HostError::NoWorkspace),
-        }
     }
 
     /// Where the install an engine asked for under `request` goes: the project it named has to be open in
@@ -2113,7 +2098,7 @@ impl HostCore {
             asked: self.extensions.view.consents.get(&window),
             tools: self.package_tools(state),
             is_signed_in: self.account.signed_in().is_some(),
-            is_checking: self.is_checking_catalog(),
+            is_checking: self.extensions.is_checking_catalog(&self.windows),
             clock: (self.kernel.clock.now_utc(), self.shell.zone()),
             locale: self.kernel.locale,
         };
@@ -2151,6 +2136,17 @@ fn calls_job(
         }
         own.redraw(window);
     })
+}
+
+/// Where a package of `scope` is installed from a window with the project `open`: a project scope is that one, never
+/// another.
+fn ledger_scope(
+    scope: InstallScope,
+    open: Option<(ProjectId, WorkspaceId, CanonicalDirectory)>,
+) -> Result<LedgerScope, HostError> {
+    let is_asked = |open: &ProjectId| matches!(&scope, InstallScope::Project { project_id } if project_id == open);
+    let folder = open.filter(|(project, ..)| is_asked(project)).map(|(.., folder)| folder);
+    LedgerScope::of(scope, folder).ok_or(HostError::NoWorkspace)
 }
 
 /// What the catalog has that is new for the packages installed for every project and for `project`.
@@ -2437,9 +2433,15 @@ impl DesktopHost {
                 })?;
             }
             CustomizationAction::AuthorizeConnector { item, part } => {
+                core.begin_sign_in(window, key(item), part, SignIn::default())?;
+            }
+            CustomizationAction::ChangeConnectorAccount { item, part } => {
+                core.begin_sign_in(window, key(item), Some(part), SignIn::anew())?;
+            }
+            CustomizationAction::SignOutConnector { item, part } => {
                 let press = core.press_in(window)?;
-                let sign_in = core.extensions.authorize_connector(press, key(item), part);
-                core.begin_press(press, Awaited::Other, sign_in)?;
+                let out = core.extensions.sign_out_connector(press, key(item), part);
+                core.begin_press(press, Awaited::Other, out)?;
             }
             CustomizationAction::TestConnection { item, part } => {
                 let project = core.chat_project(window).map(|(_, workspace, directory)| (workspace, directory));
@@ -2500,7 +2502,7 @@ impl DesktopHost {
             return Err(HostError::UnknownWindow);
         }
         let open = core.windows.ids().into_iter().collect();
-        let scope = core.ledger_scope(window, scope)?;
+        let scope = ledger_scope(scope, core.chat_project(window))?;
         let installing = imported(&plugin, scope.install_scope())?;
         let press = core.press_in(window)?;
         let begin = move |host: &mut ExtensionsHost| {
@@ -2609,8 +2611,10 @@ mod tests {
     use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit};
     use codepuppy_extensions::catalog_trust::{BUILTIN_CATALOG_KEY, TrustRoot};
     use codepuppy_extensions::connection::{
-        AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
+        AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionState,
+        ConnectorAuthorizerPort,
     };
+    use codepuppy_extensions::connector_accounts::PendingSignIn;
     use codepuppy_extensions::connector_failure::ConnectorFailure;
     use codepuppy_extensions::connector_verdict::Verdict;
     use codepuppy_extensions::conversion::local::{LocalFile, convert};
@@ -2621,6 +2625,7 @@ mod tests {
     use codepuppy_extensions::project_extensions::{self, ProjectExtensions};
     use codepuppy_extensions::project_plugin::ProjectPlugin;
     use codepuppy_extensions::reach::ConnectorService;
+    use codepuppy_extensions::sign_in::{AddressRefusal, SignInCourse, SignInFailure, SignInFault, SignInWish};
     use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
     use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -2640,11 +2645,12 @@ mod tests {
     use codepuppy_storage::{CredentialSealer, PackagesDb, PackagesDbError, SealError, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
-        ApprovalTarget, Button, ConsentDialog, DirectoryRow, InlineNotice, Menu, MenuEntry, SettingRow, StatusMark,
-        Tabs, Text, TextArea, TextField, Toasts, menu_item_key, open_key,
+        ApprovalTarget, Button, ConsentDialog, Dialog, DirectoryRow, InlineNotice, Menu, MenuEntry, SettingRow,
+        StatusMark, Tabs, Text, TextArea, TextField, Toasts, menu_item_key, open_key,
     };
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
     use codepuppy_ui::list_item_key;
+    use feature_customization::sign_in::SIGN_IN_ADDRESS;
     use feature_customization::{
         ADD_KEY, BUILTIN_SAVE_KEY, CALLS_AGAIN, CONSENT_KEY, CallsView, FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY,
         ForeignPhase, ForeignRowStatus, IMPORT_KEY, OPTIONS_SAVE, OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, TABS_KEY,
@@ -2656,7 +2662,7 @@ mod tests {
     use super::*;
     use crate::application::extensions_host::{
         CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-        ConnectorSignIns, ListedConnectors, PackageFiles,
+        ListedConnectors, PackageFiles,
     };
     use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
@@ -2966,36 +2972,39 @@ mod tests {
 
     // ── what the user and this computer do ──────────────────────────────────────────────────────
 
-    /// A user who signs in with every service that asks, or closes the page.
+    /// Where the browser of [`SignIns`] ends.
+    const BROWSER_ENDED_AT: &str = "http://127.0.0.1:19876/callback?code=c&state=s";
+    /// How long the engine takes to end what it began with a service: longer than the next press of the user.
+    const ENDS_WITHIN: Duration = Duration::from_millis(40);
+
+    /// A user who signs in with every service that asks.
     #[derive(Default)]
-    struct SignIn {
-        closes: std::sync::atomic::AtomicBool,
-        /// The page stays open until its turn is over.
+    struct SignIns {
+        /// The page stays open until its turn is over, it is given up, or somebody hands in where the browser ended.
         stays: std::sync::atomic::AtomicBool,
+        /// How the next ones end instead, in order.
+        ends: Mutex<VecDeque<AuthorizationFailure>>,
+        /// How the next ways out end instead, in order.
+        outs: Mutex<VecDeque<SignInFailure>>,
+        /// What was wanted of them, in order.
+        heard: Mutex<Vec<&'static str>>,
         turn: std::sync::atomic::AtomicU64,
         asked: AtomicUsize,
         /// The connector and the address they were asked for last.
         last: Mutex<Option<(String, String)>>,
     }
 
-    impl ConnectorAuthorizerPort for SignIn {
-        fn authorize(&self, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure> {
-            self.asked.fetch_add(1, Ordering::SeqCst);
-            *self.last.lock().unwrap() = Some((request.entry_id.clone(), request.login.server_url.clone()));
-            if self.closes.load(Ordering::SeqCst) {
-                return Err(AuthorizationFailure::Cancelled);
-            }
-            Ok(AuthorizedAccount {
-                handler_id: String::from("mcp-oauth"),
-                service_id: request.login.service_id.clone(),
-                account_label: String::from("someone@example.com"),
-                reuse_key: String::from("supabase:someone"),
-                expires_at: None,
-            })
+    impl SignIns {
+        fn hears(&self, what: &'static str) {
+            self.heard.lock().unwrap().push(what);
+        }
+
+        fn heard(&self) -> Vec<&'static str> {
+            self.heard.lock().unwrap().clone()
         }
     }
 
-    impl ConnectorSignIns for SignIn {
+    impl ConnectorAuthorizerPort for SignIns {
         fn take_turn(&self) -> u64 {
             self.turn.fetch_add(1, Ordering::SeqCst) + 1
         }
@@ -3004,17 +3013,51 @@ mod tests {
             &self,
             turn: u64,
             request: &AuthorizationRequest,
+            course: &SignInCourse,
         ) -> Result<AuthorizedAccount, AuthorizationFailure> {
-            if !self.stays.load(Ordering::SeqCst) {
-                return self.authorize(request);
-            }
             self.asked.fetch_add(1, Ordering::SeqCst);
-            let asked = std::time::Instant::now();
-            while self.turn.load(Ordering::SeqCst) == turn && asked.elapsed() < PATIENCE {
-                std::thread::sleep(Duration::from_millis(2));
+            *self.last.lock().unwrap() = Some((request.entry_id.clone(), request.login.server_url.clone()));
+            if course.now().is_anew() {
+                self.hears("anew");
             }
-            let is_over = self.turn.load(Ordering::SeqCst) != turn;
-            Err(if is_over { AuthorizationFailure::Cancelled } else { AuthorizationFailure::Unreachable })
+            course.tell(|sign_in| sign_in.is_shown(true));
+            let asked = std::time::Instant::now();
+            while self.stays.load(Ordering::SeqCst) {
+                if self.turn.load(Ordering::SeqCst) != turn {
+                    std::thread::sleep(ENDS_WITHIN);
+                    self.hears("over");
+                    return Err(AuthorizationFailure::Cancelled);
+                }
+                if asked.elapsed() >= PATIENCE {
+                    return Err(SignInFault::Expired.into());
+                }
+                match course.wait(Duration::from_millis(2)) {
+                    Some(SignInWish::GiveUp) => {
+                        self.hears("given up");
+                        return Err(AuthorizationFailure::Cancelled);
+                    }
+                    Some(SignInWish::OpenAgain) => self.hears("opened again"),
+                    Some(SignInWish::HandIn(address)) if address.expose_secret() == BROWSER_ENDED_AT => break,
+                    Some(SignInWish::HandIn(_)) => course.tell(|sign_in| sign_in.refuses(AddressRefusal::OfAnother)),
+                    None => {}
+                }
+            }
+            match self.ends.lock().unwrap().pop_front() {
+                Some(failure) => Err(failure),
+                None => Ok(AuthorizedAccount {
+                    handler_id: String::from("mcp-oauth"),
+                    service_id: request.login.service_id.clone(),
+                    account_label: String::from("someone@example.com"),
+                    reuse_key: String::from("supabase:someone"),
+                    expires_at: None,
+                }),
+            }
+        }
+
+        fn sign_out(&self, _: &AuthorizationRequest) -> Result<(), SignInFailure> {
+            std::thread::sleep(ENDS_WITHIN);
+            self.hears("signed out");
+            self.outs.lock().unwrap().pop_front().map_or(Ok(()), Err)
         }
     }
 
@@ -3283,7 +3326,7 @@ mod tests {
         root: PathBuf,
         clock: Arc<ManualClock>,
         web: Arc<Web>,
-        user: Arc<SignIn>,
+        user: Arc<SignIns>,
         launcher: Arc<Launcher>,
         replies: Arc<Replies>,
         keys: Arc<ToggleKeyStore>,
@@ -3422,7 +3465,7 @@ mod tests {
             CustomizationServices {
                 http: Arc::<Web>::clone(&self.web),
                 catalog: CatalogSource::published(ORIGIN, verifier),
-                authorizer: Some(Arc::<SignIn>::clone(&self.user)),
+                authorizer: Some(Arc::<SignIns>::clone(&self.user)),
                 launcher: Some(Arc::<Launcher>::clone(&self.launcher)),
                 ..CustomizationServices::default()
             }
@@ -3664,6 +3707,25 @@ mod tests {
         host(rt).job_error(rt.state.window())
     }
 
+    /// The dialog over the page.
+    fn dialog(rt: &Runtime<WindowShell>) -> Option<Node> {
+        host(rt).place(rt.state.window(), Place::Dialog)
+    }
+
+    /// The first thing on the page whose key ends like this.
+    fn ending(rt: &Runtime<WindowShell>, end: &str) -> Option<String> {
+        rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(end))
+    }
+
+    /// How every account stands that somebody signed in to a connector with.
+    fn accounts(desk: &Desk) -> Vec<ConnectionState> {
+        let read = |row: &ConnectionRecord| ConnectionRecordV1::read(&row.record_json).unwrap().state();
+        desk.connections().iter().map(read).collect()
+    }
+
+    /// The way to hand in the address of a browser that did not come back.
+    const NOT_BACK: &str = "customization/sign-in:not-back:fold";
+
     /// Why the last press failed, as the window says it.
     fn failure(rt: &Runtime<WindowShell>) -> Option<&'static str> {
         match host(rt).presented(rt.state.window()).unwrap().find(WINDOW_ERROR_KEY)? {
@@ -3837,13 +3899,16 @@ mod tests {
         assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
         assert_eq!((notice(&rt), desk.launcher.started.load(Ordering::SeqCst)), (None, 0));
 
-        // A sign-in the user closes authorizes nothing.
-        desk.user.closes.store(true, Ordering::SeqCst);
-        press(&mut rt, "customization/detail:authorize");
-        assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
+        // A sign-in the user gives up authorizes nothing, and nothing is said about it.
+        desk.user.stays.store(true, Ordering::SeqCst);
+        press_only(&mut rt, "customization/detail:authorize");
+        until(&mut rt, "the browser has no page", |rt| rt.find(NOT_BACK).is_some());
+        press(&mut rt, "customization/sign-in:cancel");
+        assert!(dialog(&rt).is_none());
+        assert_eq!((error(&rt), notice(&rt), desk.user.heard()), (None, None, vec!["given up"]));
         assert_eq!((desk.connections(), status(&rt)), (Vec::new(), says(Message::CustomizationWordSignIn)));
 
-        desk.user.closes.store(false, Ordering::SeqCst);
+        desk.user.stays.store(false, Ordering::SeqCst);
         press(&mut rt, "customization/detail:authorize");
         assert_eq!((error(&rt), notice(&rt)), (None, None));
         assert_eq!(status(&rt), says(Message::CustomizationStatusEnabled), "nobody has seen it work yet");
@@ -4457,8 +4522,174 @@ mod tests {
         host(&rt).customization_action(rt.state.window(), off).unwrap();
         settle(&mut rt);
         assert!(asked.elapsed() < PATIENCE, "the sign-in was waited for");
-        assert_eq!((desk.connections(), notice(&rt)), (Vec::new(), None));
+        assert_eq!((desk.connections(), notice(&rt), dialog(&rt)), (Vec::new(), None, None));
         assert_eq!(state(&rt, &offer.key()), Some(PackageRuntimeState::Disabled));
+    }
+
+    /// `PackageOAuthDialog` of the released client, over the page it was asked for on: it waits for the browser, opens
+    /// the page there again, and takes the address of a browser that did not come back.
+    #[test]
+    fn a_sign_in_waits_in_its_dialog_and_takes_the_address_the_browser_ended_at() {
+        let desk = Desk::new("sign-in-dialog");
+        let offer = Offer::connector(false);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        assert_eq!(dialog(&rt), None);
+        desk.user.stays.store(true, Ordering::SeqCst);
+        press_only(&mut rt, "customization/detail:authorize");
+        until(&mut rt, "the browser has no page", |rt| rt.find(NOT_BACK).is_some());
+        assert_eq!((error(&rt), notice(&rt)), (None, None), "the dialog alone says what goes on");
+        let shown = dialog(&rt).unwrap();
+        let title =
+            shown.component::<Dialog>(feature_customization::sign_in::SIGN_IN).map(|dialog| told(&dialog.title));
+        assert_eq!(title.as_deref(), Some("连接 音视频理解 账户"));
+        press_only(&mut rt, "customization/sign-in:open-again");
+        until(&mut rt, "the page is not opened again", |_| desk.user.heard() == ["opened again"]);
+
+        // What the browser shows is handed in: of another sign-in first.
+        let another = BROWSER_ENDED_AT.replace("state=s", "state=another");
+        press_only(&mut rt, NOT_BACK);
+        // The press of the button took the caret out of the field.
+        let types = |rt: &mut Runtime<WindowShell>, address: &str| {
+            press_only(rt, SIGN_IN_ADDRESS);
+            rt.key(KeyEvent { key: Key::Text(String::from("a")), mods: Mods::CMD });
+            rt.key(KeyEvent { key: Key::Text(address.to_owned()), mods: Mods::NONE });
+            rt.frame(0.0);
+        };
+        types(&mut rt, &another);
+        let field = |rt: &Runtime<WindowShell>| {
+            let shown = dialog(rt)?;
+            let field = shown.component::<TextField>(SIGN_IN_ADDRESS)?;
+            Some((field.value.clone(), field.error.as_ref().map(told)))
+        };
+        assert_eq!(field(&rt), Some((another.clone(), None)));
+        press_only(&mut rt, "customization/sign-in:hand-in");
+        let refused = Some((another, says(Message::SignInAddressOfAnother)));
+        until(&mut rt, "nobody says that it was not taken", |rt| field(rt) == refused);
+        types(&mut rt, BROWSER_ENDED_AT);
+        assert_eq!(field(&rt).map(|(typed, _)| typed).as_deref(), Some(BROWSER_ENDED_AT));
+        press(&mut rt, "customization/sign-in:hand-in");
+        assert_eq!((dialog(&rt), error(&rt), notice(&rt)), (None, None, None));
+        assert_eq!((status(&rt), desk.connections().len()), (says(Message::CustomizationStatusEnabled), 1));
+    }
+
+    /// One that came to nothing says why until it is left, gives the user what somebody who can help has to know, and is
+    /// asked for again in the way that helps.
+    #[test]
+    fn a_sign_in_that_failed_says_why_and_is_asked_for_again() {
+        let desk = Desk::new("sign-in-failed");
+        let offer = Offer::connector(false);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        let ends = [(SignInFault::Denied, "Authorization was denied"), (SignInFault::ClientInvalid, "It was rejected")];
+        let ends = ends.map(|(fault, said)| SignInFailure::saying(fault, said).into());
+        desk.user.ends.lock().unwrap().extend(ends);
+        let shown = |rt: &Runtime<WindowShell>| {
+            let shown = dialog(rt)?;
+            let button = |key: &str| Some(told(&shown.component::<Button>(key)?.label));
+            let why = told(&shown.component::<InlineNotice>("customization/sign-in:failed")?.words);
+            Some([why, button("customization/sign-in:copy")?, button("customization/sign-in:again")?])
+        };
+        let is = |words: [Message; 3]| Some(words.map(|words| words.key().to_owned()));
+
+        press(&mut rt, "customization/detail:authorize");
+        assert_eq!((error(&rt), notice(&rt)), (None, None));
+        assert_eq!(shown(&rt), is([Message::SignInDenied, Message::SignInCopy, Message::CommonRetry]));
+        press(&mut rt, "customization/sign-in:copy");
+        let copied = rt.take_copy_request().expect("why it failed");
+        assert_eq!(copied.content().text(), "access_denied: Authorization was denied");
+        assert_eq!(
+            shown(&rt),
+            is([Message::SignInDenied, Message::SignInCopy, Message::CommonRetry]),
+            "nobody knows yet"
+        );
+        rt.complete_copy(copied.id().unwrap(), Ok(()));
+        settle(&mut rt);
+        assert_eq!(shown(&rt), is([Message::SignInDenied, Message::SignInCopied, Message::CommonRetry]));
+
+        press(&mut rt, "customization/sign-in:again");
+        assert_eq!(shown(&rt), is([Message::SignInClientInvalid, Message::SignInCopy, Message::SignInAnew]));
+        assert_eq!((desk.user.heard(), desk.connections()), (Vec::new(), Vec::new()));
+        press(&mut rt, "customization/sign-in:again");
+        assert_eq!((desk.user.heard(), desk.user.asked.load(Ordering::SeqCst)), (vec!["anew"], 3));
+        assert_eq!((dialog(&rt), error(&rt), desk.connections().len()), (None, None, 1));
+    }
+
+    /// The user takes another account for a connector they are signed in to, or leaves it. What they have is left only once
+    /// the next one is complete, and with it whatever the connector was seen to do.
+    #[test]
+    fn the_account_of_a_connector_is_changed_or_left_in_its_menu() {
+        let desk = Desk::new("connector-account");
+        let offer = Offer::connector(false);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        assert_eq!(ending(&rt, ":account"), None, "nobody is signed in to it");
+        press(&mut rt, "customization/detail:authorize");
+        let menu = ending(&rt, ":account").expect("the menu of the account");
+        assert_eq!((accounts(&desk), desk.user.heard()), (vec![ConnectionState::Ready], vec![]));
+
+        // Another one is wanted, and given up again.
+        desk.user.stays.store(true, Ordering::SeqCst);
+        let entries = [Message::CustomizationTestConnection, Message::ConnectorAccountChange, Message::AccountSignOut];
+        let choose_only = |rt: &mut Runtime<WindowShell>, message| {
+            press_only(rt, &menu);
+            press_only(rt, &menu_item_key(&menu, entries.iter().position(|entry| *entry == message).unwrap()));
+        };
+        choose_only(&mut rt, Message::ConnectorAccountChange);
+        until(&mut rt, "the browser has no page", |rt| rt.find(NOT_BACK).is_some());
+        assert_eq!(desk.user.heard(), ["anew"], "as another client, or the service takes the account it knows");
+        press(&mut rt, "customization/sign-in:cancel");
+        assert_eq!((dialog(&rt), error(&rt), desk.user.heard()), (None, None, vec!["anew", "given up"]));
+        assert_eq!(
+            (accounts(&desk), status(&rt)),
+            (vec![ConnectionState::Ready], says(Message::CustomizationStatusEnabled))
+        );
+
+        // The user leaves while another window waits for the next account: nothing comes of that any more.
+        choose_only(&mut rt, Message::ConnectorAccountChange);
+        until(&mut rt, "the browser has no page", |rt| rt.find(NOT_BACK).is_some());
+        let view = Rc::clone(&host(&rt).core).borrow().extensions.view().packages[0].clone();
+        let item = ItemRef { id: view.package.key.id.clone(), scope: InstallScope::Global };
+        let part = view.connectors[0].entry_id.clone();
+        let out = CustomizationAction::SignOutConnector { item: item.clone(), part: part.clone() };
+        let another = host(&rt).open_window(Surface::Customization).window();
+        host(&rt).customization_action(another, out.clone()).unwrap();
+        settle(&mut rt);
+        assert_eq!(desk.user.heard()[2..], ["anew", "over", "signed out"], "one after the other");
+        assert_eq!((dialog(&rt), error(&rt), accounts(&desk)), (None, None, vec![ConnectionState::Disconnected]));
+        assert_eq!((ending(&rt, ":account"), status(&rt)), (None, says(Message::CustomizationWordSignIn)));
+
+        // The next one is signed in as if there never was another.
+        desk.user.stays.store(false, Ordering::SeqCst);
+        press(&mut rt, "customization/detail:authorize");
+        assert_eq!(
+            (accounts(&desk), status(&rt)),
+            (vec![ConnectionState::Ready], says(Message::CustomizationStatusEnabled))
+        );
+        // Or they leave there and want another account here before that is done: they have it in the end.
+        host(&rt).customization_action(another, out).unwrap();
+        let change = CustomizationAction::ChangeConnectorAccount { item, part };
+        host(&rt).customization_action(rt.state.window(), change).unwrap();
+        settle(&mut rt);
+        assert_eq!(desk.user.heard()[5..], ["signed out", "anew"]);
+        assert_eq!(
+            (accounts(&desk), dialog(&rt), error(&rt), status(&rt)),
+            (vec![ConnectionState::Ready], None, None, says(Message::CustomizationStatusEnabled))
+        );
+        // What could not be left stays, and the page says so.
+        desk.user.outs.lock().unwrap().push_back(SignInFailure::new(SignInFault::OutOfReach));
+        choose_in(&mut rt, &menu, Message::AccountSignOut);
+        assert_eq!(failure(&rt), Some(Message::ConnectorAccountNotLeft.key()));
+        assert_eq!(
+            (accounts(&desk), status(&rt)),
+            (vec![ConnectionState::Ready], says(Message::CustomizationStatusEnabled))
+        );
+        choose_in(&mut rt, &menu, Message::AccountSignOut);
+        assert_eq!((error(&rt), notice(&rt), accounts(&desk)), (None, None, vec![ConnectionState::Disconnected]));
+        assert_eq!(status(&rt), says(Message::CustomizationWordSignIn));
     }
 
     /// Nor does it go on where the change that ends it could not be published, or for a service the package is not at
@@ -4477,14 +4708,15 @@ mod tests {
             refresh(&mut rt);
             let key = offer.key();
             let ask = |rt: &Runtime<WindowShell>| {
-                host(rt).core.borrow_mut().extensions_inline(|host, _| host.authorization(&key, None)).unwrap()
+                host(rt).core.borrow_mut().extensions_inline(|host, _| host.authorization(&key, None, false)).unwrap()
             };
-            let [finished, later] = [ask(&rt), ask(&rt)].map(|asked| asked.run().unwrap());
+            let run = |asked: PendingSignIn| asked.run(&SignInCourse::default());
+            let [finished, later] = [ask(&rt), ask(&rt)].map(|asked| run(asked).unwrap());
 
             desk.user.stays.store(true, Ordering::SeqCst);
             let waiting = std::thread::spawn({
                 let pending = ask(&rt);
-                move || pending.run().err()
+                move || run(pending).err()
             });
             let item = ItemRef { id: key.id.clone(), scope: InstallScope::Global };
             let change = if is_held {
@@ -4496,17 +4728,14 @@ mod tests {
             let changed = std::time::Instant::now();
             host(&rt).customization_action(rt.state.window(), change).unwrap();
             settle(&mut rt);
-            assert_eq!(
-                waiting.join().unwrap(),
-                Some(CustomizationError::Authorization(AuthorizationFailure::Cancelled))
-            );
+            assert_eq!(waiting.join().unwrap(), Some(AuthorizationFailure::Cancelled));
             assert!(changed.elapsed() < PATIENCE, "it was waited for");
             // Nor does anything come of one the user had just finished: it is of the service they signed in with, and
             // ended with the package they finished it for, whatever that is switched to afterwards.
             let record = |rt: &Runtime<WindowShell>, granted| {
                 let host = host(rt);
                 let mut core = host.core.borrow_mut();
-                core.extensions_inline(|host, clock| host.record_authorization(granted, clock.now_utc()))
+                core.extensions_inline(|host, clock| host.record_account(granted, clock.now_utc()))
             };
             let late = record(&rt, finished);
             let item = ItemRef { id: key.id.clone(), scope: InstallScope::Global };
@@ -4537,13 +4766,13 @@ mod tests {
             let step = host.request_install((window, ACCOUNT), &open, &key.id, project_at("a", &folder)).unwrap();
             let InstallStep::Fetch(fetch) = step else { panic!("it runs no code") };
             assert_eq!(host.install_files(fetch.run().unwrap(), clock.now_utc()), Ok(true));
-            host.authorization(&key, None).unwrap().run().unwrap()
+            host.authorization(&key, None, false).unwrap().run(&SignInCourse::default()).unwrap()
         });
         install_for(&rt, LedgerScope::Global, notes_plugin());
         assert_eq!(state(&rt, &key), Some(PackageRuntimeState::NeedsConsent(Unagreed::Project)));
         core.borrow_mut().extensions_inline(|host, clock| {
             let at = clock.now_utc();
-            assert_eq!(host.record_authorization(granted, at), Ok(()));
+            assert_eq!(host.record_account(granted, at), Ok(()));
             host.decide_project_trust(project_id, folder, TrustDecision::Trusted, at).unwrap();
         });
         assert_eq!((desk.connections().len(), state(&rt, &key)), (1, Some(PackageRuntimeState::Active)));
@@ -4890,7 +5119,7 @@ mod tests {
 
         // The engine's own word for what is missing reaches the row and the message.
         desk.launcher.ends.lock().unwrap().insert("notes", ConnectorFailure::ProgramMissing.code());
-        press(&mut rt, &format!("{}:test", row("notes")));
+        choose_in(&mut rt, &format!("{}:account", row("notes")), Message::CustomizationTestConnection);
         let because = "本次测试失败：缺少启动它需要的程序";
         assert_eq!(notice(&rt).as_deref(), Some(because));
         assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready, Message::CustomizationConnectorFailed.key()]);
@@ -4898,6 +5127,12 @@ mod tests {
         let shown = shown.component::<SettingRow>(&row("notes")).unwrap();
         assert_eq!(shown.description, Some(ChoiceLabel::Text(because.to_owned())));
         assert_eq!(status(&rt), says(Message::CustomizationConnectorFailed), "nor is the package called ready");
+
+        // Left, it asks for a sign-in again whatever it was seen to do, though its package announces none.
+        choose_in(&mut rt, &format!("{}:account", row("notes")), Message::AccountSignOut);
+        assert_eq!((error(&rt), accounts(&desk)), (None, vec![ConnectionState::Disconnected]));
+        assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready, sign_in]);
+        assert!(offers(&rt, "docs", "test") && offers(&rt, "notes", "authorize"));
     }
 
     /// The engine that asks the host in these tests.
@@ -5811,6 +6046,72 @@ mod tests {
         ["", "/outcome", "/now", "/help", "/show"].into_iter().filter_map(label).collect()
     }
 
+    /// A script of the assistant came to its end in the chat of `rt`, and its calls of these connectors failed.
+    fn a_script_failed_at(rt: &mut Runtime<WindowShell>, connectors: &[&str]) {
+        let failed = connectors.iter().map(|name| (*name).to_owned()).collect();
+        let tool = ReportedToolCall {
+            canonical_id: CanonicalToolId::new("builtin::execute").unwrap(),
+            origin: ToolOrigin::Builtin,
+            claimed_authority: ToolAuthority::NotAsserted,
+            location: ToolLocation::Local,
+            risk: RiskClassification::Mid,
+            status: ToolCallStatus::Completed,
+            title: String::from("execute"),
+            summary: String::new(),
+            facts: CallFacts { failed_connectors: Some(Box::new(failed)), ..CallFacts::default() },
+        };
+        let event = TimelineEvent::PartUpserted {
+            message_id: MessageId::new("msg_1").unwrap(),
+            part_id: PartId::new("tool:call_1").unwrap(),
+            part: PartPayload::ToolCall(tool),
+        };
+        let generation = host(rt).core.borrow().server.generation();
+        let event = LiveEvent { generation, seq: EventSeq::new(2), event };
+        assert_eq!(host(rt).session_live_event(SessionId::new("ses_1").unwrap(), event), LiveOutcome::Applied);
+        settle(rt);
+    }
+
+    /// `McpToolBlock` of the released client. The dialog is the one of the page of the extensions, over the chat; once the
+    /// user is signed in the step has nothing to offer any more.
+    #[test]
+    fn a_step_that_could_not_use_a_connector_leads_to_its_sign_in_and_back() {
+        let (desk, engine) = (Desk::new("step-signs-in"), CountingIdleEngine::default());
+        desk.has_a_folder();
+        let mut offer = Offer::connector(false);
+        // The first one of the package waits as well, and nobody called it.
+        let mut board = offer.definition["entries"][0].clone();
+        (board["id"], board["sourceName"]) = (json!("mcp:board"), json!("board"));
+        board["url"] = json!(["https://board.example/mcp"]);
+        (board["oauth"]["componentId"], board["oauth"]["serverUrl"]) = (board["id"].clone(), board["url"][0].clone());
+        offer.definition["entries"].as_array_mut().unwrap().insert(0, board);
+        desk.web.publish(1, &[offer]);
+        let mut rt = chat_of(&desk, &engine);
+        host(&rt).set_surface(rt.state.window(), Surface::Customization);
+        settle(&mut rt);
+        install_connector(&mut rt);
+        host(&rt).set_surface(rt.state.window(), Surface::Conversation);
+        settle(&mut rt);
+        let connectors = host(&rt).core.borrow().extensions.view().packages[0].connectors.clone();
+        let called = connectors.iter().find(|connector| connector.entry_id == "mcp:supabase").unwrap();
+        a_script_failed_at(&mut rt, &["another", called.host_name.as_deref().unwrap()]);
+        let steps = ending(&rt, ":steps").expect("the line of the steps");
+        press(&mut rt, &steps);
+        press(&mut rt, "conversation/item-tool:call_1");
+        let sign_in = ending(&rt, ":act").expect("the button that signs in");
+
+        desk.user.stays.store(true, Ordering::SeqCst);
+        press_only(&mut rt, &sign_in);
+        until(&mut rt, "the browser has no page", |rt| rt.find(NOT_BACK).is_some());
+        press(&mut rt, "customization/sign-in:cancel");
+        assert_eq!((dialog(&rt), error(&rt), desk.user.heard()), (None, None, vec!["given up"]));
+        desk.user.stays.store(false, Ordering::SeqCst);
+        press(&mut rt, &sign_in);
+        assert_eq!((dialog(&rt), error(&rt), accounts(&desk)), (None, None, vec![ConnectionState::Ready]));
+        assert_eq!(desk.user.last.lock().unwrap().clone().unwrap().0, "mcp:supabase");
+        assert_eq!(ending(&rt, ":act"), None, "the user is signed in to it");
+        assert!(rt.find("conversation/item-tool:call_1").is_some(), "the chat is still there");
+    }
+
     /// The call that waits for the card asks for `request` as soon as it may go on, and hears what the host says to it.
     fn goes_on_with(
         rt: &Runtime<WindowShell>,
@@ -5903,19 +6204,16 @@ mod tests {
         let connector: Vec<_> = connector.filter(|part| part["kind"] == "mcp").map(|part| &part["auth"]).collect();
         assert_eq!(connector, [&json!({ "kind": "needs_auth" })], "{report}");
 
-        // Its buttons lead to its page, and the first one does there what it says.
-        for (button, sign_ins, shown) in
-            [("/show", 0, Message::CustomizationWordSignIn), ("/help", 1, Message::CustomizationStatusEnabled)]
-        {
-            press(&mut rt, &format!("{INSTALL_CARD}{button}"));
-            assert_eq!((error(&rt), desk.user.asked.load(Ordering::SeqCst)), (None, sign_ins), "{button}");
-            assert_eq!(status(&rt), says(shown), "{button}: on its own page");
-            // Nobody is asked about it again.
-            assert!(page(&rt).find("customization/request").is_none());
-            host(&rt).set_surface(rt.state.window(), Surface::Conversation);
-            settle(&mut rt);
-        }
-        // It may run now, and no engine said yet that it works.
+        // It leads to its page, where nobody is asked about it again.
+        press(&mut rt, &format!("{INSTALL_CARD}/show"));
+        assert_eq!((error(&rt), status(&rt)), (None, says(Message::CustomizationWordSignIn)));
+        assert!(page(&rt).find("customization/request").is_none());
+        host(&rt).set_surface(rt.state.window(), Surface::Conversation);
+        settle(&mut rt);
+        // The user signs in where the card stands. It may run then, and no engine said yet that it works.
+        assert_eq!(desk.user.asked.load(Ordering::SeqCst), 0);
+        press(&mut rt, &format!("{INSTALL_CARD}/help"));
+        assert_eq!((error(&rt), desk.user.asked.load(Ordering::SeqCst)), (None, 1));
         assert_eq!(install_card(&rt)[1..], ["已提交安装", "未观测到", "在定制中心查看"]);
 
         // The card was for this once.
@@ -5991,6 +6289,20 @@ mod tests {
         let asked = ask_in_chat(&rt, install_request(&id, "all-projects", "/tmp/cp-hub-project"));
         assert_eq!(became(&rt, &asked), "unknown-id");
         assert!(!on_record(&desk, &offer.key()) && desk.web.times(&offer.address()) == 0);
+    }
+
+    #[test]
+    fn a_package_for_one_project_goes_into_the_project_of_the_window_and_into_no_other() {
+        let project = |name: &str| ProjectId::new(name).unwrap();
+        let of = |name: &str| InstallScope::Project { project_id: project(name) };
+        let path = CanonicalDirectory::new("/tmp/cp-hub-project").unwrap();
+        let open = || Some((project("open"), WorkspaceId::new("wsp_1").unwrap(), path.clone()));
+        assert_eq!(ledger_scope(InstallScope::Global, None), Ok(LedgerScope::Global));
+        let there = LedgerScope::Project { project: project("open"), path: path.clone() };
+        assert_eq!(ledger_scope(of("open"), open()), Ok(there));
+        for (asked, open) in [("another", open()), ("open", None)] {
+            assert_eq!(ledger_scope(of(asked), open), Err(HostError::NoWorkspace), "{asked}");
+        }
     }
 
     #[test]
@@ -6458,7 +6770,7 @@ mod tests {
         let desk = Desk::new("install-card-return-notice");
         let offer = Offer::with_code();
         let website = Arc::new(AccountTestWebsite::default());
-        desk.web.publish(1, std::slice::from_ref(&offer));
+        desk.web.publish(1, &[offer.clone(), Offer::connector(false)]);
 
         let mut environment = HostEnvironment::system(|_| None);
         environment.clock = Arc::<ManualClock>::clone(&desk.clock);
@@ -6474,7 +6786,7 @@ mod tests {
         let services = CustomizationServices {
             http: Arc::<Web>::clone(&desk.web),
             catalog: CatalogSource::published(ORIGIN, verifier),
-            authorizer: Some(Arc::<SignIn>::clone(&desk.user)),
+            authorizer: Some(Arc::<SignIns>::clone(&desk.user)),
             launcher: Some(Arc::<Launcher>::clone(&desk.launcher)),
             ..CustomizationServices::default()
         };
@@ -6496,6 +6808,26 @@ mod tests {
             settle(rt);
             assert_eq!(host(rt).account_snapshot().unwrap().account.unwrap().as_str(), format!("acct_{name}"));
         };
+
+        // 0. A sign-in with a service that waits as its account goes ends there, and the next one sees nothing of it.
+        sign_in(&mut rt, "alice");
+        host(&rt).set_surface(rt.state.window(), Surface::Customization);
+        settle(&mut rt);
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        let (window, connector) = (rt.state.window(), Offer::connector(false).key());
+        let connector = ItemRef { id: connector.id, scope: connector.scope };
+        host(&rt).customization_action(window, CustomizationAction::Install(connector.clone())).unwrap();
+        settle(&mut rt);
+        desk.user.stays.store(true, Ordering::SeqCst);
+        let signs_in = CustomizationAction::AuthorizeConnector { item: connector, part: None };
+        host(&rt).customization_action(window, signs_in).unwrap();
+        until(&mut rt, "the browser has no page", |rt| rt.find(NOT_BACK).is_some());
+        let epoch = host(&rt).account_snapshot().unwrap().epoch;
+        host(&rt).account_action(window, AccountAction::SignOut { epoch }).unwrap();
+        until(&mut rt, "it is still shown", |rt| dialog(rt).is_none());
+        until(&mut rt, "it goes on", |_| desk.user.heard() == ["given up"]);
+        assert_eq!(desk.connections(), Vec::new());
 
         // 1. Account A signs in, opens Customization page, refreshes catalog and opens a waiting consent card.
         sign_in(&mut rt, "alice");
@@ -6783,7 +7115,8 @@ mod tests {
         let off = CustomizationAction::ToggleEnabled { item, enabled: false };
         host(&rt).customization_action(rt.state.window(), off).unwrap();
         until(&mut rt, "the switch waits for it", |rt| state(rt, &key) == Some(PackageRuntimeState::Disabled));
-        assert_eq!((is_gone(&rt), host(&rt).core.borrow().is_checking_catalog()), (Some(false), true));
+        let is_checking = |core: &HostCore| core.extensions.is_checking_catalog(&core.windows);
+        assert_eq!((is_gone(&rt), is_checking(&host(&rt).core.borrow())), (Some(false), true));
         opens(&mut rt, Surface::Conversation);
         desk.web.stall(None);
         settle(&mut rt);

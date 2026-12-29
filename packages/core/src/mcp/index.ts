@@ -781,7 +781,7 @@ export const layer = (options?: Options) =>
                 : {
                     integrationID,
                     method: { id: methodID, type: "oauth", label: name },
-                    authorize: () =>
+                    authorize: (answer = {}) =>
                       Effect.gen(function* () {
                         const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
                         // codepuppy(I-01): a login after a step-up challenge asks for the scope the challenge needed.
@@ -790,6 +790,7 @@ export const layer = (options?: Options) =>
                           target: withStepUpScope(target, entry.stepUpScope),
                           integrationID,
                           methodID,
+                          anew: answer["codepuppy.anew"] === true, // codepuppy(alpha-work#366): see `McpOAuth.authorize`
                         }).pipe(
                           Effect.provideService(Credential.Service, credentials),
                           Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch(name, target.config.url, fetch)),

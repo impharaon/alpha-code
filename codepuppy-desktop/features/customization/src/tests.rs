@@ -44,6 +44,7 @@ fn part(kind: PartKind, name: &str) -> PartView {
             transport: ConnectorTransport::Stdio,
             status: RuntimeStatus::Enabled,
             needs: None,
+            is_signed_in: false,
             failed_at: None,
         }),
     }
@@ -881,7 +882,8 @@ fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
             _ => None,
         };
         let failed_at = (status == RuntimeStatus::Failed).then_some(Message::CustomizationFailureProgram);
-        let connector = ConnectorView { transport: ConnectorTransport::Http, status, needs, failed_at };
+        let transport = ConnectorTransport::Http;
+        let connector = ConnectorView { transport, status, needs, is_signed_in: false, failed_at };
         PartView { connector: Some(connector), ..part(PartKind::Connector, name) }
     };
     let parts = vec![
@@ -930,6 +932,37 @@ fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
         [(RuntimeStatus::Failed, "连接失败"), (RuntimeStatus::Ready, "已就绪"), (RuntimeStatus::Enabled, "已启用")]
     {
         assert_eq!(says(&shown(status, &parts), "customization/detail-status").1, word);
+    }
+}
+
+/// Before anybody is signed in to a connector, and once its service asks for that again, it is as any other.
+#[test]
+fn whoever_is_signed_in_to_a_connector_changes_the_account_there_or_leaves_it() {
+    let shown = |needs, is_signed_in| {
+        let (transport, status) = (ConnectorTransport::Http, RuntimeStatus::Ready);
+        let connector = ConnectorView { transport, status, needs, is_signed_in, failed_at: None };
+        let connector = PartView { connector: Some(connector), ..part(PartKind::Connector, "库") };
+        let installed = vec![installed("package:kit", "工具箱", vec![connector])];
+        runtime(ViewProps { shown: Shown::Package(item("package:kit")), installed, ..ViewProps::default() })
+    };
+    let row = "customization/installed/all/package:kit/mcp:库";
+    let menu = format!("{row}:account");
+    let mut rt = shown(None, true);
+    assert_eq!(says(&rt, &menu), (A11yRole::Button, String::from("库账户操作")));
+    assert!(absent(&rt, &format!("{row}:test")), "the menu has that");
+    let (kit, part) = (item("package:kit"), String::from("mcp:库"));
+    let does = [
+        FeatureAction::TestConnection { item: kit.clone(), part: Some(part.clone()) },
+        FeatureAction::ChangeConnectorAccount { item: kit.clone(), part: part.clone() },
+        FeatureAction::SignOutConnector { item: kit, part },
+    ];
+    for (at, action) in does.into_iter().enumerate() {
+        assert_eq!(opened_menu(&mut rt, &menu), ["连接测试", "切换账户", "退出登录"]);
+        assert_eq!(press(&mut rt, &menu_item_key(&menu, at)), Some(action));
+    }
+    for (needs, is_signed_in, button) in [(None, false, "test"), (Some(ConnectorNeed::SignIn), true, "authorize")] {
+        let rt = shown(needs, is_signed_in);
+        assert!(absent(&rt, &menu) && !absent(&rt, &format!("{row}:{button}")), "{needs:?}");
     }
 }
 

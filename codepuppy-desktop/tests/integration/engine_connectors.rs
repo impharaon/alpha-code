@@ -34,7 +34,7 @@ use serde_json::json;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorSignIns, ConnectorTurn,
+    ConnectorTurn,
 };
 use codepuppy_desktop::composition::connectors::{EngineConnectorLauncher, EngineConnectors};
 use codepuppy_desktop::composition::egress::{EgressListener, KnownDestinations};
@@ -48,10 +48,13 @@ use codepuppy_desktop::runtime::{
     StartFailure, StopReport, ThreadExecutor,
 };
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
-use codepuppy_extensions::connection::{AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort};
+use codepuppy_extensions::connection::{
+    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
+};
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::reach::ConnectorService;
+use codepuppy_extensions::sign_in::{AddressRefusal, SignIn, SignInCourse, SignInFault, SignInStage, SignInWish};
 use codepuppy_extensions::standing::Works;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressProxyHost, EgressTarget, ProxyFence};
@@ -73,16 +76,25 @@ struct Said {
     state: &'static str,
     /// The state a request to connect leads to; empty where the engine refuses one.
     connects_to: &'static str,
-    /// What the engine says about a connector that is not connected.
+    /// What the engine says about a connector that is not connected, or about a sign-in that failed.
     why: &'static str,
-    /// The states of the sign-in, one for each time it is asked; the last one stays.
+    /// The states of the sign-in, one for each time it is asked; the last one stays. Nothing is known of one that was
+    /// given up before the user finished it.
     sign_in: Vec<&'static str>,
+    /// What was asked for as a sign-in began, in order.
+    wishes: Vec<Value>,
     /// The connector is a process of the engine's: there is no service to sign in with.
     local: bool,
     /// A request to disconnect is refused.
     keeps: bool,
     /// The user signed in with its service, which the engine keeps until it is disconnected.
     signed_in: bool,
+    /// Its service asks for a sign-in as before once the user finished one.
+    stays_out: bool,
+    /// The address the browser ends at, for a sign-in that takes it from the user.
+    takes: &'static str,
+    /// Why the engine refuses what it was asked last.
+    refuses: Option<&'static str>,
     /// Where it was last said to be.
     address: String,
     /// The connectors that are processes of the engine's, when it is asked about those.
@@ -296,16 +308,41 @@ impl Said {
                 Value::Null
             }
             "GET /api/integration/mcp_1" => {
-                json!({ "data": { "id": "mcp_1", "methods": [{ "type": "oauth", "id": "m" }] } })
+                let held = json!({ "type": "credential", "method": "oauth", "id": "cred_1", "label": "notes" });
+                let held = if self.signed_in { vec![held] } else { Vec::new() };
+                let methods = json!([{ "type": "oauth", "id": "m" }]);
+                json!({ "data": { "id": "mcp_1", "methods": methods, "connections": held } })
+            }
+            "DELETE /api/credential/cred_1" if self.signed_in => {
+                self.signed_in = false;
+                Value::Null
             }
             "POST /api/integration/mcp_1/connect/oauth" => {
-                json!({ "data": { "attemptID": "con_1", "url": "https://notes.example/authorize?state=s" } })
+                self.wishes.push(body.clone());
+                let (page, takes) = ("https://notes.example/authorize?state=s", !self.takes.is_empty());
+                json!({ "data": { "attemptID": "con_1", "url": page, "paste": takes } })
+            }
+            "POST /api/integration/mcp_1/connect/oauth/con_1/complete" => {
+                if *body != json!({ "code": self.takes }) {
+                    // `InvalidRequestError` of `packages/server/src/handlers/integration.ts`.
+                    self.refuses = Some("This URL belongs to a different sign-in");
+                    return None;
+                }
+                self.sign_in = vec!["complete"];
+                Value::Null
             }
             "GET /api/integration/mcp_1/connect/oauth/con_1" => {
-                let state = if self.sign_in.len() > 1 { self.sign_in.remove(0) } else { self.sign_in[0] };
-                json!({ "data": { "status": state } })
+                let state = if self.sign_in.len() > 1 { self.sign_in.remove(0) } else { *self.sign_in.first()? };
+                if state == "complete" && self.state == "needs_auth" && !self.stays_out {
+                    // It connects by itself then.
+                    (self.state, self.signed_in) = ("connected", true);
+                }
+                json!({ "data": { "status": state, "message": self.why } })
             }
-            "DELETE /api/integration/mcp_1/connect/oauth/con_1" => Value::Null,
+            "DELETE /api/integration/mcp_1/connect/oauth/con_1" => {
+                self.sign_in.retain(|state| *state == "complete");
+                Value::Null
+            }
             _ => return None,
         })
     }
@@ -364,16 +401,22 @@ impl Engine {
                 let Some(engine) = served.upgrade() else { return };
                 let line = line.trim_end().trim_end_matches(" HTTP/1.1").to_owned();
                 let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let (answer, drop_response) = {
+                let (answer, refuses, drop_response) = {
                     let mut said = engine.said.lock().unwrap();
                     let answer = said.answer(&line, &body);
                     let drop_response = said.runs.as_ref().is_some_and(|runs| runs.drop_response);
-                    (answer, drop_response)
+                    (answer, said.refuses.take(), drop_response)
                 };
                 if drop_response {
                     continue;
                 }
-                let status = if answer.is_some() { "200 OK" } else { "404 Not Found" };
+                let status = match (&answer, refuses) {
+                    (Some(_), _) => "200 OK",
+                    (None, Some(_)) => "400 Bad Request",
+                    (None, None) => "404 Not Found",
+                };
+                let refused = |words| json!({ "_tag": "InvalidRequestError", "message": words });
+                let answer = answer.or_else(|| refuses.map(refused));
                 let body =
                     answer.filter(|answer| !answer.is_null()).map_or_else(String::new, |answer| answer.to_string());
                 let length = body.len();
@@ -531,18 +574,165 @@ fn request() -> AuthorizationRequest {
     }
 }
 
+/// The sign-in of `request` that nobody watches.
+fn authorize(desk: &Desk, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure> {
+    desk.connectors.authorize_in_turn(desk.connectors.take_turn(), request, &SignInCourse::default())
+}
+
 #[test]
 fn the_engine_signs_in_to_a_connector_it_did_not_know_yet_and_keeps_the_credential() {
     let engine = Engine::start(Said { sign_in: vec!["pending", "complete"], ..Said::default() });
     let desk = desk("sign-in", &engine);
-    let account = desk.connectors.authorize(&request()).unwrap();
+    let account = authorize(&desk, &request()).unwrap();
     assert_eq!((account.service_id.as_str(), account.account_label.as_str()), ("notes", "Notes"));
     assert_eq!(*engine.pages.lock().unwrap(), ["https://notes.example/authorize?state=s"]);
     let asked = ["PUT /api/experimental/mcp/notes", "POST /api/integration/mcp_1/connect/oauth"];
     assert_eq!(engine.done(), asked, "a finished sign-in is not given up");
+}
 
-    engine.said.lock().unwrap().sign_in = vec!["failed"];
-    assert_eq!(desk.connectors.authorize(&request()), Err(AuthorizationFailure::Refused));
+fn until(what: &str, is_so: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while !is_so() {
+        assert!(Instant::now() < until, "{what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The sign-in `course` with the service of the connector `notes`, once the user has its page.
+fn signs_in(desk: &Desk, course: &SignInCourse) -> thread::JoinHandle<Result<AuthorizedAccount, AuthorizationFailure>> {
+    let (connectors, turn, own) = (Arc::clone(&desk.connectors), desk.connectors.take_turn(), course.clone());
+    let signs_in = thread::spawn(move || connectors.authorize_in_turn(turn, &request(), &own));
+    until("no page was shown", || matches!(course.now().stage(), SignInStage::InBrowser { .. }));
+    signs_in
+}
+
+const SIGN_IN: &str = "POST /api/integration/mcp_1/connect/oauth";
+const GIVE_UP: &str = "DELETE /api/integration/mcp_1/connect/oauth/con_1";
+
+/// The browser that finished the sign-in and did not find its way back: the user opens the page again, or hands in the
+/// address it ended at.
+#[test]
+fn a_page_is_opened_again_and_the_address_the_browser_ended_at_ends_the_sign_in() {
+    const BACK: &str = "http://127.0.0.1:19876/callback?code=c&state=s";
+    let said = Said { state: "needs_auth", sign_in: vec!["pending"], takes: BACK, ..Said::default() };
+    let engine = Engine::start(said);
+    let desk = desk("handed-in", &engine);
+    let course = SignInCourse::default();
+    let waiting = signs_in(&desk, &course);
+    assert_eq!(course.now().stage(), &SignInStage::InBrowser { takes_address: true });
+    assert!(course.ask(SignInWish::OpenAgain));
+    until("the page is not shown again", || engine.pages.lock().unwrap().len() == 2);
+
+    let hands_in = |address: &str| course.ask(SignInWish::HandIn(Redacted::new(address.to_owned())));
+    assert!(hands_in("http://127.0.0.1:19876/callback?code=c&state=another"));
+    until("nobody says that it was not taken", || course.now().refused() == Some(AddressRefusal::OfAnother));
+    assert!(!waiting.is_finished(), "it goes on");
+    assert!(hands_in(&format!(" {BACK}\n")));
+    waiting.join().unwrap().unwrap();
+    assert_eq!(engine.said.lock().unwrap().state, "connected");
+    assert!(!engine.done().contains(&GIVE_UP.to_owned()), "a finished sign-in is not given up");
+}
+
+#[test]
+fn a_sign_in_the_user_gives_up_ends_in_the_engine_as_well() {
+    let engine = Engine::start(Said { state: "needs_auth", sign_in: vec!["pending"], ..Said::default() });
+    let desk = desk("given-up", &engine);
+    let course = SignInCourse::default();
+    let waiting = signs_in(&desk, &course);
+    assert!(course.ask(SignInWish::GiveUp));
+    assert_eq!(waiting.join().unwrap(), Err(AuthorizationFailure::Cancelled));
+    assert_eq!(engine.done(), [SIGN_IN, GIVE_UP]);
+}
+
+/// The service takes its time for the page, and the user is not shown one they gave up meanwhile.
+#[test]
+fn no_page_opens_for_a_sign_in_that_was_given_up_by_then() {
+    let engine = Engine::start(Said { state: "needs_auth", sign_in: vec!["pending"], ..Said::default() });
+    let desk = desk("given-up-first", &engine);
+    let (course, turn) = (SignInCourse::default(), desk.connectors.take_turn());
+    assert!(course.ask(SignInWish::GiveUp));
+    let given_up = desk.connectors.authorize_in_turn(turn, &request(), &course);
+    assert_eq!(given_up, Err(AuthorizationFailure::Cancelled));
+    assert_eq!((engine.pages.lock().unwrap().len(), engine.done()), (0, vec![SIGN_IN.to_owned(), GIVE_UP.to_owned()]));
+}
+
+/// The browser had come back as the user gave up. The engine keeps what they finished, so it counts.
+#[test]
+fn a_sign_in_the_user_finished_as_they_gave_it_up_counts() {
+    let states = vec!["pending", "pending", "pending", "complete"];
+    let engine = Engine::start(Said { state: "needs_auth", sign_in: states, ..Said::default() });
+    let desk = desk("finished-first", &engine);
+    let (course, turn) = (SignInCourse::default(), desk.connectors.take_turn());
+    assert!(course.ask(SignInWish::GiveUp));
+    assert!(desk.connectors.authorize_in_turn(turn, &request(), &course).is_ok());
+    assert!(engine.said.lock().unwrap().signed_in);
+}
+
+/// What the engine says of the end is what the user is told, and one they finished is none if the service asks for it as
+/// before.
+#[test]
+fn a_sign_in_that_came_to_nothing_says_why() {
+    let denied = "[codepuppy:access_denied] Authorization was denied";
+    let refused = "[codepuppy:invalid_client] The provider rejected this connector's OAuth client";
+    for (state, why, end) in [
+        ("failed", denied, Some((SignInFault::Denied, "access_denied: Authorization was denied"))),
+        (
+            "failed",
+            refused,
+            Some((SignInFault::ClientInvalid, "invalid_client: The provider rejected this connector's OAuth client")),
+        ),
+        ("failed", "[codepuppy:cancelled] Authorization was cancelled", None),
+        ("expired", "", Some((SignInFault::Expired, "expired"))),
+        ("complete", "HTTP 401", Some((SignInFault::StillWanted, "needs_auth: HTTP 401"))),
+    ] {
+        let said = Said { state: "needs_auth", sign_in: vec![state], why, stays_out: true, ..Said::default() };
+        let engine = Engine::start(said);
+        let desk = desk("came-to-nothing", &engine);
+        let failure = authorize(&desk, &request()).unwrap_err();
+        let told = match &failure {
+            AuthorizationFailure::Failed(failure) => Some((failure.fault, failure.diagnosis())),
+            AuthorizationFailure::Cancelled => None,
+        };
+        assert_eq!(told, end.map(|(fault, passed_on)| (fault, passed_on.to_owned())), "{state} {why}");
+    }
+}
+
+/// The service does not take the client this app registered there, or the user wants another account: the engine
+/// registers another one. Nothing of what is signed in goes before that: the user may still give it up.
+#[test]
+fn a_sign_in_that_begins_anew_has_the_engine_register_there_again_and_takes_nothing_away_before() {
+    let anew = json!({ "methodID": "m", "answer": { "codepuppy.anew": true } });
+    for (sign_in, wish) in [(SignIn::default(), json!({ "methodID": "m" })), (SignIn::anew(), anew)] {
+        let said = Said { state: "connected", signed_in: true, sign_in: vec!["complete"], ..Said::default() };
+        let engine = Engine::start(said);
+        let desk = desk("anew", &engine);
+        let (course, turn) = (SignInCourse::new(sign_in, || {}), desk.connectors.take_turn());
+        desk.connectors.authorize_in_turn(turn, &request(), &course).unwrap();
+        assert_eq!((engine.done(), &engine.said.lock().unwrap().wishes), (vec![SIGN_IN.to_owned()], &vec![wish]));
+    }
+}
+
+/// The engine has the service take back what it gave and forgets that, and the connector asks for a sign-in from then on.
+/// One that is off stays so.
+#[test]
+fn a_sign_out_ends_the_sign_in_in_the_engine_and_leaves_the_connector_as_it_was() {
+    const LEAVES: [&str; 2] =
+        ["POST /api/experimental/mcp/notes/disconnect", "POST /api/experimental/mcp/notes/connect"];
+    let said = || Said { state: "connected", signed_in: true, connects_to: "needs_auth", ..Said::default() };
+    let engine = Engine::start(said());
+    let desk_of_it = desk("signs-out", &engine);
+    assert_eq!(desk_of_it.connectors.sign_out(&request()), Ok(()));
+    assert_eq!(engine.done(), LEAVES);
+    let now = engine.said.lock().unwrap();
+    assert_eq!((now.state, now.signed_in), ("needs_auth", false));
+    drop(now);
+
+    // The engine does not do it: nobody is told that they are signed out.
+    let engine = Engine::start(Said { keeps: true, ..said() });
+    let desk = desk("stays-in", &engine);
+    let failure = desk.connectors.sign_out(&request()).unwrap_err();
+    assert_eq!(failure.fault, SignInFault::OutOfReach);
+    assert!(engine.said.lock().unwrap().signed_in);
 }
 
 #[test]
@@ -554,7 +744,7 @@ fn a_sign_in_is_for_the_connector_of_the_project_it_was_asked_for() {
             project: project.map(|folder| CanonicalDirectory::new(folder).unwrap()),
             ..request()
         };
-        desk.connectors.authorize(&request).unwrap();
+        authorize(&desk, &request).unwrap();
         let told = engine.said.lock().unwrap().done_in[0].clone();
         assert_eq!(told, project.unwrap_or_default(), "the engine has one of that name for everybody and one here");
     }
@@ -565,20 +755,16 @@ fn a_later_sign_in_ends_the_one_whose_page_was_closed() {
     let engine = Engine::start(Said { state: "needs_auth", sign_in: vec!["pending"], ..Said::default() });
     let desk = desk("closed-page", &engine);
     let (waits, skipped) = (desk.connectors.take_turn(), desk.connectors.take_turn());
-    assert_eq!(desk.connectors.authorize_in_turn(waits, &request()), Err(AuthorizationFailure::Cancelled));
+    let course = SignInCourse::default();
+    assert_eq!(desk.connectors.authorize_in_turn(waits, &request(), &course), Err(AuthorizationFailure::Cancelled));
     assert_eq!(engine.done(), Vec::<String>::new(), "its turn was over before it began");
 
     let connectors = Arc::clone(&desk.connectors);
-    let waiting = thread::spawn(move || connectors.authorize_in_turn(skipped, &request()));
-    let until = Instant::now() + Duration::from_secs(30);
-    while engine.pages.lock().unwrap().is_empty() {
-        assert!(Instant::now() < until, "no page was shown");
-        thread::sleep(Duration::from_millis(5));
-    }
+    let waiting = thread::spawn(move || connectors.authorize_in_turn(skipped, &request(), &course));
+    until("no page was shown", || !engine.pages.lock().unwrap().is_empty());
     desk.connectors.take_turn();
     assert_eq!(waiting.join().unwrap(), Err(AuthorizationFailure::Cancelled));
-    let given_up = "DELETE /api/integration/mcp_1/connect/oauth/con_1";
-    assert_eq!(engine.done().last().map(String::as_str), Some(given_up));
+    assert_eq!(engine.done().last().map(String::as_str), Some(GIVE_UP));
 }
 
 /// What a test of the connector `notes` is started from.
@@ -807,11 +993,9 @@ fn a_connector_that_is_off_can_be_signed_in_to_and_stays_off_until_its_package_i
     assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
     assert_eq!(engine.done(), [ADD, ADD]);
 
-    const SIGN_IN: &str = "POST /api/integration/mcp_1/connect/oauth";
-    const GIVE_UP: &str = "DELETE /api/integration/mcp_1/connect/oauth/con_1";
     for (ends, asked) in [("failed", &[ADD, SIGN_IN, GIVE_UP, ADD][..]), ("complete", &[ADD, SIGN_IN, ADD][..])] {
         engine.said.lock().unwrap().sign_in = vec![ends];
-        assert_eq!(desk.connectors.authorize(&request()).is_ok(), ends == "complete");
+        assert_eq!(authorize(&desk, &request()).is_ok(), ends == "complete");
         assert_eq!(engine.done(), asked, "{ends}");
         assert_eq!(engine.said.lock().unwrap().address, NOWHERE, "{ends}");
     }
@@ -1415,12 +1599,15 @@ fn a_package_is_neither_tested_nor_signed_in_to_through_a_connector_of_the_users
     let launch = ConnectorLaunch { directory: Some(site.clone()), ..launch };
     let tested = EngineConnectorLauncher(Arc::clone(&desk.connectors)).launch(&launch, &context);
     let request = AuthorizationRequest { project: Some(site), ..request() };
-    let signed_in = desk.connectors.authorize(&request);
+    let fault = match authorize(&desk, &request) {
+        Err(AuthorizationFailure::Failed(failure)) => Some(failure.fault),
+        Ok(_) | Err(AuthorizationFailure::Cancelled) => None,
+    };
     let said = engine.said.lock().unwrap();
     let stands = said.runs.as_ref().unwrap().config("/work/site", "notes").cloned();
     assert_eq!(
-        (tested.err().map(|failure| failure.code.as_str().to_owned()), signed_in.err(), stands),
-        (Some(CONNECTOR_OUT_OF_REACH.to_owned()), Some(AuthorizationFailure::Refused), Some(own))
+        (tested.err().map(|failure| failure.code.as_str().to_owned()), fault, stands),
+        (Some(CONNECTOR_OUT_OF_REACH.to_owned()), Some(SignInFault::OutOfReach), Some(own))
     );
 }
 

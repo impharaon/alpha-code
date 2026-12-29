@@ -277,6 +277,7 @@ fn connector(held: &HeldConnector) -> ConnectorView {
             ConnectorWait::Key => ConnectorNeed::Key,
             ConnectorWait::SignIn => ConnectorNeed::SignIn,
         }),
+        is_signed_in: held.standing.is_signed_in,
         failed_at: failed_at(held.standing.works),
     }
 }

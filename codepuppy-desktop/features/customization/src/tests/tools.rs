@@ -56,6 +56,7 @@ fn page(tools: ToolsView) -> ViewProps {
         transport: ConnectorTransport::Http,
         status: RuntimeStatus::NeedsAuth,
         needs: Some(ConnectorNeed::SignIn),
+        is_signed_in: false,
         failed_at: None,
     };
     let calendar = PartView { connector: Some(waits), ..named("日历") };

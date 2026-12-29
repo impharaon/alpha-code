@@ -1006,7 +1006,7 @@ impl DesktopHost {
                 self.is_open(window)?;
                 return self.core.borrow_mut().restart_engine(window);
             }
-            SettingsAction::SolveProblem(problem) => return self.solve_problem(window, &problem),
+            SettingsAction::SolveProblem(problem) => return self.solve_problem(window, &problem, false),
             SettingsAction::CheckForUpdates => {
                 self.is_open(window)?;
                 return self.core.borrow_mut().ask_for_updates(window);
@@ -1032,7 +1032,7 @@ impl DesktopHost {
         };
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        core.mark(StartupMilestone::InputReady);
+        core.kernel.mark(StartupMilestone::InputReady);
         if !core.windows.contains_key(&window) {
             return Err(HostError::UnknownWindow);
         }

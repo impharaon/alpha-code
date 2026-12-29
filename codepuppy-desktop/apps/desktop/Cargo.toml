@@ -285,6 +285,10 @@ name = "connector_protocol"
 path = "../../tests/scenarios/connector_protocol.rs"
 
 [[test]]
+name = "connector_accounts"
+path = "../../tests/scenarios/connector_accounts.rs"
+
+[[test]]
 name = "engine_refusals"
 path = "../../tests/scenarios/engine_refusals.rs"
 

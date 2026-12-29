@@ -316,7 +316,7 @@ fn group_row(
         // How it is, and what gets it going.
         let (word, status) = detail::standing(package, group.part);
         let word = StatusMark::new(format!("{}:status", part_key(&package.item, &group.part.id)), status).label(word);
-        let way_on = detail::way_on(package, at, group.at, group.part);
+        let way_on = detail::way_on(say, package, at, group.at, group.part);
         let permission = nodes![word].into_iter().chain(way_on).collect();
         return [title.clone().into(), DataCell::default(), DataCell::nodes(permission)];
     };

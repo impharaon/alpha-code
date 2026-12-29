@@ -118,6 +118,7 @@ const start = (
   server: ReturnType<typeof Bun.serve>,
   oauth?: ConfigMCP.OAuth,
   store: ReturnType<typeof memoryCredentials> = memoryCredentials([]),
+  anew = false,
 ) =>
   Effect.gen(function* () {
     const authorization = yield* McpOAuth.authorize({
@@ -125,6 +126,7 @@ const start = (
       target: target(new ConfigMCP.Remote({ type: "remote", url: server.url.href, ...(oauth ? { oauth } : {}) })),
       integrationID,
       methodID,
+      anew,
     })
     return { authorization, url: new URL(authorization.url) }
   }).pipe(Effect.provideService(Credential.Service, store.service))
@@ -161,6 +163,49 @@ describe("Code Puppy MCP OAuth", () => {
     expect(exit._tag).toBe("Failure")
     const message = Exit.isFailure(exit) ? String(Cause.squash(exit.cause) instanceof Error ? (Cause.squash(exit.cause) as Error).message : "") : ""
     expect(parseFailureCode(message)?.code).toBe(code)
+  })
+
+  const freePort = () => {
+    const probe = Bun.serve({ port: 0, fetch: () => new Response(null) })
+    const { port } = probe
+    probe.stop(true)
+    return port
+  }
+
+  // The browser comes back from the page of a sign-in.
+  const comesBack = (page: URL, answer: Record<string, string>) => {
+    const back = new URL(page.searchParams.get("redirect_uri")!)
+    for (const [name, value] of Object.entries({ ...answer, state: page.searchParams.get("state")! })) back.searchParams.set(name, value)
+    return Effect.promise(() => fetch(back))
+  }
+
+  // alpha-work#366: the next sign-in listens on the port of the one the user cancelled, whose page is still open.
+  test.each([
+    ["a code", { code: "of-the-cancelled-one" }],
+    ["a denial", { error: "access_denied", error_description: "user said no" }],
+  ])("a page of a cancelled sign-in that comes back with %s ends nothing of the next one, whose own page counts once", async (_, answer) => {
+    const { server, tokenRequests } = authorizationServer({})
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const oauth = { client_id: "client", callback_port: freePort() }
+        const cancelled = yield* Effect.scoped(start(server, oauth))
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { authorization, url } = yield* start(server, oauth)
+            expect(url.searchParams.get("redirect_uri")).toBe(cancelled.url.searchParams.get("redirect_uri"))
+            const late = yield* comesBack(cancelled.url, answer)
+            expect(late.status).toBe(400)
+            const page = yield* Effect.promise(() => late.text())
+            expect(page).toContain("This URL belongs to a different sign-in")
+            expect(page).not.toContain("user said no")
+            expect((yield* comesBack(url, { code: "accepted" })).status).toBe(200)
+            expect((yield* authorization.callback).access).toBe("access")
+            expect((yield* comesBack(url, { code: "once-more" })).status).toBe(409)
+          }),
+        )
+      }),
+    ).finally(() => server.stop(true))
+    expect(tokenRequests.map((body) => body.get("code"))).toEqual(["accepted"])
   })
 
   test("a rejected token exchange carries the invalid_client code and no secret", async () => {
@@ -273,6 +318,34 @@ describe("Code Puppy MCP OAuth", () => {
     // The user may still cancel: the old refresh token must keep its client.
     const row = store.rows.get(Credential.ID.make("cred_test"))?.value
     expect(row?.type === "oauth" && [(row.metadata?.client as { client_id?: string } | undefined)?.client_id, row.refresh]).toEqual(["kept", "r"])
+  })
+
+  // alpha-work#366: a service that knows the client may let the same account in without a question.
+  test("a change of account registers a fresh client: given up it leaves the sign-in there is in use, complete it takes its place", async () => {
+    const { server, registrations, revocations } = authorizationServer({})
+    const free = freePort()
+    const client = { client_id: "kept", issuer: server.url.origin, redirect_uris: ["127.0.0.1", "localhost"].map((host) => `http://${host}:${free}/callback`) }
+    const { value, ...row } = credential({ access: "old", refresh: "old-refresh", expires: Date.now() + 3_600_000, url: server.url.href })
+    const signedIn = new Credential.Info({ ...row, value: { ...value, metadata: { ...value.metadata, client } } })
+    const store = memoryCredentials([signedIn])
+    try {
+      const { url } = await Effect.runPromise(Effect.scoped(start(server, undefined, store, true)))
+      expect([url.searchParams.get("client_id"), registrations.length]).toEqual(["registered", 1])
+      expect([Array.from(store.rows.values()), revocations]).toEqual([[signedIn], []])
+      const provider = await connectProvider(new ConfigMCP.Remote({ type: "remote", url: server.url.href }), store)
+      expect(await provider.token()).toBe("old")
+
+      const next = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const { authorization, url } = yield* start(server, undefined, store, true)
+        yield* comesBack(url, { code: "of-another-account" })
+        return yield* authorization.callback
+      })))
+      expect([next.access, (next.metadata?.client as { client_id?: string } | undefined)?.client_id]).toEqual(["access", "registered"])
+      expect(store.rows.size).toBe(0)
+      expect(revocations.map((body) => [body.get("token"), body.get("client_id")])).toEqual([["old-refresh", "kept"], ["old", "kept"]])
+    } finally {
+      server.stop(true)
+    }
   })
 
   test("a client still refused after registering again ends the sign-in at once with the concrete reason", async () => {

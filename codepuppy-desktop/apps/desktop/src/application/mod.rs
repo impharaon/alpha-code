@@ -554,15 +554,7 @@ impl DesktopHost {
 
 impl HostCore {
     pub(super) fn draft_key(&self, window: WindowId) -> Option<DraftKey> {
-        let chat = self.windows.get(&window)?.chat.as_ref()?;
-        Some(DraftKey { window, workspace: chat.workspace.clone(), session: chat.session.clone() })
-    }
-
-    pub(super) fn mark(&mut self, milestone: StartupMilestone) {
-        if self.kernel.timeline.elapsed_nanos(milestone).is_none() {
-            // Recording twice is the only failure and is ruled out just above.
-            self.kernel.timeline.mark(milestone, self.kernel.clock.monotonic(), None).ok();
-        }
+        Some(self.windows.get(&window)?.chat.as_ref()?.draft(window))
     }
 
     /// The fence every approval, preview and background decision is taken under: the current account epoch and engine

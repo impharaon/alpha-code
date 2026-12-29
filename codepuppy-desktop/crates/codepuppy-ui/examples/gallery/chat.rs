@@ -262,7 +262,8 @@ fn step(key: &'static str, icon: StepIcon, verb: &str, object: &str) -> TurnStep
     TurnStep::new(key).icon(icon).verb(say(verb)).object(object)
 }
 
-/// The steps of a turn: several reads as one, words between, a command that failed, a tool of someone else.
+/// The steps of a turn: several reads as one, words between, a command that failed, a tool of someone else that wants a
+/// sign-in.
 fn steps(is_open: bool) -> Vec<Node> {
     let read = |key, object| step(key, StepIcon::Read, "读取", object).code(true);
     let failed = step("gallery/step-2", StepIcon::Terminal, "运行", "bun test --filter plan-pill").code(true);
@@ -270,6 +271,12 @@ fn steps(is_open: bool) -> Vec<Node> {
         StepDetail::Command { line: "bun test --filter plan-pill".to_owned(), wrote: "1 pass\n1 fail".into() },
         StepDetail::Error("error: script \"test\" exited with code 1".into()),
         StepDetail::Origin(say("Code Puppy 内置 · 本机").into()),
+    ]);
+    let away = step("gallery/step-4", StepIcon::Connector, "第三方工具", "context7 resolve");
+    let away = away.state(TurnStepState::Failed).end(vec![say("没成功").into()]).detail(vec![
+        StepDetail::Note(say("这个工具来自第三方，我们不显示它收到和返回的内容。").into()),
+        StepDetail::Act { words: say("登录").into(), press: GO.into() },
+        StepDetail::Origin(say("连接器 context7 · 远程").into()),
     ]);
     let options = [("名称后面", true), ("最后一列", false)].map(|(words, is_chosen)| (words.to_owned(), is_chosen));
     let answered =
@@ -289,8 +296,7 @@ fn steps(is_open: bool) -> Vec<Node> {
         step("gallery/step-3", StepIcon::Edit, "编辑", "src/billing/PlanTable.tsx")
             .code(true)
             .detail(vec![StepDetail::Note(say("这一步的输入和结果不在这里显示。").into())]),
-        step("gallery/step-4", StepIcon::Connector, "第三方工具", "context7 resolve")
-            .detail(vec![StepDetail::Note(say("这个工具来自第三方，我们不显示它收到和返回的内容。").into())]),
+        if is_open { away.open(true, GO) } else { away },
         step("gallery/step-5", StepIcon::Question, "问了你", "状态放在哪一列？")
             .end(vec![say("你选了 名称后面").into()])
             .detail(vec![StepDetail::Answers([answered].into())]),

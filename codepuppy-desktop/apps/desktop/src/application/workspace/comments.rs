@@ -111,7 +111,7 @@ impl HostCore {
                     self.begin_comment(window, line, Some(id));
                 }
             }
-            TurnAction::RemoveComment(id) => self.remove_comment(window, id),
+            TurnAction::RemoveComment(id) => self.own::<ConversationScope>().remove_comment(window, id),
             TurnAction::SaveComment | TurnAction::CancelComment => {
                 self.hold_comment(window);
                 let ended = self.conversation.end_comment(window, action == TurnAction::SaveComment);

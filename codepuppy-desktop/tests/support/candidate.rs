@@ -219,6 +219,9 @@ impl HeldAnswer {
 
 // ── the one port ────────────────────────────────────────────────────────────────────────────
 
+/// What a service of somebody else answers, where it is asked for something of its own.
+type Service = Arc<dyn Fn(&Asked) -> Option<Reply> + Send + Sync>;
+
 /// What stands behind the port an engine reaches in its fence, in the process that serves it.
 struct Serving {
     port: u16,
@@ -232,6 +235,8 @@ struct Serving {
     /// Where the application's proxy of the engine started last listens.
     proxy: Mutex<Option<u16>>,
     platform: Arc<Mutex<PlatformState>>,
+    /// A service of somebody else that has the port besides.
+    beside: Mutex<Option<Service>>,
     /// What servers at the far end of a tunnel have, by their name and the path.
     stock: Mutex<HashMap<String, (&'static str, Vec<u8>)>>,
     /// The keys nobody takes any more, each with what its service says then.
@@ -319,6 +324,10 @@ impl Serving {
 
     fn answer(&self, asked: &Asked) -> Reply {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        let beside = self.beside.lock().unwrap().clone();
+        if let Some(reply) = beside.and_then(|answers| answers(asked)) {
+            return reply;
+        }
         if asked.line != "POST /v1/chat/completions" {
             let (host, path) = (asked.headers.get("host"), asked.line.split_once(' ').unwrap().1);
             let kept = host.and_then(|host| self.stock.lock().unwrap().get(&format!("{host}{path}")).cloned());
@@ -446,6 +455,7 @@ impl Gateway {
             title: Mutex::new(TITLE.to_owned()),
             proxy: Mutex::default(),
             platform: Arc::clone(&platform.state),
+            beside: Mutex::default(),
             stock: Mutex::default(),
             refused: Mutex::default(),
             accepted: AtomicU64::default(),
@@ -500,6 +510,12 @@ impl Gateway {
     pub fn stocks(&self, address: &str, kind: &'static str, bytes: Vec<u8>) {
         let Reach::Here(serving) = &self.reach else { panic!("another process serves it") };
         serving.stock.lock().unwrap().insert(address.to_owned(), (kind, bytes));
+    }
+
+    /// Has a service of somebody else at the port as well, as the fence leaves an engine no other of this computer.
+    pub fn serves_beside(&self, answers: impl Fn(&Asked) -> Option<Reply> + Send + Sync + 'static) {
+        let Reach::Here(serving) = &self.reach else { panic!("another process serves it") };
+        *serving.beside.lock().unwrap() = Some(Arc::new(answers));
     }
 
     /// Whoever asks with `key` from now on is turned away with `status`, and told `why`.

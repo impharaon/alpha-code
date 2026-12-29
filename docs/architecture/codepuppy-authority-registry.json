@@ -3041,7 +3041,7 @@
     },
     {
       "id": "mcp-oauth-client-and-revocation",
-      "decision": "DCR identifies the client as Code Puppy; explicit MCP disconnect revokes advertised RFC 7009 tokens and clears the selected credential, and a completed replacement login revokes its old tokens (INT-mcp-and-plugin-platform I-01).",
+      "decision": "DCR identifies the client as Code Puppy; explicit MCP disconnect revokes advertised RFC 7009 tokens and clears the selected credential, and a completed replacement login revokes its old tokens (INT-mcp-and-plugin-platform I-01). A sign-in for another account registers a fresh client and keeps the stored one until it succeeds, and a redirect that names another sign-in ends nothing.",
       "adr": [
         "ADR-047"
       ],
@@ -3062,6 +3062,14 @@
         {
           "file": "packages/core/test/codepuppy-mcp-oauth.test.ts",
           "name": "successful reauthorization revokes the previous tokens after the exchange"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-oauth.test.ts",
+          "name": "a change of account registers a fresh client: given up it leaves the sign-in there is in use, complete it takes its place"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-oauth.test.ts",
+          "name": "a page of a cancelled sign-in that comes back with %s ends nothing of the next one, whose own page counts once"
         },
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",

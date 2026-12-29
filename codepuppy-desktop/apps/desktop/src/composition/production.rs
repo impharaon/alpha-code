@@ -66,7 +66,7 @@ use super::{
 };
 use crate::application::ConnectorAppsPort;
 use crate::application::approval_desk::EgressDesk;
-use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
+use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, CustomizationServices};
 use crate::application::system::SystemPorts;
 use crate::application::{PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, environment_keys, process_endpoints};
@@ -939,7 +939,7 @@ pub fn production_ports(
             let verifier = Arc::new(CatalogSignatureVerifier::new(Arc::new(Ed25519Verifier)));
             Some(CatalogSource::published(&origin, verifier)?.shipping(SHIPPED_CATALOG))
         }),
-        authorizer: connectors.clone().map(|connectors| connectors as Arc<dyn ConnectorSignIns>),
+        authorizer: connectors.clone().map(|connectors| connectors as _),
         launcher: connectors
             .map(|connectors| Arc::new(EngineConnectorLauncher(connectors)) as Arc<dyn ConnectorLauncher>),
         preinstalled,

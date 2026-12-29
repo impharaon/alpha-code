@@ -259,6 +259,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             tool: String::from("draw"),
             view: None,
         }])),
+        failed_connectors: Some(Box::new(vec![String::from("feishu")])),
         readings: None,
         picture: None,
         video: Some(Box::new(VideoProgress {
@@ -299,9 +300,11 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     assert_eq!((facts.subagent, facts.video), (said.subagent.clone(), said.video.clone()));
     assert_eq!(facts.file, said.file, "to the letter: it is opened by that");
     assert_eq!(facts.install, Some(Box::new(install(&format!("GitHub token={REDACTED}")))));
-    // Which calls they were is said of a stranger too: what goes on after one is told by that.
-    let connector_calls = said.connector_calls;
-    let nothing_else = CallFacts { time: span(1_000, 13_000), connector_calls, ..CallFacts::default() };
+    // Which calls they were is said of a stranger too: what goes on after one is told by that, and whom to sign in to
+    // after one that failed.
+    let CallFacts { connector_calls, failed_connectors, .. } = said;
+    let time = span(1_000, 13_000);
+    let nothing_else = CallFacts { time, connector_calls, failed_connectors, ..CallFacts::default() };
     // Whether it is the first report that says all of it or a later one.
     for reports in [&reports[..], &reports[1..2]] {
         let (about, facts) = shown(ToolOrigin::Mcp, reports);

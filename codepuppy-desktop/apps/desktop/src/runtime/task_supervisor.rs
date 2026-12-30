@@ -23,14 +23,18 @@
 //! [`SerialLane::stop_until`] take the moment the caller has to be done. A worker that does not return by
 //! then is left behind instead of waited for, and begins nothing more; [`SerialLane::end`] says of
 //! everything else that was accepted whether it was begun.
+//!
+//! What waits for somebody outside for as long as that takes would hold up a lane: it is done beside the lanes, by a
+//! [`Crew`], which is bounded, told to end and waited for like them.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::lock;
 use super::write_gate::WriteGate;
 
 /// Work items one lane holds at once before it refuses more: those that wait, the one that runs and
@@ -497,6 +501,147 @@ impl<T: Send + 'static, M> Drop for SerialLane<T, M> {
     }
 }
 
+/// Why nobody did, or nobody finished, what was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undone {
+    /// Nothing of it ran, and nothing ever will.
+    Refused(TaskSubmitError),
+    /// It ended inside its work: it may have done a part of it.
+    BrokeOff,
+}
+
+/// Work that waits for somebody outside, each for as long as that takes: for an engine, a service, the user. On a
+/// [`SerialLane`] everything behind it would wait as well, so here each item has a thread of its own, for as many at once
+/// as there are places. One more is refused and never waits for a place: whoever asked looks again anyway.
+///
+/// While there is nothing to do there is no thread. All clones are the same crew.
+#[derive(Clone)]
+pub struct Crew(Arc<CrewShared>);
+
+struct CrewShared {
+    name: String,
+    places: usize,
+    state: Mutex<CrewState>,
+    /// One of them came back, or all of them are to.
+    moved: Condvar,
+}
+
+#[derive(Default)]
+struct CrewState {
+    at_work: usize,
+    is_closed: bool,
+}
+
+impl std::fmt::Debug for Crew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Crew").field("at_work", &self.at_work()).finish_non_exhaustive()
+    }
+}
+
+/// The place of one item, given back when it is gone.
+struct CrewPlace(Arc<CrewShared>);
+
+impl Drop for CrewPlace {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        // One that was left behind has none any more.
+        state.at_work = state.at_work.saturating_sub(1);
+        drop(state);
+        self.0.moved.notify_all();
+    }
+}
+
+/// Tells whoever asked that nobody does it, unless it was done before this is gone.
+struct Asked<F: FnOnce(Undone)> {
+    undone: Option<F>,
+    why: Undone,
+}
+
+impl<F: FnOnce(Undone)> Drop for Asked<F> {
+    fn drop(&mut self) {
+        if let Some(undone) = self.undone.take() {
+            undone(self.why);
+        }
+    }
+}
+
+impl Crew {
+    pub fn new(name: &str, places: usize) -> Self {
+        let (state, moved) = (Mutex::default(), Condvar::new());
+        Self(Arc::new(CrewShared { name: name.to_owned(), places, state, moved }))
+    }
+
+    /// Has `work` done beside the caller, who neither waits for it nor ever does it. Where nobody does, or it breaks off,
+    /// `undone` hears why: there whoever counted it as asked for takes that back or tells the user, so nobody can miss a
+    /// refusal. That comes before this returns, on this thread, so nothing is held here that `undone` takes. Returns
+    /// whether somebody is at it.
+    pub fn begin(&self, work: impl FnOnce() + Send + 'static, undone: impl FnOnce(Undone) + Send + 'static) -> bool {
+        let mut asked = Asked { undone: Some(undone), why: Undone::Refused(TaskSubmitError::WorkerStopped) };
+        let place = match self.place() {
+            Ok(place) => place,
+            Err(why) => {
+                asked.why = Undone::Refused(why);
+                return false;
+            }
+        };
+        let runs = move || {
+            // Given back last: whoever waits for it finds everything done and everything it had let go.
+            let _place = place;
+            let mut asked = asked;
+            asked.why = Undone::BrokeOff;
+            work();
+            asked.undone = None;
+        };
+        // Without a thread all of it is dropped here as it is, and `undone` hears that it was refused.
+        std::thread::Builder::new().name(self.0.name.clone()).spawn(runs).is_ok()
+    }
+
+    fn place(&self) -> Result<CrewPlace, TaskSubmitError> {
+        let mut state = lock(&self.0.state);
+        if state.is_closed {
+            return Err(TaskSubmitError::WorkerStopped);
+        }
+        if state.at_work >= self.0.places {
+            return Err(TaskSubmitError::QueueFull);
+        }
+        state.at_work += 1;
+        Ok(CrewPlace(Arc::clone(&self.0)))
+    }
+
+    /// How many items are at work.
+    pub fn at_work(&self) -> usize {
+        lock(&self.0.state).at_work
+    }
+
+    /// For the work itself: waits for `time` before it tries again. `false`, and at once, when it is to end.
+    pub fn rest(&self, time: Duration) -> bool {
+        let state = lock(&self.0.state);
+        let rested = self.0.moved.wait_timeout_while(state, time, |state| !state.is_closed);
+        !rested.unwrap_or_else(PoisonError::into_inner).0.is_closed
+    }
+
+    /// For the work itself: whether it is to end.
+    pub fn is_closed(&self) -> bool {
+        lock(&self.0.state).is_closed
+    }
+
+    /// Takes nothing more and has what is at work end, without waiting.
+    pub fn close(&self) {
+        lock(&self.0.state).is_closed = true;
+        self.0.moved.notify_all();
+    }
+
+    /// [`Self::close`], and waits until `deadline` for what is at work. Returns how much of it did not come back: that is
+    /// left behind and never waited for again.
+    pub fn stop_until(&self, deadline: Instant) -> usize {
+        self.close();
+        let left = deadline.saturating_duration_since(Instant::now());
+        let state = lock(&self.0.state);
+        let waited = self.0.moved.wait_timeout_while(state, left, |state| state.at_work > 0);
+        std::mem::take(&mut waited.unwrap_or_else(PoisonError::into_inner).0.at_work)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -799,5 +944,87 @@ mod tests {
         }
         assert_eq!(lane.drain(), [LaneOutcome::Aborted { meta: 0 }]);
         assert_eq!((lane.pending(), lane.is_running()), (0, true));
+    }
+
+    /// What `undone` hears of an item, for a case that waits for it.
+    fn hears() -> (impl FnOnce(Undone) + Send + 'static, mpsc::Receiver<Undone>) {
+        let (says, said) = mpsc::channel();
+        (move |why| says.send(why).unwrap(), said)
+    }
+
+    /// Red without [`Crew`]: a start on a thread nobody counts takes the third item, and nobody hears of one refused.
+    #[test]
+    fn a_crew_does_its_items_beside_each_other_and_says_of_one_more_that_it_is_refused() {
+        const LONG: Duration = Duration::from_secs(20);
+        let crew = Crew::new("test-crew", 2);
+        let (begun, begins) = mpsc::channel();
+        let opens: [mpsc::Sender<()>; 2] = std::array::from_fn(|at| {
+            let ((open, wait), begun) = (mpsc::channel::<()>(), begun.clone());
+            let work = move || {
+                begun.send(at).unwrap();
+                wait.recv().ok();
+            };
+            crew.begin(work, |why| panic!("it is done: {why:?}"));
+            open
+        });
+        // Neither waits for the other: both are at it before any of them may end.
+        let mut both = [(); 2].map(|()| begins.recv_timeout(LONG).unwrap());
+        both.sort_unstable();
+        assert_eq!((both, crew.at_work()), ([0, 1], 2));
+        let (undone, said) = hears();
+        crew.begin(|| panic!("there is no place for it"), undone);
+        assert_eq!(said.try_recv(), Ok(Undone::Refused(TaskSubmitError::QueueFull)), "before the caller goes on");
+
+        // A place that is free again takes what was refused.
+        opens[0].send(()).unwrap();
+        let state = lock(&crew.0.state);
+        let freed = crew.0.moved.wait_timeout_while(state, LONG, |state| state.at_work == 2).unwrap();
+        assert!(!freed.1.timed_out());
+        drop(freed);
+        let (ends, ended) = mpsc::channel();
+        crew.begin(move || ends.send(()).unwrap(), |why| panic!("there is a place: {why:?}"));
+        ended.recv_timeout(LONG).unwrap();
+        opens[1].send(()).unwrap();
+        assert_eq!(crew.stop_until(Instant::now() + LONG), 0);
+    }
+
+    /// Red where only a refusal is told of: whoever counted the item as asked for would count it so for good.
+    #[test]
+    fn an_item_that_breaks_off_says_so_and_gives_its_place_back() {
+        let crew = Crew::new("test-crew-breaks", 1);
+        let (undone, said) = hears();
+        crew.begin(|| panic!("it ends inside this item"), undone);
+        assert_eq!(said.recv_timeout(Duration::from_secs(20)), Ok(Undone::BrokeOff));
+        assert_eq!(crew.stop_until(Instant::now() + Duration::from_secs(20)), 0);
+        let (undone, said) = hears();
+        crew.begin(|| panic!("it was closed"), undone);
+        assert_eq!(said.try_recv(), Ok(Undone::Refused(TaskSubmitError::WorkerStopped)));
+    }
+
+    /// Red without the end of a crew: what rests before it tries again would rest on for a minute, and nobody waits for it.
+    #[test]
+    fn the_end_of_a_crew_wakes_what_rests_waits_for_it_and_leaves_behind_what_does_not_return() {
+        let crew = Crew::new("test-crew-ends", 2);
+        let (rests, came) = (crew.clone(), Arc::new(AtomicBool::new(false)));
+        let comes = Arc::clone(&came);
+        let work = move || {
+            assert!(!rests.rest(Duration::from_secs(60)) && rests.is_closed());
+            comes.store(true, Ordering::SeqCst);
+        };
+        crew.begin(work, |why| panic!("{why:?}"));
+        let begun = Instant::now();
+        assert_eq!(crew.stop_until(begun + Duration::from_secs(30)), 0);
+        assert!(came.load(Ordering::SeqCst), "it came to its end before anybody went on");
+        assert!(begun.elapsed() < Duration::from_secs(30));
+
+        let crew = Crew::new("test-crew-wedged", 1);
+        let (open, wait) = mpsc::channel::<()>();
+        let work = move || {
+            wait.recv().ok();
+        };
+        crew.begin(work, |why| panic!("{why:?}"));
+        assert_eq!(crew.stop_until(Instant::now()), 1, "it is left behind");
+        assert_eq!(crew.stop_until(Instant::now() + Duration::from_secs(60)), 0, "and not waited for again");
+        open.send(()).unwrap();
     }
 }

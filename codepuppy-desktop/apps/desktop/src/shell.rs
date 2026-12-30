@@ -468,8 +468,8 @@ impl WindowShell {
         }
     }
 
-    /// Has `work` run once, on a thread of its own, when this window has drawn its first frame. One nobody
-    /// sees is not drawn, and then it runs after [`DRAWN_WITHIN`].
+    /// Has `work` run once, beside the window, when this has drawn its first frame. One nobody sees is not drawn, and then
+    /// it runs after [`DRAWN_WITHIN`].
     pub(crate) fn once_drawn(&mut self, work: impl Fn() + Send + Sync + 'static) {
         self.once_drawn = Some((Instant::now(), Arc::new(work)));
     }
@@ -1159,8 +1159,12 @@ impl WindowShell {
 /// shows. The automations are due whatever page is open, so every window keeps them going.
 fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     let is_due = |(since, _): &mut (Instant, _)| shell.drawn.get() || since.elapsed() > DRAWN_WITHIN;
-    if let Some((_, work)) = shell.once_drawn.take_if(is_due) {
-        std::thread::Builder::new().name(String::from("once-drawn")).spawn(move || work()).ok();
+    if let Some((since, work)) = shell.once_drawn.take_if(is_due) {
+        let runs = Arc::clone(&work);
+        if !shell.host.beside(move || runs()) {
+            // Nobody can now: it waits for the next look.
+            shell.once_drawn = Some((since, work));
+        }
     }
     for launch in shell.host.later_launches() {
         shell.take_launch(launch);
@@ -1370,6 +1374,40 @@ mod tests {
         }
         assert_ne!(ran.recv().unwrap(), std::thread::current().id());
         assert!(ran.recv().is_err(), "it ran twice");
+    }
+
+    /// Red where the work is gone once it was refused: what waited for the first frame would never be done.
+    #[test]
+    fn what_waits_for_the_first_frame_waits_on_where_nobody_can_run_it_yet() {
+        let root = std::env::temp_dir().join("cp-shell-once-drawn-refused");
+        let host = desktop_host(&run_at(Some(&root)).unwrap(), None).unwrap();
+        let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+        let waits = Arc::new(Mutex::new(waits));
+        let holds = || {
+            let waits = Arc::clone(&waits);
+            move || {
+                waits.lock().unwrap_or_else(PoisonError::into_inner).recv().ok();
+            }
+        };
+        while host.beside(holds()) {}
+        let (runs, ran) = std::sync::mpsc::channel();
+        let mut window = host.open_window(Surface::Models);
+        window.once_drawn(move || runs.send(()).unwrap());
+        let mut rt = window.app("Code Puppy (test)").headless_runtime(WINDOW_SIZE, Env::new(false, 2.0));
+        for _ in 0..3 {
+            rt.frame(0.1);
+        }
+        assert!(ran.try_recv().is_err(), "nobody can");
+        drop(goes_on);
+        let late = Instant::now() + Duration::from_secs(20);
+        while !host.beside(|| ()) {
+            assert!(Instant::now() < late, "nobody is free again");
+            std::thread::yield_now();
+        }
+        for _ in 0..3 {
+            rt.frame(0.1);
+        }
+        assert_eq!((ran.recv(), ran.recv().is_err()), (Ok(()), true), "it runs, and once");
     }
 
     /// #1753: the last window of macOS stays for the Dock, and only that one.

@@ -132,10 +132,10 @@ use super::pinned_files::{NotThere, PINNED_FILES_MANIFEST, PinnedFiles};
 use super::runtimes::PinnedRuntimes;
 use super::services::{Installed, Services};
 use super::system::engine_logs;
-use super::{CompositionError, PlatformWriteHardening, owned};
+use super::{CompositionError, PlatformWriteHardening, host_crew, owned};
 use crate::application::approval_desk::{EgressDesk, WriteFence};
 use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
-use crate::runtime::{AcquireError, RuntimeDiagnostics, StartFailure, StopReport};
+use crate::runtime::{AcquireError, Crew, RuntimeDiagnostics, StartFailure, StopReport};
 
 /// How often a start under way looks whether anybody still waits for it.
 const CANCEL_POLL: Duration = Duration::from_millis(10);
@@ -1373,6 +1373,8 @@ pub struct ManagedEngineActivator {
     page_drawer: PageDrawer,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
+    /// Does what a start does not wait for, once the composition handed it over.
+    crew: OnceLock<Crew>,
     /// The one its supervisor tells the time by.
     clock: Arc<dyn ClockPort>,
     next: AtomicU64,
@@ -1837,6 +1839,7 @@ impl ManagedEngineActivator {
             homebrew: HOMEBREW.map(PathBuf::from).to_vec(),
             asks_login_shell: false,
             egress: OnceLock::new(),
+            crew: OnceLock::new(),
             clock,
             next: AtomicU64::new(0),
             taken_back: AtomicU64::new(0),
@@ -2096,7 +2099,7 @@ impl ManagedEngineActivator {
                 Some(profile) => shell.fenced(profile, leaves),
                 None => shell,
             };
-            login_shell::ask(&self.layout, shell, || !start.cancel.is_cancelled());
+            login_shell::ask(&self.layout, shell, || !start.cancel.is_cancelled(), self.crew());
         }
         let mut models = self.models_of(start.account_epoch)?;
         // One that starts without a good credential is replaced once there is one.
@@ -2525,9 +2528,16 @@ impl ManagedEngineActivator {
     fn clean_up_beside(&self, engine: &Arc<KnownEngine>) {
         if self.desk.answers.get().is_some_and(SidecarAnswers::has_a_contained_connector) {
             let engine = Arc::clone(engine);
-            thread::spawn(move || engine.launches.clean_up(&|place| engine.reaches(place)));
+            // Where nobody can now, it is done as soon as Docker is asked for something.
+            self.crew().begin(move || engine.launches.clean_up(&|place| engine.reaches(place)), |_| ());
         }
     }
+
+    /// That of the host, or one of its own where a start has none.
+    fn crew(&self) -> &Crew {
+        self.crew.get_or_init(host_crew)
+    }
+
     fn is_host_wiring_complete(&self) -> bool {
         self.egress.get().is_some()
             && self.desk.credentials.account.get().is_some()
@@ -2754,6 +2764,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.desk.credentials.account.set(account).ok();
     }
 
+    fn work_beside(&self, crew: Crew) {
+        self.crew.set(crew).ok();
+    }
+
     fn draw_pages_with(&self, drawer: Arc<dyn PagePort>) {
         self.page_drawer.set(drawer).ok();
     }
@@ -2842,7 +2856,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
         let resources = self.config.install.entry.parent()?;
-        Some(Arc::new(PinnedRuntimes::of(&self.files, resources, &self.layout)))
+        Some(Arc::new(PinnedRuntimes::of(&self.files, resources, &self.layout, self.crew().clone())))
     }
 
     fn code_tools(&self) -> Option<Arc<dyn CodeTools>> {

@@ -289,6 +289,8 @@ impl Lanes {
 /// What the host has for every use case and none of them owns.
 pub(super) struct Kernel {
     pub(super) lanes: Lanes,
+    /// What waits for somebody outside is done beside the lanes, and ends with them.
+    pub(super) crew: Crew,
     /// Has the windows look for what a lane or a terminal has for them. Without a window on a screen
     /// nobody is woken.
     pub(super) waker: Waker,
@@ -336,15 +338,16 @@ impl Kernel {
 
     pub(super) fn start(
         diagnostics: Arc<RuntimeDiagnostics>,
+        crew: Crew,
         writes: Arc<WriteGate>,
-        clock: Arc<dyn ClockPort>,
-        ids: Arc<dyn IdMintPort>,
+        (clock, ids): (Arc<dyn ClockPort>, Arc<dyn IdMintPort>),
         locale: Locale,
         timeline: StartupTimeline,
     ) -> Self {
         let waker = Waker::default();
         Self {
             lanes: Lanes::start(&diagnostics, &writes, &waker),
+            crew,
             waker,
             look_ups: LookUps::default(),
             writes,

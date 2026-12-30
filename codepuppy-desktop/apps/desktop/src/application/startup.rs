@@ -420,9 +420,10 @@ impl HostCore {
     }
 
     /// Ends every background worker, all of them by `deadline`. One that does not return is left
-    /// behind.
-    fn stop_lanes(&mut self, deadline: Instant) {
+    /// behind. Returns how many of those worked beside the lanes.
+    fn stop_lanes(&mut self, deadline: Instant) -> usize {
         // None accepts anything more before the first is waited for, so they end side by side.
+        self.kernel.crew.close();
         self.settings.close();
         for lane in LaneName::all() {
             self.kernel.lane(lane).close();
@@ -433,6 +434,7 @@ impl HostCore {
             let soon = deadline.min(Instant::now() + DROP_GRACE);
             self.kernel.lane(lane).stop_until(if lane.is_left() { soon } else { deadline });
         }
+        self.kernel.crew.stop_until(deadline)
     }
 
     /// Waits until everything the start restores is there. Off the frame only.
@@ -573,6 +575,11 @@ impl DesktopHost {
         }
     }
 
+    /// Has `work` done beside the lanes ([`crate::runtime::Crew`]). Returns whether somebody is at it.
+    pub(crate) fn beside(&self, work: impl FnOnce() + Send + 'static) -> bool {
+        self.core.borrow().kernel.crew.begin(work, |_| ())
+    }
+
     /// Has `wake` called, on any thread, when a lane has finished something or a terminal has output: a
     /// window nobody touches draws nothing by itself.
     pub(crate) fn wake_on_news(&self, wake: impl Fn() + Send + Sync + 'static) {
@@ -628,8 +635,9 @@ impl DesktopHost {
         if let Some(instance) = &core.kernel.instance {
             instance.close();
         }
-        // Nothing due starts any more.
+        // Nothing due starts any more, and what waits for somebody outside waits no longer.
         core.kernel.ticker = None;
+        core.kernel.crew.close();
         core.system.updates().stop();
         core.runtimes.stop();
         core.take_back_sends(|_| true);
@@ -654,13 +662,13 @@ impl DesktopHost {
             core.finish_lanes(deadline);
         }
         let unwiped = core.finish_epoch_wipe(deadline);
-        core.stop_lanes(deadline);
+        let beside = core.stop_lanes(deadline);
         // A lane may have opened one that was asked for before.
         let terminals = end_terminals();
         let left = core.end_lanes();
         ShutdownReport {
             owned_children_remaining: engines.owned_children_remaining + terminals,
-            unconfirmed_work: left.unconfirmed + usize::from(unwiped),
+            unconfirmed_work: left.unconfirmed + beside + usize::from(unwiped),
             work_not_begun: left.not_begun,
             ..engines
         }
@@ -680,6 +688,10 @@ impl DesktopHost {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
     use codepuppy_contracts::entities::CanonicalDirectory;
     use codepuppy_platform::{InstanceClaim, claim_root};
     use codepuppy_ui::host::Env;
@@ -735,5 +747,38 @@ mod tests {
         assert!(claim_root(&other).unwrap().is_some(), "a place nobody goes by is still taken");
         host.answer_launches(claim(&own)).unwrap();
         assert!(host.core.borrow().kernel.root_ownership().is_some_and(|ownership| ownership.is_of(&own)));
+    }
+
+    /// What waits for somebody outside is told to end with the host, and waited for. Red where it has a thread nobody knows
+    /// of: the host would be gone while it goes on. What does not end is said to be left.
+    #[test]
+    fn the_end_of_a_host_waits_for_what_is_done_beside_its_lanes() {
+        let name = HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let open = |which: &str| {
+            let root = std::env::temp_dir().join(format!("cp-beside-{}-{which}", name.as_str()));
+            desktop_host(&run_at(Some(&root)).unwrap(), None).unwrap()
+        };
+        let host = open("rests");
+        let (crew, has_ended) = (host.core.borrow().kernel.crew.clone(), Arc::new(AtomicBool::new(false)));
+        let (rests, ends) = (crew.clone(), Arc::clone(&has_ended));
+        let work = move || {
+            // As whoever asks an engine once more after a while.
+            while rests.rest(Duration::from_secs(60)) {}
+            ends.store(true, Ordering::SeqCst);
+        };
+        assert!(host.beside(work));
+        let report = host.shutdown(Duration::from_secs(30));
+        assert!(has_ended.load(Ordering::SeqCst), "the host is gone before it");
+        assert_eq!((report.unconfirmed_work, crew.at_work()), (0, 0));
+        assert!(!host.beside(|| panic!("the host has ended")));
+
+        let host = open("does-not-end");
+        let (goes_on, waits) = mpsc::channel::<()>();
+        let work = move || {
+            waits.recv().ok();
+        };
+        assert!(host.beside(work));
+        assert_eq!(host.shutdown(Duration::from_secs(1)).unconfirmed_work, 1);
+        drop(goes_on);
     }
 }

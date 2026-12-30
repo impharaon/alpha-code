@@ -86,7 +86,7 @@ use self::egress::EngineEgress;
 use self::engine::LazyEngine;
 use self::local::{LexicalWorkspaces, LocalPreviewAuthority, WorkspaceRoots, workspace_file_reader};
 use self::projects::UserProjects;
-use crate::runtime::RuntimeDiagnostics;
+use crate::runtime::{Crew, DEFAULT_CAPACITY, RuntimeDiagnostics};
 
 /// Storage hardening backed by the platform adapter (storage may not use OS APIs itself).
 #[derive(Clone, Copy, Debug, Default)]
@@ -420,6 +420,7 @@ impl Composition {
             account_link,
             runtimes,
             diagnostics,
+            crew,
             start,
         } = environment;
         // The host's own preview authority names real workspace files, so they are read here too; an
@@ -476,6 +477,7 @@ impl Composition {
             account_link,
             runtimes,
             diagnostics,
+            crew,
             start,
             runtime_snapshot: self.runtime_snapshot.clone(),
             custom_providers: self.custom_providers.clone(),
@@ -660,6 +662,8 @@ pub struct HostEnvironment {
     /// The large parts of the application that are fetched; `None` where nothing fetches them.
     pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
+    /// Does what the adapters above wait with for somebody outside. The host ends it.
+    pub crew: Crew,
     pub start: StartOrder,
 }
 
@@ -705,6 +709,7 @@ impl HostEnvironment {
             account_link: None,
             runtimes: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),
+            crew: host_crew(),
             start: StartOrder::BeforeFirstFrame,
         }
     }
@@ -713,6 +718,11 @@ impl HostEnvironment {
     pub fn registry() -> Option<EnvironmentsV1> {
         EnvironmentsV1::locked().ok()
     }
+}
+
+/// The one that works beside the lanes of a host.
+fn host_crew() -> Crew {
+    Crew::new("codepuppy-beside", DEFAULT_CAPACITY)
 }
 
 /// Ids unique across restarts: seeded with the boot time and a random nonce, so an id minted in
@@ -776,6 +786,7 @@ pub(crate) struct HostParts {
     pub account_link: Option<Arc<AccountLink>>,
     pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
+    pub crew: Crew,
     pub start: StartOrder,
     pub runtime_snapshot: ExtensionRuntimeSnapshotStore,
     pub custom_providers: CustomProvidersFileStore,

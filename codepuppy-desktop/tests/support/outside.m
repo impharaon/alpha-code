@@ -317,15 +317,21 @@ static CGPoint pointer(void) {
   return at;
 }
 
-/// The window the system would hand a click at `at`: the uppermost one there that takes any.
-static pid_t whose(CGPoint at, NSNumber **window) {
-  for (NSDictionary *one in windows(0, kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)) {
-    NSArray *rect = one[@"rect"];
-    CGRect there = CGRectMake([rect[0] doubleValue], [rect[1] doubleValue], [rect[2] doubleValue], [rect[3] doubleValue]);
-    if (!CGRectContainsPoint(there, at)) continue;
-    if (window) *window = one[@"window"];
-    return [one[@"process"] intValue];
-  }
+static id on_main(id (^work)(void)) {
+  __block id said;
+  dispatch_sync(dispatch_get_main_queue(), ^{ said = work(); });
+  return said;
+}
+
+/// The program whose window the system hands a click at `at`. The system itself is asked: over the whole screen, and above
+/// every ordinary window, lie some of the Dock and of the notification center that let a click through.
+static pid_t whose(CGPoint at) {
+  CGFloat height = CGDisplayBounds(CGMainDisplayID()).size.height;
+  NSNumber *number = on_main(^id {
+    return @([NSWindow windowNumberAtPoint:NSMakePoint(at.x, height - at.y) belowWindowWithWindowNumber:0]);
+  });
+  for (NSDictionary *one in windows(0, kCGWindowListOptionOnScreenOnly))
+    if ([one[@"window"] isEqual:number]) return [one[@"process"] intValue];
   return 0;
 }
 
@@ -362,9 +368,9 @@ static id with_pointer(id (^work)(void)) {
 static id touch(NSDictionary *ask) {
   CGPoint at = CGPointMake([ask[@"x"] doubleValue], [ask[@"y"] doubleValue]);
   return with_pointer(^id {
-    if (whose(at, NULL) != [ask[@"process"] intValue]) return @"another window is there";
+    if (whose(at) != [ask[@"process"] intValue]) return @"another window is there";
     if (!point(kCGEventMouseMoved, at)) return @"a hand moved the pointer";
-    if (whose(at, NULL) != [ask[@"process"] intValue]) return @"another window is there";
+    if (whose(at) != [ask[@"process"] intValue]) return @"another window is there";
     point(kCGEventLeftMouseDown, at);
     point(kCGEventLeftMouseUp, at);
     return @YES;
@@ -404,12 +410,6 @@ static _Atomic BOOL is_dragging;
 }
 @end
 
-static id on_main(id (^work)(void)) {
-  __block id said;
-  dispatch_sync(dispatch_get_main_queue(), ^{ said = work(); });
-  return said;
-}
-
 /// Drags `file` from a window of this program at `from` onto the window of `process` at `to`, points of the screen.
 static id drag(NSDictionary *ask) {
   if (is_unseen()) return @"the pointer belongs to whoever works here";
@@ -437,8 +437,8 @@ static id drag(NSDictionary *ask) {
   outcome = -1;
   is_dragging = NO;
   id said = with_pointer(^id {
-    if (whose(from, NULL) != getpid()) return @"another window is over the one the file is in";
-    if (whose(to, NULL) != process) return @"another window is over the one the file goes to";
+    if (whose(from) != getpid()) return @"another window is over the one the file is in";
+    if (whose(to) != process) return @"another window is over the one the file goes to";
     if (!point(kCGEventMouseMoved, from)) return @"a hand moved the pointer";
     point(kCGEventLeftMouseDown, from);
     BOOL stays = YES;
@@ -446,7 +446,7 @@ static id drag(NSDictionary *ask) {
       stays = point(kCGEventLeftMouseDragged, CGPointMake(from.x + (to.x - from.x) * step / 20, from.y + (to.y - from.y) * step / 20));
     for (int wait = 0; stays && wait < 10; wait++) stays = point(kCGEventLeftMouseDragged, to);
     // The button is let go of over the file's own window when something is not as it was: nothing is dropped there.
-    BOOL is_there = stays && whose(to, NULL) == process;
+    BOOL is_there = stays && whose(to) == process;
     if (!is_there) point(kCGEventLeftMouseDragged, from);
     point(kCGEventLeftMouseUp, is_there ? to : from);
     for (int wait = 0; outcome < 0 && wait < 100; wait++) usleep(20 * 1000);

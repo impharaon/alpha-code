@@ -1657,13 +1657,14 @@ impl SessionService {
                 Some(chat) if rec.place.engine().is_none() && !was_sent_to.contains(&chat) => {
                     never_began.insert(chat);
                 }
-                // Until an engine says whether it was told of this one, that is in the list as the user left it.
-                Some(chat) if rec.place.engine().is_some() => {
+                // Until an engine says whether it was told of this one, that is in the list as the user left it, wherever its
+                // message is by now.
+                Some(chat) => {
                     let PromptSubmissionSnapshot { directory, text, .. } = &rec.submission;
                     self.snapshot.chat_used(chat.clone(), directory.clone(), Some(text.as_str()));
                     self.unproven.insert(chat);
                 }
-                _ => {}
+                None => {}
             }
             match (rec.place, rec.wish) {
                 (OutgoingPlace::Here { prior_engine: None }, OutgoingWish::Drop) => {

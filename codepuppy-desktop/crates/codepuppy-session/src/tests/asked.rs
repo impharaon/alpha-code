@@ -13,7 +13,7 @@ use super::{account, definite, dir, here, key, session, signs_in};
 use crate::left_by_another::Whose;
 use crate::outgoing::{LiveEngine, OutgoingPlace, OutgoingStep, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
 use crate::prompt::PromptOrigin;
-use crate::service::{PreparedPrompt, SessionService};
+use crate::service::{PreparedPrompt, PromptReceipt, SessionService};
 use crate::{AttachmentRef, Command, Draft, DraftKey, ModelPick, Question, UnsentTexts};
 
 const CHAT: &str = "ses_asked";
@@ -395,6 +395,48 @@ fn a_chat_that_was_to_begin_is_in_the_list_until_an_engine_has_none_and_in_the_n
         assert_eq!((&again, sent.submission.session_id.as_ref()), (&first, Some(&chat)), "{what}");
         assert_eq!((&sent.key, sent.starts_chat), (&slot, true), "{what}");
         assert_eq!(seen(&next, &slot).0, written, "{what}");
+    }
+}
+
+/// The first message was handed over, nobody heard what became of it, and the engine says that it does not have it; or that
+/// engine ended before it was given the message. The application is gone before the user or another engine goes on with it,
+/// and nobody asks for it in the next run. The user finds it all the same: it is in the new chat, or its chat is in the
+/// list, and in the new chat once an engine has none. Red before: it was in neither.
+#[test]
+fn what_was_to_begin_a_chat_and_to_go_out_again_is_found_in_the_next_run() {
+    for is_handed_over in [true, false] {
+        let ((mut sessions, slot), ids) = (new_chat("the first"), SequentialIdMint::default());
+        let (choice, on) = ((Some(model("mine")), None, true), EngineGeneration::new(1));
+        sessions.prepare_outgoing_submission(&slot, choice, dir(), PromptDelivery::Queue, &ids, &[]).unwrap();
+        let first = sessions.snapshot().outgoing.keys().next().cloned().unwrap();
+        let chat = sessions.leave_unsent_outgoing(&first).unwrap();
+        let there = DraftKey { session: Some(chat.clone()), ..slot.clone() };
+        sessions.apply(Command::ChatShown { key: there.clone() }).unwrap();
+        sessions.apply(Command::EditDraft { key: there, text: String::from("and then") }).unwrap();
+        sessions.begin_outgoing_step(&OutgoingStep::Save { id: first.clone(), for_engine: Some(on) });
+        sessions.settle_outgoing_save(&first, Some(on), true, 0);
+        if is_handed_over {
+            sessions.begin_outgoing_step(&OutgoingStep::Send { id: first.clone(), engine: on });
+            sessions.end_outgoing_send(&first, Some(on), PromptReceipt::unanswered(), true);
+            sessions.begin_outgoing_step(&OutgoingStep::Ask { id: first.clone(), engine: on, session: chat.clone() });
+            sessions.settle_outgoing_ask(&first, on, QueuedProbe::Absent, false, 0);
+        } else {
+            sessions.begin_outgoing_step(&OutgoingStep::ResetToHere { id: first.clone() });
+        }
+        sessions.keep_drafts();
+
+        let mut next = SessionService::new();
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+        assert!(texts.outgoing.contains_key(&first), "{is_handed_over}");
+        next.apply(Command::UnsentRead { texts }).unwrap();
+        if next.snapshot().chats_in(&dir(), "the first").iter().any(|entry| entry.session == chat) {
+            assert!(next.chat_never_began(&chat), "{is_handed_over}");
+        }
+        next.apply(Command::ChatShown { key: slot.clone() }).unwrap();
+        let beside: Vec<_> = next.snapshot().set_aside(&slot).iter().map(|sent| sent.said.text.clone()).collect();
+        let written = next.snapshot().drafts.get(&slot).map(|draft| draft.text.clone());
+        let found = (written.as_deref(), beside);
+        assert_eq!(found, (Some("and then"), vec![String::from("the first")]), "{is_handed_over}");
     }
 }
 

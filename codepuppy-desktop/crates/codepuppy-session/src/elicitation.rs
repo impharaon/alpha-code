@@ -182,6 +182,26 @@ impl Elicitation {
         !self.prompt.fields.iter().any(|field| field.kind == ElicitationFieldKind::Unsupported)
     }
 
+    /// Whether it is the form the engine makes of what the assistant asks (`toField` of
+    /// `packages/core/src/tool/plugin/question.ts`). What the form says of itself does not arrive here.
+    pub fn is_question(&self) -> bool {
+        let is_asked = |(index, field): (usize, &ElicitationField)| {
+            let takes_any = match field.kind {
+                ElicitationFieldKind::SingleSelect { allow_custom, .. }
+                | ElicitationFieldKind::MultiSelect { allow_custom, .. } => allow_custom,
+                _ => false,
+            };
+            takes_any && field.description.is_some() && field.key == format!("q{index}")
+        };
+        let fields = &self.prompt.fields;
+        self.prompt.title == "Questions" && !fields.is_empty() && fields.iter().enumerate().all(is_asked)
+    }
+
+    /// Whether everything is filled in. Every question of the assistant needs an answer, though its form does not say so.
+    pub fn is_complete(&self) -> bool {
+        self.answer().is_some_and(|answer| !self.is_question() || answer.len() == self.prompt.fields.len())
+    }
+
     /// What is filled in, when the engine can take it: every required field is answered and every answer
     /// keeps the rules this build can check. The engine checks all of them, and is the only one to check
     /// a hidden field: nobody here could put it right.

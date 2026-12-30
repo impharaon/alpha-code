@@ -13,23 +13,22 @@ use codepuppy_contracts::models::{EngineModelRef, ModelSource, SelectedInvalidRe
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
-    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, FailureCause,
-    InstallCall, PromptDelivery,
+    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationTextFormat, FailureCause, InstallCall,
+    PromptDelivery,
 };
-use codepuppy_engine::connector_runtime::{ConnectorTask, TaskConnection, TaskEnd, TaskStatus};
+use codepuppy_engine::connector_runtime::{ConnectorTask, TaskStanding, TaskStatus};
 use codepuppy_engine::life::Delay;
 use codepuppy_models::catalog_wire::ByokCatalogEntryV2;
 use codepuppy_models::service::CatalogFacts;
 use codepuppy_models::{ListFailure, ModelChoice, Payer, PlatformAccess, Snapshot as ModelsSnapshot};
+use codepuppy_permissions::asked::{Asker, EngineAction};
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, effective_risk};
-use codepuppy_permissions::{FolderAccess, can_remember_request, remembers_all_project_edits};
+use codepuppy_permissions::{FolderAccess, offers_always, remembers_all_project_edits};
 use codepuppy_platform::package_managers::Work;
 use codepuppy_preview::{Picture as PreviewPicture, connector_view_of};
 use codepuppy_session::SubmissionState as SessionSubmission;
-use codepuppy_session::composer::{
-    AGENTS_COMMAND, CommandOrigin, ENGINE_AGENT, Offer, OfferGroup, OfferSection, PLAN_AGENT,
-};
+use codepuppy_session::composer::{AGENTS_COMMAND, CommandOrigin, Offer, OfferGroup, OfferSection, PLAN_AGENT};
 pub use codepuppy_session::prompt::address_in;
 use codepuppy_session::prompt::file_url;
 use codepuppy_session::record::{ChatFigures, ContextGroups, ContextSource, ContextUsage, SourceKind};
@@ -453,8 +452,7 @@ pub fn show_icons(rows: &mut [TimelineRowView], icon_of: impl Fn(&str, &str) -> 
 /// The most characters a card has of what a connector says of a task.
 const MAX_TASK_WORDS: usize = 500;
 
-/// How `task` of a call of `tool` stands. What is over is over, whatever the connection is; of what goes on, the first that the user
-/// should know.
+/// How `task` of a call of `tool` stands.
 fn task_view(tool: &str, task: &ConnectorTask) -> TaskView {
     let words = |words: &Option<String>| {
         let words = sanitize(words.as_deref()?, MAX_TASK_WORDS);
@@ -464,21 +462,19 @@ fn task_view(tool: &str, task: &ConnectorTask) -> TaskView {
     TaskView {
         id: task.owner.id(),
         tool: tool.to_owned(),
-        state: match (task.status, task.connection) {
-            (TaskStatus::Completed, _) => TaskStateView::Done,
-            (TaskStatus::Failed, _) if task.is_lost => TaskStateView::Lost,
-            (TaskStatus::Failed, _) => TaskStateView::Failed,
-            (TaskStatus::Cancelled, _) => TaskStateView::Cancelled,
-            _ if task.cancel_requested => TaskStateView::Cancelling,
-            _ if task.end == TaskEnd::Failed => TaskStateView::NotCancelled,
-            // A wish the connector does not know of waits for it, and the user sees why.
-            (TaskStatus::InputRequired, _) if task.end == TaskEnd::Settled => TaskStateView::NeedsInput,
-            (_, TaskConnection::Reconnecting) => TaskStateView::Reconnecting,
-            (_, TaskConnection::NeedsAuth) => TaskStateView::NeedsSignIn,
-            (_, TaskConnection::Connected) if task.end == TaskEnd::Wanted => TaskStateView::Cancelling,
-            (_, TaskConnection::Connected) => TaskStateView::Working,
+        state: match task.standing() {
+            TaskStanding::Working => TaskStateView::Working,
+            TaskStanding::NeedsInput => TaskStateView::NeedsInput,
+            TaskStanding::Reconnecting => TaskStateView::Reconnecting,
+            TaskStanding::NeedsSignIn => TaskStateView::NeedsSignIn,
+            TaskStanding::Cancelling => TaskStateView::Cancelling,
+            TaskStanding::NotCancelled => TaskStateView::NotCancelled,
+            TaskStanding::Done => TaskStateView::Done,
+            TaskStanding::Failed => TaskStateView::Failed,
+            TaskStanding::Cancelled => TaskStateView::Cancelled,
+            TaskStanding::Lost => TaskStateView::Lost,
         },
-        is_ending: task.cancel_requested || task.end == TaskEnd::Wanted,
+        is_ending: task.is_ending(),
         percent: task.presentation.percent.filter(|_| !task.status.is_over()),
         detail: match task.status {
             TaskStatus::Completed | TaskStatus::Cancelled => None,
@@ -626,10 +622,8 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
 /// The mode or the agent the engine calls `id`. The first builds of this application had another name.
 fn agent_view(id: &str) -> AgentView {
     let name = id.strip_prefix("alpha-").map_or_else(|| id.to_owned(), |mode| format!("codepuppy-{mode}"));
-    let tier = PermissionTier::ALL.into_iter().find(|tier| tier.agent_name() == Some(&*name));
-    match tier {
+    match PermissionTier::named_by_agent(&name) {
         Some(tier) => AgentView::Tier(tier),
-        None if id == ENGINE_AGENT => AgentView::Tier(PermissionTier::Auto),
         None if id == PLAN_AGENT => AgentView::Plan,
         None => AgentView::Named(id.to_owned()),
     }
@@ -787,22 +781,7 @@ fn elicitation_control(asked: &Elicitation, field: &ElicitationField) -> Option<
     })
 }
 
-/// Whether `prompt` is the form the engine makes of what the assistant asks (`toField` of
-/// `packages/core/src/tool/plugin/question.ts`). What the form says of itself does not arrive here.
-fn is_question(prompt: &ElicitationPrompt) -> bool {
-    let is_asked = |(index, field): (usize, &ElicitationField)| {
-        let takes_any = match field.kind {
-            ElicitationFieldKind::SingleSelect { allow_custom, .. }
-            | ElicitationFieldKind::MultiSelect { allow_custom, .. } => allow_custom,
-            _ => false,
-        };
-        takes_any && field.description.is_some() && field.key == format!("q{index}")
-    };
-    prompt.title == "Questions" && !prompt.fields.is_empty() && prompt.fields.iter().enumerate().all(is_asked)
-}
-
 fn elicitation(asked: &Elicitation) -> ElicitationView {
-    let is_question = is_question(&asked.prompt);
     let fields = asked.active().into_iter().filter_map(|(index, field)| {
         let is_page = matches!(field.kind, ElicitationFieldKind::External { .. });
         let own = || if is_page { String::new() } else { field.key.clone() };
@@ -814,15 +793,13 @@ fn elicitation(asked: &Elicitation) -> ElicitationView {
             control: elicitation_control(asked, field)?,
         })
     });
-    let answer = asked.answer();
     ElicitationView {
         title: asked.prompt.title.clone(),
         source: None,
-        is_question,
+        is_question: asked.is_question(),
         fields: fields.collect(),
         is_supported: asked.is_supported(),
-        // Every question of the assistant needs an answer, though its form does not say so.
-        complete: answer.is_some_and(|answer| !is_question || answer.len() == asked.prompt.fields.len()),
+        complete: asked.is_complete(),
         is_unfilled: false,
         status: match asked.state {
             ElicitationState::Waiting => ElicitationStatus::Open { refused: false },
@@ -857,8 +834,7 @@ pub fn approval_view(
     } else {
         session.chat_name(&asked.session).filter(|title| !title.trim().is_empty())
     };
-    // "Always" is offered only where it can be remembered without widening it.
-    let mut allow_always = can_remember_request(&asked.facts, asked.remember.as_ref());
+    let allow_always = offers_always(&asked.facts, asked.remember.as_ref());
     let plan = asked.package.as_ref().map(|card| &card.plan);
     let mut lines: Vec<String> = plan.map(|plan| chat_installs::lines(plan, catalog)).unwrap_or_default();
     if !asked.installs.is_empty() {
@@ -882,7 +858,6 @@ pub fn approval_view(
             // It is allowed for the session at most, which the card says next to the button.
             let [always, session_label] =
                 [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
-            allow_always = true;
             lines.push(format!("{always}：{session_label}"));
         }
         ApprovalAction::NetworkTunnel { destination } => {
@@ -979,17 +954,14 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
             }
         }
     }
+    props.execution = match key.map_or(ExecutionStatus::Idle, |key| session.execution(key)) {
+        ExecutionStatus::Idle => ExecutionView::Idle,
+        ExecutionStatus::CutOff => ExecutionView::CutOff,
+        ExecutionStatus::Running { .. } => ExecutionView::Running,
+        ExecutionStatus::Stopping => ExecutionView::Stopping,
+        ExecutionStatus::Disconnected { pending_reconcile } => ExecutionView::Disconnected { pending_reconcile },
+    };
     if let Some(timeline) = timeline {
-        props.execution = match timeline.status() {
-            // A chat that was taken back says itself how it goes on.
-            ExecutionStatus::CutOff if timeline.checkpoint().is_none() => ExecutionView::CutOff,
-            ExecutionStatus::Idle | ExecutionStatus::CutOff => ExecutionView::Idle,
-            ExecutionStatus::Running { .. } => ExecutionView::Running,
-            ExecutionStatus::Stopping => ExecutionView::Stopping,
-            ExecutionStatus::Disconnected { pending_reconcile } => {
-                ExecutionView::Disconnected { pending_reconcile: *pending_reconcile }
-            }
-        };
         props.retries = retries(timeline);
         props.tasks = timeline.tasks_at_hand().map(<[_]>::to_vec).unwrap_or_default();
         props.checkpoint =
@@ -1016,11 +988,8 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                 }
             })
             .collect();
-        if timeline.from_the_first().next().is_none()
-            && *timeline.status() == ExecutionStatus::Idle
-            && let Some(message) = props.queued.first().and_then(|first| MessageId::new(first.id.as_str()).ok())
-        {
-            // Nothing runs that it could wait for: a chat begins with it. A message keeps the id it waits with.
+        if let Some(message) = timeline.begins_with().and_then(|first| MessageId::new(first.id.as_str()).ok()) {
+            // It does not wait like the others. A message keeps the id it waits with.
             let QueuedPromptView { text, .. } = props.queued.remove(0);
             if props.sending.iter().all(|sent| sent.message != message) {
                 props
@@ -1032,14 +1001,6 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
     props.queued.extend(on_its_way_queued);
     let aside = key.map(|key| session.set_aside(key)).unwrap_or_default();
     props.queued.extend(aside.into_iter().filter_map(|aside| set_aside(aside, props.tier)));
-    // What a message calls is at work before the engine says anything of a turn. What was written since goes out
-    // after it.
-    if let Some(key) = key
-        && let Some(call) = session.session_of(key).and_then(|id| session.call_in(&id))
-        && !matches!(props.execution, ExecutionView::Running | ExecutionView::Stopping)
-    {
-        props.execution = if call.is_stopped { ExecutionView::Stopping } else { ExecutionView::Running };
-    }
     props
 }
 
@@ -1122,31 +1083,23 @@ const fn own_part(whose: ToolProvenance) -> Option<Message> {
     }
 }
 
-/// What the engine itself asks for as `action`, with the sign for it.
-fn engine_action(action: &str) -> Option<(IconName, Message)> {
-    Some(match action {
-        "shell" | "bash" => (IconName::Terminal, Message::ApprovalRunsCommand),
-        "edit" => (IconName::Pencil, Message::ApprovalEditsFiles),
-        "external_directory" => (IconName::FolderOpen, Message::ApprovalLeavesProject),
-        "read" => (IconName::File, Message::ApprovalReadsFiles),
-        "glob" => (IconName::Shield, Message::ApprovalFindsFiles),
-        "grep" => (IconName::Shield, Message::ApprovalSearchesFiles),
-        "webfetch" => (IconName::Globe, Message::ApprovalOpensPage),
-        "websearch" => (IconName::Globe, Message::ApprovalSearchesWeb),
-        "task" | "subagent" => (IconName::Bot, Message::ApprovalStartsTask),
-        "todowrite" => (IconName::Shield, Message::ApprovalUpdatesTodos),
-        "lsp" => (IconName::Shield, Message::ApprovalReadsCode),
-        "skill" => (IconName::Shield, Message::ApprovalUsesSkill),
-        "doom_loop" => (IconName::Shield, Message::ApprovalRepeats),
-        _ => return None,
-    })
-}
-
-/// Whether `resource` only tells one question of the extension's gate from the next (`patterns` in `confirm`,
-/// `packages/ext/src/policy/gate.ts`). The gate asks for a tool as a whole.
-fn is_mark_of_the_gate(resource: &str) -> bool {
-    let is_binding = |(binding, _): (&str, &str)| binding == "binding:unknown" || binding.starts_with("sha256:");
-    resource.starts_with("call:") || resource.rsplit_once('@').is_some_and(is_binding)
+/// What the engine itself asks for, with the sign for it.
+const fn engine_action(action: EngineAction) -> (IconName, Message) {
+    match action {
+        EngineAction::Shell => (IconName::Terminal, Message::ApprovalRunsCommand),
+        EngineAction::Edit => (IconName::Pencil, Message::ApprovalEditsFiles),
+        EngineAction::LeaveProject => (IconName::FolderOpen, Message::ApprovalLeavesProject),
+        EngineAction::Read => (IconName::File, Message::ApprovalReadsFiles),
+        EngineAction::Glob => (IconName::Shield, Message::ApprovalFindsFiles),
+        EngineAction::Grep => (IconName::Shield, Message::ApprovalSearchesFiles),
+        EngineAction::OpenPage => (IconName::Globe, Message::ApprovalOpensPage),
+        EngineAction::SearchWeb => (IconName::Globe, Message::ApprovalSearchesWeb),
+        EngineAction::Task => (IconName::Bot, Message::ApprovalStartsTask),
+        EngineAction::Todos => (IconName::Shield, Message::ApprovalUpdatesTodos),
+        EngineAction::ReadCode => (IconName::Shield, Message::ApprovalReadsCode),
+        EngineAction::Skill => (IconName::Shield, Message::ApprovalUsesSkill),
+        EngineAction::Repeat => (IconName::Shield, Message::ApprovalRepeats),
+    }
 }
 
 /// What an approval of `facts` is about, in the words of the user. A tool is told by the name it is registered
@@ -1154,25 +1107,10 @@ fn is_mark_of_the_gate(resource: &str) -> bool {
 /// proven to be.
 fn approval_subject(facts: &ApprovalFacts, part: Option<Message>) -> ApprovalSubjectView {
     let [_, owner, tool] = segments(facts.canonical_tool_id.as_str());
-    let resources = &facts.normalized_resources;
-    let is_whole = resources.iter().any(|resource| is_mark_of_the_gate(resource));
-    let is_builtin = matches!(facts.origin, ToolOrigin::Builtin | ToolOrigin::BuiltinV2 | ToolOrigin::Host);
-    // Only what is outside of the project is asked for by the folder.
-    let of_folder = |path: &String| path.strip_suffix("/*").or_else(|| path.strip_suffix("\\*")).map(str::to_owned);
-    let folders: Option<Vec<String>> = resources.iter().map(of_folder).collect();
-    let folders = folders.filter(|folders| !folders.is_empty() && facts.action == ApprovalAction::Tool);
-    let action = match &facts.action {
-        ApprovalAction::Shell { .. } => Some("shell"),
-        ApprovalAction::Write => Some("edit"),
-        ApprovalAction::Outbound { .. } => Some("webfetch"),
-        ApprovalAction::Read if !matches!(tool.as_str(), "glob" | "grep") => Some("read"),
-        ApprovalAction::Tool if folders.is_some() => Some("external_directory"),
-        // Before a call was reported nothing but the name says that the engine asks for something of its own.
-        ApprovalAction::Read | ApprovalAction::Tool if !is_whole && (is_builtin || owner.is_empty()) => Some(&*tool),
-        _ => None,
-    };
-    let all = || folders.as_ref().unwrap_or(resources).join("\n");
-    let (icon, does, target) = match (&facts.action, action.and_then(engine_action)) {
+    let (resources, asked) = (&facts.normalized_resources, facts.asked(&owner, &tool));
+    let is_whole = asked.is_whole;
+    let all = || asked.folders.as_ref().unwrap_or(resources).join("\n");
+    let (icon, does, target) = match (&facts.action, asked.action.map(engine_action)) {
         (ApprovalAction::NetworkTunnel { .. }, _) => (IconName::Globe, None, all()),
         (ApprovalAction::PackageInstall, _) if !is_whole => {
             (IconName::Terminal, Some(Message::ApprovalInstalls), all())
@@ -1185,19 +1123,15 @@ fn approval_subject(facts: &ApprovalFacts, part: Option<Message>) -> ApprovalSub
             (IconName::Shield, Some(Message::ApprovalUsesTool), target)
         }
     };
-    // Any connector can take the name of the driver for computer use, so its name alone makes it none of ours.
-    let is_known = engine_action(&tool).is_some() || matches!(facts.action, ApprovalAction::ComputerUse { .. });
-    let is_engines = !is_whole && owner.is_empty() && is_known;
-    let is_ours = is_builtin || is_engines || facts.action == ApprovalAction::PackageInstall;
-    let from = match part {
-        _ if matches!(facts.action, ApprovalAction::NetworkTunnel { .. }) => {
-            facts.namespace.clone().map_or(AskerView::Unknown, AskerView::Connector)
-        }
-        // The gate asks about a tool, the engine about what is to be done here.
-        _ if is_ours => AskerView::Own(if is_whole { Message::StepFromBuiltin } else { Message::StepRanHere }),
-        Some(part) => AskerView::Own(part),
-        None if facts.origin == ToolOrigin::Mcp => AskerView::Connector(owner),
-        None => AskerView::ThirdParty,
+    let from = match asked.asker {
+        Asker::Connection => facts.namespace.clone().map_or(AskerView::Unknown, AskerView::Connector),
+        Asker::Gate => AskerView::Own(Message::StepFromBuiltin),
+        Asker::Engine => AskerView::Own(Message::StepRanHere),
+        Asker::Supplier => match part {
+            Some(part) => AskerView::Own(part),
+            None if facts.origin == ToolOrigin::Mcp => AskerView::Connector(owner),
+            None => AskerView::ThirdParty,
+        },
     };
     ApprovalSubjectView { icon, does, target, from }
 }
@@ -1426,8 +1360,10 @@ mod tests {
     use codepuppy_contracts::models::{ModelId, ModelKey, ProviderId};
     use codepuppy_contracts::ports::SequentialIdMint;
     use codepuppy_contracts::session::PromptDelivery;
+    use codepuppy_engine::connector_runtime::{TaskConnection, TaskEnd};
     use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
     use codepuppy_permissions::fingerprint::OutboundTransport;
+    use codepuppy_session::composer::ENGINE_AGENT;
     use codepuppy_session::timeline::{
         AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveEvent,
         LiveOutcome, MessageFacts, PartPayload, StoppedPart, TextPart, TimelineEvent, TokenCount, TurnErrorPart,
@@ -1834,34 +1770,6 @@ mod tests {
         let when = Some(String::from("12月3日 21:30"));
         assert_eq!(failed("deepseek"), (when.clone(), true, String::from("provider.quota")));
         assert_eq!(failed("codepuppy"), (when, false, String::from("provider.quota")));
-    }
-
-    /// The form the engine makes of two questions of the assistant (`toField` of
-    /// `packages/core/src/tool/plugin/question.ts`), after `change`.
-    fn asked(change: impl FnOnce(&mut Value)) -> ElicitationPrompt {
-        let options = json!([{ "value": "SQLite", "label": "SQLite", "description": "One file" }]);
-        let mut form = json!({ "id": "frm_1", "sessionID": "ses_1", "title": "Questions", "fields": [
-            { "key": "q0", "title": "Storage", "description": "Which one?", "type": "string", "options": options, "custom": true },
-            { "key": "q1", "title": "Tests", "description": "Which ones?", "type": "multiselect", "options": options, "custom": true },
-        ] });
-        change(&mut form);
-        serde_json::from_value(form).unwrap()
-    }
-
-    #[test]
-    fn what_the_assistant_asks_is_told_from_the_forms_of_connectors() {
-        assert!(is_question(&asked(|_| {})));
-        let others: [fn(&mut Value); 6] = [
-            |form| form["title"] = json!("Sign in"),
-            |form| form["fields"][1]["key"] = json!("tests"),
-            |form| form["fields"][0]["custom"] = json!(false),
-            |form| form["fields"][1]["description"] = Value::Null,
-            |form| form["fields"][0] = json!({ "key": "q0", "description": "Which one?", "type": "string" }),
-            |form| form["fields"] = json!([]),
-        ];
-        for (index, other) in others.into_iter().enumerate() {
-            assert!(!is_question(&asked(other)), "{index}");
-        }
     }
 
     /// What the card says of a request for `resources` by the tool `id`: what is to be done, with what, who asks.

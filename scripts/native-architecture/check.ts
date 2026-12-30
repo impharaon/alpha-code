@@ -4,8 +4,9 @@ import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { readNativeModule } from "./engine-native"
 import { checkFoundation } from "./foundation"
+import type { LayersSorted } from "./g5"
 import { readHostUseCases } from "./g5-host"
-import { compareHostScopes, readPriorEnforcedMethods } from "./g5-methods"
+import { analyzeHostMethods, compareHostScopes, readPriorEnforcedMethods } from "./g5-methods"
 import type { PlanTablesSnapshot } from "./plan-tables"
 import { checkG6 } from "./g6"
 import { checkEngineChanges, checkG7 } from "./g7"
@@ -64,7 +65,11 @@ if (files.size) {
 }
 const samples = files.size ? checkSamples(root) : undefined
 const wire = files.size ? checkWire(files, readWireInputs(root)) : undefined
-const g5 = files.size ? checkG5(files, rules, moduleStandards, { priorEnforced: readPriorEnforcedMethods(root, policy.workspace) }) : undefined
+let layers: LayersSorted | undefined
+const g5 = files.size
+  ? checkG5(files, rules, moduleStandards, { priorEnforced: readPriorEnforcedMethods(root, policy.workspace) }, sorted => { layers = sorted })
+  : undefined
+const hostMethods = files.size ? analyzeHostMethods(files) : undefined
 const hostScopes = files.size && planTables.tables.designScopes
   ? compareHostScopes(readHostUseCases(files, { name: "codepuppy-desktop", dir: "apps/desktop" }), planTables.tables.designScopes)
   : undefined
@@ -96,6 +101,17 @@ if (wire) {
     "behaviour vectors, Rust types derived again from TypeScript")
 }
 if (g5) console.log("G5 public module APIs checked across " + g5.crates + " crates")
+if (hostMethods) {
+  const { totalFiles, enforcedFiles, totalHints } = hostMethods.counts
+  const open = hostMethods.hints.filter(hint => hint.answerStatus !== "answered")
+  console.log("G5 host methods:", enforcedFiles, "of", totalFiles, "files enforced;", totalHints, "hints,", totalHints - open.length, "answered and",
+    open.length, "open in files that are only observed (g5-methods.ts lists them)")
+}
+if (layers) {
+  assert.equal(layers.void.length, 0, "g5-layer-answers.ts names what is not found any more; take it off:\n  " + layers.void.join("\n  "))
+  console.log("G5 around the domains:", layers.answered.length, "findings answered,", layers.unsettled.length, "known and not settled,", layers.observed.length, "in files another change works on")
+  for (const one of [...layers.unsettled, ...layers.observed]) console.log("  " + one.file + ":" + one.line, one.fn, one.why)
+}
 if (hostScopes) {
   assert(
     hostScopes.missingOwnerRow.length === 0 && hostScopes.missingScope.length === 0,

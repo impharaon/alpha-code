@@ -120,7 +120,9 @@ impl DesktopHost {
                 self.core.borrow_mut().own::<ExtensionsScope>().open_package(window, package);
             }
             SidebarTarget::RereadPackages => return self.core.borrow_mut().retry_extensions(),
-            SidebarTarget::Automation(id) => self.core.borrow_mut().select_automation(window, Some(id)),
+            SidebarTarget::Automation(id) => {
+                self.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(id))
+            }
             SidebarTarget::NewAutomation => {
                 self.automation_action(window, AutomationAction::StartNew)?;
                 let ask = SystemAsk::Focus(feature_automation::TextInput::Sentence.key());

@@ -118,7 +118,7 @@ impl DesktopHost {
         let props = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            core.account_menu_from(&core.account_frame(), state, &core.settings.shared_snapshot())
+            core.account_menu_from(&core.account.frame(), state, &core.settings.shared_snapshot())
         };
         let is_open = props.is_open;
         let Some(action) = feature_account::menu::intent_action(&props, intent) else { return Ok(()) };

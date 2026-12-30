@@ -384,6 +384,10 @@ impl ModelsScope {
         self.is_asked = true;
     }
 
+    pub(super) fn take_account_facts(&mut self, facts: AccountFacts) -> Result<(), ModelsError> {
+        self.apply(ModelsCommand::AccountFactsArrived(facts)).map(|_| ())
+    }
+
     pub(super) fn byok_rows(&self, is_account_known: bool) -> Vec<feature_models::ByokProviderRow> {
         if is_account_known { models_binding::byok_rows(&self.local_keyed_byok_providers()) } else { Vec::new() }
     }
@@ -676,10 +680,6 @@ impl HostCore {
         Ok(())
     }
 
-    pub(super) fn take_account_facts(&mut self, facts: AccountFacts) -> Result<(), ModelsError> {
-        self.models.apply(ModelsCommand::AccountFactsArrived(facts)).map(|_| ())
-    }
-
     pub(super) fn models_cleared(&mut self, engine: Registered, custom: StoredCustomProviders) {
         let (epoch, now) = (self.account.epoch(), self.kernel.clock.monotonic());
         self.models.service = ModelsScope::domain(
@@ -747,10 +747,6 @@ impl HostCore {
             nothing::<ModelsScope>()
         });
         self.queue(keep.lost_untold().by_itself()).ok();
-    }
-
-    pub(super) fn type_in_form(&mut self, window: WindowId, field: CustomProviderField, text: String) {
-        self.own::<ModelsScope>().type_in_form(window, field, text);
     }
 
     fn fetch_platform_catalog(&mut self, ticket: PlatformFetchTicket) {
@@ -924,23 +920,7 @@ impl HostCore {
 
     fn edit_provider_key(&mut self, edit: KeyEdit, command: codepuppy_account::Command) -> Result<(), HostError> {
         let (window, tell) = (edit.window, move |stored| ModelsEffect::KeyEdited { edit, stored });
-        Ok(self.submit(self.keys_job(self.account.epoch(), command, tell)?.asked_in(window))?)
-    }
-
-    /// `command` to the keys of the user and to where they are stored, unless all were removed since it was `asked` for.
-    fn keys_job(
-        &self,
-        asked: AccountEpoch,
-        command: codepuppy_account::Command,
-        tell: impl FnOnce(Result<(), HostError>) -> ModelsEffect + Clone + Send + 'static,
-    ) -> Result<Job<ModelsScope>, HostError> {
-        let account = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
-        let store = move || {
-            let done = account.apply_to_keys(asked, command).ok_or(HostError::Interrupted)?;
-            let stored = done.and_then(|done| done.persisted.map_err(codepuppy_account::DomainError::CredentialStore));
-            stored.map_err(HostError::Account)
-        };
-        Ok(told(LaneName::Account, store, Err(HostError::Interrupted), tell))
+        Ok(self.submit(keys_job(self.account.service(), self.account.epoch(), command, tell)?.asked_in(window))?)
     }
 
     fn provider_key_edited(&mut self, edit: &KeyEdit, ended: Result<(), HostError>) -> Result<(), HostError> {
@@ -1075,7 +1055,7 @@ impl HostCore {
         let (service, fingerprint) = (save.service.clone(), save.typed.pair_digest());
         let cmd = codepuppy_account::Command::StageServiceKey { op, service, fingerprint, api_key, move_from };
         let tell = move |stored| ModelsEffect::FormKeyed { save: Box::new(save), stored };
-        Ok(self.submit(self.keys_job(asked, cmd, tell)?.asked_in(window))?)
+        Ok(self.submit(keys_job(self.account.service(), asked, cmd, tell)?.asked_in(window))?)
     }
 
     fn custom_form_keyed(&mut self, save: FormSave, stored: Result<(), HostError>) -> Result<(), HostError> {
@@ -1102,7 +1082,7 @@ impl HostCore {
                 let replaced = replaced_address.map(|address| ServiceAt { provider, address });
                 let (asked, commit) = (save.asked, codepuppy_account::Command::CommitStagedServiceKey { op, replaced });
                 let tell = move |stored| ModelsEffect::FormCommitted { save: Box::new(save), saved, stored };
-                self.go_on(self.keys_job(asked, commit, tell)?)
+                self.go_on(keys_job(self.account.service(), asked, commit, tell)?)
             }
             ServiceKeySettlement::Abort { op } => {
                 self.abort_staged_op(ServiceKeySettlement::Abort { op });
@@ -1426,6 +1406,23 @@ impl HostCore {
             Unsent::Refused(_) => None,
         }
     }
+}
+
+/// `command` to the keys `account` has of the user and to where they are stored, unless all were removed since it was
+/// `asked` for.
+fn keys_job(
+    account: Option<&Arc<AccountService>>,
+    asked: AccountEpoch,
+    command: codepuppy_account::Command,
+    tell: impl FnOnce(Result<(), HostError>) -> ModelsEffect + Clone + Send + 'static,
+) -> Result<Job<ModelsScope>, HostError> {
+    let account = account.cloned().ok_or(HostError::AccountUnavailable)?;
+    let store = move || {
+        let done = account.apply_to_keys(asked, command).ok_or(HostError::Interrupted)?;
+        let stored = done.and_then(|done| done.persisted.map_err(codepuppy_account::DomainError::CredentialStore));
+        stored.map_err(HostError::Account)
+    };
+    Ok(told(LaneName::Account, store, Err(HostError::Interrupted), tell))
 }
 
 pub(super) fn saved_default(settings: &SettingsSnapshot) -> SavedDefault {
@@ -2084,7 +2081,7 @@ mod tests {
         let window = host.open_window(Surface::Settings).window();
         let mut core = host.core.borrow_mut();
         core.show_providers(window);
-        core.search_platform(window, "flash".to_owned());
+        core.own::<ModelsScope>().search_platform(window, "flash".to_owned());
         drop(core.own::<ModelsScope>().window(window).unwrap().forget());
         let page = core.windows.get(&window).unwrap().parts.models();
         assert_eq!((page.shows_providers(), page.platform_query()), (true, ""));
@@ -3054,7 +3051,7 @@ mod tests {
                 let epoch = core.account.epoch();
                 let ticket = core.models.service.ensure_platform_ticket(epoch);
                 core.models_effect(ModelsEffect::CatalogFetched(ticket, found)).unwrap();
-                core.without_catalog()
+                core.models.without_catalog()
             };
             chat.draw();
             assert_eq!(chat.shows("conversation/no-platform"), why.is_some(), "{why:?} is told in the chat");
@@ -3182,14 +3179,26 @@ mod tests {
 
         // Window 1 opens Edit("my-lab"), touches Name and Images, and leaves Model untouched.
         host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
-        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::Name, String::from("我的实验室二号"));
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::Name,
+            String::from("我的实验室二号"),
+        );
         host.providers_action(p1.window, ProvidersAction::SetImages(true)).unwrap();
         assert!(!host.is_stale(w3), "editing a form in w1 must not redraw Settings window w3");
 
         // Window 2 edits Name and Model, saves, and flips the switch: w1 and w2 redraw, w3 does not.
         host.providers_action(w2, ProvidersAction::Edit(lab.clone())).unwrap();
-        host.core.borrow_mut().type_in_form(w2, CustomProviderField::Name, String::from("别人的实验室"));
-        host.core.borrow_mut().type_in_form(w2, CustomProviderField::Model, String::from("lab-large, lab-small"));
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            w2,
+            CustomProviderField::Name,
+            String::from("别人的实验室"),
+        );
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            w2,
+            CustomProviderField::Model,
+            String::from("lab-large, lab-small"),
+        );
         host.providers_action(w2, ProvidersAction::Save(FormSeen::default())).unwrap();
         host.flush_background();
         host.poll_background();
@@ -3235,12 +3244,16 @@ mod tests {
         // Begin saving a new address + new key, let the key store finish on Account lane while Host lane is held, then crash.
         host.core.borrow_mut().show_providers(p1.window);
         host.providers_action(p1.window, ProvidersAction::Edit(lab)).unwrap();
-        host.core.borrow_mut().type_in_form(
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
             p1.window,
             CustomProviderField::BaseUrl,
             String::from("https://moved.example.com/v1"),
         );
-        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, String::from("sk-moved-9999"));
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::ApiKey,
+            String::from("sk-moved-9999"),
+        );
         let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
         let seen = p1.form().unwrap().seen;
         host.providers_action(p1.window, ProvidersAction::Save(seen)).unwrap();
@@ -3397,7 +3410,11 @@ mod tests {
         p2.settle();
         host2.providers_action(p2.window, ProvidersAction::Edit(lab)).unwrap();
         p2.draw();
-        host2.core.borrow_mut().type_in_form(p2.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
+        host2.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p2.window,
+            CustomProviderField::BaseUrl,
+            NEW_URL.to_owned(),
+        );
         p2.draw();
         p2.press("models/provider-save");
 
@@ -3477,7 +3494,7 @@ mod tests {
             page.draw();
             let typed = [(CustomProviderField::BaseUrl, MOVED), (CustomProviderField::ApiKey, NEW_KEY)];
             for (field, text) in typed {
-                host.core.borrow_mut().type_in_form(page.window, field, text.to_owned());
+                host.core.borrow_mut().own::<ModelsScope>().type_in_form(page.window, field, text.to_owned());
             }
             page.draw();
             let written = host.core.borrow_mut().hold_lane(LaneName::Host);
@@ -3509,7 +3526,11 @@ mod tests {
             page.host.providers_action(page.window, ProvidersAction::Close).unwrap();
             page.host.providers_action(page.window, ProvidersAction::Edit(lab())).unwrap();
             page.draw();
-            page.host.core.borrow_mut().type_in_form(page.window, CustomProviderField::Model, String::from("lab-v2"));
+            page.host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+                page.window,
+                CustomProviderField::Model,
+                String::from("lab-v2"),
+            );
             page.draw();
             page.press("models/provider-save");
         };
@@ -3678,8 +3699,16 @@ mod tests {
 
         host1.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
         p1.draw();
-        host1.core.borrow_mut().type_in_form(p1.window, CustomProviderField::Model, String::from("lab-v2"));
-        host1.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, NEW_KEY.to_owned());
+        host1.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::Model,
+            String::from("lab-v2"),
+        );
+        host1.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::ApiKey,
+            NEW_KEY.to_owned(),
+        );
         p1.draw();
 
         let hold_host = host1.core.borrow_mut().hold_lane(LaneName::Host);
@@ -3759,7 +3788,11 @@ mod tests {
 
         host2.providers_action(q1.window, ProvidersAction::Edit(lab.clone())).unwrap();
         q1.draw();
-        host2.core.borrow_mut().type_in_form(q1.window, CustomProviderField::ApiKey, NEW_KEY.to_owned());
+        host2.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            q1.window,
+            CustomProviderField::ApiKey,
+            NEW_KEY.to_owned(),
+        );
         q1.draw();
         host2.core.borrow().models.endpoint_store().set_aside().unwrap();
         write(&root2.document_path().join("in-the-way"), b"");
@@ -3809,11 +3842,19 @@ mod tests {
         host3.providers_action(r2.window, ProvidersAction::Edit(lab)).unwrap();
         r1.draw();
         r2.draw();
-        host3.core.borrow_mut().type_in_form(r2.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
+        host3.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            r2.window,
+            CustomProviderField::BaseUrl,
+            NEW_URL.to_owned(),
+        );
         r2.draw();
         r2.press("models/provider-save");
         r1.settle();
-        host3.core.borrow_mut().type_in_form(r1.window, CustomProviderField::BaseUrl, THIRD_URL.to_owned());
+        host3.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            r1.window,
+            CustomProviderField::BaseUrl,
+            THIRD_URL.to_owned(),
+        );
         r1.draw();
         r1.press("models/provider-save");
         let third_url = root3.stored()[0]["baseURL"].as_str().unwrap().to_owned();
@@ -3872,14 +3913,26 @@ mod tests {
         // p1 opens Edit(lab) showing OLD_URL, types KEY_FOR_OLD, and draws that frame.
         host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
         p1.draw();
-        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, KEY_FOR_OLD.to_owned());
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::ApiKey,
+            KEY_FOR_OLD.to_owned(),
+        );
         p1.draw();
 
         // w2 saves (NEW_URL, NEW_KEY); receipt lands in host BEFORE p1 redraws!
         host.providers_action(p2.window, ProvidersAction::Edit(lab.clone())).unwrap();
         p2.draw();
-        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
-        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::ApiKey, NEW_KEY.to_owned());
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p2.window,
+            CustomProviderField::BaseUrl,
+            NEW_URL.to_owned(),
+        );
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p2.window,
+            CustomProviderField::ApiKey,
+            NEW_KEY.to_owned(),
+        );
         p2.draw();
         p2.press("models/provider-save");
 
@@ -3894,7 +3947,7 @@ mod tests {
         let shown_after = p1.form().map(|f| (f.base_url, f.api_key.expose_secret().clone()));
 
         // OBS models.rs:524: second key change while form already has is_behind == true voids an in-flight test of the 1st key.
-        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, String::new());
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(p1.window, CustomProviderField::ApiKey, String::new());
         p1.draw();
         let (gate_tx, gate_rx) = std::sync::mpsc::channel();
         *probe.gate.lock().unwrap() = Some(gate_rx);
@@ -3902,7 +3955,11 @@ mod tests {
 
         host.providers_action(p2.window, ProvidersAction::Edit(lab)).unwrap();
         p2.draw();
-        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::ApiKey, String::from("sk-third-3333"));
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p2.window,
+            CustomProviderField::ApiKey,
+            String::from("sk-third-3333"),
+        );
         p2.draw();
         p2.click("models/provider-save");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -3956,11 +4013,19 @@ mod tests {
         let orig_name = p1.form().unwrap().name;
 
         let hold = host.core.borrow_mut().hold_lane(LaneName::Host);
-        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::Name, format!("{orig_name}2"));
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::Name,
+            format!("{orig_name}2"),
+        );
         p1.draw();
         p1.click("models/provider-save");
         // Before save settles, user edits Name back to orig_name.
-        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::Name, orig_name.clone());
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::Name,
+            orig_name.clone(),
+        );
         p1.draw();
 
         drop(hold);
@@ -4055,9 +4120,21 @@ mod tests {
 
         // Window 2 changes name, address and key and saves; hold Engine lane so engine takeover redraw stays apart.
         let hold_engine = host.core.borrow_mut().hold_lane(LaneName::Engine);
-        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::Name, String::from("二窗实验室"));
-        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
-        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::ApiKey, String::from("sk-moved-9999"));
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p2.window,
+            CustomProviderField::Name,
+            String::from("二窗实验室"),
+        );
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p2.window,
+            CustomProviderField::BaseUrl,
+            NEW_URL.to_owned(),
+        );
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p2.window,
+            CustomProviderField::ApiKey,
+            String::from("sk-moved-9999"),
+        );
         p2.draw();
         p2.click("models/provider-save");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -4123,7 +4200,7 @@ mod tests {
         p1.settle();
         host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
         p1.draw();
-        host.core.borrow_mut().type_in_form(
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
             p1.window,
             CustomProviderField::BaseUrl,
             String::from("https://mid.example.com/v1"),
@@ -4140,7 +4217,11 @@ mod tests {
         // Restore (OLD_URL, API_KEY) with active engine, then verify raw disk BEFORE restart during an interrupted save.
         host.providers_action(p1.window, ProvidersAction::Edit(lab.clone())).unwrap();
         p1.draw();
-        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::BaseUrl, OLD_URL.to_owned());
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::BaseUrl,
+            OLD_URL.to_owned(),
+        );
         p1.draw();
         p1.press("models/provider-save");
         for _ in 0..4 {
@@ -4150,8 +4231,16 @@ mod tests {
 
         host.providers_action(p1.window, ProvidersAction::Edit(lab)).unwrap();
         p1.draw();
-        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
-        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, NEW_KEY.to_owned());
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::BaseUrl,
+            NEW_URL.to_owned(),
+        );
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::ApiKey,
+            NEW_KEY.to_owned(),
+        );
         p1.draw();
 
         let hold_host = host.core.borrow_mut().hold_lane(LaneName::Host);
@@ -4218,7 +4307,11 @@ mod tests {
         host.providers_action(p2.window, ProvidersAction::Edit(lab.clone())).unwrap();
         p1.draw();
         p2.draw();
-        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::BaseUrl, NEW_URL.to_owned());
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::BaseUrl,
+            NEW_URL.to_owned(),
+        );
         p1.draw();
 
         // Hold Host lane so an outgoing message on `my-lab` waits in `Here` (before its pre-send disk save completes).
@@ -4233,7 +4326,11 @@ mod tests {
         assert!(engine.sent.lock().unwrap().is_empty());
 
         // p2 saves KEY_2 for OLD_URL, then p1 saves NEW_URL (blank key) so KEY_2 must NOT migrate to NEW_URL.
-        host.core.borrow_mut().type_in_form(p2.window, CustomProviderField::ApiKey, KEY_2.to_owned());
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p2.window,
+            CustomProviderField::ApiKey,
+            KEY_2.to_owned(),
+        );
         host.providers_action(p2.window, ProvidersAction::Save(p2.form().unwrap().seen)).unwrap();
         drop(hold_host);
         for _ in 0..4 {
@@ -4285,7 +4382,11 @@ mod tests {
         }
         host.providers_action(p1.window, ProvidersAction::Edit(lab)).unwrap();
         p1.draw();
-        host.core.borrow_mut().type_in_form(p1.window, CustomProviderField::ApiKey, KEY_3.to_owned());
+        host.core.borrow_mut().own::<ModelsScope>().type_in_form(
+            p1.window,
+            CustomProviderField::ApiKey,
+            KEY_3.to_owned(),
+        );
         p1.draw();
         host.providers_action(p1.window, ProvidersAction::Save(p1.form().unwrap().seen)).unwrap();
         for _ in 0..4 {

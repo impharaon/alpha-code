@@ -15,7 +15,13 @@ impl HostCore {
         let project = here.map(|open| (open.project, open.directory));
         let language = customization::language(state.summary.locale);
         let view = self.extensions.view();
-        problems_binding::problems(&view.packages, &view.written, project.as_ref(), language, self.without_catalog())
+        problems_binding::problems(
+            &view.packages,
+            &view.written,
+            project.as_ref(),
+            language,
+            self.models.without_catalog(),
+        )
     }
 
     /// The same in the words of the window.

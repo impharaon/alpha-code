@@ -192,6 +192,24 @@ impl AutomationWindow {
         selected.or_else(first).map_or(Page::NoneHere, Page::Task)
     }
 
+    /// What the field `input` holds, where the page has it: what was typed into it, else what is saved.
+    fn text(&self, view: &AutomationView, input: TextInput) -> Option<String> {
+        match (self.shown(view), input) {
+            (Page::New, TextInput::Sentence) => {
+                Some(self.new.as_ref().map(|new| new.sentence.clone()).unwrap_or_default())
+            }
+            (Page::Task(task), TextInput::Name) => {
+                let typed = self.page(&task.id).and_then(|page| page.name.clone());
+                Some(typed.unwrap_or_else(|| task.name.clone()))
+            }
+            (Page::Task(task), TextInput::Prompt) => {
+                let typed = self.page(&task.id).and_then(|page| page.prompt.clone());
+                typed.or_else(|| view.service()?.task(&task.id).map(|task| task.prompt.clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// The page of the automation `id`, as the window left it.
     pub(crate) fn page(&self, id: &AutomationId) -> Option<&TaskPage> {
         Some(&self.page).filter(|page| page.of.as_ref() == Some(id))
@@ -248,6 +266,33 @@ pub(super) fn words(error: &HostError) -> ChoiceLabel {
 }
 
 impl Own<'_, AutomationScope> {
+    /// `window` goes to the automation `id`; `None` leaves it where it is.
+    pub(in crate::application) fn select_automation(&mut self, window: WindowId, id: Option<AutomationId>) {
+        let Some(id) = id else { return };
+        let in_cloud = self.view.service().is_some_and(|service| service.shown_in_cloud(&id));
+        if let Some(part) = self.window(window) {
+            let is_listed = part.filter.has(in_cloud);
+            part.select(id, is_listed);
+        }
+        self.redraw(window);
+    }
+
+    /// `window` typed `text` into the field `input`.
+    pub(in crate::application) fn type_automation(&mut self, window: WindowId, input: TextInput, text: String) {
+        let Some((own, part)) = self.both(window) else { return };
+        let row = match input {
+            TextInput::Sentence => return part.new_task().hear(text),
+            TextInput::Name => Row::Name,
+            TextInput::Prompt => Row::Prompt,
+        };
+        if let Page::Task(task) = part.shown(&own.view) {
+            let page = part.page_mut(&task.id);
+            // What was wrong with the text before is not with this one.
+            page.rows.remove(&row);
+            *page.typed(row) = Some(text);
+        }
+    }
+
     /// `press` of `window` came to its end, however it ended.
     pub(super) fn end_press(&mut self, window: Option<WindowId>, press: Option<&Press>) {
         let (Some(window), Some(press)) = (window, press) else { return };
@@ -384,39 +429,8 @@ impl HostCore {
         key: &str,
     ) -> Option<(PageTextField, String)> {
         let input = TextInput::from_key(key)?;
-        let part = self.windows.get(&window)?.parts.automation();
-        let text = match (part.shown(self.automations()), input) {
-            (Page::New, TextInput::Sentence) => part.new.as_ref().map(|new| new.sentence.clone()).unwrap_or_default(),
-            (Page::Task(task), TextInput::Name) => {
-                let typed = part.page(&task.id).and_then(|page| page.name.clone());
-                typed.unwrap_or_else(|| task.name.clone())
-            }
-            (Page::Task(task), TextInput::Prompt) => {
-                let typed = part.page(&task.id).and_then(|page| page.prompt.clone());
-                let saved = || self.automations().service()?.task(&task.id).map(|task| task.prompt.clone());
-                typed.or_else(saved)?
-            }
-            _ => return None,
-        };
+        let text = self.windows.get(&window)?.parts.automation().text(self.automations(), input)?;
         Some((PageTextField::Automation(input), text))
-    }
-
-    /// `window` typed `text` into the field `input`.
-    pub(in crate::application) fn type_automation(&mut self, window: WindowId, input: TextInput, text: String) {
-        let shown = self.shown_automation(window);
-        let mut own = self.own::<AutomationScope>();
-        let Some(part) = own.window(window) else { return };
-        let row = match input {
-            TextInput::Sentence => return part.new_task().hear(text),
-            TextInput::Name => Row::Name,
-            TextInput::Prompt => Row::Prompt,
-        };
-        if let Some(id) = shown {
-            let page = part.page_mut(&id);
-            // What was wrong with the text before is not with this one.
-            page.rows.remove(&row);
-            *page.typed(row) = Some(text);
-        }
     }
 
     /// The keyboard left the text keyed `key` of the automation `id` with `letters` composed in it. They are part of
@@ -459,17 +473,6 @@ impl HostCore {
             Page::Task(task) => Some(task.id.clone()),
             _ => None,
         }
-    }
-
-    /// `window` goes to the automation `id`; `None` leaves it where it is.
-    pub(in crate::application) fn select_automation(&mut self, window: WindowId, id: Option<AutomationId>) {
-        let Some(id) = id else { return };
-        let in_cloud = self.automations().service().is_some_and(|service| service.shown_in_cloud(&id));
-        if let Some(part) = self.own::<AutomationScope>().window(window) {
-            let is_listed = part.filter.has(in_cloud);
-            part.select(id, is_listed);
-        }
-        self.windows.redraw(window);
     }
 
     /// `window` makes no new automation after all. Without any other there is nothing to go back to here.

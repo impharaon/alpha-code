@@ -4,11 +4,13 @@
 // and write no port; each feature exposes one ViewProps / FeatureAction / view entry, public submodules included; the
 // application carries no delivery-wave organization in production. `g5-policy.ts` adds that a page shows by the committed
 // settings and that the application decides no verdict of a domain, `g5-host.ts` that the use cases of the host stay apart,
-// `g5-owners.ts` that one crate decides which model runs and that one place joins the engine's event stream.
+// `g5-owners.ts` that one crate decides which model runs and that one place joins the engine's event stream, `g5-layers.ts` that
+// work in the background has a supervisor and that no decision of a domain stays in the composition or the bindings.
 import assert from "node:assert/strict"
 import { posix } from "node:path"
 import { type ModuleStandards, portConsumers, portDefiner, type PortTarget } from "./foundation"
 import { collectHostViolations, type HostCheckOptions, type HostRule } from "./g5-host"
+import { collectLayerViolations, type LayerRule } from "./g5-layers"
 import { collectOwnerViolations, type OwnerRule } from "./g5-owners"
 import { collectPolicyViolations, type PolicyRule } from "./g5-policy"
 import { type checkPolicy, isDirectIoModule, lexRust, stripCfgTestTokens } from "./rules"
@@ -39,6 +41,8 @@ export type G5Rule =
   | PolicyRule
   | HostRule
   | OwnerRule
+  | LayerRule
+export type LayersSorted = ReturnType<typeof collectLayerViolations>
 export type G5Violation = { rule: G5Rule; crate: string; location: string; message: string }
 
 const TYPE_KINDS = new Set(["struct", "enum", "union", "type", "reexport"])
@@ -142,6 +146,7 @@ export function collectG5Violations(
   rules: Pick<ReturnType<typeof checkPolicy>, "layers" | "policy">,
   moduleStandards: ModuleStandards,
   hostOptions?: HostCheckOptions,
+  onLayers?: (sorted: LayersSorted) => void,
 ): G5Violation[] {
   const violations: G5Violation[] = []
   const crates = loadCrates(files, rules.layers)
@@ -296,6 +301,8 @@ export function collectG5Violations(
     }
     collectPolicyViolations(files, crates, app, resolve, { crateIdent: rustIdent(app.name), exportsOf: ident => crateIdents.get(ident), resolve }, report)
     collectHostViolations(files, app, report, hostOptions)
+    const layers = collectLayerViolations(files, crates, app, { crateIdent: rustIdent(app.name), exportsOf: ident => crateIdents.get(ident), resolve }, report, hostOptions?.layers)
+    onLayers?.(layers)
     collectOwnerViolations(files, crates, resolve, { exportsOf: ident => crateIdents.get(ident), resolve }, report)
   }
 
@@ -343,14 +350,15 @@ export function collectG5Violations(
   return violations
 }
 
-/** Throws with every violation listed; returns the number of checked crates otherwise. */
+/** Throws with every violation listed; returns the number of checked crates otherwise. `onLayers` hears what `g5-layers.ts` found. */
 export function checkG5(
   files: Map<string, string>,
   rules: Pick<ReturnType<typeof checkPolicy>, "layers" | "policy">,
   moduleStandards: ModuleStandards,
   hostOptions?: HostCheckOptions,
+  onLayers?: (sorted: LayersSorted) => void,
 ) {
-  const violations = collectG5Violations(files, rules, moduleStandards, hostOptions)
+  const violations = collectG5Violations(files, rules, moduleStandards, hostOptions, onLayers)
   assert(violations.length === 0,
     "G5 " + violations.length + " public module API violation(s):\n" + violations.map(item => "  " + item.message).join("\n"))
   return { crates: loadCrates(files, rules.layers).size }

@@ -506,7 +506,7 @@ impl HostCore {
     /// `window` was asked for the automation `id` and for what became of `run`, which waits until the
     /// automations are read.
     pub(super) fn show_automation(&mut self, window: WindowId, id: Option<AutomationId>, run: Option<AutomationRunId>) {
-        self.select_automation(window, id);
+        self.own::<AutomationScope>().select_automation(window, id);
         let Some(run) = run else { return };
         let is_known = self.automation.view.service().is_some_and(|service| service.run(&run).is_some());
         if !is_known {
@@ -964,7 +964,11 @@ impl DesktopHost {
             AutomationAction::UseTemplate(index) => {
                 let locale = core.windows.get(&window).map(|state| state.summary.locale).unwrap_or_default();
                 if let Some(template) = automation_binding::templates(locale).nth(index) {
-                    core.type_automation(window, feature_automation::TextInput::Sentence, template.sentence);
+                    core.own::<AutomationScope>().type_automation(
+                        window,
+                        feature_automation::TextInput::Sentence,
+                        template.sentence,
+                    );
                 }
             }
             AutomationAction::ShowTab(id, tab) => {
@@ -4129,7 +4133,7 @@ mod tests {
         host.upsert_automation(task.clone()).unwrap();
         let (second, mut other) = open(&host);
         for window in [first, second] {
-            host.core.borrow_mut().select_automation(window, Some(task.id.clone()));
+            host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(task.id.clone()));
         }
         press(&mut other, "automation/more");
         let (x, y) = other.find(&codepuppy_ui::components::menu_item_key("automation/more", 0)).unwrap();
@@ -4602,7 +4606,7 @@ mod tests {
         }
         assert_eq!((runs(&host).len(), world.inbox().counts()), (3, (1, 1, 1)), "{:?}", runs(&host));
         assert_eq!(host.job_error(window), None);
-        host.core.borrow_mut().select_automation(window, Some(named("digest").id));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(named("digest").id));
         redraw(&mut rt);
         assert_eq!(drawn(&mut rt, "automation/run-0-status"), Some(said(Message::AutomationRunPending)));
         assert_eq!(drawn(&mut rt, "automation/run-0-result").as_deref(), Some("等前面的任务结束"));
@@ -5274,7 +5278,7 @@ mod tests {
         rest(&host);
         // A notice shows another one, whose texts have the same keys.
         compose(&mut rt, NAME, "ing");
-        host.core.borrow_mut().select_automation(window, Some(other.id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(other.id.clone()));
         assert!(system_ended(&mut rt), "the system goes on with it in the other one");
         rest(&host);
         let texts = |id: &AutomationId| {
@@ -7112,7 +7116,7 @@ mod tests {
 
         // 1. Open `MoveToCloud` wish (answer unknown): must hide local 09:00 next time and show "待确认".
         *world.cloud.schedules_override.lock().unwrap() = Some(Err(false));
-        host.core.borrow_mut().select_automation(window, Some(move_id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(move_id.clone()));
         host.automation_action(
             window,
             AutomationAction::Set { id: Some(move_id.clone()), setting: feature_automation::Setting::InCloud(true) },
@@ -7124,7 +7128,7 @@ mod tests {
 
         // 2. Open `BringHome` wish (answer unknown): must show "待确认" on page and sidebar (not "—").
         world.cloud.schedule_end_ambiguous.store(true, Ordering::SeqCst);
-        host.core.borrow_mut().select_automation(window, Some(home_id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(home_id.clone()));
         host.automation_action(
             window,
             AutomationAction::Set { id: Some(home_id.clone()), setting: feature_automation::Setting::InCloud(false) },
@@ -7145,7 +7149,7 @@ mod tests {
         *world.cloud.fired_override.lock().unwrap() =
             Some(Ok(vec![(String::from("sch_rem"), String::from("job_rem"), 1_765_000_010_000)]));
         world.cloud.moves(job("job_rem"), "running");
-        host.core.borrow_mut().select_automation(window, Some(rem_id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(rem_id.clone()));
         host.automation_action(window, AutomationAction::Delete(rem_id.clone())).unwrap();
         rest(&host);
         let removing =
@@ -7168,7 +7172,7 @@ mod tests {
         seed_cloud_task(&host, &pause_cloud_id, "sch_pause", "acct_a", true);
         world.cloud.schedule_change_ambiguous.store(true, Ordering::SeqCst);
         *world.cloud.schedules_override.lock().unwrap() = Some(Err(false));
-        host.core.borrow_mut().select_automation(window, Some(local_id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(local_id.clone()));
         host.core.borrow_mut().pause_automations(window, true).unwrap();
         rest(&host);
         let pausing =
@@ -7266,11 +7270,11 @@ mod tests {
         world.clock.advance_millis(5_000);
         rest(&host);
 
-        host.core.borrow_mut().select_automation(window, Some(served_id));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(served_id));
         rest(&host);
         let served_page = (drawn(&mut rt, "automation/next-run"), drawn(&mut rt, "automation/run-0-status"));
 
-        host.core.borrow_mut().select_automation(window, Some(unknown_id));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(unknown_id));
         rest(&host);
         let unknown_page = (
             drawn(&mut rt, "automation/next-run"),
@@ -7439,7 +7443,7 @@ mod tests {
         *world.cloud.schedules_override.lock().unwrap() = Some(Ok(Vec::new()));
         world.cloud.schedule_make_ambiguous.store(true, Ordering::SeqCst);
         for id in [&retried_id, &disabled_id, &paused_id, &switched_id] {
-            host.core.borrow_mut().select_automation(window, Some(id.clone()));
+            host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(id.clone()));
             world.cloud.fail_next_schedules.store(0, Ordering::SeqCst);
             let cloud = Arc::clone(&world.cloud);
             *world.cloud.on_schedule_make.lock().unwrap() = Some(Box::new(move || {
@@ -7483,7 +7487,7 @@ mod tests {
         // Hold `fired_override` temporarily failing so any opportunistic `look()` does not settle yet.
         let saved_fired = world.cloud.fired_override.lock().unwrap().clone();
         *world.cloud.fired_override.lock().unwrap() = Some(Err(false));
-        host.core.borrow_mut().select_automation(window, Some(retried_id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(retried_id.clone()));
         host.automation_action(
             window,
             AutomationAction::SaveAgain { id: retried_id, row: feature_automation::Row::Place },
@@ -7775,7 +7779,7 @@ mod tests {
 
         let (w1, mut rt1) = open(&host);
         let (w2, _rt2) = open(&host);
-        host.core.borrow_mut().select_automation(w1, Some(id_a.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(w1, Some(id_a.clone()));
         redraw(&mut rt1);
 
         // Window 2 deletes `auto_a`. The shortcut was pressed in window 1 before it drew that, and is handed on before

@@ -289,7 +289,8 @@ impl<'a> Page<'a> {
         let mut row = self.row(of, title.clone(), title, inherited);
         let reason = &tool.effective.reason;
         row.icon = icon;
-        row.why = why(reason).map(Into::into);
+        let by_tier = tool.asks_by_tier().then_some(Message::SettingsToolsReasonDefault);
+        row.why = why(reason).or(by_tier).map(Into::into);
         row.is_locked = reason.is_locked();
         row.is_changed = *reason == ToolRuleReason::BindingChanged { level: BoundLevel::Tool };
         if tool.newly_discovered {

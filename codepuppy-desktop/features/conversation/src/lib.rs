@@ -618,6 +618,8 @@ pub struct SendingView {
     /// The id it will have in the chat.
     pub message: MessageId,
     pub text: String,
+    /// The comments on lines of the changes that go along.
+    pub comments: Vec<SentComment>,
     pub attachments: Vec<AttachmentChipView>,
     /// Something comes before it.
     pub waits: bool,

@@ -161,6 +161,43 @@ pub struct InventoryTool {
     pub annotations: ToolHints,
 }
 
+/// The driver that operates the computer (`COMPUTER_USE_MCP_NAME` of the extension).
+const COMPUTER_USE: &str = "codepuppy-computer-use";
+
+/// What installs an extension for the assistant is asked for in every tier (`resolveHubInstallAsk` in
+/// `packages/ext/src/hub-tools.ts`).
+const INSTALLS: [&str; 2] = ["codepuppy_hub_install", "codepuppy_hub_create"];
+
+/// What only looks something up for it is asked for in none (`isTierReadOnlyTool` there).
+const LOOKUPS: [&str; 6] = [
+    "codepuppy_hub_search",
+    "codepuppy_hub_status",
+    "codepuppy_diagnostics",
+    "codepuppy_access",
+    "cloud_account_status",
+    "cloud_status",
+];
+
+impl InventoryTool {
+    /// Whether the tier of a chat decides if this tool asks: the user chose nothing for it, and the tiers that run by
+    /// themselves let through what its kind asks for (`waived` in `packages/ext/src/policy/catalog.ts`).
+    pub fn asks_by_tier(&self) -> bool {
+        let EffectiveToolRule { state, reason } = &self.effective;
+        let is_by_default = *state == ToolPolicyState::Ask && matches!(reason, ToolRuleReason::Default { .. });
+        let name = self.identity.name.as_str();
+        let is_the_same_in_all = match self.identity.source {
+            ToolOrigin::Plugin => INSTALLS.contains(&name) || LOOKUPS.contains(&name),
+            // Only our own driver is taken at its word that it just looks at the screen.
+            ToolOrigin::Mcp => {
+                let is_ours = matches!(self.authority, ToolAuthority::CodepuppyBundled { .. });
+                is_ours && self.identity.origin == COMPUTER_USE && self.annotations.read_only_hint == Some(true)
+            }
+            _ => false,
+        };
+        is_by_default && !is_the_same_in_all
+    }
+}
+
 /// The tools of one server, plugin or package (`ToolPolicyInventoryServiceV1`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -559,6 +596,51 @@ mod tests {
         });
         change(&mut answer);
         serde_json::from_value(answer)
+    }
+
+    /// The page says of a tool in which tiers it does not ask. Of an install, which asks in each of them, and of a look
+    /// at something, which asks in none, that would be wrong.
+    #[test]
+    fn a_tier_decides_whether_a_tool_asks_but_not_of_an_install_nor_of_a_look() {
+        let by_tier = |(source, origin, name): (&str, &str, &str), is_ours: bool, reads: bool| {
+            let digest = format!("sha256:{}", "ab".repeat(32));
+            let ours = json!({ "kind": "codepuppy-bundled", "bindingId": "b", "evidenceDigest": digest });
+            let inventory = answer(|answer| {
+                let tool = &mut answer["services"][0]["tools"][0];
+                tool["identity"] = json!({ "source": source, "origin": origin, "name": name });
+                tool["authority"] = if is_ours { ours } else { json!({ "kind": "not-asserted" }) };
+                tool["effective"]["reason"] = json!({ "kind": "default", "class": "plugin" });
+                tool["annotations"]["readOnlyHint"] = json!(reads);
+            });
+            inventory.unwrap().services[0].tools[0].asks_by_tier()
+        };
+        for name in INSTALLS.iter().chain(&LOOKUPS) {
+            assert!(!by_tier(("plugin", "", name), true, false), "{name}");
+        }
+        let (click, look) = (("mcp", COMPUTER_USE, "click"), ("mcp", COMPUTER_USE, "list_windows"));
+        assert!(by_tier(click, true, false) && !by_tier(look, true, true));
+        assert!(by_tier(look, false, true), "another server by that name is one like any other");
+        assert!(
+            by_tier(("mcp", "notes", "read"), false, true)
+                && by_tier(("plugin", "", "codepuppy_document"), true, false)
+        );
+        assert!(!answer(|_| {}).unwrap().services[0].tools[0].asks_by_tier(), "one that has changed asks everywhere");
+
+        // The names are those of the extension, all of them.
+        let hub = include_str!("../../../../packages/ext/src/hub-tools.ts");
+        let of =
+            |action: &str| hub.split_once(&format!("export const {action} = \"")).unwrap().1.split('"').next().unwrap();
+        assert_eq!(["HUB_INSTALL_ACTION", "HUB_CREATE_ACTION"].map(of), INSTALLS);
+        assert!(hub.contains("call.tool !== HUB_INSTALL_ACTION && call.tool !== HUB_CREATE_ACTION) return"));
+        assert!(
+            hub.contains("HUB_READ_ACTIONS = [HUB_SEARCH_ACTION, HUB_STATUS_ACTION, HUB_DIAGNOSTICS_ACTION] as const")
+        );
+        let looks = ["HUB_SEARCH_ACTION", "HUB_STATUS_ACTION", "HUB_DIAGNOSTICS_ACTION", "ACCESS_READ_ACTION"];
+        assert_eq!(looks.map(of), LOOKUPS[..4]);
+        let cloud = include_str!("../../../../packages/schema/src/codepuppy-cloud-tools.ts");
+        assert!(cloud.contains(&format!("CLOUD_READ_ONLY_TOOLS = [\"{}\", \"{}\"] as const", LOOKUPS[4], LOOKUPS[5])));
+        let driver = include_str!("../../../../packages/ext/host/shared/computer-use-service.ts");
+        assert!(driver.contains("if (spec.class === \"observe\") return { readOnlyHint: true,"));
     }
 
     #[test]

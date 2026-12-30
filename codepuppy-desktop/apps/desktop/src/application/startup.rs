@@ -181,6 +181,7 @@ impl HostCore {
             | LaneName::Engine
             | LaneName::ConnectorSignIn
             | LaneName::ExtensionIo
+            | LaneName::ExtensionCall
             | LaneName::Source(_)
             | LaneName::Models
             | LaneName::Update => Ok(()),

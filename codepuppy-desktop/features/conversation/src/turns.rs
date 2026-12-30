@@ -17,8 +17,8 @@ use crate::installs;
 use crate::pictures;
 use crate::steps::{self, Course};
 use crate::{
-    AgentView, EDIT, ExecutionView, FIGURES, LINKS, PICTURES, SendingView, TABLES, TIMES, TimelineItemView,
-    TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
+    AgentView, EDIT, ExecutionView, FIGURES, LINKS, PICTURES, SendingView, SentComment, TABLES, TIMES,
+    TimelineItemView, TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
 };
 
 /// The lower half of the index of a press: which link of a part, which picture. The upper half is [`mark`].
@@ -158,12 +158,22 @@ fn begun(sending: &SendingView, course: Course, is_first: bool, catalog: &I18nCa
     let files: Vec<&AttachmentChipView> = sending.attachments.iter().collect();
     let (pictures, files) = attachments::of_message(&files, false, catalog);
     let waits = sending.waits.then_some(Message::ConversationWaitsToGo);
-    let question = QuestionBubble::new(text, sending.text.clone()).pictures(pictures).files(files).meta(waits);
+    let question = QuestionBubble::new(text.clone(), sending.text.clone()).pictures(pictures).files(files).meta(waits);
+    let question = commented(question, &text, &sending.comments.iter().collect::<Vec<_>>(), catalog);
     let steps = steps::node(format!("{key}:steps"), &[], course, catalog);
     let asked = again(&key, is_first, None, catalog).into_iter().chain([question.into()]);
     // Nobody said anything when a turn only goes on.
     let nodes = asked.filter(|_| !sending.goes_on).chain(steps).collect();
     Stack::column(key).gap(16).children(nodes).into()
+}
+
+/// `question`, which is `key` on the page, with the comments that go along.
+fn commented(question: QuestionBubble, key: &str, comments: &[&SentComment], catalog: &I18nCatalog) -> QuestionBubble {
+    if comments.is_empty() {
+        return question;
+    }
+    let label = catalog.filled(Message::ConversationComments, &comments.len().to_string());
+    question.comments(label, cards(key, comments.iter().copied()))
 }
 
 /// What the user said, with what went along.
@@ -206,11 +216,7 @@ fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog
     };
     let key = item_key(&first.part);
     let question = QuestionBubble::new(key.clone(), texts.join("\n")).call(call).pictures(pictures).files(files);
-    let mut question = question.meta(sent).dot(dot);
-    if !comments.is_empty() {
-        let label = catalog.filled(Message::ConversationComments, &comments.len().to_string());
-        question = question.comments(label, cards(&key, comments.into_iter()));
-    }
+    let question = commented(question.meta(sent).dot(dot), &key, &comments, catalog);
     Some(if is_moving { question } else { edited(question, &key, first) }.into())
 }
 

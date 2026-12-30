@@ -5,8 +5,9 @@ use codepuppy_contracts::entities::{AccountId, SessionId, WorkspaceId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
-use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptDelivery};
+use codepuppy_contracts::session::{ChangeSide, DefiniteSendError, PromptAdmission, PromptDelivery};
 
+use super::comments::line;
 use super::{account, definite, dir, here, key, session, signs_in};
 use crate::left_by_another::Whose;
 use crate::prompt::PromptOrigin;
@@ -192,6 +193,67 @@ fn a_question_pressed_under_another_sign_in_goes_out_with_the_next_press_only() 
         let [sent] = &sent[..] else { panic!("{what}: {sent:?}") };
         assert_eq!((&sent.whose, &sent.submission.session_id), (&Whose::Of(next), &Some(session(CHAT))), "{what}");
     }
+}
+
+/// The user ends the application while the engine that is to get their question still starts. No engine was told of its
+/// chat, so no list has that in the next run: the question is in the new chat then, whole, beside what they were writing
+/// there, and goes out from there. Red before: it was kept in a chat nobody could open.
+#[test]
+fn a_question_no_engine_was_told_of_is_in_the_new_chat_of_the_next_run() {
+    for has in ["", "half a thought"] {
+        let ((mut sessions, slot), ids) = (new_chat(has), SequentialIdMint::default());
+        let question = presses(&sessions);
+        is_found(&mut sessions, &slot, question, &ids);
+        assert_eq!(sessions.snapshot().outgoing.len(), 1, "{has}: it waits for its engine");
+
+        let mut next = SessionService::new();
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+        next.apply(Command::UnsentRead { texts }).unwrap();
+        next.apply(Command::ChatShown { key: slot.clone() }).unwrap();
+        let written = next.snapshot().drafts.get(&slot).cloned().unwrap_or_default();
+        if !has.is_empty() {
+            let beside = next.snapshot().set_aside(&slot);
+            let [beside] = &beside[..] else { panic!("{has}: {beside:?}") };
+            assert_eq!((written.text.as_str(), beside.said.text.as_str()), (has, ASKS));
+            assert_eq!(beside.said.attachments, vec![file()]);
+            continue;
+        }
+        assert_eq!((written.text.as_str(), written.attachments), (ASKS, vec![file()]));
+        let choice = (Some(model("mine")), None, true);
+        next.prepare_outgoing_submission(&slot, choice, dir(), PromptDelivery::Queue, &ids, &[]).unwrap();
+        let sent: Vec<_> = next.snapshot().outgoing.values().collect();
+        let [sent] = &sent[..] else { panic!("{sent:?}") };
+        assert_eq!((sent.submission.text.as_str(), sent.starts_chat), (ASKS, true), "as any other of a new chat");
+    }
+}
+
+/// The user sends the first message of a chat, looks at another chat and is back, writes what comes next and a comment,
+/// and the application is gone while the engine still starts. All of it is theirs: the next run has it in the new chat.
+/// Red before: it was kept in a chat nobody could open.
+#[test]
+fn what_was_sent_and_written_in_a_chat_that_never_began_is_in_the_new_chat_of_the_next_run() {
+    let ((mut sessions, slot), ids) = (new_chat("the first"), SequentialIdMint::default());
+    let choice = (Some(model("mine")), None, true);
+    sessions.prepare_outgoing_submission(&slot, choice, dir(), PromptDelivery::Queue, &ids, &[]).unwrap();
+    let first = sessions.snapshot().outgoing.keys().next().cloned().unwrap();
+    let left = sessions.leave_unsent_outgoing(&first);
+    let there = DraftKey { session: left, ..slot.clone() };
+    assert!(there.session.is_some());
+    sessions.apply(Command::ChatShown { key: there.clone() }).unwrap();
+    sessions.apply(Command::EditDraft { key: there.clone(), text: String::from("and then") }).unwrap();
+    sessions.begin_comment(there, line("a.ts", ChangeSide::New, 1, true, "x"), None);
+    sessions.type_comment(slot.window, String::from("why this?"));
+    sessions.keep_drafts();
+
+    let mut next = SessionService::new();
+    let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+    next.apply(Command::UnsentRead { texts }).unwrap();
+    next.apply(Command::ChatShown { key: slot.clone() }).unwrap();
+    let beside = next.snapshot().set_aside(&slot).iter().map(|sent| sent.said.text.clone()).collect::<Vec<_>>();
+    let written = next.snapshot().drafts.get(&slot).map(|draft| draft.text.clone());
+    assert_eq!((written.as_deref(), beside), (Some("and then"), vec![String::from("the first")]));
+    let comment = next.snapshot().writing_in(slot.window).map(|writing| writing.text.as_str());
+    assert_eq!(comment, Some("why this?"));
 }
 
 /// While the sign-in is the same it goes out for whoever pressed, on the model that was there then: another one that new

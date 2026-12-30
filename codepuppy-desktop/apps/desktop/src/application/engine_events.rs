@@ -111,6 +111,9 @@ pub(super) fn not_started(error: &AcquireError) -> HostError {
 /// Reports applied by one poll. The rest waits for the next one, so a burst never holds up a frame.
 const REPORTS_PER_POLL: usize = 512;
 
+/// How long after a read of a chat had no answer that chat is read again, of which there is something to show.
+const READ_AGAIN_NANOS: u64 = 15_000_000_000;
+
 /// What the engine reported and the host still has to act on.
 #[derive(Default)]
 pub(super) struct EngineNews {
@@ -119,6 +122,8 @@ pub(super) struct EngineNews {
     /// Those of them something was heard of during that read. It shows with a history alone, and may be the last there is
     /// to hear.
     heard_meanwhile: BTreeSet<SessionId>,
+    /// Those of which something was heard that no read has brought to a page since, with when one last had no answer.
+    unshown: BTreeMap<SessionId, MonotonicInstant>,
     /// Sessions an engine is started for to read their history, once for each start that is under way.
     starting: Vec<SessionId>,
     /// The windows that opened a session whose history has not arrived yet, with what each was told
@@ -185,12 +190,23 @@ impl EngineNews {
         self.approvals.clear();
         self.looking_up.clear();
         self.settled.clear();
+        self.unshown.clear();
         self.question_folders.forget_all();
         self.questions.clear();
         self.questions_over.clear();
         self.lines.forget_all();
         self.lines_asked.clear();
         self.folders_opened.clear();
+    }
+
+    /// What was heard of a chat may be the last there is to hear, so nothing else asks for what is still to be shown of it.
+    fn reads_again(&mut self, now: MonotonicInstant) {
+        for (session, unanswered) in &mut self.unshown {
+            if now.saturating_elapsed_since(*unanswered) >= READ_AGAIN_NANOS {
+                *unanswered = now;
+                self.histories.want(session.clone());
+            }
+        }
     }
 
     /// The engine was asked for `lines`. When it did not answer, the next word of one of them asks again.
@@ -782,6 +798,7 @@ impl HostCore {
     /// full is asked again on the next poll.
     fn submit_engine_reads(&mut self, engine: &Arc<LazyEngine>) {
         let generation = self.server.generation;
+        self.server.news.reads_again(self.kernel.clock.monotonic());
         while let Some(session) = self.server.news.histories.take() {
             let (engine, asked) = (Arc::clone(engine), session.clone());
             let unread = session.clone();
@@ -1002,7 +1019,8 @@ impl HostCore {
 
     /// A read of `session` ended; `None` when its engine is gone or it says nothing any more. A
     /// history that could not be read leaves the session waiting: the next event of it, also one that
-    /// came during the read, the stream coming back, or opening it once more asks again.
+    /// came during the read, the stream coming back, or opening it once more asks again. What was heard
+    /// of it by then is asked for [once in a while](EngineNews::reads_again) until it shows.
     fn session_read(&mut self, session: SessionId, known: Vec<ApprovalRequestId>, read: Option<SessionRead>) {
         let is_heard = self.server.news.heard_meanwhile.remove(&session);
         let Some(SessionRead { history, approvals }) = read else {
@@ -1010,6 +1028,13 @@ impl HostCore {
         };
         if is_heard && history.as_ref().is_err_and(|unread| unread.may_pass()) {
             self.server.news.histories.want(session.clone());
+        }
+        let has_unshown = self.conversation.snapshot().timeline(&session).is_some_and(|chat| chat.buffered() > 0);
+        let unshown = &mut self.server.news.unshown;
+        if has_unshown && history.as_ref().is_err_and(|unread| unread.is_silence()) {
+            unshown.insert(session.clone(), self.kernel.clock.monotonic());
+        } else {
+            unshown.remove(&session);
         }
         if !matches!(history, Err(EngineReadError::Unavailable(_) | EngineReadError::Opening)) {
             // Whatever it said, another engine would say the same.
@@ -4100,6 +4125,59 @@ mod tests {
         settle(&host);
         let shown = host.session_snapshot().timeline(&session("ses_1")).map(|chat| chat.message(&sent).is_some());
         assert_eq!((shown, engine.histories.lock().unwrap().len()), (Some(true), 0));
+    }
+
+    /// The stream broke, and the turn of a chat is over while that chat is read anew, or just before. No read has an answer
+    /// in time, and the engine has nothing more to say of the chat. What was answered shows all the same: it is asked for
+    /// again after a while. Red before: nobody asked until the next message or until the chat was opened again.
+    #[test]
+    fn what_was_answered_shows_after_a_while_although_no_read_had_an_answer_in_time() {
+        let too_late = || Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(AmbiguousCause::Timeout)));
+        for (name, is_during) in [("heard-during-a-read", true), ("heard-before-a-read", false)] {
+            let clock = standing_clock();
+            let (host, engine, window) = chat_at(name, Some(Arc::clone(&clock)));
+            let is_read = is_during.then(|| host.core.borrow_mut().hold_lane(LaneName::Engine));
+            engine.histories.lock().unwrap().push_back(too_late());
+            host.core.borrow_mut().stream_changed(SessionCommand::StreamDisconnected);
+            engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+            if is_during {
+                _ = host.poll_background()
+            } else {
+                settle(&host)
+            }
+            assert_eq!(host.core.borrow().server.news.histories.is_on_its_way(&session("ses_1")), is_during);
+
+            let answer = MessageId::new("msg_answer").unwrap();
+            let mut whole = history(4);
+            whole.messages.push(HistoryMessage { id: answer.clone(), ..whole.messages[0].clone() });
+            engine.histories.lock().unwrap().extend([too_late(), Ok(whole)]);
+            let (message_id, role) = (answer.clone(), MessageRole::Assistant);
+            let began = TimelineEvent::MessageStarted { message_id, role, turn_id: None };
+            let events = [TimelineEvent::ExecutionStarted { turn_id: None }, began, TimelineEvent::ExecutionIdle];
+            let generation = host.core.borrow().server.generation;
+            let said = (2..).zip(events).map(|(seq, event)| EngineLiveNotification::SessionEvent {
+                session: session("ses_1"),
+                directory: Ok(host.chat(window).unwrap().directory),
+                event: LiveEvent { generation, seq: EventSeq::new(seq), event },
+            });
+            engine.says.lock().unwrap().extend(said);
+            host.poll_background();
+            drop(is_read);
+            settle(&host);
+            let shows = || {
+                let sessions = host.session_snapshot();
+                let is_there = sessions.timeline(&session("ses_1")).is_some_and(|chat| chat.message(&answer).is_some());
+                (is_there, engine.histories.lock().unwrap().len())
+            };
+            assert_eq!(shows(), (false, 1), "{name}: no read had an answer");
+            clock.advance_millis(14_000);
+            settle(&host);
+            assert_eq!(shows(), (false, 1), "{name}: it is given time");
+            clock.advance_millis(1_000);
+            settle(&host);
+            assert_eq!(shows(), (true, 0), "{name}");
+            assert!(host.core.borrow().server.news.unshown.is_empty(), "{name}");
+        }
     }
 
     /// Another engine came by itself, and the host hears of it only as a message is about to be handed over to it. Taking

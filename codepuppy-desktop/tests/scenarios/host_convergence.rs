@@ -514,7 +514,7 @@ fn a_slow_file_and_a_slow_download_hold_up_no_decision_no_plan_and_no_change_of_
     let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
     assert_eq!(answered, ["apr_a", "apr_b", "apr_d"].map(request), "in the order they were given");
     let loads = host.runtime_diagnostics().lane_loads();
-    assert_eq!((loads["files"].running, loads["extension-io"].running), (1, 1), "neither was let go meanwhile");
+    assert_eq!((loads["files"].running, loads["extension-call"].running), (1, 1), "neither was let go meanwhile");
     assert_eq!(files.gate.entered(), 1, "the read of the earlier account is still the only one: {loads:?}");
 
     // The first read was for the earlier account; the pane shows what the one asked since brings.

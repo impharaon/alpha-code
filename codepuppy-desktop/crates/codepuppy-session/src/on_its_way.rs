@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId, WindowId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::TimestampedIdMint;
-use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
+use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot, SentComment};
 
 use crate::comments::{Claim, is_comments};
 use crate::composer::{Looked, MadeKind, SentCommand, mention_parts};
@@ -227,7 +227,7 @@ pub enum OnItsWayPlace {
 }
 
 /// A message that left the composer and is not the engine's yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnItsWay<'a> {
     pub message: &'a MessageId,
     /// The draft as it was sent.
@@ -238,6 +238,8 @@ pub struct OnItsWay<'a> {
     pub tier: Option<PermissionTier>,
     /// How many review comments went along with it.
     pub comments: usize,
+    /// Those of them that are known to go with it, as the chat has them once it has the message.
+    pub commented: Vec<SentComment>,
     /// Where it stands now: in the chat, or in the queue while a turn or command runs.
     pub place: OnItsWayPlace,
     /// Something comes before it: an engine that starts, the turn that runs or a message sent before.
@@ -299,6 +301,7 @@ impl Snapshot {
                     delivery: rec.submission.delivery,
                     tier,
                     comments: rec.comments.len(),
+                    commented: rec.comments.as_sent(),
                     place: OnItsWayPlace::InChat,
                     waits: rec.waits_to_go_out(),
                 }

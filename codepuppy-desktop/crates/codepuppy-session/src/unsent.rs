@@ -1553,9 +1553,9 @@ impl SessionService {
         self.shown.is_read = true;
         let UnsentTexts {
             pressed,
-            drafts,
-            writing,
-            outgoing,
+            mut drafts,
+            mut writing,
+            mut outgoing,
             mut commands,
             goes_on,
             last,
@@ -1565,6 +1565,17 @@ impl SessionService {
             stopped,
             ..
         } = texts;
+        // A chat has a name of its own as soon as the user left it or had the application ask something, whether or not its
+        // first message went out by then. No list has one that no engine was told of, so what was sent and written there is
+        // of the next new one.
+        let waits_here = OutgoingPlace::Here { prior_engine: None };
+        let first = outgoing.values().filter(|sent| sent.starts_chat && sent.place == waits_here);
+        let is_new = |chat: &SessionId| !models.contains_key(chat) && !last.contains_key(chat);
+        let never_began: BTreeSet<_> = first.filter_map(|sent| sent.key.session.clone()).filter(is_new).collect();
+        let sent = commands.values_mut().filter_map(|of| of.said.as_mut()).map(|said| &mut said.key);
+        let sent = sent.chain(outgoing.values_mut().map(|sent| &mut sent.key));
+        let written = drafts.values_mut().map(|kept| &mut kept.key).chain(writing.iter_mut().map(|of| &mut of.draft));
+        sent.chain(written).for_each(|key| drop(key.session.take_if(|chat| never_began.contains(chat))));
         called::go_on_with(called, &mut self.snapshot.unsent.called);
         stopped::go_on_with(stopped, &mut self.snapshot.unsent.stopped);
         for (chat, whose) in texts.summaries {

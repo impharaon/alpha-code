@@ -490,6 +490,7 @@ fn a_chat_without_its_engine_says_how_it_goes_on() {
     let next = SendingView {
         message: message("msg_2"),
         text: text("接着做"),
+        comments: Vec::new(),
         attachments: Vec::new(),
         waits: false,
         goes_on: false,
@@ -523,6 +524,7 @@ fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
     let sending = SendingView {
         message: message("msg_new"),
         text: text("改成从配置读取"),
+        comments: Vec::new(),
         attachments: vec![sent_as("msg_new:file:0", file("file:///报价.csv", "报价.csv"))],
         waits: false,
         goes_on: false,
@@ -1197,6 +1199,7 @@ fn a_message_that_waits_stands_in_the_chat_and_says_so() {
     let waiting = |number: usize| SendingView {
         message: message(&format!("msg_{number}")),
         text: format!("第 {number} 条"),
+        comments: Vec::new(),
         attachments: Vec::new(),
         waits: true,
         goes_on: false,
@@ -1286,6 +1289,26 @@ fn the_comments_that_went_with_a_message_stand_in_it() {
     ]);
     let page = view(&props);
     page.validate().unwrap();
+    // They are seen from the press on, also where nothing else was written, and the bubble is the same once it arrived.
+    for (id, words, comments, label) in
+        [("msg_3", "再看", &both[..], "2 条审查评论"), ("msg_4", "", &alone[..], "1 条审查评论")]
+    {
+        let sending = SendingView {
+            message: message(id),
+            text: text(words),
+            comments: comments.to_vec(),
+            attachments: Vec::new(),
+            waits: true,
+            goes_on: false,
+        };
+        let page = view(&ViewProps { sending: vec![sending], ..props.clone() });
+        page.validate().unwrap();
+        let key = item_key(&PartId::new(format!("{id}:text:0")).unwrap());
+        let question = page.component::<QuestionBubble>(&key).unwrap();
+        assert_eq!((&*question.text, question.comments.clone()), (words, Some(text(label).into())), "on its way");
+        let shown = page.component::<CommentCard>(&format!("{key}:comment-0")).unwrap();
+        assert_eq!(shown.comment, comments[0]);
+    }
     for (id, words, comments, label) in
         [("msg_1", "看一下", &both[..], "2 条审查评论"), ("msg_2", "", &alone[..], "1 条审查评论")]
     {
@@ -1316,6 +1339,7 @@ fn every_question_but_the_first_of_a_chat_begins_under_a_line() {
     let sending = SendingView {
         message: message("msg_3"),
         text: text("再来"),
+        comments: Vec::new(),
         attachments: Vec::new(),
         waits: false,
         goes_on: false,
@@ -1631,7 +1655,14 @@ fn a_turn_that_was_stopped_goes_on_with_a_press_and_without_a_bubble() {
 
     // Until the engine has it, and then, nothing stands there but what is done.
     let (sent, said_of_it) = (message("msg_3"), text("继续"));
-    let sending = SendingView { message: sent, text: said_of_it, attachments: Vec::new(), waits: false, goes_on: true };
+    let sending = SendingView {
+        message: sent,
+        text: said_of_it,
+        comments: Vec::new(),
+        attachments: Vec::new(),
+        waits: false,
+        goes_on: true,
+    };
     let on_its_way = ViewProps { sending: vec![sending], execution: ExecutionView::Running, ..props.clone() };
     let mut rows = rows;
     let goes_on = TimelineRowView { is_users: true, begins_turn: true, ..row("go", TimelineItemView::GoesOn) };
@@ -2633,10 +2664,14 @@ fn a_picture_of_a_message_is_seen_and_opens_large() {
     }
 
     let attachments = vec![pictured((480, 240), sent_as("msg_2:file:0", file("file:///新的.png", "新的.png")))];
-    let sending =
-        SendingView {
-            message: message("msg_2"), text: text("还有这张"), attachments, waits: false, goes_on: false
-        };
+    let sending = SendingView {
+        message: message("msg_2"),
+        text: text("还有这张"),
+        comments: Vec::new(),
+        attachments,
+        waits: false,
+        goes_on: false,
+    };
     let props = ViewProps { sending: vec![sending], ..props };
     let mut rt = runtime(&props);
     let open = "conversation/item-msg_2:file:0:open";

@@ -498,8 +498,14 @@ impl ExtensionsScope {
         &self.asked
     }
 
+    /// Held to the end of the whole expression it stands in: one that asks for it twice waits for itself.
     fn asked(&self) -> MutexGuard<'_, CatalogFreshness> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How far the catalog was read.
+    fn catalog_reading(&self) -> ReadingState {
+        self.asked().reading(self.view.shelf.is_some())
     }
 
     /// Whether the catalogue is read now, by itself or for one of `windows`.
@@ -2149,7 +2155,7 @@ impl HostCore {
             view: &self.extensions.view,
             written: self.settings.written(),
             ledger: self.extensions.ledger(),
-            catalog: self.extensions.asked().reading(self.extensions.view.shelf.is_some()),
+            catalog: self.extensions.catalog_reading(),
             project: self.chat_project(window).map(|(project, _, directory)| (project, directory)),
             asked: self.extensions.view.consents.get(&window),
             tools: self.package_tools(state),
@@ -4235,6 +4241,38 @@ pub(super) mod tests {
         assert_eq!(offered(&rt).len(), 1, "the last good one is there after a start too");
         refresh(&mut rt);
         assert_eq!((failure(&rt), offered(&rt).len()), (untrusted, 1));
+    }
+
+    /// A host with a catalog, an extension and its key comes to rest on every page. Red where drawing one waits for what
+    /// it holds itself, as the page of the extensions did for how the catalog was asked last, and where a turn puts in
+    /// line again what the one before it has done. It is played on a thread of its own, so that it fails then and the
+    /// program ends all the same.
+    #[test]
+    fn every_page_is_drawn_and_a_host_at_rest_begins_nothing_by_itself() {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let desk = Desk::new("at-rest");
+            desk.web.publish(2, &[Offer::connector(false)]);
+            let rt = desk.start();
+            notes_in(&rt, "a", &CanonicalDirectory::new("/tmp/cp-hub-a").unwrap(), true);
+            drop(rt);
+            let mut rt = desk.start();
+            for page in Surface::ALL {
+                host(&rt).set_surface(rt.state.window(), page);
+                // What one turn reads may lead to more in the next few.
+                let mut quiet = 0;
+                let rests = (0..40).any(|_| {
+                    settle(&mut rt);
+                    host(&rt).run_due_work();
+                    quiet = if host(&rt).pending_background_jobs() == 0 { quiet + 1 } else { 0 };
+                    quiet == 3
+                });
+                let Ok(()) = tell.send(rests) else { return };
+            }
+        });
+        for page in Surface::ALL {
+            assert_eq!(told.recv_timeout(COMES_WITHIN), Ok(true), "it does not come to rest, {page:?} being the next");
+        }
     }
 
     /// The key the app knows signs the trust that names another one, and that one all that follows.

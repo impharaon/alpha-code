@@ -152,9 +152,9 @@ fn package(envelope: EnvelopeWire, needed: u64) -> Result<CatalogPackage, Instal
 /// How long a verified catalog check remains fresh for an open Customization Center (10 minutes).
 pub const CATALOG_KEPT_NANOS: u64 = 10 * 60 * 1_000_000_000;
 
-/// Reading state of the remote catalog as judged from cached shelf availability and last check.
+/// How far something was read: the published catalog, by what is kept of it and by its last check, or what is installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CatalogReadingState {
+pub enum ReadingState {
     Known,
     Loading,
     Failed,
@@ -211,11 +211,11 @@ impl CatalogFreshness {
     }
 
     /// Reading state shown while the catalog is absent or present.
-    pub const fn reading(&self, has_shelf: bool) -> CatalogReadingState {
+    pub const fn reading(&self, has_shelf: bool) -> ReadingState {
         match (has_shelf, self.last) {
-            (true, _) => CatalogReadingState::Known,
-            (false, None | Some((_, true))) => CatalogReadingState::Loading,
-            (false, Some((_, false))) => CatalogReadingState::Failed,
+            (true, _) => ReadingState::Known,
+            (false, None | Some((_, true))) => ReadingState::Loading,
+            (false, Some((_, false))) => ReadingState::Failed,
         }
     }
 }

@@ -86,9 +86,6 @@ export const ANSWERS: readonly LayerAnswer[] = [
 /** Not judged, or judged and not moved. What is found besides fails: the list only gets shorter, but for what a rule finds that has
  *  learned to see more. */
 export const UNSETTLED: LayerList = {
-  "bindings/chat_installs.rs": [
-    "now: Now by package, self.ledger",
-  ],
   "bindings/cloud_task.rs": [
     "step_of_run: CloudTaskCancel by is_stop_asked, run.is_stopping",
     "step: CloudTaskStep by shown.page.step, shown.run",

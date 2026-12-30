@@ -10,6 +10,7 @@ use codepuppy_contracts::session::NetLayer;
 use codepuppy_extensions::admission::LedgerEntryKind;
 use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS, is_agent};
 use codepuppy_extensions::call_log::{CallEnd, ConnectorCall};
+use codepuppy_extensions::catalog::ReadingState;
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
@@ -167,14 +168,22 @@ pub fn lists(channel: CustomizationChannel, package: &LedgerPackage) -> bool {
     package.components.iter().any(|component| component.kind == kind)
 }
 
+const fn reading(state: ReadingState) -> Reading {
+    match state {
+        ReadingState::Loading => Reading::Loading,
+        ReadingState::Failed => Reading::Failed,
+        ReadingState::Known => Reading::Known,
+    }
+}
+
 /// What of the host the page shows, beside what is the window's own.
 pub struct Known<'a> {
     pub view: &'a ExtensionsView,
     /// What the user wrote into the configuration themselves.
     pub written: &'a KnownEntries,
     /// How far the installed packages were read.
-    pub ledger: Reading,
-    pub catalog: Reading,
+    pub ledger: ReadingState,
+    pub catalog: ReadingState,
     /// The project that is open in the chat of the window.
     pub project: Option<(ProjectId, CanonicalDirectory)>,
     /// What the window was asked to agree to.
@@ -585,22 +594,24 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         Some(_) => Some(ProjectTrust::Offered(project.clone())),
         None => window.is_project_unread().then_some(ProjectTrust::Unread),
     };
+    let ledger =
+        if view.is_unsure && known.ledger == ReadingState::Known { ReadingState::Failed } else { known.ledger };
     ViewProps {
         locale: *locale,
         channel: window.channel(),
         shown: window.shown().clone(),
         search: window.search().to_owned(),
         installed: packages.into_iter().map(|(package, _)| package).collect(),
-        ledger: if view.is_unsure && known.ledger == Reading::Known { Reading::Failed } else { known.ledger },
+        ledger: reading(ledger),
         written: written(known, &say),
         written_unread: known
             .written
             .why_not()
             .map(|why| UnreadView { why: not_loaded(why, &say), is_unknown: !known.written.is_known() }),
-        builtin: if known.ledger == Reading::Known { builtin(&view.builtin) } else { Vec::new() },
+        builtin: if known.ledger == ReadingState::Known { builtin(&view.builtin) } else { Vec::new() },
         builtin_text: window.builtin_text().to_owned(),
         offers: offers.collect(),
-        catalog: known.catalog,
+        catalog: reading(known.catalog),
         project: known
             .project
             .as_ref()

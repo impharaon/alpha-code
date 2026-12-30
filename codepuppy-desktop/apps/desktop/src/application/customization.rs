@@ -16,7 +16,7 @@ use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::{HubInstallRequest, InstallSubjectScope, PackageLanguageOpen};
 use codepuppy_engine::{ConnectorCalls, EngineApproval, EngineConnectionHandle};
 use codepuppy_extensions::call_log::{CallLog, CallTurn, CallsOf};
-use codepuppy_extensions::catalog::{CatalogFreshness, CatalogReadingState};
+use codepuppy_extensions::catalog::{CatalogFreshness, ReadingState};
 use codepuppy_extensions::change::{WaitingCall, denied};
 use codepuppy_extensions::chat_install::{AllowedInstalls, InstallCard, UnreadInstall};
 use codepuppy_extensions::conversion::ConvertedPlugin;
@@ -44,7 +44,7 @@ use codepuppy_ui::components::ToastLook;
 use codepuppy_ui::system::PowerChange;
 use feature_customization::{
     BuiltinChange, CallsPress, CustomizationChannel, ItemRef, Opened, OptionRow, OwnConnectorField, PageDialog,
-    PageLook, PageTab, Reading, Said, Shown, SkillRef, StartRef, Told, ToolsPress, Written,
+    PageLook, PageTab, Said, Shown, SkillRef, StartRef, Told, ToolsPress, Written,
 };
 
 use super::extensions_host::{
@@ -764,20 +764,11 @@ impl ExtensionsScope {
     }
 
     /// How far the installed packages were read.
-    pub(super) const fn reading(&self) -> Reading {
+    pub(super) const fn ledger(&self) -> ReadingState {
         match self {
-            Self { is_read: false, .. } => Reading::Loading,
-            Self { view: ExtensionsView { is_unreadable: true, .. }, .. } => Reading::Failed,
-            _ => Reading::Known,
-        }
-    }
-
-    /// How far the catalog was read.
-    fn catalog_reading(&self) -> Reading {
-        match self.asked().reading(self.view.shelf.is_some()) {
-            CatalogReadingState::Known => Reading::Known,
-            CatalogReadingState::Loading => Reading::Loading,
-            CatalogReadingState::Failed => Reading::Failed,
+            Self { is_read: false, .. } => ReadingState::Loading,
+            Self { view: ExtensionsView { is_unreadable: true, .. }, .. } => ReadingState::Failed,
+            _ => ReadingState::Known,
         }
     }
 
@@ -1961,8 +1952,8 @@ impl HostCore {
         let facts = customization_binding::Known {
             view: &self.extensions.view,
             written: self.settings.written(),
-            ledger: self.extensions.reading(),
-            catalog: self.extensions.catalog_reading(),
+            ledger: self.extensions.ledger(),
+            catalog: self.extensions.asked().reading(self.extensions.view.shelf.is_some()),
             project: self.chat_project(window).map(|(project, _, directory)| (project, directory)),
             asked: self.extensions.view.consents.get(&window),
             tools: self.package_tools(state),
@@ -2195,10 +2186,10 @@ impl DesktopHost {
                 core.update(window, item)?;
             }
             CustomizationAction::DismissConsent if page.presses.sources.decline() => {}
-            CustomizationAction::ReadAgain => match core.extensions.reading() {
-                Reading::Failed => core.retry_extensions()?,
+            CustomizationAction::ReadAgain => match core.extensions.ledger() {
+                ReadingState::Failed => core.retry_extensions()?,
                 // An open ledger stays open: what it has under way goes on.
-                Reading::Known | Reading::Loading => core.reread_extensions()?,
+                ReadingState::Known | ReadingState::Loading => core.reread_extensions()?,
             },
             CustomizationAction::SwitchOption { key, on } => {
                 page.type_option(key, on.to_string());
@@ -2542,7 +2533,7 @@ pub(super) mod tests {
     use feature_customization::{
         ADD_KEY, AccountOf, BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, CALLS_AGAIN, CONSENT_KEY, CallsView,
         FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY, ForeignPhase, ForeignRowStatus, IMPORT_INPUT_KEY, IMPORT_KEY,
-        OPTIONS_SAVE, OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, TABS_KEY, ToolList, UNREAD_KEY, installed_key,
+        OPTIONS_SAVE, OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, Reading, TABS_KEY, ToolList, UNREAD_KEY, installed_key,
         option_input, option_switch, written_key,
     };
     use serde_json::{Value, json};

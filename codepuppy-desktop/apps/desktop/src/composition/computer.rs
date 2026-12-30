@@ -23,14 +23,14 @@ use codepuppy_platform::crypto::{OsSecretSource, constant_time_eq, mint_token};
 use codepuppy_platform::line_server::{Asker, LineServer};
 use codepuppy_platform::process::LetGo;
 use codepuppy_platform::rpc_child::{RpcChild, let_it_talk};
-use codepuppy_platform::{EndState, ManagedChild, ProcessSpec, bundle_identifier};
+use codepuppy_platform::{EndState, ManagedChild, PackedPrograms, ProcessSpec, bundle_identifier, host_target};
 use codepuppy_storage::read_raw;
 use codepuppy_ui::system::ScreenAccess;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 /// Below the resources of an installation: the driver, and the tools of it the model is offered.
-const DRIVER: &str = "cua-driver/cua-driver";
+const DRIVER: &str = PackedPrograms::of(host_target()).computer_driver;
 const OFFERED: &str = "cua-mcp/tools-schema.json";
 
 const SCHEMA: &str = "codepuppy.cua-host.v1";

@@ -344,6 +344,28 @@ fn a_download_nobody_waits_for_is_given_up_and_the_next_one_begins_anew() {
     assert_eq!(launches.file(9, &whole(MODEL), &|_| {}), cancelled, "the engine is gone");
 }
 
+/// Windows runs what ends with `.exe`, and npm lies elsewhere in its Node: the engine is told the names an installation
+/// for Windows is packed under, whichever system reads it.
+#[test]
+fn an_installation_for_windows_names_its_launchers_as_windows_has_them() {
+    let bench = Bench::new("of-windows", |_| Ok(content(PYTHON)));
+    for name in ["pinned-files.json", "connector-launchers/runtime.json"] {
+        let packed = fs::read_to_string(bench.engine().join(name)).unwrap();
+        bench.put(name, &packed.replace("darwin-arm64", "win32-x64"));
+    }
+    let told = serde_json::to_value(bench.launches(None).launchers().unwrap()).unwrap();
+    let folder = bench.engine().join("connector-launchers");
+    for (name, place) in [
+        ("uv", "uv/uv.exe"),
+        ("uvx", "uv/uvx.exe"),
+        ("npmCli", "node/node_modules/npm/bin/npm-cli.js"),
+        ("npxCli", "node/node_modules/npm/bin/npx-cli.js"),
+    ] {
+        assert_eq!(told[name], json!(folder.join(place)), "{name}");
+    }
+    assert_eq!(told["platform"], "win32-x64");
+}
+
 #[test]
 fn the_engine_hears_where_the_launchers_are_and_none_that_was_changed_runs() {
     let bench = Bench::new("launchers", |_| Ok(content(PYTHON)));

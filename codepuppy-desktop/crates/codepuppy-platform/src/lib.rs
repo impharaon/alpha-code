@@ -92,7 +92,7 @@ pub use package_managers::{
     PlannedCommand, PlannedKind,
 };
 pub use packaging::{
-    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, bundle_identifier,
+    LauncherDescriptorError, PackedPrograms, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, bundle_identifier,
     installed_program, own_executable, packaged_resources,
 };
 pub use page_files::PageRequestFiles;

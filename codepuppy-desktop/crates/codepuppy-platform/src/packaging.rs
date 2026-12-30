@@ -14,7 +14,44 @@ use std::path::{Path, PathBuf};
 use codepuppy_contracts::layout::{BuildChannel, DataRootLayout};
 use serde::Deserialize;
 
+use crate::HostTarget;
 use crate::data_root::default_data_root;
+
+/// Where an installation has the programs it carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedPrograms {
+    /// In the folder of `uv` among the launchers of the connectors.
+    pub uv: &'static str,
+    pub uvx: &'static str,
+    /// The folder npm is started from, among the same launchers.
+    pub npm: &'static str,
+    /// Among the resources: the Python of the documents, and the driver of the computer.
+    pub office_python: &'static str,
+    pub computer_driver: &'static str,
+}
+
+impl PackedPrograms {
+    /// Those of an installation for `system`, as it is packed (`launcherEntries` and `cuaDriverResourcePath` of
+    /// `packages/ext/host/shared`, `officeRuntimePython` of `packages/util/src/codepuppy-office-layout.ts`).
+    pub const fn of(system: HostTarget) -> Self {
+        match system {
+            HostTarget::Windows => Self {
+                uv: "uv.exe",
+                uvx: "uvx.exe",
+                npm: "node/node_modules/npm/bin",
+                office_python: "office-runtime/python.exe",
+                computer_driver: "cua-driver/cua-driver.exe",
+            },
+            HostTarget::MacOs | HostTarget::Linux | HostTarget::Other => Self {
+                uv: "uv",
+                uvx: "uvx",
+                npm: "node/lib/node_modules/npm/bin",
+                office_python: "office-runtime/bin/python3",
+                computer_driver: "cua-driver/cua-driver",
+            },
+        }
+    }
+}
 
 /// Where the application around `executable` carries its resources; `None` for a program that is part of no
 /// application. The program is taken where it really is, so a link to it leads to the same place.
@@ -159,6 +196,25 @@ mod tests {
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(at, "").unwrap();
         at.to_path_buf()
+    }
+
+    /// The names are those the installations are packed under, which another system does not find: Windows runs what
+    /// ends with `.exe`, and has Python and npm one folder higher.
+    #[test]
+    fn every_program_an_installation_carries_has_the_name_its_system_runs_it_by() {
+        let of = |system| {
+            let PackedPrograms { uv, uvx, npm, office_python, computer_driver } = PackedPrograms::of(system);
+            ([uv, uvx, office_python, computer_driver], npm)
+        };
+        assert_eq!(
+            of(HostTarget::Windows),
+            (
+                ["uv.exe", "uvx.exe", "office-runtime/python.exe", "cua-driver/cua-driver.exe"],
+                "node/node_modules/npm/bin"
+            )
+        );
+        let elsewhere = ["uv", "uvx", "office-runtime/bin/python3", "cua-driver/cua-driver"];
+        assert_eq!(of(HostTarget::MacOs), (elsewhere, "node/lib/node_modules/npm/bin"));
     }
 
     #[test]

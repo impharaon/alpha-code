@@ -25,6 +25,7 @@ use super::super::containers::{GONE_WITHIN, LinePipe};
 use super::super::launches::{AskingLaunch, ConnectorPrograms, Launches, Proxied};
 use super::super::pinned_files::PinnedFiles;
 use super::*;
+use crate::runtime::Crew;
 
 #[path = "../support/docker.rs"]
 mod docker;
@@ -713,8 +714,9 @@ fn what_a_process_that_is_gone_left_behind_goes_and_nothing_else() {
 fn what_is_left_behind_is_looked_for_again_where_nobody_could_look() {
     let bench = Bench::new("unswept");
     let docker = PlayedDocker::at(&bench.socket(), calendar);
-    let reach = bench.reach(|| false);
-    reach.containers.crew.close();
+    let (reach, host) = (bench.reach(|| false), Crew::new("test-host", 1));
+    host.close();
+    reach.containers.work_beside(host);
     let launches = bench.launches(reach);
     for look in 1..=2 {
         let before = docker.state().log.len();
@@ -722,6 +724,30 @@ fn what_is_left_behind_is_looked_for_again_where_nobody_could_look() {
         assert!(docker.state().log.len() > before, "{look}: Docker was not asked");
     }
     assert_eq!(launches.close(), EndState::Ended);
+}
+
+/// The host ends while Docker takes its time with what an earlier process left behind, and nothing of its own runs there. Red
+/// where the end of the host does not know of that: Docker would be waited for behind its back, and nobody would tell.
+#[test]
+fn what_is_cleaned_up_as_the_host_ends_counts_as_its_work_and_comes_back_before_docker_answers() {
+    let bench = Bench::new("swept-last");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    let labels = json!({ "codepuppy.connector.role": "connector", "codepuppy.connector.owner": "999999.5" });
+    docker.change(|state| {
+        let body = json!({ "Labels": labels });
+        state.containers.insert("left".to_owned(), Container { body, is_running: true, code: None });
+        state.holds = Some("/containers/left");
+    });
+    let (reach, host) = (bench.reach(|| false), Crew::new("test-host", 1));
+    reach.containers.work_beside(host.clone());
+    let launches = bench.launches(reach);
+    launches.clean_up(&|_| false);
+    docker.until("it is to go", |state| state.log.iter().any(|asked| asked == "DELETE /containers/left"));
+    assert_eq!((launches.close(), host.at_work()), (EndState::Ended, 1), "no start is held, and this is at work");
+    // Docker has longer than that to answer, and does not.
+    assert_eq!(host.stop_until(Instant::now() + GONE_WITHIN), 0);
+    assert!(!docker.is_empty());
+    docker.change(|state| state.holds = None);
 }
 
 /// Red where a container counts as started before anybody hands its lines on: it would run for good, and its connector would

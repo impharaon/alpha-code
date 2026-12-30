@@ -31,7 +31,7 @@ mod test_support;
 pub use attached::{
     SentFile, copy_as_pressed, is_copied, is_still_at, read_as_pressed, reader_of, reader_states, version_now,
 };
-pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, RegistersFor, ReplayCatalogAdapter};
+pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, RegistersFor, ReplayCatalogAdapter, pin_catalog};
 pub use client::{
     ClientTimeouts, EndpointError, EngineEndpoint, EngineHttpClient, EngineInfo, EventCursor, ExchangeFailure,
     HandshakeError, NotSentReason,

@@ -322,7 +322,7 @@ impl ConnectorApps {
         }
         let shown = given.into_iter().filter_map(|(tool, of)| Some((tool, ConnectorIcon::of(&of, decode_base64)?)));
         let shown = shown.collect();
-        if lock(&self.state).icons.put(folder, connector, shown) {
+        if lock(&self.state).icons.put((folder, connector), generation, shown) {
             self.is_news();
         }
     }

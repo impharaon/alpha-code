@@ -93,6 +93,7 @@ impl ConnectorWork {
         runs: Option<EngineGeneration>,
     ) -> (bool, Vec<TaskErrand>) {
         let (id, mut tasks) = (task.owner.id(), self.tasks());
+        tasks.is_on(runs);
         let is_news = tasks.put(generation, task);
         tasks.is_in(&id, generation, directory);
         let mut due: Vec<_> = tasks.end_errand(&id, runs).into_iter().collect();

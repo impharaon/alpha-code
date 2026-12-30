@@ -530,6 +530,8 @@ struct KeptEnds {
 /// The tasks of every chat, as they were told of last, and which of them the user wants ended.
 #[derive(Default)]
 pub struct TaskBook {
+    /// The last engine that is known to have run: what one before it says counts no more.
+    newest: Option<EngineGeneration>,
     tasks: BTreeMap<String, KnownTask>,
     recalled: BTreeMap<String, RecalledTask>,
     kept: KeptEnds,
@@ -543,9 +545,18 @@ pub struct TaskBook {
 }
 
 impl TaskBook {
+    /// The engine `runs`, or none does.
+    fn is_on(&mut self, runs: Option<EngineGeneration>) {
+        self.newest = self.newest.max(runs);
+    }
+
     /// The engine of `generation` tells of `task`. Returns whether that is news: a list asked for earlier may come
-    /// after what happened since.
+    /// after what happened since, or after another engine runs.
     pub fn put(&mut self, generation: EngineGeneration, task: ConnectorTask) -> bool {
+        self.is_on(Some(generation));
+        if self.newest != Some(generation) {
+            return false;
+        }
         let id = task.owner.id();
         let known = self.tasks.get(&id);
         if known.is_some_and(|known| {
@@ -615,6 +626,7 @@ impl TaskBook {
 
     /// The engine to ask for the tasks of the chat `session` at `now`: the one that `runs`, once, unless it did not say.
     pub fn reads(&mut self, session: &str, runs: Option<EngineGeneration>, now: Instant) -> Option<EngineGeneration> {
+        self.is_on(runs);
         let engine = runs?;
         self.read.retain(|(of, _), _| *of == engine);
         let due = self.read.entry((engine, session.to_owned())).or_insert(Some(now));
@@ -724,6 +736,7 @@ impl TaskBook {
     /// or went for in vain, and what is to be done for the tasks the user wants ended. An engine that is gone owes nothing:
     /// the next one is asked anew.
     pub fn due(&mut self, runs: Option<EngineGeneration>, now: Instant) -> Vec<TaskErrand> {
+        self.is_on(runs);
         let mut due = Vec::new();
         for (engine, chat) in std::mem::take(&mut self.owed) {
             if runs == Some(engine) {
@@ -760,8 +773,8 @@ impl TaskBook {
     }
 
     /// What `came` of what [`EndStep::Tell`] asked of `engine`. Once that says that the connector was told, the wish is done
-    /// with. What no engine got is as due as before, and where nobody knows it is asked first ([`EndStep::AskBack`]). One that
-    /// ended meanwhile stays as it ended.
+    /// with, whichever engine runs by then: the connector knows. What no engine got is as due as before, and where nobody
+    /// knows it is asked first ([`EndStep::AskBack`]). One that ended meanwhile stays as it ended.
     pub fn end_answered(&mut self, id: &str, engine: EngineGeneration, came: &ConnectorAnswer) {
         let Some(known) = self.tasks.get_mut(id) else { return };
         known.is_asked = false;
@@ -886,6 +899,8 @@ impl TaskBook {
     /// engine was lost before it said so, or none could be asked: that says nothing of the task, and the wish stands for
     /// the next one.
     pub fn is_taken_up(&mut self, id: &str, answered: Option<EngineGeneration>) {
+        // One before the last that ran may miss what that one has.
+        let answered = answered.filter(|engine| self.newest <= Some(*engine));
         match (self.recalled.get_mut(id), answered) {
             (Some(_), Some(_)) => return drop(self.recalled.remove(id)),
             (Some(recalled), None) => {
@@ -1251,6 +1266,24 @@ mod tests {
             book.end_answered("k/t1", third, &told_it());
             assert_eq!(book.of("ses_1")[0].end, TaskEnd::Settled);
         }
+    }
+
+    /// An engine answers after another one runs: with a list that has a task, and with one that misses the task it was to take
+    /// up. Red where only what the last one told of already is safe from that: a task that is over would stay on the page for
+    /// good, and one that goes on would be over, with what the user wants of it.
+    #[test]
+    fn what_an_engine_says_after_the_next_one_runs_counts_no_more() {
+        let [first, second, third] = [1, 2, 3].map(EngineGeneration::new);
+        let mut book = TaskBook::default();
+        book.put(first, seen(7, "connected"));
+        assert!(book.end("k/t1") && step(&mut book, None) == Some(None), "the second is started for it");
+        book.due(Some(third), Instant::now());
+        assert!(!book.put(second, told(view("t2", "ses_1", 3))) && book.of("ses_1").len() == 1);
+        book.is_taken_up("k/t1", Some(second));
+        let task = book.of("ses_1").remove(0);
+        assert_eq!((task.status, task.is_lost, task.end), (TaskStatus::Working, false, TaskEnd::Wanted));
+        assert_eq!(step(&mut book, Some(third)), Some(None), "it is asked for the task as well");
+        assert!(book.put(third, told(view("t2", "ses_1", 0))), "this one runs");
     }
 
     /// Its engine is asked again as soon as the connector is back, and not before.

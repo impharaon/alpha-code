@@ -89,7 +89,9 @@ fn with_an_option(sensitive: bool) -> ConvertedPlugin {
     } else {
         json!([])
     };
-    plugin.definition["entries"][0]["entry"]["environment"] = json!({});
+    plugin.definition["entries"][0]["environment"] = json!({});
+    // The first that knows of a credential a package can do without.
+    plugin.definition["requires"]["kernelRevision"] = json!(8);
     plugin
 }
 
@@ -366,6 +368,7 @@ fn a_connector_does_not_run_without_a_key_that_is_still_being_read() {
     let servers = json!({ "mcpServers": { "notes": server } });
     let mut own = convert("/home/me/alpha.json", LocalFile::Servers(servers)).unwrap();
     own.definition["secrets"][0]["optional"] = json!(true);
+    own.definition["requires"]["kernelRevision"] = json!(8);
     for (of, plugin) in [("connector", own), ("package", with_an_option(true))] {
         let desk = Desk::new(&format!("held-optional-{of}"));
         let mut rt = desk.start();

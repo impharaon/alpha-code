@@ -394,10 +394,13 @@ fn a_late_sign_out_leaves_the_one_that_has_the_name_by_then_signed_in() {
     let desk = Desk::new("name-of-another");
     let connectors = connectors_of(&desk);
     let first = Offer::connector(false);
-    let mut other = first.clone();
-    (other.definition["id"], other.definition["name"]) = (json!("package:other"), json!("other"));
-    let [key, other_key] = [first.key(), other.key()];
-    desk.web.publish(1, &[first, other]);
+    let [other, third] = ["other", "third"].map(|name| {
+        let mut offer = first.clone();
+        (offer.definition["id"], offer.definition["name"]) = (json!(format!("package:{name}")), json!(name));
+        offer
+    });
+    let [key, other_key, third_key] = [first.key(), other.key(), third.key()];
+    desk.web.publish(1, &[first, other, third]);
     let mut rt = desk.start();
     let item = |key: &PackageKey| ItemRef { id: key.id.clone(), scope: InstallScope::Global };
     let act = |rt: &Runtime<WindowShell>, action| host(rt).customization_action(rt.state.window(), action).unwrap();
@@ -436,9 +439,15 @@ fn a_late_sign_out_leaves_the_one_that_has_the_name_by_then_signed_in() {
             is_out.map_err(|_| AuthorizationFailure::Gone)
         })
     });
+    // The files of a third one are on their way as they sign out, so that goes on beside the installs and not before them.
+    let comes = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionIo);
+    act(&rt, CustomizationAction::Install(item(&third_key)));
+    until(&mut rt, "nobody fetches its files", |rt| host(rt).core.borrow().extensions.fetching == 1);
     let account = AccountOf::Package { item: item(&key), part: Some(part(&rt, &key)) };
     act(&rt, CustomizationAction::SignOutConnector(account));
     until(&mut rt, "nobody signs the user out", |_| begun.try_recv().is_ok());
+    comes.send(()).unwrap();
+    until(&mut rt, "the third one does not come", |rt| state(rt, &third_key).is_some());
     act(&rt, CustomizationAction::Uninstall(item(&key)));
     until(&mut rt, "it is not removed", |rt| state(rt, &key).is_none());
     act(&rt, CustomizationAction::Install(item(&other_key)));

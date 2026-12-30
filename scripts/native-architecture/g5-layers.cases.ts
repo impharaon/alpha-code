@@ -24,7 +24,8 @@ function host(files: Record<string, string>): Tree {
     folders.set(folder, [...(folders.get(folder) ?? []), `mod ${name.slice(0, -3)};\n`])
   }
   return new Map([
-    ...crate("codepuppy-permissions", "crates/codepuppy-permissions", "pub enum ViewAsk {\n    Ping,\n    Call,\n}\npub enum ViewRefusal {\n    BadParams,\n    NotForViews,\n    Failed,\n}\npub fn is_for_views(whom: Option<&[String]>) -> bool {\n    whom.is_none()\n}\n"),
+    ...crate("codepuppy-permissions", "crates/codepuppy-permissions", "pub mod connector_view;\n"),
+    ["crates/codepuppy-permissions/src/connector_view.rs", "pub enum ViewAsk {\n    Ping,\n    Call,\n}\npub enum ViewRefusal {\n    BadParams,\n    NotForViews,\n    Failed,\n}\npub fn is_for_views(whom: Option<&[String]>) -> bool {\n    whom.is_none()\n}\n"],
     ...crate("codepuppy-engine", "crates/codepuppy-engine", "pub enum TaskStatus {\n    Working,\n    InputRequired,\n    Completed,\n    Failed,\n    Cancelled,\n}\npub enum TaskConnection {\n    Connected,\n    Reconnecting,\n    NeedsAuth,\n}\npub enum TaskEnd {\n    Settled,\n    Wanted,\n    Failed,\n}\npub enum TaskStanding {\n    Working,\n    Done,\n    Lost,\n}\n"),
     ...crate("feature-conversation", "features/conversation", "pub enum TaskStateView {\n    Working,\n    NeedsInput,\n    Reconnecting,\n    NeedsSignIn,\n    Cancelling,\n    NotCancelled,\n    Done,\n    Failed,\n    Cancelled,\n    Lost,\n}\n"),
     ...crate("codepuppy-desktop", "apps/desktop", [...folders.keys()].map(folder => `mod ${folder};\n`).join("")),
@@ -46,7 +47,7 @@ const foundIn = (files: Record<string, string>) => findingsOf(host(files)).map(n
 const CONNECTOR_APPS = `
 use std::thread;
 
-use codepuppy_permissions::{ViewAsk, ViewRefusal, is_for_views};
+use codepuppy_permissions::connector_view::{ViewAsk, ViewMessage, ViewRefusal, is_for_views};
 
 impl ConnectorApps {
     /// Does \`work\` beside whoever asked. Without a thread for it nothing is done, and the user can ask again.
@@ -79,8 +80,20 @@ impl ConnectorApps {
 
     /// Does what the page of \`view\` asks for. The answer is JSON.
     fn does(&self, view: &McpAppViewId, surface: WebSurfaceHandle, ask: ViewAsk) -> Result<String, ViewRefusal> {
+        let nothing = || Ok(String::from("{}"));
+        let speaker = lock(&self.state).views.speaks(view).zip(call_of_view(view)).ok_or(ViewRefusal::Failed)?;
+        let (Speaker { opening, of, is_dark, room }, (session, call)) = speaker;
+        let asks = |question: &ConnectorQuestion| self.ask_for(&opening, &of, question).ok_or(ViewRefusal::Failed);
+        let ViewSource { directory, server_key, .. } = of.clone();
+        let session = session.as_str().to_owned();
         match ask {
+            ViewAsk::Greet => Ok(ConnectorView::greeting(is_dark, room)),
             ViewAsk::Ping => nothing(),
+            ViewAsk::Ready => {
+                let told = lock(&self.state).views.is_ready(&opening);
+                told.iter().for_each(|told| drop(self.carrier.send_app_message(surface, told)));
+                nothing()
+            }
             ViewAsk::Call { name, args } => {
                 let whom = asks(&ConnectorQuestion::WhoMayCall {
                     directory: directory.clone(),
@@ -94,13 +107,30 @@ impl ConnectorApps {
                 let owner = ViewOwner { server_key, session, call: call.to_owned() };
                 asks(&ConnectorQuestion::Call { directory, owner, name, args }).map(|said| said.to_json_text())
             }
+            ViewAsk::Read { uri } => {
+                asks(&ConnectorQuestion::Read { directory, server_key, uri }).map(|read| read.to_json_text())
+            }
+            ViewAsk::Tell { context } => {
+                let context = context.map(|context| JsonDocument::from_json_text(&context)).transpose();
+                let context = context.map_err(|_| ViewRefusal::BadParams)?;
+                let view_id = view.as_str().to_owned();
+                asks(&ConnectorQuestion::TellAssistant { directory, session, view_id, context })?;
+                nothing()
+            }
+            ViewAsk::Shrink { width, height } => {
+                lock(&self.state).views.takes(&opening, width, height);
+                self.is_news();
+                nothing()
+            }
         }
     }
+}
 
-    /// The tasks of \`chat\`, looked for once more where that is due.
-    fn tasks_of(&self, generation: EngineGeneration, chat: &SessionId) -> Vec<ConnectorTask> {
+impl Apps {
+    fn tasks_of(&self, chat: &SessionId) -> Vec<ConnectorTask> {
+        let runs = self.0.engine.running_generation();
         let mut state = lock(&self.0.state);
-        if state.tasks.is_due(chat.as_str()) {
+        if let Some(generation) = state.tasks.reads(chat.as_str(), runs) {
             let chat = chat.clone();
             self.0.beside("tasks", move |apps| _ = apps.look_for_tasks(generation, &chat));
         }
@@ -112,8 +142,22 @@ impl ConnectorApps {
 const LOGIN_SHELL = `
 use std::thread;
 
-fn ask_with(root: &Path, at: &Path, shell: LoginShell, count: impl Fn(ShellExports) + Send + 'static) -> bool {
+/// [\`ask\`] with what \`shell\` said last in the file \`at\` under \`root\`; \`count\` is told what it exports. \`false\`
+/// when the caller gave up or a data clear cancelled it before it was known.
+fn ask_with(
+    root: &Path,
+    at: &Path,
+    shell: LoginShell,
+    is_waited_for: impl Fn() -> bool,
+    count: impl Fn(ShellExports) + Send + 'static,
+) -> bool {
+    let Some(writer) = clear_gate_for_root(root).enter(ClearWriterKind::Shell) else {
+        return false;
+    };
     if let Some(kept) = Kept::of(&shell, at) {
+        if !writer.is_current() {
+            return false;
+        }
         count(kept);
         let at = at.to_path_buf();
         let again = move || {
@@ -127,6 +171,14 @@ fn ask_with(root: &Path, at: &Path, shell: LoginShell, count: impl Fn(ShellExpor
         };
         thread::Builder::new().name("login-shell".into()).spawn(again).ok();
         return true;
+    }
+    if let Some(exports) = shell.ask(|| is_waited_for() && writer.is_current()) {
+        return writer
+            .run_if_current(|| {
+                Kept::keep(&shell, &exports, at);
+                count(exports);
+            })
+            .is_some();
     }
     is_waited_for() && writer.is_current()
 }
@@ -169,7 +221,7 @@ test("G5: what the composition decided and started by itself for the connectors 
   ])
   // Today a crew of `runtime/` does the work and says to a second closure that nobody does it, and `ViewPlace` of the domain refuses.
   expect(foundIn({ "composition/connector_apps.rs": `
-use codepuppy_permissions::{ViewAsk, ViewRefusal};
+use codepuppy_permissions::connector_view::{ViewAsk, ViewRefusal};
 
 impl ConnectorApps {
     fn beside(
@@ -254,7 +306,7 @@ impl Lane {
 
 test("G5: a decision of a domain in the composition or a binding is found however it is written, and an answer that is passed on is not", () => {
   const [composition, binding] = ["composition/views.rs", "bindings/tasks.rs"]
-  const view = "use codepuppy_permissions::ViewRefusal;\n"
+  const view = "use codepuppy_permissions::connector_view::ViewRefusal;\n"
   const state = "use feature_conversation::TaskStateView as State;\n"
   for (const [name, file, code, expected] of [
     ["a refusal by a plain condition", composition, view + "fn gives(is_ours: bool) -> Result<u8, ViewRefusal> {\n    if !is_ours {\n        return Err(ViewRefusal::NotForViews);\n    }\n    Ok(1)\n}", ["gives: ViewRefusal by is_ours"]],

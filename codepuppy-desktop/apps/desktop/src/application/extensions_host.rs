@@ -95,13 +95,14 @@ use codepuppy_extensions::foreign_import::{
     ForeignInstallErrorKind, ForeignTargetScope, decide_foreign_install, plan_foreign_install_config,
     project_existing_entries,
 };
+use codepuppy_extensions::giving_way::{Named, Room, give_way, names_beside};
 use codepuppy_extensions::governance::{
     HeldPackage, InstallConsent, InstallDecision, InstallInputs, InstallSubject, McpSkillConsentState,
     ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
 };
 use codepuppy_extensions::heard::{Heard, PartKey};
 use codepuppy_extensions::host_code::{CodeTools, HostCodeRefusal, LOAD_SHIM};
-use codepuppy_extensions::host_names::{Part, host_names};
+use codepuppy_extensions::host_names::Part;
 use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse};
 use codepuppy_extensions::install_desk::{self, InstallDesk};
 use codepuppy_extensions::kept_catalog;
@@ -1030,6 +1031,9 @@ pub struct ExtensionsHost {
     configuration: ConfigurationUse,
     /// The connectors in it.
     written: WrittenConnectors,
+    /// Why what nobody pressed for is not done: a part of a package has yet to [give way](Room) to one of these, or
+    /// the list the engines read says less than the ledger since the start. Nobody but the loop tries that again.
+    behind: Option<CustomizationError>,
     supervisor: HostCodeSupervisor,
     /// The latest time this host was told, for changes asked for without one.
     last_seen: UtcTimestamp,
@@ -1245,6 +1249,7 @@ impl ExtensionsHost {
             roots,
             configuration: ConfigurationUse::default(),
             written: WrittenConnectors::default(),
+            behind: None,
             supervisor,
             looks: 0,
             last_seen: now,
@@ -1417,6 +1422,8 @@ impl ExtensionsHost {
     fn works(&self, key: &PackageKey, package: &RuntimePackage, entry: &RuntimeEntry) -> Option<Works> {
         let id = entry.id()?;
         let revision = match LedgerComponentKind::of_word(entry.entry.get("kind")?.as_str()?)? {
+            // Whatever is said under that name is about the user's own, and this one is on once it has another.
+            LedgerComponentKind::Mcp if self.gives_way(entry) => return Some(Works::Loading),
             LedgerComponentKind::Mcp => package.setup_of(entry),
             LedgerComponentKind::HostPlugin => entry.code()?,
             _ => return None,
@@ -1453,13 +1460,10 @@ impl ExtensionsHost {
     /// Has the engines that run load the user's own configuration, where it says something else by now. The connectors
     /// that are on in it are those of `written`. Returns whether these are others than before.
     pub fn follow_configuration(&mut self, written: BTreeMap<String, Sha256Digest>, at: UtcTimestamp) -> bool {
-        let are_others = self.written.now_on(written, &self.starts());
-        self.end_what_is_out_of_use();
-        if let Some(launcher) = &self.services.launcher {
-            launcher.leave_to_the_user(self.written.names().map(|(_, name)| name.to_owned()).collect());
-        }
-        // What the ledger refuses now is tried again as soon as anybody reads what the user wrote once more.
-        self.make_room(at).ok();
+        let (were_on, starts) = (self.turns_on(), self.starts());
+        let are_others = self.written.now_on(written, &starts);
+        self.leave_to_the_user(&were_on, &starts);
+        self.make_room(at);
         let Some(launcher) = self.services.launcher.clone() else { return are_others };
         let builtin = self.builtin().engine_config();
         if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
@@ -1489,8 +1493,7 @@ impl ExtensionsHost {
         if let Some(launcher) = &self.services.launcher {
             launcher.serve(self.services_on());
         }
-        let on = self.connectors_on().filter_map(|(package, connector)| package.turned_on(&connector)).collect();
-        self.turns.now_on(on);
+        self.turns.now_on(self.turns_on());
         self.end_what_is_out_of_use();
     }
 
@@ -1500,14 +1503,29 @@ impl ExtensionsHost {
         packages.filter(|package| package.key().is_some_and(|key| self.usable.contains(&key)))
     }
 
-    /// The connectors that may run, each with its package. One that waits for a key or a sign-in holds up no other.
+    /// The connectors that may run, each with its package. One that waits for a key or a sign-in, or has yet to give up
+    /// its name, holds up no other.
     fn connectors_on(&self) -> impl Iterator<Item = (&RuntimePackage, ConnectorDefinition)> {
-        self.in_use().flat_map(|package| {
+        self.in_use().flat_map(move |package| {
             let unmet = package.key().map(|key| self.unmet(&key)).unwrap_or_default();
-            let waits = move |connector: &ConnectorDefinition| unmet.iter().any(|(own, _)| own == connector);
+            let waits = move |connector: &ConnectorDefinition| {
+                let gives_way = package.entry_of(connector).is_some_and(|entry| self.gives_way(entry));
+                gives_way || unmet.iter().any(|(own, _)| own == connector)
+            };
             let on = package.connectors().into_iter().filter(move |connector| !waits(connector));
             on.map(move |connector| (package, connector))
         })
+    }
+
+    /// The same as whoever runs them is told of them.
+    fn turns_on(&self) -> Vec<ConnectorTurn> {
+        self.connectors_on().filter_map(|(package, connector)| package.turned_on(&connector)).collect()
+    }
+
+    /// Whether `entry`, a connector, goes by a name the user has given to one of theirs since. It is out of use until
+    /// it has another.
+    fn gives_way(&self, entry: &RuntimeEntry) -> bool {
+        entry.host_name.as_ref().is_some_and(|name| self.written.has_name(LedgerComponentKind::Mcp, name))
     }
 
     /// What is on now, to be asked for whether something that was begun before is about that still.
@@ -1518,11 +1536,12 @@ impl ExtensionsHost {
             let (unmet, is_allowed) = (self.unmet(&key), self.usable.contains(&key));
             package.connectors().into_iter().filter_map(move |connector| {
                 let waits = unmet.iter().any(|(own, _)| *own == connector);
-                let (setup, login) = (package.setup_of(package.entry_of(&connector)?), sign_in_of(&connector));
+                let (entry, login) = (package.entry_of(&connector)?, sign_in_of(&connector));
                 Some(ConnectorInUse {
                     package: key.clone(),
                     entry: connector.entry_id,
-                    setup,
+                    name: entry.host_name.clone().filter(|_| !self.gives_way(entry)),
+                    setup: package.setup_of(entry),
                     login,
                     is_allowed,
                     waits,
@@ -1710,7 +1729,7 @@ impl ExtensionsHost {
                 self.apply_secret_opens(plan.run());
             }
             self.supervisor = std::mem::take(&mut self.supervisor).with_quarantines(disposition.restore_quarantines);
-            self.publish(now).ok();
+            self.behind = self.publish(now).err();
         }
         self.note_turned();
         // What is on from the start is no change.
@@ -2104,6 +2123,8 @@ impl ExtensionsHost {
         if self.store.owes() == Ok(false) {
             self.load_noted();
         }
+        // The user may have written something while nobody knew what is installed.
+        self.make_room(self.last_seen);
     }
 
     /// Drops the questions about skills with everything else the application kept: whatever is seen of one now is new.
@@ -2412,52 +2433,79 @@ impl ExtensionsHost {
         installed
     }
 
-    /// What the `parts` of the package `key` go by, beside everything that has a name here already.
-    fn names_beside(&self, key: &PackageKey, is_listed: bool, parts: &[Part<'_>]) -> Vec<String> {
-        let others = self.committed.packages.iter().filter(|row| row.key.scope == key.scope && row.key != *key);
-        // What the catalogue lists is made to go together.
-        let others = others.filter(|row| !(is_listed && row.is_from_catalog)).flat_map(|row| &row.components);
-        let others: Vec<_> = others.map(|part| (part.kind, part.name.as_str())).chain(self.written.names()).collect();
-        host_names(&key.id, is_listed, parts, &others)
-    }
-
-    /// Has each connector of a package whose name the user gave to one of their own since go by the name an installation
-    /// would give it now: then both work.
-    fn make_room(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
-        let taken: Vec<_> = self.written.names().collect();
-        let is_taken =
-            |row: &&LedgerPackage| row.components.iter().any(|part| taken.contains(&(part.kind, &part.name)));
-        let named = self.committed.packages.iter().filter(is_taken).map(|row| {
+    /// The installed packages by what their parts are called.
+    fn named(&self) -> Vec<Named<'_>> {
+        let named = self.committed.packages.iter().map(|row| {
+            let own = |id: &str| row.facts.components.iter().find(|part| part.id == id).map(|part| part.name.as_str());
             let parts = row.components.iter().map(|part| Part {
                 id: &part.entry_id,
                 kind: part.kind,
-                name: &part.name,
+                name: own(&part.entry_id).filter(|name| !name.is_empty()).unwrap_or(&part.name),
                 held: Some(&part.name),
             });
-            let parts: Vec<_> = parts.collect();
-            let names = self.names_beside(&row.key, row.is_from_catalog, &parts).into_iter();
-            (row.key.clone(), parts.iter().map(|part| part.id.to_owned()).zip(names).collect::<Vec<_>>())
+            Named { key: &row.key, is_listed: row.is_from_catalog, parts: parts.collect() }
         });
-        let named: Vec<_> = named.collect();
-        if named.is_empty() {
-            return Ok(());
-        }
-        let on = self.connectors_on().filter_map(|(package, connector)| package.turned_on(&connector));
-        let on: Vec<_> = on.filter(|turn| taken.contains(&(LedgerComponentKind::Mcp, &turn.name))).collect();
-        for turn in &on {
+        named.collect()
+    }
+
+    /// Has the names of what the user wrote be theirs from now on, before anybody else goes by another
+    /// ([`codepuppy_extensions::giving_way`]). Of the `starts` so far those under one of them are of the package's that
+    /// `were_on` under it.
+    fn leave_to_the_user(&mut self, were_on: &[ConnectorTurn], starts: &Starts) {
+        let is_theirs = |turn: &&ConnectorTurn| self.written.has_name(LedgerComponentKind::Mcp, &turn.name);
+        for turn in were_on.iter().filter(is_theirs).collect::<Vec<_>>() {
             let is_its = |start: &&Start| {
                 CanonicalDirectory::new(&start.of.folder).is_ok_and(|folder| self.waits_in(turn, Some(&folder)))
             };
-            let starts = self.starts();
             let its: Vec<_> = starts.of(&turn.name).filter(is_its).map(|start| start.of.attempt.clone()).collect();
             self.written.outdate(&turn.name, its);
         }
-        self.observe(at);
-        self.save_loads(at);
-        for (key, names) in &named {
-            self.db(at)?.rename_components_tx(key, names, at)?;
+        if let Some(launcher) = &self.services.launcher {
+            launcher.leave_to_the_user(self.written.names().map(|(_, name)| name.to_owned()).collect());
         }
+        self.note_turned();
+    }
+
+    /// Has every part of a package that goes by a name of theirs go by another, for everybody who knows it by that.
+    /// What is not done after this is [tried again](Self::catch_up).
+    fn make_room(&mut self, at: UtcTimestamp) {
+        self.behind = self.try_make_room(at).err();
+    }
+
+    fn try_make_room(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        self.observe(at);
+        if self.behind.is_some() {
+            // It may be in the ledger already, and nobody has read or published it since.
+            self.settle(at)?;
+        }
+        let theirs: Vec<_> = self.written.names().collect();
+        let Room { renamed, void } = give_way(&self.named(), &theirs, &self.committed.connections, at);
+        if renamed.is_empty() {
+            return Ok(());
+        }
+        self.save_loads(at);
+        let void = void.into_iter().map(|(package, record)| ConnectionRecord {
+            connection_id: record.id().to_owned(),
+            package: Some(package),
+            record_json: record.to_json(),
+        });
+        self.db(at)?.rename_components_tx(&renamed, &void.collect::<Vec<_>>(), at)?;
         self.settle(at)
+    }
+
+    /// Whether something is left to do that nobody pressed for, so that nobody does it again either. Without a ledger
+    /// that can be read there is nothing to go on with.
+    pub(super) const fn is_behind(&self) -> bool {
+        self.behind.is_some() && !self.is_unreadable()
+    }
+
+    /// Goes on with that. Returns whether it is done now.
+    pub(super) fn catch_up(&mut self, at: UtcTimestamp) -> bool {
+        let was_behind = self.is_behind();
+        if was_behind {
+            self.make_room(at);
+        }
+        was_behind && self.behind.is_none()
     }
 
     /// Returns whether the package is installed now.
@@ -2492,7 +2540,8 @@ impl ExtensionsHost {
             name: &part.name,
             held: held(&part.id),
         });
-        let names = self.names_beside(&key, is_listed, &parts.collect::<Vec<_>>());
+        let theirs: Vec<_> = self.written.names().collect();
+        let names = names_beside(&Named { key: &key, is_listed, parts: parts.collect() }, &self.named(), &theirs);
         let (runtime, source_key) = code.as_ref().map(|code| (&code.runtime, code.source.clone())).unzip();
         let grants = source_key.iter().filter(|_| *consent == InstallConsent::Definition).map(|source| GrantRecord {
             capability: HOST_CODE_CAPABILITY.to_owned(),

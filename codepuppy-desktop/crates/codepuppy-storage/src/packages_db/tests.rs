@@ -450,28 +450,66 @@ fn a_component_is_switched_and_its_package_as_it_is_told() {
     assert_eq!((absent, read(&db).0), (Err(PackagesDbError::NotInstalled), true));
 }
 
-/// All of them get their names, or none, and nothing else of the package changes.
+/// The components of two packages get their names together with the connection that is another with that, or nothing
+/// happens, whichever of the writes the ledger refuses. Nothing else of the packages changes.
 #[test]
-fn a_component_goes_by_the_name_it_is_given_and_is_otherwise_as_before() {
+fn components_go_by_the_names_they_are_given_all_of_them_or_none() {
     let (_root, _layout, _hardening, db) = open("db-component-rename");
-    installed(&db, "pkg.alpha", &LedgerScope::Global);
-    let package = key("pkg.alpha", &LedgerScope::Global);
-    let read = |db: &PackagesDb| db.installed_packages().unwrap().remove(0);
+    let ids = ["pkg.alpha", "pkg.beta"];
+    ids.iter().for_each(|id| drop(installed(&db, id, &LedgerScope::Global)));
+    let packages = ids.map(|id| key(id, &LedgerScope::Global));
+    let read = |db: &PackagesDb| {
+        let mut rows = db.installed_packages().unwrap();
+        rows.iter_mut().for_each(|row| row.components.sort_by(|one, other| one.entry_id.cmp(&other.entry_id)));
+        (rows, db.connections().unwrap(), db.owed().unwrap().len())
+    };
+    let connection = |text: &str| ConnectionRecord {
+        connection_id: String::from("c-1"),
+        package: Some(packages[0].clone()),
+        record_json: format!(r#"{{"state":"{text}"}}"#),
+    };
+    db.upsert_connection_tx(&connection("ready"), AT).unwrap();
     let before = read(&db);
-    let entry = before.components[0].entry_id.clone();
-    let named = |entry: &str, name: &str| (entry.to_owned(), name.to_owned());
+    let named = |package: &PackageKey, part: &str, name: &str| Renamed {
+        package: package.clone(),
+        part: part.to_owned(),
+        name: name.to_owned(),
+    };
+    let connectors = [&packages[0], &packages[1]].map(|package| {
+        let id = package.id.as_str();
+        named(package, &format!("{id}-mcp-entry"), &format!("{id}-another"))
+    });
 
-    let absent = [named(&entry, "another"), named("skill:absent", "none")];
-    assert_eq!(db.rename_components_tx(&package, &absent, AT), Err(PackagesDbError::NotInstalled));
-    assert_eq!(read(&db), before);
+    let void = [connection("disconnected")];
+    for absent in [named(&packages[1], "skill:absent", "none"), named(&key("absent", &project()), "x", "none")] {
+        let renamed = db.rename_components_tx(&[connectors[0].clone(), absent], &void, AT);
+        assert_eq!(renamed, Err(PackagesDbError::NotInstalled));
+        assert_eq!(read(&db), before);
+    }
+    for (write, of) in [
+        ("UPDATE OF name ON components", "new.name = 'pkg.beta-another'"),
+        ("UPDATE OF updated_at ON packages", "new.package_id = 'pkg.beta'"),
+        ("UPDATE ON connections", "1"),
+        ("INSERT ON tx_log", "1"),
+    ] {
+        let run = |sql: &str| db.with_connection(|connection| connection.execute_batch(sql).unwrap());
+        run(&format!("CREATE TRIGGER refuses BEFORE {write} WHEN {of} BEGIN SELECT RAISE(ABORT, 'no'); END"));
+        assert!(db.rename_components_tx(&connectors, &void, AT).is_err(), "{write}");
+        run("DROP TRIGGER refuses");
+        assert_eq!(read(&db), before, "{write}");
+    }
 
-    let renamed = db.rename_components_tx(&package, &absent[..1], AT).unwrap();
-    db.finish(renamed, AT).unwrap();
-    let mut after = read(&db);
-    let part = after.components.iter_mut().find(|part| part.entry_id == entry).unwrap();
-    assert_eq!(std::mem::replace(&mut part.name, before.components[0].name.clone()), "another");
-    after.components.sort_by_key(|part| before.components.iter().position(|own| own.entry_id == part.entry_id));
-    assert_eq!(after, before);
+    let committed = db.rename_components_tx(&connectors, &void, AT).unwrap();
+    assert_eq!(committed.after_commit(), AfterCommit { runtime_snapshot: true, collect_garbage: false });
+    db.finish(committed, AT).unwrap();
+    let (mut rows, connections, owed) = read(&db);
+    assert_eq!((connections, owed), (void.to_vec(), before.2));
+    for (row, was) in rows.iter_mut().zip(&before.0) {
+        let part = row.components.iter_mut().find(|part| part.kind == LedgerComponentKind::Mcp).unwrap();
+        assert_eq!(part.name, format!("{}-another", row.key.id.as_str()));
+        part.name = was.components.iter().find(|own| own.entry_id == part.entry_id).unwrap().name.clone();
+    }
+    assert_eq!(rows, before.0);
 }
 
 #[test]

@@ -62,10 +62,11 @@ impl RuntimePackage {
         self.entries.iter().find(|entry| entry.id() == Some(&connector.entry_id))
     }
 
-    /// Stands for all that `entry`, a connector of it, is started from. A credential that was replaced is in another
-    /// file.
+    /// Stands for all that `entry`, a connector of it, is started from, and for the name it is started under: what was
+    /// begun or heard of it under another is about that one. A credential that was replaced is in another file.
     pub fn setup_of(&self, entry: &RuntimeEntry) -> Sha256Digest {
-        let set = json!([self.package_root, entry.entry, self.options, self.secret_refs, self.mcp_versions]);
+        let RuntimeEntry { entry, host_name, .. } = entry;
+        let set = json!([self.package_root, host_name, entry, self.options, self.secret_refs, self.mcp_versions]);
         Sha256Digest::hash_bytes(set.to_string().as_bytes())
     }
 

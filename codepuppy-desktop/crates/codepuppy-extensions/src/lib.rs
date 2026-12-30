@@ -16,6 +16,7 @@
 //! * [`preinstalled`]: the packages an app comes with, and which of them are due.
 //! * [`facts`]: what a page tells of a package and its parts.
 //! * [`host_names`]: what the parts of a package are called on this computer.
+//! * [`giving_way`]: what becomes of such a part once the user gives its name to a connector of their own.
 //! * [`provenance`]: where a package came from, what of it does not run here and which others are the same.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
 //! * [`sign_in`]: one sign-in with the service of a connector, from the press to its end, and what a window shows of it.
@@ -94,6 +95,7 @@ pub mod encoding;
 pub mod facts;
 pub mod foreign;
 pub mod foreign_import;
+pub mod giving_way;
 pub mod governance;
 pub mod heard;
 pub mod host_code;

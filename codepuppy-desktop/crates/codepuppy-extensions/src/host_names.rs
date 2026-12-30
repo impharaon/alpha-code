@@ -24,7 +24,7 @@ pub fn is_ours(kind: LedgerEntryKind, name: &str) -> bool {
     is_one || name.get(..9).is_some_and(|own| own.eq_ignore_ascii_case("codepuppy"))
 }
 
-/// A part of a package that is about to be installed.
+/// A part of a package that is installed or about to be.
 #[derive(Clone, Copy, Debug)]
 pub struct Part<'a> {
     pub id: &'a str,
@@ -35,7 +35,12 @@ pub struct Part<'a> {
     pub held: Option<&'a str>,
 }
 
-impl Part<'_> {
+impl<'a> Part<'a> {
+    /// What it goes by.
+    pub fn called(&self) -> &'a str {
+        self.held.unwrap_or(self.name)
+    }
+
     /// Whether it can go by its own name when nobody has it.
     fn is_usable(&self) -> bool {
         let is_word = |letter: char| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_');

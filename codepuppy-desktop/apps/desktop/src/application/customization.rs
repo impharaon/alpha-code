@@ -106,6 +106,9 @@ pub(super) struct ExtensionsScope {
         Option<codepuppy_contracts::entities::AccountId>,
         Option<codepuppy_contracts::entities::AccountId>,
     )>,
+    /// The connectors that are on in the configuration as it was read last, while no lane took them for the extensions
+    /// host.
+    configuration_due: Option<BTreeMap<String, Sha256Digest>>,
     /// How often a window pressed for something that is answered later.
     presses: u64,
     /// Where Claude Code and Codex setups and environment variables are read from.
@@ -457,6 +460,7 @@ impl ExtensionsScope {
             fetching: 0,
             joined: Joined::default(),
             account_due: None,
+            configuration_due: None,
             presses: 0,
             foreign_env: ForeignSourceEnv::system(),
         }
@@ -1258,15 +1262,8 @@ impl HostCore {
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
             ExtensionsEffect::ReadCalls => self.follow_calls(),
             ExtensionsEffect::FollowConfiguration(written) => {
-                let clock = Arc::clone(&self.extensions.clock);
-                let follow = move |host: &mut ExtensionsHost| host.follow_configuration(written, clock.now_utc());
-                // A lane that is full is asked again when the document is read again.
-                self.submit(self.extensions.view_job(follow, |own, are_others| {
-                    if are_others {
-                        own.connectors_changed();
-                    }
-                    None
-                }))?;
+                self.extensions.configuration_due = Some(written);
+                self.flush_configuration_due();
             }
             ExtensionsEffect::AccountChanged { epoch, previous, current } => {
                 for window in self.windows.ids() {
@@ -1295,6 +1292,41 @@ impl HostCore {
                 self.extensions.account_due = None;
             }
         }
+    }
+
+    /// Has the extensions host go by the configuration as it was read last. A full lane is asked again with the next
+    /// turn.
+    fn flush_configuration_due(&mut self) {
+        let Some(written) = self.extensions.configuration_due.clone() else { return };
+        let clock = Arc::clone(&self.extensions.clock);
+        let follow = move |host: &mut ExtensionsHost| host.follow_configuration(written, clock.now_utc());
+        let follow = self.extensions.view_job(follow, |own, are_others| {
+            if are_others {
+                own.connectors_changed();
+            }
+            None
+        });
+        if self.submit(follow).is_ok() {
+            self.extensions.configuration_due = None;
+        }
+    }
+
+    /// Has the extensions host go on with what it could not do and nobody pressed for, behind everything that is
+    /// queued.
+    fn catch_up(&mut self) {
+        // A busy ledger or a full lane is asked again at the next look.
+        if self.kernel.lanes.host.pending() > 0 || !self.extensions.host.try_lock().is_ok_and(|host| host.is_behind()) {
+            return;
+        }
+        let clock = Arc::clone(&self.extensions.clock);
+        let go_on = move |host: &mut ExtensionsHost| host.catch_up(clock.now_utc());
+        let go_on = self.extensions.view_job(go_on, |own, is_done| {
+            if is_done {
+                own.connectors_changed();
+            }
+            None
+        });
+        self.submit(go_on).ok();
     }
 
     fn tell_ended_notice(&mut self, window: WindowId) {
@@ -1536,6 +1568,7 @@ impl HostCore {
     /// and reclaims idle ones once in a while, as their limit is minutes.
     pub(super) fn sweep_connectors(&mut self) -> bool {
         self.flush_account_due();
+        self.flush_configuration_due();
         let settled = self.go_by_engine() | self.settle_turned_connectors();
         self.show_open_folders();
         self.ask_about_projects();
@@ -1550,6 +1583,7 @@ impl HostCore {
         // An install that was lost on its way ends without a step that says so.
         self.answer_joined();
         self.drop_unseen_consents();
+        self.catch_up();
         self.extensions.tell_left_connectors();
         self.tell_opened_files();
         self.reclaim_idle_connectors() | settled
@@ -2500,6 +2534,7 @@ pub(super) mod tests {
     mod code;
     mod found;
     mod freed;
+    mod giving_way;
     mod made;
     mod own_accounts;
     mod plugin_code;
@@ -2942,6 +2977,8 @@ pub(super) mod tests {
         is_unsaid: std::sync::atomic::AtomicBool,
         /// Those it is told to end go on running.
         keeps: std::sync::atomic::AtomicBool,
+        /// It can be told of none that turned, as while it opens its folders.
+        is_deaf: AtomicBool,
         /// The folders where the user has a connector of their own under every name.
         own: Mutex<Vec<CanonicalDirectory>>,
         /// The engine that runs and has loaded the packages.
@@ -3073,6 +3110,9 @@ pub(super) mod tests {
         }
 
         fn follow(&self, turned: &[ConnectorTurn], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
+            if self.is_deaf.load(Ordering::SeqCst) {
+                return turned.to_vec();
+            }
             self.told(on);
             self.turned.lock().unwrap().extend(turned.iter().map(|turn| (turn.name.clone(), turn.is_on)));
             let left = turned.iter().filter(|turn| !turn.is_on && self.keeps.load(Ordering::SeqCst));

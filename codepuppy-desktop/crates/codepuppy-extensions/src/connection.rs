@@ -352,6 +352,14 @@ impl Connections {
         self.0.iter().filter(own).map(|(_, record)| record.clone()).collect()
     }
 
+    /// What is another of those of the package `key` once nobody is signed in with its `components` any more.
+    pub(crate) fn without(&self, key: &PackageKey, components: &[&str], at: UtcTimestamp) -> Vec<ConnectionRecordV1> {
+        let is_meant =
+            |record: &ConnectionRecordV1| record.components.iter().any(|bound| components.contains(&bound.as_str()));
+        let without = |record| components.iter().fold(record, |record: ConnectionRecordV1, of| record.without(of, at));
+        self.of(key).into_iter().filter(is_meant).map(without).collect()
+    }
+
     /// `record` as it takes the place of the one that is there of the same account.
     #[must_use]
     pub(crate) fn renewed(&self, record: ConnectionRecordV1) -> ConnectionRecordV1 {

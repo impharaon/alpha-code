@@ -6,6 +6,7 @@
 //! A start, a test and a sign-in take their time, so what they were begun of is asked for again before anything comes
 //! of them ([`InUse::holds`]).
 
+use codepuppy_extensions::connection::AuthorizationRequest;
 use codepuppy_extensions::sign_in::SignInTo;
 
 use super::*;
@@ -158,7 +159,7 @@ impl ExtensionsHost {
                 let is_asked =
                     |one: &ConnectorDefinition| self.heard.wants_sign_in(&(key.clone(), one.entry_id.clone()));
                 let next = next_sign_in(&meant, &self.unmet(key), is_asked, is_anew)?;
-                (package.account(next), self.usable.contains(key))
+                (self.account_with(package, next)?, self.usable.contains(key))
             }
         };
         let request = request.ok_or(CustomizationError::NothingToAuthorize)?;
@@ -172,11 +173,25 @@ impl ExtensionsHost {
             SignInTo::Package(key, part) => {
                 let connector = part.as_ref().and_then(|part| self.connector_of(key, part));
                 let connector = connector.ok_or(DomainError::NotInstalled)?;
-                self.runtime_package(key).and_then(|package| package.account(&connector))
+                self.account_with(self.runtime_package(key).ok_or(DomainError::NotInstalled)?, &connector)?
             }
         };
         let request = request.ok_or(CustomizationError::NothingToAuthorize)?;
         Ok(self.accounts.sign_out(self.authorizer()?, request))
+    }
+
+    /// What is asked of the account with the `connector` of `package`. One that could not give up its name to the
+    /// user's own yet has none: whatever they did there an engine would do with theirs. They hear what is in the way.
+    fn account_with(
+        &self,
+        package: &RuntimePackage,
+        connector: &ConnectorDefinition,
+    ) -> Result<Option<AuthorizationRequest>, CustomizationError> {
+        let gives_way = package.entry_of(connector).is_some_and(|entry| self.gives_way(entry));
+        match self.behind.as_ref().filter(|_| gives_way) {
+            Some(why) => Err(why.clone()),
+            None => Ok(package.account(connector)),
+        }
     }
 
     fn connector_of(&self, key: &PackageKey, entry: &str) -> Option<ConnectorDefinition> {

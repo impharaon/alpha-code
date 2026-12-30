@@ -7,7 +7,7 @@
     "AC-17"
   ],
   "ac03Status": "isolated-verified-pending-adr037-production-switch",
-  "codepuppyRevision": "c1ab9a2d949e8d2503a65d0cdb2d66195f85e355",
+  "codepuppyRevision": "656e9cf9f1d2537d611bc1630357e4f3f76ec5a6",
   "upstream": {
     "source": "anomalyco/opencode",
     "revision": "adc701182843aa571988547015c31c3117d3b82f",
@@ -49,7 +49,7 @@
     "scripts/native-sdk-probe/parity.ts": "5b07e8399da27a5de4e931e5258feffbf74b3d821f36854fddbee6aed5d453d1",
     "scripts/native-sdk-probe/reversed-engine.ts": "fcedd16e4fe5efabbf72f8623d6c27ebe7ce696a37c816a53ee8b96f75c572a9",
     "scripts/native-sdk-probe/rust-engine.ts": "50fef234e1ff2c189d6301ff3f77ee4d645a3211a3347b44914c5f72631d6c2d",
-    "scripts/native-sdk-probe/switch-axes.ts": "4a732f915a9bcf84b4439e20e15cb857405086a0795af4909ad783f459e5755a",
+    "scripts/native-sdk-probe/switch-axes.ts": "c5282da07adebb11b707202760940cbd4da99ef8dad9ae421707a3acd87f4938",
     "scripts/native-sdk-probe/turns.ts": "b33334fb164f1e26909a86e229dba4341bf2b8d2c1c21800fd4a22cdf2cbad46",
     "scripts/native-sdk-probe/verify-t12.ts": "ee5529453959b83f7ca0dd0b95887d3e689331ab5608026b1681245d2bcb9441"
   },
@@ -65,7 +65,7 @@
       "module": null,
       "stepsAsked": null,
       "stepsNotClosed": null,
-      "requests": 105,
+      "requests": 102,
       "requestsElsewhere": 0,
       "seenElsewhere": [
         "refused.invalid:443"
@@ -84,9 +84,9 @@
         "electron": null
       },
       "module": "assets/codepuppy-engine-native.node",
-      "stepsAsked": 108,
+      "stepsAsked": 105,
       "stepsNotClosed": 0,
-      "requests": 105,
+      "requests": 102,
       "requestsElsewhere": 0,
       "seenElsewhere": [
         "refused.invalid:443"
@@ -473,55 +473,43 @@
     "platform: a tool that is refused": {
       "native267": {
         "answeredWith": [
-          200,
           200
         ],
         "keyed": true,
         "hungUp": [
-          false,
           false
         ],
-        "hooks": 4,
+        "hooks": 2,
         "asked": [
           "shell"
         ],
-        "outcome": "succeeded",
+        "outcome": "interrupted",
         "error": null,
         "tokens": [
           [
             243,
             14
-          ],
-          [
-            276,
-            5
           ]
         ]
       },
       "native267RustAi": {
         "answeredWith": [
-          200,
           200
         ],
         "keyed": true,
         "hungUp": [
-          false,
           false
         ],
-        "hooks": 4,
+        "hooks": 2,
         "asked": [
           "shell"
         ],
-        "outcome": "succeeded",
+        "outcome": "interrupted",
         "error": null,
         "tokens": [
           [
             243,
             14
-          ],
-          [
-            276,
-            5
           ]
         ]
       },
@@ -1415,55 +1403,43 @@
     "byok: a tool that is refused": {
       "native267": {
         "answeredWith": [
-          200,
           200
         ],
         "keyed": true,
         "hungUp": [
-          false,
           false
         ],
-        "hooks": 4,
+        "hooks": 2,
         "asked": [
           "shell"
         ],
-        "outcome": "succeeded",
+        "outcome": "interrupted",
         "error": null,
         "tokens": [
           [
             428,
             75
-          ],
-          [
-            304,
-            40
           ]
         ]
       },
       "native267RustAi": {
         "answeredWith": [
-          200,
           200
         ],
         "keyed": true,
         "hungUp": [
-          false,
           false
         ],
-        "hooks": 4,
+        "hooks": 2,
         "asked": [
           "shell"
         ],
-        "outcome": "succeeded",
+        "outcome": "interrupted",
         "error": null,
         "tokens": [
           [
             428,
             75
-          ],
-          [
-            304,
-            40
           ]
         ]
       },
@@ -2357,55 +2333,43 @@
     "custom: a tool that is refused": {
       "native267": {
         "answeredWith": [
-          200,
           200
         ],
         "keyed": true,
         "hungUp": [
-          false,
           false
         ],
-        "hooks": 4,
+        "hooks": 2,
         "asked": [
           "shell"
         ],
-        "outcome": "succeeded",
+        "outcome": "interrupted",
         "error": null,
         "tokens": [
           [
             439,
             62
-          ],
-          [
-            611,
-            28
           ]
         ]
       },
       "native267RustAi": {
         "answeredWith": [
-          200,
           200
         ],
         "keyed": true,
         "hungUp": [
-          false,
           false
         ],
-        "hooks": 4,
+        "hooks": 2,
         "asked": [
           "shell"
         ],
-        "outcome": "succeeded",
+        "outcome": "interrupted",
         "error": null,
         "tokens": [
           [
             439,
             62
-          ],
-          [
-            611,
-            28
           ]
         ]
       },
@@ -3040,19 +3004,19 @@
         "fails": [
           "platform: text: each request has the key of its route and no other",
           "platform: a hook changes the request: each request has the key of its route and no other",
-          "platform: tool and next step: each request has the key of its route and no other",
           "platform: a tool that is refused: each request has the key of its route and no other",
+          "platform: tool and next step: each request has the key of its route and no other",
           "platform: a tool that has to be approved: each request has the key of its route and no other",
           "platform: after a new key: each request has the key of its route and no other",
           "byok: text: each request has the key of its route and no other",
-          "byok: tool and next step: each request has the key of its route and no other",
           "byok: a tool that is refused: each request has the key of its route and no other",
           "byok: a hook changes the request: each request has the key of its route and no other",
+          "byok: tool and next step: each request has the key of its route and no other",
           "byok: a tool that has to be approved: each request has the key of its route and no other",
           "custom: text: each request has the key of its route and no other",
           "custom: a hook changes the request: each request has the key of its route and no other",
-          "custom: tool and next step: each request has the key of its route and no other",
           "custom: a tool that is refused: each request has the key of its route and no other",
+          "custom: tool and next step: each request has the key of its route and no other",
           "custom: a tool that has to be approved: each request has the key of its route and no other",
           "vendor: tool and next step: each request has the key of its route and no other"
         ],
@@ -3077,7 +3041,8 @@
         "failsToo": [
           "events",
           "persistence",
-          "approvals"
+          "approvals",
+          "steps"
         ],
         "sumIsRight": true
       }
@@ -3087,8 +3052,8 @@
       "reversal": {
         "what": "The request is sent without the hooks that came with it.",
         "fails": [
-          "platform: a hook changes the request: both hooks ran once for each request",
           "platform: text: both hooks ran once for each request",
+          "platform: a hook changes the request: both hooks ran once for each request",
           "platform: a tool that is refused: both hooks ran once for each request",
           "platform: tool and next step: both hooks ran once for each request",
           "platform: a tool that has to be approved: both hooks ran once for each request",
@@ -3097,12 +3062,12 @@
           "byok: text: both hooks ran once for each request",
           "byok: a tool that is refused: both hooks ran once for each request",
           "byok: tool and next step: both hooks ran once for each request",
-          "byok: a tool that has to be approved: both hooks ran once for each request",
           "byok: a hook changes the request: both hooks ran once for each request",
+          "byok: a tool that has to be approved: both hooks ran once for each request",
           "byok: the provider gets the request a hook changed",
           "custom: text: both hooks ran once for each request",
-          "custom: a hook changes the request: both hooks ran once for each request",
           "custom: tool and next step: both hooks ran once for each request",
+          "custom: a hook changes the request: both hooks ran once for each request",
           "custom: a tool that is refused: both hooks ran once for each request",
           "custom: a tool that has to be approved: both hooks ran once for each request",
           "custom: the provider gets the request a hook changed",
@@ -3160,13 +3125,13 @@
         "fails": [
           "platform: the engine asks once and then runs the tool",
           "platform: the approved command said its word to the history and to the model",
-          "platform: a refused tool does not run and the model hears of it",
+          "platform: a refused tool does not run, the history says who refused it and the turn ends there",
           "byok: the engine asks once and then runs the tool",
           "byok: the approved command said its word to the history and to the model",
-          "byok: a refused tool does not run and the model hears of it",
+          "byok: a refused tool does not run, the history says who refused it and the turn ends there",
           "custom: the engine asks once and then runs the tool",
           "custom: the approved command said its word to the history and to the model",
-          "custom: a refused tool does not run and the model hears of it"
+          "custom: a refused tool does not run, the history says who refused it and the turn ends there"
         ],
         "failsToo": [
           "toolRuntime",

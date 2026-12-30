@@ -454,7 +454,8 @@ function checkEvidence({ policy, evidence }: G9Options, report: Report) {
   for (const [name, answers] of Object.entries(T12_ASKED)) {
     const place = ["turns", name], turn = name.slice(name.indexOf(": ") + 2)
     const result = resultOf(turn, answers)
-    const steps = result.outcome !== "succeeded" ? 0 : turn.includes("tool") ? 2 : 1
+    // The answer that asked for the refused tool was given and paid for, and nothing after it.
+    const steps = turn === "a tool that is refused" ? 1 : result.outcome !== "succeeded" ? 0 : turn.includes("tool") ? 2 : 1
     for (const build of Object.keys(BUILDS)) {
       same([...place, build, "answeredWith"], answers)
       same([...place, build, "keyed"], true)

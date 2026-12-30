@@ -6,12 +6,12 @@ scope: native
 status: active
 summary: "在 macOS arm64 上用一次性钥匙串默认验证系统凭据往返，并让真实的 Electron 旧端与编译好的原生桌面在同一个临时主目录里同时运行、各写各的数据，强杀原生端后旧端继续正常写入。"
 owners: [owner]
-last_reviewed: 2026-12-23
+last_reviewed: 2026-12-29
 ---
 
 # T09 纯净数据根、隔离钥匙串与真实旧端并行
 
-基线 `alpha-code@939bd1ecc0`，被测提交 `a0cf8108e1`（记录里的 `sourceCommit`），与第四批候选包是同一提交。首次通过在 `6901d04a06` 基线上，下表是 2026-12-23 在本提交上重跑的读数。依据 ADR-026#platforms、ADR-052#package、ADR-053#roots、ADR-059#runtime、ADR-060#boundaries、ADR-062#governance。机器可读记录见 [t09-evidence.json](t09-evidence.json)。
+基线 `alpha-code@939bd1ecc0`。首次通过在 `6901d04a06` 基线上。最近一次重跑是 2026-12-29，被测提交见记录里的 `sourceCommit`，结论与下表相同。依据 ADR-026#platforms、ADR-052#package、ADR-053#roots、ADR-059#runtime、ADR-060#boundaries、ADR-062#governance。机器可读记录见 [t09-evidence.json](t09-evidence.json)。
 
 | AC | 结论 | 依据 |
 | --- | --- | --- |

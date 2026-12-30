@@ -205,7 +205,7 @@ export function collectHostViolations(
   for (const one of cases) {
     if (!one.module) flag("use-case-state", list.one, list.body![0], "the state " + one.state + " of a use case has no module of its own")
   }
-  const keepers = new Map(cases.flatMap(one => [[one.state, { one, isState: true }] as const, ...(one.window ? [[one.window, { one, isState: false }] as const] : [])]))
+  const keepers = new Map<string, { one: HostUseCase; isState: boolean }>(cases.flatMap(one => [[one.state, { one, isState: true }] as const, ...(one.window ? [[one.window, { one, isState: false }] as const] : [])]))
   for (const { name, index } of fieldsOf(kept.one.tokens, kept.item)) {
     if (KERNEL_FIELDS.includes(name) || cases.some(one => one.field === name)) continue
     flag("use-case-state", kept.one, index, core + " keeps " + name + " for everybody; state belongs to the use case that writes it")
@@ -227,7 +227,7 @@ export function collectHostViolations(
   const fullScopes = enforcedScopesOf(appFiles, cases, lookedThrough)
   const isEnforcedRel = (rel: string) => coversFile(lookedThrough, rel)
   const currentEnforcedNames = new Set(
-    methods.filter(m => !m.trait && m.file.startsWith(within + "/") && lookedThrough.includes(m.file.slice(within.length + 1)) && m.item.name)
+    methods.filter(m => !m.trait && m.file.startsWith(within + "/") && isEnforcedRel(m.file.slice(within.length + 1)) && m.item.name)
       .map(m => m.item.name!),
   )
   // C: refuse macros that define `impl HostCore` or hide methods inside `impl HostCore { ... }`.
@@ -256,7 +256,7 @@ export function collectHostViolations(
     const rel = file.slice(within.length + 1)
     const one = sources.find(source => source.file === file)!
     const why = misplaced(touches)
-    const movedFrom = !lookedThrough.includes(rel) ? priorEnforced?.get(item.name) : undefined
+    const movedFrom = !isEnforcedRel(rel) ? priorEnforced?.get(item.name) : undefined
     if (movedFrom && !currentEnforcedNames.has(item.name)) {
       flag("host-core-method", one, item.head, `${item.name} moved from enforced ${movedFrom} into unlisted ${rel}; it may not vanish`)
       continue

@@ -283,7 +283,7 @@ export function collectG5Violations(
       }
       const tokens = stripCfgTestTokens(lexRust(raw, file), file)
       for (const ref of fileReferences(file, tokens, { crateIdent: rustIdent(app.name), exportsOf: ident => crateIdents.get(ident), resolve })) {
-        const [crate, ...path] = ref.chain
+        const [crate = "", ...path] = ref.chain
         if (application) {
           const direct = (crate === "std" || crate === "tokio") && isDirectIoModule(path[0])
           // A field or binding named "windows" is not a reference to the windows crate.

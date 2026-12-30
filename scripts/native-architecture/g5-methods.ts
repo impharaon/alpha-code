@@ -8,7 +8,7 @@ import { extractHostCore, type HostUseCase } from "./g5-host"
 import type { DesignScopeRow, PlanTablesSnapshot } from "./plan-tables"
 import { lexRust, readWorkspaceSources, type RustToken, stripCfgTestTokens } from "./rules"
 import { type Expr, readArguments, readBody } from "./rust-expr"
-import { implHeader, lineOf, parseItems, type RustItem } from "./rust-items"
+import { implHeader, isTestOnlyFile, lineOf, parseItems, type RustItem } from "./rust-items"
 import { below } from "./rust-walk"
 
 export const DEFAULT_HINT_BASE = "29fbb46e5b"
@@ -208,10 +208,9 @@ export function enforcedScopesOf(appFiles: readonly string[], cases: readonly Ho
 export function enforcedMethodIndex(files: Map<string, string>, app: { name: string; dir: string }, lookedThrough: readonly string[] = LOOKED_THROUGH): Map<string, string> {
   const within = app.dir + "/src/application/"
   const out = new Map<string, string>()
-  for (const rel of new Set(lookedThrough)) {
-    const file = within + rel
-    const raw = files.get(file)
-    if (!raw) continue
+  for (const [file, raw] of files) {
+    const rel = file.slice(within.length)
+    if (!file.startsWith(within) || isTestOnlyFile(file) || !coversFile(lookedThrough, rel)) continue
     const tokens = stripCfgTestTokens(lexRust(raw, file), file)
     const visit = (items: RustItem[], owner?: string, trait?: string) => {
       for (const item of items) {
@@ -249,7 +248,7 @@ function readGitBlobs(repoRoot: string, specs: string[]): Map<string, string> {
 
 const priorEnforcedCache = new Map<string, Map<string, string>>()
 
-/** Reads `LOOKED_THROUGH` methods at `since`, every commit in `since..HEAD` touching them, and `HEAD`. Fails loudly if git history cannot be read. */
+/** Reads the methods of the files `LOOKED_THROUGH` covers at `since`, at every commit in `since..HEAD` touching one, and at `HEAD`. Fails loudly if git history cannot be read. */
 export function readPriorEnforcedMethods(
   repoRoot: string,
   workspaceRel = "codepuppy-desktop",
@@ -265,15 +264,19 @@ export function readPriorEnforcedMethods(
   }
   const appDir = "apps/desktop/src/application"
   const prefix = `${workspaceRel}/${appDir}/`
-  const log = execFileSync("git", ["log", "--format=C %H", "--name-only", `${since}..HEAD`, "--", ...lookedThrough.map(r => prefix + r)], { cwd: repoRoot, encoding: "utf8", maxBuffer: 32 << 20 })
+  // A file covers those below it: `account.rs` all of `account/`.
+  const covered = lookedThrough.flatMap(rel => [prefix + rel, ...(rel.includes("/") ? [] : [prefix + rel.slice(0, -3) + "/"])])
+  const git = (...args: string[]) => execFileSync("git", [...args, "--", ...covered], { cwd: repoRoot, encoding: "utf8", maxBuffer: 32 << 20 })
+  const isProduction = (rel: string) => rel.endsWith(".rs") && !isTestOnlyFile(rel)
+  const log = git("log", "--format=C %H", "--name-only", `${since}..HEAD`)
   const entries: Array<{ rel: string; spec: string }> = []
   let sha = ""
   for (const line of log.split("\n")) {
     if (line.startsWith("C ")) { sha = line.slice(2).trim(); continue }
-    if (sha && line.startsWith(prefix)) entries.push({ rel: line.slice(prefix.length), spec: `${sha}:${line}` })
+    if (sha && line.startsWith(prefix) && isProduction(line)) entries.push({ rel: line.slice(prefix.length), spec: `${sha}:${line}` })
   }
-  for (const rel of lookedThrough) {
-    entries.push({ rel, spec: `${since}:${prefix}${rel}` }, { rel, spec: `HEAD:${prefix}${rel}` })
+  for (const ref of [since, "HEAD"]) {
+    for (const file of git("ls-tree", "-r", "--full-tree", "--name-only", ref).split("\n").filter(isProduction)) entries.push({ rel: file.slice(prefix.length), spec: `${ref}:${file}` })
   }
   const blobs = readGitBlobs(repoRoot, entries.map(e => e.spec))
   const out = new Map<string, string>()
@@ -444,7 +447,7 @@ export function analyzeHostMethods(files: Map<string, string>, app = { name: "co
     priorEnforced = options.repoRoot ? readPriorEnforcedMethods(options.repoRoot, workspaceRel, since, lookedThrough) : enforcedMethodIndex(priorFiles, app, lookedThrough)
   }
   const history = options.repoRoot ? readGitChangeCounts(options.repoRoot, since, workspaceRel) : { available: false, fileCommits: new Map<string, Set<string>>(), methodCommits: new Map<string, Set<string>>() }
-  const currentEnforcedNames = new Set(cur.methods.filter(m => !m.trait && m.item.name && m.file.startsWith(cur.within + "/") && lookedThrough.includes(m.file.slice(cur.within.length + 1))).map(m => m.item.name!))
+  const currentEnforcedNames = new Set(cur.methods.filter(m => !m.trait && m.item.name && m.file.startsWith(cur.within + "/") && coversFile(lookedThrough, m.file.slice(cur.within.length + 1))).map(m => m.item.name!))
 
   const hints: HostMethodHint[] = []
   const movedFromEnforced: HostMethodsReport["movedFromEnforced"] = []
@@ -484,15 +487,16 @@ export function analyzeHostMethods(files: Map<string, string>, app = { name: "co
     byUseCase[h.useCase] = (byUseCase[h.useCase] ?? 0) + 1
   }
   const scopes = options.designScopes ? compareHostScopes(cur.cases, options.designScopes) : undefined
+  const enforcedFiles = cur.appFiles.filter(file => coversFile(lookedThrough, file)).sort()
   return {
     kind: "report", revision: options.revision ?? "worktree", since, historyAvailable: !!prevHintKeys || history.available,
     counts: {
-      totalFiles: cur.appFiles.length, listedFiles: lookedThrough.length, enforcedFiles: cur.appFiles.filter(file => coversFile(lookedThrough, file)).length, filesWithHints: new Set(hints.map(h => h.file)).size,
+      totalFiles: cur.appFiles.length, listedFiles: lookedThrough.length, enforcedFiles: enforcedFiles.length, filesWithHints: new Set(hints.map(h => h.file)).size,
       totalHostMethods: cur.methods.filter(m => !m.trait && m.file.startsWith(cur.within + "/")).length,
       totalHints: hints.length, newHints: hints.filter(h => h.age === "new").length, oldHints: hints.filter(h => h.age === "old").length,
       enforcedViolations, movedFromEnforced: movedFromEnforced.length, byAnswer, voidAnswers: voidAnswers.length, byUseCase,
     },
-    enforcedFiles: lookedThrough, movedFromEnforced, voidAnswers, ...(scopes ? { scopes } : {}), hints,
+    enforcedFiles, movedFromEnforced, voidAnswers, ...(scopes ? { scopes } : {}), hints,
   }
 }
 

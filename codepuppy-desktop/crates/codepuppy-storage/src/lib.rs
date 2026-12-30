@@ -43,7 +43,7 @@ pub use data_clear::{ClearGate, ClearLeftBehind, ClearPart, ClearWriterGuard, Cl
 pub use data_wipe::{DataRootWiper, DataWipeError, RootWipeOutcome, RootWipePort, WipeReport};
 pub use domain_stores::{
     AutomationRunFile, AutomationsFileStore, CloudStateFileStore, CustomProvidersDocumentError,
-    CustomProvidersFileStore, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores,
+    CustomProvidersFileStore, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores, WantedEndsFileStore,
 };
 pub use engine_inputs::{EngineInputFiles, PublishedRoute};
 pub use engine_paths::{EngineStorageError, EngineStorageInput, resolve_engine_storage_paths};

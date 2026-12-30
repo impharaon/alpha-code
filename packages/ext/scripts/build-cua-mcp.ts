@@ -13,6 +13,7 @@ import path from "node:path"
 
 import { classifyComputerUseTools, cuaDriverEnvironment, cuaDriverExecutable, type RawCuaTool } from "../host/shared/computer-use-service"
 import { cuaDriverBuildDir } from "./build-cua-runtime"
+import { packedByBun, writeComponents } from "./packed"
 
 export const CUA_MCP_DIST = path.join(import.meta.dir, "..", "dist-cua-mcp")
 
@@ -72,7 +73,7 @@ export async function exportCuaTools(binary: string): Promise<RawCuaTool[]> {
   }
 }
 
-/** 把桥接服务打成 `<outdir>/server.js`(Node ESM,依赖内联)。 */
+/** 把桥接服务打成 `<outdir>/server.js`(Node ESM,依赖内联),旁边的 `components.json` 记下打进去的包。 */
 export async function bundleCuaMcpServer(outdir = CUA_MCP_DIST) {
   await mkdir(outdir, { recursive: true })
   const result = await Bun.build({
@@ -81,8 +82,10 @@ export async function bundleCuaMcpServer(outdir = CUA_MCP_DIST) {
     naming: "[name].js",
     target: "node",
     format: "esm",
+    metafile: true,
   })
   if (!result.success) throw new AggregateError(result.logs, "cua-mcp build failed")
+  writeComponents(outdir, packedByBun(result.metafile!))
   return path.join(outdir, "server.js")
 }
 

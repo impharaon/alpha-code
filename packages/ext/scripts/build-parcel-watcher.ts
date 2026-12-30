@@ -26,6 +26,11 @@ const sha256 = (file: string) => createHash("sha256").update(readFileSync(file))
 /** The package as the engine finds it: its real folder, because what it needs lies beside that one. */
 const installed = () => dirname(realpathSync(createRequire(join(import.meta.dirname, "../../core/package.json")).resolve(`${PACKAGE}/package.json`)))
 
+/** Where the C++ of the modules of Node lies, which goes into the module. */
+const addonApi = (sources: string) => dirname(createRequire(join(sources, "package.json")).resolve("node-addon-api/package.json"))
+/** A file of each package whose code is in the module: the ready-made one, which is not in what we ship, is of a package of its own. */
+export const watcherSources = () => [installed(), addonApi(installed())].map((folder) => join(folder, "package.json"))
+
 /** Runs a tool in `folder`. When it does not do its work, the build ends with what it said. */
 async function run(tool: string, args: string[], folder: string) {
   await promisify(execFile)(tool, args, { cwd: folder }).catch(({ code, stdout, stderr }) => {
@@ -45,7 +50,7 @@ export async function buildParcelWatcher(out: string, { sources = installed(), c
     cpSync(join(sources, "src"), join(work, "src"), { recursive: true })
     // Only the very lines it was made for: left alone, the tool also takes some that look alike.
     await run("patch", ["-p1", "-F0", "-N", "-t", "-i", PATCH], work)
-    const headers = [await placeNodeHeaders(work), dirname(createRequire(join(sources, "package.json")).resolve("node-addon-api/package.json"))]
+    const headers = [await placeNodeHeaders(work), addonApi(sources)]
     const system = "-mmacosx-version-min=11.0"
     const flags = ["-std=c++17", "-O2", "-fvisibility=hidden", system, ...DEFINES.map((name) => `-D${name}`), ...headers.map((folder) => `-I${folder}`)]
     const objects = SOURCES.map((name) => `${name.replace("/", "-")}.o`)

@@ -40,6 +40,8 @@ export interface Component {
   name: string
   version?: string
   purl?: string
+  /** `optional` is what the application does not hold and fetches when it is asked for. */
+  scope?: "optional"
   hashes?: { alg: "SHA-256"; content: string }[]
   licenses?: License[]
 }

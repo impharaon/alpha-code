@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { BlobReader, Uint8ArrayReader, Uint8ArrayWriter, ZipReader, ZipWriter } from "@zip.js/zip.js"
 import { chromium, type Browser } from "playwright-core"
 import { buildOfficePage } from "../scripts/build-office-page"
 import { OFFICE_PREVIEW_ASSETS, OFFICE_PREVIEW_DOCUMENT_PATH, OFFICE_PREVIEW_PREFIX, officePreviewCsp } from "./wire"
@@ -13,21 +14,35 @@ const fixture = () =>
     Buffer.from(fs.readFileSync(path.join(import.meta.dir, "fixtures/chart-deck.pptx.b64"), "utf8").replace(/\s+/g, ""), "base64"),
   )
 
+/** 仓里那份真工作簿,多带一个用不到的条目,凑到渲染库改用 worker 的大小(1 MB)。 */
+async function largeWorkbook() {
+  const source = new ZipReader(new BlobReader(Bun.file(path.join(import.meta.dir, "../test-fixtures/office-excel/cache-original.xlsx"))))
+  const written = new ZipWriter(new Uint8ArrayWriter())
+  for (const entry of await source.getEntries())
+    if (!entry.directory) await written.add(entry.filename, new Uint8ArrayReader(await entry.getData!(new Uint8ArrayWriter())))
+  await written.add("padding.bin", new Uint8ArrayReader(new Uint8Array(1024 * 1024)), { level: 0 })
+  return written.close()
+}
+
 describe("真宿主页(构建产物 + 生产 CSP):图表画出来,项目符号不再是 &", () => {
   let outDir: string
+  /** 页面此刻取到的文档,与它向这里要过的每个地址。 */
+  let opened: Uint8Array
+  const asked: string[] = []
   let browser: Browser
   let server: ReturnType<typeof Bun.serve>
   beforeAll(async () => {
     outDir = await buildOfficePage(fs.mkdtempSync(path.join(os.tmpdir(), "office-page-build-")))
-    const document = fixture()
+    opened = fixture()
     server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch(request) {
         const rel = decodeURIComponent(new URL(request.url).pathname).replace(/^\/+/, "")
+        asked.push(rel)
         const headers = { "Content-Security-Policy": officePreviewCsp("codepuppy-preview"), "X-Content-Type-Options": "nosniff" }
         if (rel === OFFICE_PREVIEW_DOCUMENT_PATH)
-          return new Response(document, { headers: { ...headers, "Content-Type": "application/octet-stream" } })
+          return new Response(opened as BodyInit, { headers: { ...headers, "Content-Type": "application/octet-stream" } })
         const name = rel.startsWith(`${OFFICE_PREVIEW_PREFIX}/`) ? rel.slice(OFFICE_PREVIEW_PREFIX.length + 1) : ""
         const mime = OFFICE_PREVIEW_ASSETS[name]
         if (!mime) return new Response(null, { status: 403 })
@@ -82,6 +97,27 @@ describe("真宿主页(构建产物 + 生产 CSP):图表画出来,项目符号�
       expect(bullet).toContain("•")
       expect(bullet).not.toContain("&")
       expect(violations).toEqual([])
+    } finally {
+      await page.close()
+    }
+  }, 60_000)
+
+  test("1 MB 起的工作簿在自己的 worker 里解析,不退回页面里", async () => {
+    opened = await largeWorkbook()
+    expect(opened.byteLength).toBeGreaterThan(1024 * 1024)
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+    // worker 起不来时渲染库照样把表画出来,只在这里说一句。
+    const fellBack: string[] = []
+    page.on("console", (message) => {
+      if (message.text().startsWith("[file-viewer]")) fellBack.push(message.text())
+    })
+    asked.length = 0
+    try {
+      await page.goto(new URL(`${OFFICE_PREVIEW_PREFIX}/host.html?kind=xlsx`, server.url).href)
+      const outcome = await page.evaluate(() => (window as unknown as { __codepuppyOfficeSettled: Promise<unknown> }).__codepuppyOfficeSettled)
+      expect(outcome).toEqual({ status: "rendered", subtype: "xlsx", detail: "workbook", charts: "settled", missing: [] })
+      expect(asked).toContain(`${OFFICE_PREVIEW_PREFIX}/sheet.worker.js`)
+      expect(fellBack).toEqual([])
     } finally {
       await page.close()
     }

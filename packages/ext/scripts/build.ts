@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { TOOL_TEXT } from "../src/context-injection"
 import { PACKAGE_MANAGER_SCANNER, packageManagerScannerCode } from "./package-manager-build"
+import { packedByBun, writeComponents } from "./packed"
 
 const pkgDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 // `dist/` is where the desktop takes it from; `--out` is for a build that shares nothing with another one.
@@ -30,6 +31,7 @@ const result = await Bun.build({
   target: "node", // Node-compatible output; Node built-ins stay external automatically
   format: "esm",
   sourcemap: "linked",
+  metafile: true,
   // `#1665` (I2, seam change 2026-11-09): OpenCode 2 loads a configured local plugin only by its DIRECTORY
   // (`packages/core/src/config/plugin/source.ts` drops a file path with a warning) and resolves the server
   // entry by the conventional name `server` inside it (`packages/plugin/src/host.ts` resolve()). `dist/` has
@@ -73,6 +75,8 @@ if (!result.success) {
   for (const log of result.logs) console.error(log)
   process.exit(1)
 }
+
+writeComponents(out, packedByBun(result.metafile!))
 
 // #1578 AC5 (REQ-236 §2.6-7): the trusted bundled manifest, shipped next to server.js (electron-builder `codepuppy-ext/`).
 // The engine gives `codepuppy-bundled` only to these tool names, and only when the plugin module it loaded hashes to this

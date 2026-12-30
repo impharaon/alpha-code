@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises"
 import path from "node:path"
+import { packedByBun, writeComponents } from "./packed"
 
 export async function buildVideoMcp(outdir = path.join(import.meta.dir, "../dist-video")) {
   await mkdir(outdir, { recursive: true })
@@ -13,8 +14,10 @@ export async function buildVideoMcp(outdir = path.join(import.meta.dir, "../dist
     target: "node",
     format: "esm",
     external: ["sherpa-onnx-node", "@fugood/whisper.node"],
+    metafile: true,
   })
   if (!result.success) throw new AggregateError(result.logs, "Video MCP build failed")
+  writeComponents(outdir, packedByBun(result.metafile!))
   return path.join(outdir, "server.js")
 }
 

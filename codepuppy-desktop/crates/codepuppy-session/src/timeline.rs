@@ -204,6 +204,19 @@ impl TimelineMessage {
     fn new(id: MessageId, role: MessageRole, turn_id: Option<TurnId>, seq: EventSeq) -> Self {
         Self { id, role, turn_id, seq, facts: MessageFacts::default(), facts_seq: seq, parts: Vec::new() }
     }
+
+    /// The files that went along with it.
+    fn files(&self) -> impl Iterator<Item = &AttachmentPart> {
+        self.parts.iter().filter_map(|part| match &part.content {
+            PartContent::Attachment(file) => Some(file),
+            _ => None,
+        })
+    }
+
+    /// Whether the user said it, with files that can go out once more.
+    pub fn files_go_again(&self) -> bool {
+        self.role == MessageRole::User && self.files().any(AttachmentPart::may_go_again)
+    }
 }
 
 /// Whether the session runs a turn, as far as the desktop knows.
@@ -603,18 +616,7 @@ impl SessionTimeline {
 
     /// The files that went along with the message `id`.
     pub fn sent_with(&self, id: &MessageId) -> Vec<&AttachmentPart> {
-        let parts = self.message(id).into_iter().flat_map(|message| &message.parts);
-        let files = parts.filter_map(|part| match &part.content {
-            PartContent::Attachment(file) => Some(file),
-            _ => None,
-        });
-        files.collect()
-    }
-
-    /// Whether files the user sent with the message `id` can go out once more.
-    pub fn files_go_again(&self, id: &MessageId) -> bool {
-        let is_said = self.message(id).is_some_and(|message| message.role == MessageRole::User);
-        is_said && self.sent_with(id).into_iter().any(AttachmentPart::may_go_again)
+        self.message(id).into_iter().flat_map(TimelineMessage::files).collect()
     }
 
     /// The highest sequence applied in the current generation; it never moves back within one.

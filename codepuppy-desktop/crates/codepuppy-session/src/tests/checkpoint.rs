@@ -293,12 +293,12 @@ fn a_message_of_files_alone_is_edited_as_long_as_one_can_go_again() {
         sessions
     };
     let mut sessions = with("data:image/png;base64,aGk=");
-    assert!(chat(&sessions).files_go_again(&mid("msg_3")));
+    assert!(chat(&sessions).message(&mid("msg_3")).unwrap().files_go_again());
     edits(&mut sessions, &key, 11, "msg_3");
     assert_eq!(draft(&sessions, &key), (String::new(), 1));
 
     let mut sessions = with("");
-    assert!(!chat(&sessions).files_go_again(&mid("msg_3")));
+    assert!(!chat(&sessions).message(&mid("msg_3")).unwrap().files_go_again());
     assert_eq!(sessions.edit_message(&key, &mid("msg_3"), address), None);
     assert!(sessions.snapshot().moving.is_empty());
 }

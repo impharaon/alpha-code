@@ -33,7 +33,8 @@ pub use codepuppy_session::prompt::address_in;
 use codepuppy_session::prompt::file_url;
 use codepuppy_session::record::{ChatFigures, ContextGroups, ContextSource, ContextUsage, SourceKind};
 use codepuppy_session::timeline::{
-    ExecutionStatus, MessageRole, PartContent, SessionTimeline, Span, TimelineRow, TurnFacts, TurnPhase,
+    ExecutionStatus, MessageRole, PartContent, SessionTimeline, Span, TimelineMessage, TimelineRow, TurnFacts,
+    TurnPhase,
 };
 use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, VideoPhase, VideoProgress, VideoUnit,
@@ -680,6 +681,7 @@ pub fn turns(
     let name = |model: &EngineModelRef| model_name(models, model);
     let turn = |row: &TimelineRowView| {
         let TurnFacts { time: span, agent, model, tokens, made } = timeline.turn_facts(&row.message);
+        let begun = timeline.message(&row.message);
         let view = TurnView {
             time: time(span),
             hour: span.began.map(&hour),
@@ -689,8 +691,8 @@ pub fn turns(
             tokens: tokens.map(|tokens| tokens.total()).filter(|total| *total > 0),
             kept: tokens.and_then(|tokens| tokens.kept()),
             is_whole: span.ended.is_some(),
-            is_stopped_by_user: timeline.message(&row.message).is_some_and(|begun| session.is_stopped_by_user(begun)),
-            files_go_again: timeline.files_go_again(&row.message),
+            is_stopped_by_user: begun.is_some_and(|begun| session.is_stopped_by_user(begun)),
+            files_go_again: begun.is_some_and(TimelineMessage::files_go_again),
             files: files(&row.message, &made).into_iter().map(turn_file).collect(),
         };
         (row.message.clone(), view)

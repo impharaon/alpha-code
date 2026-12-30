@@ -46,7 +46,7 @@ use crate::prompt::{FileVersion, PromptInput, PromptOrigin, prepare_submission};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 use crate::timeline::{
     AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, PartPayload, SessionTimeline,
-    TimelineEvent,
+    TimelineEvent, TimelineMessage,
 };
 use crate::tool_display::{ToolDisplaySnapshotV1, ToolProvenance, TrustedBindingSet};
 use crate::unsent::beside::Lifted;
@@ -1449,7 +1449,9 @@ impl SessionService {
         let (text, edited_comments) =
             match (called.and_then(|call| call.written()), chat.written_and_comments_in(message)) {
                 (Some(written), found) => (written, found.map(|(_, comments)| comments).unwrap_or_default()),
-                (None, None) if chat.files_go_again(message) => (String::new(), Vec::new()),
+                (None, None) if chat.message(message).is_some_and(TimelineMessage::files_go_again) => {
+                    (String::new(), Vec::new())
+                }
                 (None, found) => found?,
             };
         let said = Draft::of_message(text, &chat.sent_with(message), address);

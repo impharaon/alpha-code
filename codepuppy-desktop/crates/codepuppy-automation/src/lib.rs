@@ -33,8 +33,8 @@ pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
 pub use plan::{
     NewTaskDraft, PendingScheduleQuestion, Plan, PlanField, PlanValue, QuestionFailure, Repeat, RowEditState,
-    SavingState, TaskPageEdits, TaskSettingChange, WakeSchedule, WakeSlot, abandoned_questions, cloud_cron, limits,
-    upcoming, upcoming_in_cloud,
+    SavingState, TaskPageEdits, TaskSettingChange, Understood, WakeSchedule, WakeSlot, abandoned_questions, cloud_cron,
+    limits, upcoming, upcoming_in_cloud,
 };
 pub use reports::{MAX_CACHED_REPORT_BYTES, MAX_CACHED_REPORTS, ReportCache};
 pub use runner::{
@@ -49,7 +49,7 @@ pub use runner::{
     TaskWishSnapshot, TickReport, UnattendedToldCache, ZONE_REFRESH_EVERY, run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
-pub use stage::{RunRead, RunSheet, RunStage};
+pub use stage::{RunLeft, RunRead, RunSheet, RunStage};
 pub use summary::{
     AccountSummaries, Hindrance, OpenRun, PendingTaskWish, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary,
 };

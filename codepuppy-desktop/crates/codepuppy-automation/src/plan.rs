@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::cron::{Cron, CronDays, CronLimits};
 use crate::local_time::LocalZone;
 use crate::schedule::{CatchUpPolicy, ScheduleSpec};
-use crate::words::{ModelSaid, derive_task_text, hear_schedule_sentence, parse_model_schedule};
+use crate::words::{
+    ModelSaid, SaidTime, derive_task_text, hear_schedule_sentence, parse_model_schedule, read_schedule,
+};
 use crate::{AutomationTask, QuestionAnswer};
 
 /// How often something comes.
@@ -197,6 +199,19 @@ impl PlanValue {
     }
 }
 
+/// What was understood of the sentence of a new automation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Understood {
+    /// There is nothing to say of it: it is empty, or what it says is to be chosen anew.
+    Nothing,
+    /// When the automation would run, by what it says and what was chosen since.
+    When(ScheduleSpec),
+    /// It names this time, which there is not. The user has to choose another one.
+    NoSuchTime(String),
+    /// It says no time that is known here.
+    NoTime,
+}
+
 /// Pure domain draft for a new automation being composed before creation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewTaskDraft {
@@ -256,6 +271,24 @@ impl NewTaskDraft {
 
     pub fn model_said(&self) -> Option<&ModelSaid> {
         self.model.as_ref().filter(|(sentence, _)| *sentence == self.sentence).map(|(_, said)| said)
+    }
+
+    /// What was understood of the sentence. What a model said of it goes before what is read off it here.
+    pub fn understood(&self) -> Understood {
+        if self.sentence.trim().is_empty() {
+            return Understood::Nothing;
+        }
+        let schedule = self.plan.schedule();
+        if self.model_said().is_some() {
+            return schedule.map_or(Understood::Nothing, Understood::When);
+        }
+        let said = read_schedule(&self.sentence);
+        match (said.time, said.schedule, schedule) {
+            (SaidTime::Impossible(time), _, None) => Understood::NoSuchTime(time),
+            (_, Some(_), Some(schedule)) => Understood::When(schedule),
+            (SaidTime::Impossible(_), None, _) | (_, Some(_), None) => Understood::Nothing,
+            (_, None, _) => Understood::NoTime,
+        }
     }
 
     /// Builds the [`AutomationTask`] when a schedule is chosen (`None` = no time yet, `Some(Err(()))` = blank prompt).
@@ -706,6 +739,32 @@ mod tests {
 
     fn at(millis: i64) -> UtcTimestamp {
         UtcTimestamp::from_epoch_millis(millis)
+    }
+
+    /// A time there is not is asked for until the user chose another one, and what a model said of the sentence goes
+    /// before what is read off it here.
+    #[test]
+    fn what_was_understood_of_a_sentence_is_when_it_would_run_or_what_is_wrong_with_it() {
+        let after = |sentence: &str| {
+            let mut draft = NewTaskDraft::default();
+            draft.hear(sentence.to_owned());
+            draft
+        };
+        assert_eq!(after("  ").understood(), Understood::Nothing);
+        assert_eq!(after("整理今天的提交").understood(), Understood::NoTime);
+        assert_eq!(after("每天早上 9 点整理提交").understood(), Understood::When(cron("0 9 * * *")));
+
+        let mut draft = after("每天 25:61，整理提交");
+        assert_eq!(draft.understood(), Understood::NoSuchTime(String::from("25:61")));
+        draft.choose(PlanValue::Clock(7, 45));
+        assert_eq!(draft.understood(), Understood::When(cron("45 7 * * *")), "that is chosen by now");
+
+        let mut draft = after("整理今天的提交");
+        let said = r#"{"name":"提交","prompt":"整理今天的提交","schedule":{"kind":"cron","expr":"30 18 * * *"}}"#;
+        assert!(draft.apply_model_text(said));
+        assert_eq!(draft.understood(), Understood::When(cron("30 18 * * *")));
+        draft.plan.clock = None;
+        assert_eq!(draft.understood(), Understood::Nothing, "the page asks for the time below");
     }
 
     #[test]

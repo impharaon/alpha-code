@@ -38,6 +38,27 @@ pub enum RunRead {
     },
 }
 
+/// What there is to say of what a run left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunLeft<'a> {
+    /// There is nothing to look for: it goes on, or never began.
+    Nothing,
+    Reading,
+    /// It cannot be read now. `kept` is what the record of a run that succeeded keeps of its answer: that of another one
+    /// may be the raw words of an error.
+    Unread {
+        kept: Option<&'a str>,
+    },
+    /// Its prompt is not in the chat any more.
+    Gone,
+    Is {
+        said: &'a str,
+        /// `None` for one that worked in no project.
+        files: Option<&'a [String]>,
+        unread: usize,
+    },
+}
+
 /// The run somebody looks at by itself. It stays that one whatever is asked for from there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunSheet {
@@ -58,8 +79,20 @@ impl RunSheet {
         &self.run
     }
 
-    pub const fn left(&self) -> &RunRead {
-        &self.left
+    /// What there is to say of what `run`, the one that is looked at, left.
+    pub fn left<'a>(&'a self, run: &'a RunRecord) -> RunLeft<'a> {
+        if run.left_in().is_none() {
+            return RunLeft::Nothing;
+        }
+        match &self.left {
+            RunRead::Unasked | RunRead::Reading => RunLeft::Reading,
+            RunRead::Failed => {
+                let has_succeeded = RunState::from(&run.phase) == RunState::Succeeded;
+                RunLeft::Unread { kept: run.summary.as_deref().filter(|_| has_succeeded) }
+            }
+            RunRead::Gone => RunLeft::Gone,
+            RunRead::Is { said, files, unread } => RunLeft::Is { said, files: files.as_deref(), unread: *unread },
+        }
     }
 
     /// Where what `run` left is to be read now: it is over, and that was not asked for yet.

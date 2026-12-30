@@ -9,7 +9,6 @@ export const ANSWERS: readonly LayerAnswer[] = [
   { file: "application/approvals.rs", fn: "follow_desk", found: "drops what submit_decision says", reason: "The card stays, and the next poll hands the answer over again." },
   { file: "application/approvals.rs", fn: "settle_leftovers", found: "drops what submit_desk_work says", reason: "`settles_at` is set before: follow_desk comes back to what is left after a while, as long as anything is." },
   { file: "application/automation.rs", fn: "automation_effect", found: "drops what follow_cloud_schedules says", reason: "Every poll of the automations asks the same again (poll_automations)." },
-  { file: "application/automation.rs", fn: "record_unstarted", found: "drops what automation_job says", reason: "What is due stays due: the next attempt that gets no engine offers the record again." },
   { file: "application/automation/in_cloud.rs", fn: "fetch_cloud_files", found: "drops what follow_cloud_schedules says", reason: "look_at_schedules_now stands before it, so the next poll of the automations takes the look." },
   { file: "application/background.rs", fn: "finish_awaited", found: "drops what finish_models says", reason: "What a lane refuses of the stored models stays due, and the next poll offers it again." },
   { file: "application/background.rs", fn: "start", found: "starts a thread", reason: "The clock that wakes the host's own thread. It holds nothing of the host, ScheduleTicker ends and joins it as it is dropped, and one that does not start is told to whoever opens the host." },

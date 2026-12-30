@@ -14,11 +14,12 @@ import { exchange } from "../native-package/place"
 import { TRUST_FILE, releaseProblems, testTrust } from "../native-package/release"
 import { APPLE_TEAM_ID, DEFAULT_RELEASE_REPO, sha256Hex } from "../native-package/release-manifest"
 import { SENT_AT_MOST, notarize, type Submission } from "./notarize"
+import { SOURCES } from "./offered"
 import { pack } from "./pack"
-import { publish } from "./publish"
+import { publish as publishBeside } from "./publish"
 import { sign } from "./sign"
 import { AD_HOC, TOOLS, digestOf, type ReleaseRecord, type Said, type Tools } from "./steps"
-import { verify } from "./verify"
+import { verify as verifyBeside } from "./verify"
 
 const onMac = test.if(process.platform === "darwin")
 /** Most of them make several packages. It is the limit of the gate, for whoever plays them without it. */
@@ -217,8 +218,19 @@ const HELPER = ["--identifier", "app.codepuppy.package-manager", "--options", "r
 const privateKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string
 const [KEY, TRUST] = [join(folder, "key.pem"), testTrust(privateKey, "2026-01-01T00:00:00.000Z")]
 writeFileSync(KEY, privateKey)
+/** The source that a licence wants beside this application, and where somebody put it who fetched it. */
+const SOURCE = { file: "library-1.0.tar.gz", from: "https://source.example/library-1.0.tar.gz", sha256: sha256Hex(Buffer.from("the source")) }
+const sourceIn = (release: string) => join(release, "sources", SOURCE.file)
+const fetchSource = (release: string, source = "the source") => {
+  mkdirSync(dirname(sourceIn(release)), { recursive: true })
+  writeFileSync(sourceIn(release), source)
+}
+const verify = (given: Parameters<typeof verifyBeside>[0], tools: Tools, trust?: Parameters<typeof verifyBeside>[2]) => verifyBeside(given, tools, trust, [SOURCE])
+const publish = (given: Parameters<typeof publishBeside>[0], tools: Tools) => publishBeside(given, tools, [SOURCE])
+
 /** Everything up to the finished files. */
 async function packed(release: string, one: World, candidate = built()) {
+  fetchSource(release)
   await signed(candidate, release, one)
   await notarize({ release, key: APPLE }, one.tools)
   return pack({ release, key: () => KEY }, one.tools, TRUST)
@@ -468,6 +480,7 @@ onMac("the release steps send again what Apple drops or leaves lying, twice at m
 
 onMac("the release steps go all the way in a dry run, which asks nothing of Apple, takes nobody's key and is never uploaded", async () => {
   const [release, one] = [fresh("release"), world()]
+  fetchSource(release)
   await signed(built(), release, one, AD_HOC)
   await notarize({ release, key: nobody }, one.tools)
   await pack({ release, key: nobody }, one.tools)
@@ -483,6 +496,7 @@ onMac("the release steps go all the way in a dry run, which asks nothing of Appl
 
 onMac("the release steps pack with a key the clients trust, and what a user takes out is the notarized application", async () => {
   const [release, one] = [fresh("release"), world()]
+  fetchSource(release)
   await signed(built(), release, one)
   await notarize({ release, key: APPLE }, one.tools)
   // The published trust knows no key of this file.
@@ -549,6 +563,38 @@ onMac("the release steps upload nothing without the word, and with it fill a dra
   expect(spoiled.ended).toContain("codepuppy-mac-arm64.zip came back as")
   expect(recordOf(spoiled.release, "publish").result).toBe("failed")
   for (const { one } of [silent, well, left, seen, spoiled]) expect(one.of("gh").flat().filter((word) => /draft=|--latest|edit/.test(word))).toEqual([])
+}, LIMIT)
+
+onMac("the release steps offer nothing before the source lies there that a licence wants beside the application: they say how it is fetched, and upload it with the rest", async () => {
+  const [release, one] = [fresh("release"), world()]
+  await packed(release, one)
+  const said = (step: Promise<unknown>) => step.then(() => "done", (error: Error) => error.message)
+  const fetches = `curl -fL --create-dirs -o "${sourceIn(release)}" ${SOURCE.from}`
+  rmSync(dirname(sourceIn(release)), { recursive: true })
+  const missing = await said(verify({ release }, one.tools, TRUST))
+  expect(missing).toContain(`${SOURCE.file}, the source that a licence wants beside the application, is not at ${sourceIn(release)}`)
+  expect(missing).toContain(fetches)
+  fetchSource(release, "the source of another version")
+  const other = await said(verify({ release }, one.tools, TRUST))
+  expect(other).toContain(`is ${sha256Hex(readFileSync(sourceIn(release)))} in ${sourceIn(release)}, and has to be ${SOURCE.sha256}`)
+  expect(other).toContain(fetches)
+
+  // It was there when it was looked at, and is gone when it is to be uploaded.
+  fetchSource(release)
+  await verify({ release }, one.tools, TRUST)
+  rmSync(sourceIn(release))
+  await publish({ release, go: false }, one.tools)
+  expect(one.said.join("\n")).toContain(`missing: ${SOURCE.file}`)
+  expect(one.said.join("\n")).toContain(fetches)
+  expect(await said(publish({ release, go: true }, one.tools))).toContain(fetches)
+  expect(one.of("gh")).toEqual([])
+  fetchSource(release)
+  const record = await publish({ release, go: true }, one.tools)
+  expect(record).toMatchObject({ result: "done", facts: { found: { [SOURCE.file]: SOURCE.sha256 } } })
+
+  // A real release wants those the notice speaks of.
+  expect(SOURCES.map(({ file }) => file)).toEqual(["libiconv-1.18.tar.gz", "lxml-6.1.3.tar.gz"])
+  await expect(verifyBeside({ release }, one.tools, TRUST)).rejects.toThrow("libiconv-1.18.tar.gz, the source that a licence wants beside the application, is not at")
 }, LIMIT)
 
 onMac("the release steps put nothing into a draft of another commit: they say which one it is of and how it is removed, and remove nothing", async () => {

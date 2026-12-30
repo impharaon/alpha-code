@@ -1,15 +1,33 @@
-// What of an application is offered: its archive for the updater, its image for people, and the documents that speak of both.
+// What of an application is offered: its archive for the updater, its image for people, the documents that speak of both, and the source that a
+// licence wants beside them.
 import { generateKeyPairSync } from "node:crypto"
-import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { archiveApplication } from "../native-package/build-candidate"
 import { bundleFiles } from "../native-package/bundle-files"
 import { SBOM_FILE, bundleDigest, executable, releaseFile } from "../native-package/candidate"
 import type { Candidate } from "../native-package/detached"
+import { WITH_SOURCE, type SourceArchive } from "../native-package/notices"
 import { TRUST_FILE, artifact, publishedTrust, releaseProblems, testTrust, writeRelease } from "../native-package/release"
-import type { ReleaseTrustDoc } from "../native-package/release-manifest"
+import { sha256Hex, type ReleaseTrustDoc } from "../native-package/release-manifest"
 import { macSigning } from "./signatures"
 import { ask, type Package, type Tools } from "./steps"
+
+/** The archives with the source of what is under the LGPL. The notice says that they lie beside the application. */
+export const SOURCES = WITH_SOURCE.flatMap(({ archives = [] }) => archives)
+
+/** Where each of `wanted` has to lie in the folder `release`, in which no step writes there, and how one is fetched that is missing or another. */
+export function sourceArchives(release: string, wanted: readonly SourceArchive[]) {
+  const files = wanted.map(({ file }) => ({ name: file, path: join(release, "sources", file) }))
+  const problems = wanted.flatMap(({ from, sha256 }, at) => {
+    const { name, path } = files[at]!
+    const found = existsSync(path) && sha256Hex(readFileSync(path))
+    if (found === sha256) return []
+    return [`${name}, the source that a licence wants beside the application, ${found ? `is ${found} in ${path}, and has to be ${sha256}` : `is not at ${path}`}. This fetches it:
+  curl -fL --create-dirs -o "${path}" ${from}`]
+  })
+  return { files, problems }
+}
 
 /** Makes the image of `app` in the folder `into`: the application, and beside it the way to where it is put. */
 export function makeImage(app: string, into: string, tools: Tools) {

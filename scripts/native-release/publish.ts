@@ -3,29 +3,33 @@
 //
 //   bun scripts/native-release/publish.ts --release <the folder `sign` was given> [--go]
 //
-// Without `--go` it asks nobody anything and writes nothing. With it every file is read back from GitHub and compared by its digest. It has
-// no way to make a release public: whoever may decide that is told the command.
+// Without `--go` it asks nobody anything and writes nothing. With it every file is read back from GitHub and compared by its digest. The source
+// that a licence wants beside the application goes along, and nothing is uploaded without it. It has no way to make a release public: whoever
+// may decide that is told the command.
 import { mkdirSync, readFileSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import { parseArgs } from "node:util"
 import { MANIFEST_FILE } from "../native-package/release"
 import { sha256Hex, type ReleaseManifestV1 } from "../native-package/release-manifest"
+import { SOURCES, sourceArchives } from "./offered"
 import { FOLDERS, TOOLS, ask, before, carryOut, latest, releaseFolder, type ReleaseRecord, type Tools } from "./steps"
 
 /** What is uploaded, and what keeps it from being a release. */
-export function plan(release: string, given: ReleaseRecord) {
+export function plan(release: string, given: ReleaseRecord, sources = SOURCES) {
   const packed = join(release, FOLDERS.pack)
   const manifest = JSON.parse(readFileSync(join(packed, MANIFEST_FILE), "utf8")) as ReleaseManifestV1
   const names = [...manifest.artifacts.map((file) => file.filename), ...manifest.updater.feeds.map((file) => file.filename), manifest.sbom.filename, MANIFEST_FILE, `${MANIFEST_FILE}.sig`]
-  const files = names.map((name) => {
-    const bytes = readFileSync(join(packed, name))
-    return { name, path: join(packed, name), bytes: bytes.length, sha256: sha256Hex(bytes) }
+  const beside = sourceArchives(release, sources)
+  const files = [...names.map((name) => ({ name, path: join(packed, name) })), ...(beside.problems.length > 0 ? [] : beside.files)].map((file) => {
+    const bytes = readFileSync(file.path)
+    return { ...file, bytes: bytes.length, sha256: sha256Hex(bytes) }
   })
   const signing = manifest.artifacts.map((file) => file.signing).filter((signing) => signing.type === "apple")
   const missing = [
     ...(given.dryRun ? ["it is a dry run: signed ad hoc, and its manifest with a throwaway key no client trusts"] : []),
     ...(signing.every(({ signed }) => signed) ? [] : ["no Developer ID signed it"]),
     ...(signing.every(({ notarized, stapled }) => notarized && stapled) ? [] : ["Apple did not notarize it, or it carries no ticket"]),
+    ...beside.problems,
   ]
   const make = given.channel === "prod" ? ["--latest"] : ["--prerelease", "--latest=false"]
   const to = ["--repo", manifest.repo]
@@ -46,9 +50,9 @@ interface Seen {
   targetCommitish: string
 }
 
-export async function publish({ release, go }: { release: string; go: boolean }, tools: Tools = TOOLS) {
+export async function publish({ release, go }: { release: string; go: boolean }, tools: Tools = TOOLS, sources = SOURCES) {
   const given = latest(before(release, "publish"))
-  const { tag, repo, files, missing, create, afterwards } = plan(release, given)
+  const { tag, repo, files, missing, create, afterwards } = plan(release, given, sources)
   tools.say(`${tag} of ${repo}, a draft, from ${given.commit}, signed by ${given.identity}:`)
   for (const file of files) tools.say(`  ${file.name}  ${file.bytes} bytes  sha256 ${file.sha256}`)
   for (const what of missing) tools.say(`missing: ${what}`)

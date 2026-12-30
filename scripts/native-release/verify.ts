@@ -3,9 +3,9 @@
 //
 //   bun scripts/native-release/verify.ts --release <the folder `sign` was given>
 //
-// Nothing is unpacked before the manifest vouches for every file. Then the archive is unpacked and the image is opened, where no window
-// shows it, and the application in each has to be the notarized one, file by file, with its version, build and commit, its signatures
-// and its ticket. No program of it is started.
+// Nothing is unpacked before the manifest vouches for every file, and before the source lies there that is offered with them. Then the archive
+// is unpacked and the image is opened, where no window shows it, and the application in each has to be the notarized one, file by file, with
+// its version, build and commit, its signatures and its ticket. No program of it is started.
 import { mkdirSync, readFileSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import { parseArgs } from "node:util"
@@ -14,6 +14,7 @@ import { MANIFEST_FILE, TRUST_FILE, publishedTrust, releaseProblems } from "../n
 import type { ReleaseManifestV1 } from "../native-package/release-manifest"
 import type { RuntimeManifest } from "../native-package/sbom"
 import { ticketProblems } from "./notarize"
+import { SOURCES, sourceArchives } from "./offered"
 import { macSigning, signatureProblems } from "./signatures"
 import { FOLDERS, TOOLS, ask, before, carryOut, digestOf, latest, releaseFolder, type ReleaseRecord, type Tools } from "./steps"
 
@@ -35,13 +36,13 @@ function applicationProblems(app: string, notarized: ReleaseRecord, manifest: Re
   ]
 }
 
-export async function verify({ release }: { release: string }, tools: Tools = TOOLS, trust = publishedTrust()) {
+export async function verify({ release }: { release: string }, tools: Tools = TOOLS, trust = publishedTrust(), sources = SOURCES) {
   const records = before(release, "verify")
   const given = latest(records)
   const notarized = records.find((record) => record.step === "notarize") ?? given
   const [packed, name] = [join(release, FOLDERS.pack), appBundle(given.channel)]
   return carryOut(release, "verify", given, given.output, tools, async (into, facts) => {
-    const refused = releaseProblems(packed, given.dryRun ? JSON.parse(readFileSync(join(packed, TRUST_FILE), "utf8")) : trust)
+    const refused = [...releaseProblems(packed, given.dryRun ? JSON.parse(readFileSync(join(packed, TRUST_FILE), "utf8")) : trust), ...sourceArchives(release, sources).problems]
     if (refused.length > 0) return refused
     const manifest = JSON.parse(readFileSync(join(packed, MANIFEST_FILE), "utf8")) as ReleaseManifestV1
     const [unpacked, opened, image] = [join(into, "archive"), join(into, "image"), join(packed, releaseFile("dmg"))]

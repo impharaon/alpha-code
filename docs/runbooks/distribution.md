@@ -378,6 +378,12 @@ bun scripts/native-release/verify.ts --release "$R"
 # 5 不带 --go 只列出要传什么、还缺什么；带上才上传，而且只传成草稿
 bun scripts/native-release/publish.ts --release "$R"
 bun scripts/native-release/publish.ts --release "$R" --go
+
+# 6 公开之前，把用了 LGPL 的部分的源码包也放进同一个草稿：许可要求源码和应用能从同一处拿到。
+#   版本以包里 NOTICE.txt 写的为准；再跑一次第 5 步会把它们当成多出来的文件报出来，所以放在最后
+curl -fLO https://ftp.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz
+python3 -m pip download --no-deps --no-binary :all: lxml==6.1.3
+gh release upload <标签> libiconv-1.18.tar.gz lxml-6.1.3.tar.gz --repo <仓库>
 ```
 
 | 步骤 | 做什么 | 留下什么 | 什么时候停 |

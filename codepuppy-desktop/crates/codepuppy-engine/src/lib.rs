@@ -1,7 +1,8 @@
 //! Engine adapter (writers `engine-config-projection`, `engine-subscription`). It reads
 //! raw engine facts and derives per-purpose engine inputs. What follows when something is wrong with
 //! an engine is decided here too, in [`life`] alone, and what an engine that runs still has to be given, in [`managed`]
-//! (its credentials, the packages that changed) and [`connector_runtime`]; it decides no other product rule.
+//! (its credentials, the packages that changed) and [`connector_runtime`], how long a turn keeps it, in [`turns`], and
+//! what is heard of a run nobody attends, in [`unattended`]; it decides no other product rule.
 #![forbid(unsafe_code)]
 
 mod attached;
@@ -28,6 +29,8 @@ pub mod sse;
 pub mod storage;
 #[cfg(test)]
 mod test_support;
+pub mod turns;
+pub mod unattended;
 
 pub use attached::{
     SentFile, copy_as_pressed, is_copied, is_still_at, read_as_pressed, reader_of, reader_states, version_now,

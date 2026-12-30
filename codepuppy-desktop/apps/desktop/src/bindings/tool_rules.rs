@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use codepuppy_contracts::entities::{ToolAuthority, ToolOrigin};
 use codepuppy_engine::ToolRulesError;
 use codepuppy_permissions::tool_inventory::{
-    BoundLevel, EffectiveToolRule, InventoryService, InventoryTool, RuleOf, RulesHeld as Held, ToolInventory,
-    ToolRuleReason,
+    BoundLevel, InventoryService, InventoryTool, RuleOf, RulesHeld as Held, ToolInventory, ToolRuleReason,
 };
 use codepuppy_permissions::tool_policy::{ToolClass, ToolPolicyState};
 use codepuppy_ui::components::SaveStatus;
@@ -67,12 +66,9 @@ const fn now(state: ToolPolicyState) -> Message {
     }
 }
 
-/// Why a tool cannot be set, or does not go by what stands on its control. The others say it there.
-const fn why(EffectiveToolRule { state, reason }: &EffectiveToolRule) -> Option<Message> {
+/// Why a tool cannot be set, or does not go by what the user chose. The others say it on their control.
+const fn why(reason: &ToolRuleReason) -> Option<Message> {
     Some(match reason {
-        // The tiers that run by themselves ask for nothing the user did not choose (`waived` in
-        // `packages/ext/src/policy/catalog.ts`), also not before a click in another program.
-        ToolRuleReason::Default { .. } if matches!(state, ToolPolicyState::Ask) => Message::SettingsToolsReasonDefault,
         ToolRuleReason::InvalidIdentity { .. } => Message::SettingsToolsReasonUnknown,
         ToolRuleReason::CapManaged => Message::SettingsToolsReasonManaged,
         ToolRuleReason::CapManagedUnreadable { .. } => Message::SettingsToolsReasonManagedUnread,
@@ -293,7 +289,8 @@ impl<'a> Page<'a> {
         let mut row = self.row(of, title.clone(), title, inherited);
         let reason = &tool.effective.reason;
         row.icon = icon;
-        row.why = why(&tool.effective).map(Into::into);
+        let by_tier = tool.asks_by_tier().then_some(Message::SettingsToolsReasonDefault);
+        row.why = why(reason).or(by_tier).map(Into::into);
         row.is_locked = reason.is_locked();
         row.is_changed = *reason == ToolRuleReason::BindingChanged { level: BoundLevel::Tool };
         if tool.newly_discovered {

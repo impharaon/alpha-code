@@ -182,6 +182,10 @@ fn a_tool_that_asks_by_default_says_in_which_tiers_it_does_not() {
     assert_eq!(I18nCatalog::new(Locale::ZhCn).text(words), "默认，自动和全部批准档直接执行，其它档询问");
     let others = ["tool:builtin::read", "tool:mcp:notes:read", "tool:mcp:notes:write"];
     assert_eq!(others.map(why), [None, None, None], "it is so in every tier");
+    // The user is asked for each install, in every tier.
+    let install = json!({ "source": "plugin", "origin": "", "name": "codepuppy_hub_install" });
+    let page = Made::default().page(&inventory(|answer| answer["services"][0]["tools"][0]["identity"] = install));
+    assert_eq!(row(&page, "tool:mcp:files:open").why, None);
 }
 
 /// A project has rules of its own beside those of every place, and a service may have changed since it was let

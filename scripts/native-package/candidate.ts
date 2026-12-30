@@ -52,7 +52,11 @@ export const ENGINE_FILES = {
   drawingFormulaStyle: "drawing-page/katex.css",
   drawingDiagrams: "drawing-page/mermaid.js",
   drawingComponents: "drawing-page/components.json",
-  drawingLicenses: "drawing-page/licenses.txt",
+  // The packages of npm that became a part of a file (`packages/ext/scripts/packed.ts`): of the engine and what starts it, of the
+  // extension and of the page for Office in one list, and of the two services that are packed in one each.
+  packed: "components.json",
+  driverComponents: "cua-mcp/components.json",
+  videoComponents: "video-mcp/components.json",
   /** Which migrations it runs on the chats: the host copies them before, and tells those of a newer application. */
   migrations: "migrations.json",
 } as const
@@ -71,8 +75,6 @@ export const SERVICE_PROGRAMS = {
 } as const
 /** The text that names whose work is carried, where an application shows it. */
 export const NOTICE_FILE = "NOTICE.txt"
-/** The heading of the part of it about the desktop program, which `notices.ts` adds to what this repository says of the rest. */
-export const PROGRAM_NOTICES = "The desktop program and the Rust crates it is made of"
 
 /** The one native module the Rust AI SDK comes in, by its place in a packaged engine: its loader opens it beside `engine.mjs`. */
 export const RUST_SDK_MODULE = `assets/${classes.engineNative.candidatePackage}.node`
@@ -150,7 +152,7 @@ const PLACES: readonly RegExp[] = [
   new RegExp(`^Contents/Resources/(sbom\\.cdx\\.json|${NOTICE_FILE.replace(".", "\\.")}|[\\w-]+\\.icns)$`),
   new RegExp(`^${ENGINE_DIRECTORY}/(${[...Object.values(ENGINE_FILES), RUNTIME_MANIFEST].join("|").replaceAll(".", "\\.")})$`),
   new RegExp(`^${ENGINE_DIRECTORY}/node/(LICENSE|bin/np[mx])$`),
-  new RegExp(`^${ENGINE_DIRECTORY}/(${[...new Set(SERVICES.map((service) => service.destination))].filter((name) => name !== NOTICE_FILE).join("|").replaceAll(".", "\\.")})(/.+)?$`),
+  new RegExp(`^${ENGINE_DIRECTORY}/(${[...new Set(SERVICES.map((service) => service.destination))].join("|").replaceAll(".", "\\.")})(/.+)?$`),
   new RegExp(`^${ENGINE_DIRECTORY}/codepuppy-ext/[\\w-]+\\.wasm$`),
   new RegExp(`^${ENGINE_DIRECTORY}/assets/.+`),
 ]
@@ -250,10 +252,6 @@ export function identityProblems(channel: Channel, bundle: string, plist: string
 /** The version as an `Info.plist` gives it, which takes numbers only. */
 export const bundleVersion = (version: string) => version.split("-")[0]!
 
-/** Why the text `notice` of an application does not say what its program is made of. */
-export const noticeProblems = (notice: string) =>
-  notice.includes(`\n${PROGRAM_NOTICES}\n`) ? [] : [`Contents/Resources/${NOTICE_FILE}: names no crate of the program`]
-
 /** Everything that says which version a candidate is. */
 export interface SaidVersions {
   /** What the program printed for `--headless-smoke`; left out where nothing of the candidate may run yet. */
@@ -285,7 +283,7 @@ export function missingContents(paths: ReadonlySet<string>, channel: Channel): s
   const engine = [...Object.values(ENGINE_FILES), RUNTIME_MANIFEST, "node/LICENSE", ...Object.values(SERVICE_PROGRAMS), ...services].map((file) => `${ENGINE_DIRECTORY}/${file}`)
   const missing = [...own, ...engine].filter((path) => !paths.has(path))
   // Of the others only the place is known: they are one file, or a folder that says itself what is in it.
-  for (const { destination } of SERVICES.filter((service) => service.requiredFiles.length === 0 && service.destination !== NOTICE_FILE))
+  for (const { destination } of SERVICES.filter((service) => service.requiredFiles.length === 0))
     if (![...paths].some((path) => `${path}/`.startsWith(`${ENGINE_DIRECTORY}/${destination}/`))) missing.push(`${ENGINE_DIRECTORY}/${destination}`)
   // What the packages of the engine load beside its code: the terminal, the search, the grammars.
   if (![...paths].some((path) => path.startsWith(`${ENGINE_DIRECTORY}/assets/`))) missing.push(`${ENGINE_DIRECTORY}/assets`)

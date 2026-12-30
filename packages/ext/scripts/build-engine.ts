@@ -29,7 +29,8 @@ import { BUILD_MARK, BUILDS, REPAIRED_FILES, type BuildId } from "../../../scrip
 import type { RepairedFile } from "../../../scripts/native-package/sbom"
 import { rustAiSdk } from "../../codepuppy-engine-native/engine/vite"
 import { packageManagerScannerPlugin } from "./package-manager-build"
-import { buildParcelWatcher } from "./build-parcel-watcher"
+import { buildParcelWatcher, watcherSources } from "./build-parcel-watcher"
+import { packagesOf, packedByRollup, writeComponents, type PackedPackage } from "./packed"
 import { packageManagerShellSource } from "../engine/package-manager-shell-transform"
 
 const ext = path.resolve(import.meta.dirname, "..")
@@ -86,6 +87,8 @@ const config = mainConfig({
 })
 let undiciCopies = 0
 let certificateSenders = 0
+/** The packages in the engine and in the native files beside it. */
+const packed: PackedPackage[] = packagesOf(assets.flatMap((asset) => (target.platform === "darwin" && asset.key === target.parcelWatcherAsset ? watcherSources() : [asset.source])))
 config.plugins = [
   // Its package has no Vite of its own, so what its resolver gives back is typed as unknown there.
   ...(buildId && BUILDS[buildId] === "rust" ? [rustAiSdk() as NonNullable<typeof config.plugins>[number]] : []),
@@ -123,6 +126,12 @@ config.plugins = [
     },
   },
   ...(config.plugins ?? []).filter((plugin) => !(plugin && "name" in plugin && plugin.name === "opencode:simulation-graph")),
+  {
+    name: "codepuppy:components",
+    generateBundle(_, chunks) {
+      packed.push(...packedByRollup(Object.values(chunks).filter((chunk) => chunk.type === "chunk")))
+    },
+  },
 ]
 // `#1662`:上游 banner 里的 CommonJS 前导代码(下面四句)不留在引擎包里。这份包被 electron-vite 再打成 out/main 的一个 chunk,
 // electron.vite.config.ts 的 main banner 给每个 chunk 声明同样四个名字,两份并存 ⇒ main 构建报 `"__cjs_mod__" has already been
@@ -164,5 +173,6 @@ config.build = {
   },
 }
 await build(config)
+writeComponents(ENGINE_OUT_DIR, packed)
 if (undiciCopies === 0 || certificateSenders === 0) throw new Error("the engine no longer bundles undici for client certificates: read engine/undici-dispatcher-transform.ts again")
 console.log(`built ${path.relative(process.cwd(), path.join(ENGINE_OUT_DIR, ENGINE_BUNDLE))} (OpenCode ${version}, node24, ${assets.length} native assets)`)

@@ -31,6 +31,8 @@ export const bundledRuntimes: BundledRuntimeManifest = {
       id: "codepuppy-ext", build: ["ext"], source: "../ext/dist", destination: "codepuppy-ext",
       requiredFiles: ["server.js", "bundled-tools.json"], runtimeFiles: { exclude: ["**/*.map"] },
     }),
+    // The native client makes one of what it is made of (`scripts/native-package/notices.ts`).
+    resource({ id: "notice", source: "../ext/resources/NOTICE.txt", destination: "NOTICE.txt" }),
     resource({ id: "db-expected", build: ["db-expected"], source: "out/generated-inputs/db-expected-migrations.json", destination: "db-expected-migrations.json" }),
     resource({
       id: "fence", targets: [MAC], build: ["fence-addon", "package-manager-helper"],

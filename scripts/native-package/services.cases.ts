@@ -32,7 +32,12 @@ test("the parts of the services are named with their licences, each once", () =>
     python("says_it", "License-Expression: BSD-3-Clause"),
     python("classified", "License: see the file\nClassifier: Topic :: Office\nClassifier: License :: OSI Approved :: MIT License"),
     python("in-words", "License: BSD, see the file"),
-    file("video-mcp/licenses.json", `{"licences":[{"name":"part","file":"part.txt","provenanceUrl":"https://example.org/part"}]}`),
+    file("video-mcp/licenses.json", `{"licences":[{"name":"part","file":"part.txt","provenanceUrl":"https://example.org/part"},{"name":"part","file":"ffmpeg-LGPL2.1.txt","provenanceUrl":"https://example.org/ffmpeg"}]}`),
+    // What became a part of a file, in the lists of who packed it.
+    file(ENGINE_FILES.packed, `[{"name":"@some/one","version":"1.0.0","license":"MIT"},{"name":"in-the-engine","version":"4.0.0","license":"SEE LICENSE IN README.md"}]`),
+    file(ENGINE_FILES.driverComponents, `[{"name":"in-the-driver","version":"5.0.0","license":"ISC"}]`),
+    file(ENGINE_FILES.videoComponents, `[{"name":"silent","version":"6.0.0"}]`),
+    file("document-assets/node_modules/both/components.json", `[{"name":"none of ours","version":"1.0.0"}]`),
     file(ENGINE_FILES.drawingComponents, `[{"name":"@some/one","version":"1.0.0","license":"MIT"},{"name":"drawer","version":"3.0.0","license":"(MPL-2.0 OR Apache-2.0)"}]`),
   ], read)
   const said = Object.fromEntries(made.filter((one) => !one["bom-ref"].startsWith("service:") || one.name === "part").map((one) => [one["bom-ref"], one.licenses]))
@@ -41,11 +46,17 @@ test("the parts of the services are named with their licences, each once", () =>
     "pkg:npm/both@2.0.0": [{ expression: "(MIT OR GPL-3.0-or-later)" }],
     "pkg:npm/before-spdx@0.1.0": [{ license: { name: "Apache 2.0" } }],
     "pkg:npm/drawer@3.0.0": [{ expression: "(MPL-2.0 OR Apache-2.0)" }],
+    "pkg:npm/in-the-engine@4.0.0": [{ license: { name: "SEE LICENSE IN README.md" } }],
+    "pkg:npm/in-the-driver@5.0.0": [{ license: { id: "ISC" } }],
+    "pkg:npm/silent@6.0.0": [],
     "pkg:pypi/says-it@1.0": [{ license: { id: "BSD-3-Clause" } }],
     "pkg:pypi/classified@1.0": [{ license: { name: "MIT License" } }],
     "pkg:pypi/in-words@1.0": [{ license: { name: "BSD, see the file" } }],
     "service:video:part.txt": [{ license: { name: "video-mcp/licenses/part.txt", url: "https://example.org/part" } }],
+    "service:video:ffmpeg-LGPL2.1.txt": [{ license: { name: "video-mcp/licenses/ffmpeg-LGPL2.1.txt", url: "https://example.org/ffmpeg" } }],
   })
+  // Of the parts for video some are fetched when they are asked for, and the bill does not say that they are in the application.
+  expect(made.filter((one) => one.scope).map((one) => one["bom-ref"])).toEqual(["service:video:ffmpeg-LGPL2.1.txt"])
   // The programs name no version themselves: another pin in the sources is another version in the bill.
   const programs = made.filter((one) => one.type === "application")
   expect(programs.map((one) => one.name)).toEqual(["uv", "cpython", "cua-driver", "ripgrep", "noto-cjk"])

@@ -2767,7 +2767,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/own_program.rs::the_licences_are_the_ones_the_application_carries",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "三项都能打开：macOS 的「关于」是系统面板，其他系统是窗口里的对话框。开源声明读安装包里的 NOTICE.txt，里面也有桌面程序所用 Rust 依赖、内置字体与数据、Rust 标准库的许可原文；随带的 `uv` 和 native267RustAi 的 Rust 模块还没有写进去。"
+      "gap": "三项都能打开：macOS 的「关于」是系统面板，其他系统是窗口里的对话框。开源声明读安装包里的 NOTICE.txt，装包时按包里实际有的东西生成：桌面程序和 native267RustAi 的 Rust 模块所用的依赖、内置字体与数据、Rust 标准库、打进脚本的每个 npm 包都有许可原文；Node、`uv` 这些原样随带的，写明原文放在包里哪个位置。"
     },
     {
       "id": "native.pages",

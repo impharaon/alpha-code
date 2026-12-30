@@ -11,9 +11,10 @@ import { homeVariables } from "../test-isolation/home"
 import { machineFolders, ownFolders, runtimeManifest } from "./build-candidate"
 import { bundleFiles } from "./bundle-files"
 import { manifestProblems, type BuildId, type SdkMode } from "./builds"
-import { BILL_NAME, NOTICE_FILE, RUNTIME_MANIFEST, SBOM_FILE, TICKET_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, noticeProblems, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
+import { BILL_NAME, NOTICE_FILE, RUNTIME_MANIFEST, SBOM_FILE, TICKET_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
 import { changedInputs, inputsAt } from "./inputs"
+import { noticeProblems } from "./notices"
 import { MANIFEST_FILE, TRUST_FILE, publishedTrust, releaseProblems } from "./release"
 import { billedLocks, checkSbom, type RuntimeManifest } from "./sbom"
 
@@ -100,7 +101,7 @@ export function openCandidate(path: string) {
     // It is put in after the application was signed, so no seal is of it. The release says whether macOS took it for one.
     ...((archive?.signing.stapled === true) === files.some((file) => file.path === TICKET_FILE) ? [] : ["the release and the application do not agree on the ticket of Apple"]),
     ...identityProblems(manifest.channel, bundle, said.plist),
-    ...noticeProblems(readFileSync(join(bundle, "Contents/Resources", NOTICE_FILE), "utf8")),
+    ...noticeProblems(readFileSync(join(bundle, "Contents/Resources", NOTICE_FILE), "utf8"), runtime, new Set(files.map((file) => file.path))),
     ...versionProblems(version, said),
     ...(candidate.buildId === runtime.buildId && candidate.sdkMode === runtime.sdkMode
       ? [] : [`${candidate.buildId} (${candidate.sdkMode}) was asked for, and the engine is that of ${runtime.buildId} (${runtime.sdkMode})`]),

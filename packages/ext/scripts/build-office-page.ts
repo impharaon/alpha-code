@@ -21,6 +21,7 @@ import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import { parseArgs } from "node:util"
 import { OFFICE_PREVIEW_ASSETS } from "../office-page/wire"
+import { closureOf, packedByBun, type PackedPackage } from "./packed"
 
 const PACKAGE_ROOT = path.resolve(import.meta.dir, "..")
 
@@ -81,7 +82,8 @@ async function versionOf(name: string): Promise<string> {
   return manifest.version
 }
 
-export async function buildOfficePage(outDir: string): Promise<string> {
+/** `packed` 收下打进这一页的每一个包。渲染库的 worker 是发布者自己先打好的,里面有什么只能按它的依赖算。 */
+export async function buildOfficePage(outDir: string, packed: PackedPackage[] = []): Promise<string> {
   assertPptxChartsPinned(await versionOf("@file-viewer/pptx"), await versionOf("@file-viewer/capability-pptx-charts"))
 
   // 只清自己产的那几个文件:`--out` 指错了地方,别人的东西一件不动,由末尾的自检点名。
@@ -89,13 +91,16 @@ export async function buildOfficePage(outDir: string): Promise<string> {
   await fs.mkdir(outDir, { recursive: true })
 
   // 用一个独立的打包进程:渲染库按 NODE_ENV 换代码,测试进程里的 `test` 不能进产物。
-  const app = Bun.spawn([process.execPath, "build", path.join(PACKAGE_ROOT, "office-page/index.ts"), "--outfile", path.join(outDir, "app.js"), "--target=browser", "--format=esm", "--minify"], {
+  const metafile = path.join(outDir, "app.meta.json")
+  const app = Bun.spawn([process.execPath, "build", path.join(PACKAGE_ROOT, "office-page/index.ts"), "--outfile", path.join(outDir, "app.js"), "--target=browser", "--format=esm", "--minify", `--metafile=${metafile}`], {
     env: { ...process.env, NODE_ENV: undefined },
     stdout: "pipe",
     stderr: "pipe",
   })
   const [said, code] = await Promise.all([new Response(app.stderr).text(), app.exited])
   if (code !== 0) throw new Error(`office-page: 宿主页没打出来\n${said}`)
+  packed.push(...packedByBun(await Bun.file(metafile).json()), ...closureOf(["@file-viewer/pptx"], PACKAGE_ROOT))
+  await fs.rm(metafile)
   await Bun.write(
     path.join(outDir, "host.html"),
     withChartStyles(await Bun.file(path.join(PACKAGE_ROOT, "office-page/host.html")).text(), await chartStyles()),

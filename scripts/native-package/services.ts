@@ -4,13 +4,14 @@
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync } from "node:fs"
-import { dirname, join, relative, resolve } from "node:path"
+import { dirname, join, posix, relative, resolve } from "node:path"
 import { finalizeLauncherSignatures, launcherEntries } from "../../packages/ext/host/shared/connector-launchers-manifest.ts"
 import { readRipgrepPin } from "../../packages/ext/scripts/build-ripgrep.ts"
 import { stageBundledResources } from "../../packages/ext/scripts/bundled-resources.ts"
 import { selectBundledBuilds, servicesOnSharedNode } from "../../packages/ext/scripts/bundled-runtimes.manifest.ts"
 import { verifyBundledRuntimes } from "../../packages/ext/scripts/bundled-runtimes.ts"
 import { finalizeCuaSignatures } from "../../packages/ext/scripts/cua-runtime-artifacts.ts"
+import { COMPONENTS_FILE, type PackedPackage } from "../../packages/ext/scripts/packed.ts"
 import { finalizeVideoSignatures } from "../../packages/ext/scripts/video-runtime-artifacts.ts"
 import { bundleFiles, programsOf } from "./bundle-files"
 import { ENGINE_FILES, SERVICE_PROGRAMS, SERVICE_TARGET, type BundleFile } from "./candidate"
@@ -79,10 +80,10 @@ export const checkServices = (engine: string) => verifyBundledRuntimes({ ...serv
 
 const token = /^[A-Za-z0-9.+-]+$/
 /** A licence in the words of a package that is asked to name it as SPDX does. */
-const spdx = (text: string): License[] => [token.test(text) ? { license: { id: text } } : { expression: text }]
+const spdx = (text: string): License[] => [token.test(text) ? { license: { id: text } } : /^see licen[cs]e/i.test(text) ? inWords(text) : { expression: text }]
 const inWords = (name: string, url?: string): License => ({ license: { name, ...(url ? { url } : {}) } })
 
-const npmComponent = ({ name, version, license }: { name: string; version: string; license?: string }): Component => {
+const npmComponent = ({ name, version, license }: PackedPackage): Component => {
   const purl = `pkg:npm/${name.replace(/^@/, "%40")}@${version}`
   return { type: "library", "bom-ref": purl, name, version, purl, licenses: license ? spdx(license) : [] }
 }
@@ -107,6 +108,15 @@ function pythonPackage(file: BundleFile): Component {
   return { type: "library", "bom-ref": purl, name, version, purl, licenses: expression ? spdx(expression) : (words.length > 0 ? words : said("License")).map((word) => inWords(word)) }
 }
 
+/** A part of the engine or of a service, and where in the engine the text of its licence lies. One without a place became a part of a file. */
+export interface Part {
+  component: Component
+  at?: string | readonly string[]
+}
+
+/** What the parts for video need and the application does not hold: it fetches them when they are first asked for (`packages/ext/resources/video-mcp/asset-recipes.ts`). */
+const FETCHED = /^(3dspeaker|OpenH264|SenseVoiceSmall|dav1d|ffmpeg|leptonica|libjpeg|openai-whisper|pyannote|silero|tessdata|tesseract)/
+
 const LAUNCHERS = "packages/ext/resources/connector-launchers/lock.json"
 const PYTHON = "packages/ext/resources/office-runtime/office-runtime.lock"
 const FONTS = "packages/ext/resources/document-assets/fonts.lock.json"
@@ -114,35 +124,41 @@ const DRIVER = "packages/ext/scripts/build-cua-runtime.ts"
 const SEARCH = "packages/core/src/ripgrep/release.ts"
 
 /**
- * What the services and the page that draws are made of, with the licence of each. The packages in them say it themselves, in the `files`
- * of the engine, or in the list that was made when they became one file. The programs do not: their versions and digests are those of the
- * pins in the sources, which `read` reads as they were for this candidate.
+ * What the engine, the services and the pages are made of, with the licence of each. The packages in them say it themselves, in the
+ * `files` of the engine, or in the list that was made when they became one file. The programs do not: their versions and digests are
+ * those of the pins in the sources, which `read` reads as they were for this candidate.
  */
-export function serviceComponents(files: readonly BundleFile[], read: (path: string) => string): Component[] {
+export function engineParts(files: readonly BundleFile[], read: (path: string) => string): Part[] {
   const [launchers, python, fonts] = [LAUNCHERS, PYTHON, FONTS].map((path) => JSON.parse(read(path))) as [any, any, any]
   const driver = read(DRIVER).match(/CUA_DRIVER_VERSION = "([^"]+)"/)?.[1]
   const driverArchive = read(DRIVER).match(/darwin-arm64\.tar\.gz`, sha256: "([0-9a-f]{64})"/)?.[1]
   if (!driver || !driverArchive) throw new Error(`${DRIVER} names no version of the driver`)
   const search = readRipgrepPin("arm64", read(SEARCH))
-  const program = (name: string, purl: string, version: string, sha256: string | undefined, licenses: License[]): Component =>
-    ({ type: "application", "bom-ref": `service:${name}`, name, version, purl, ...(sha256 ? { hashes: [{ alg: "SHA-256", content: sha256 }] } : {}), licenses })
+  const program = (name: string, purl: string, version: string, sha256: string | undefined, licenses: License[], ...at: string[]): Part =>
+    ({ component: { type: "application", "bom-ref": `service:${name}`, name, version, purl, ...(sha256 ? { hashes: [{ alg: "SHA-256", content: sha256 }] } : {}), licenses }, at })
   const programs = [
-    program("uv", `pkg:github/astral-sh/uv@${launchers.uv.version}`, launchers.uv.version, launchers.uv.targets["darwin-arm64"].sha256, [{ expression: "Apache-2.0 OR MIT" }]),
-    program("cpython", `pkg:generic/cpython@${python.python.version}`, python.python.version, python.python.arm64.sha256, spdx("PSF-2.0")),
-    program("cua-driver", `pkg:github/trycua/cua@cua-driver-rs-v${driver}`, driver, driverArchive, spdx("MIT")),
-    program("ripgrep", `pkg:github/BurntSushi/ripgrep@${search.version}`, search.version, search.sha256, [{ expression: "MIT OR Unlicense" }]),
-    program("noto-cjk", `pkg:github/notofonts/noto-cjk@${fonts.commit}`, fonts.commit, undefined, spdx("OFL-1.1")),
+    program("uv", `pkg:github/astral-sh/uv@${launchers.uv.version}`, launchers.uv.version, launchers.uv.targets["darwin-arm64"].sha256, [{ expression: "Apache-2.0 OR MIT" }], "connector-launchers/licenses/uv/LICENSE-APACHE", "connector-launchers/licenses/uv/LICENSE-MIT"),
+    program("cpython", `pkg:generic/cpython@${python.python.version}`, python.python.version, python.python.arm64.sha256, spdx("PSF-2.0"), "office-runtime/lib/python3.11/LICENSE.txt"),
+    program("cua-driver", `pkg:github/trycua/cua@cua-driver-rs-v${driver}`, driver, driverArchive, spdx("MIT"), "cua-driver/LICENSE", "cua-driver/THIRD_PARTY_NOTICES.md"),
+    program("ripgrep", `pkg:github/BurntSushi/ripgrep@${search.version}`, search.version, search.sha256, [{ expression: "MIT OR Unlicense" }], "ripgrep/COPYING", "ripgrep/LICENSE-MIT", "ripgrep/UNLICENSE"),
+    program("noto-cjk", `pkg:github/notofonts/noto-cjk@${fonts.commit}`, fonts.commit, undefined, spdx("OFL-1.1"), ...["OFL-NotoSansSC", "OFL-NotoSerifSC", "FONT-MODIFICATIONS"].map((name) => `document-assets/licenses/${name}.txt`)),
   ]
   // The video parts are built from sources that say nothing in a common form. The full texts are carried, and one list names them.
   const list = files.find((file) => file.path === "video-mcp/licenses.json")
   const parts = list ? (JSON.parse(list.bytes.toString("utf8")).licences as { name: string; file: string; provenanceUrl: string }[]) : []
-  const video = parts.map(({ name, file, provenanceUrl }): Component =>
-    ({ type: "library", "bom-ref": `service:video:${file}`, name, licenses: [inWords(`video-mcp/licenses/${file}`, provenanceUrl)] }))
-  const packages = files.flatMap((file) => {
-    if (/(^|\/)node_modules\/(.*\/)?package\.json$/.test(file.path)) return npmPackage(file) ?? []
-    return /\.dist-info\/METADATA$/.test(file.path) ? pythonPackage(file) : []
+  const video = parts.map(({ name, file, provenanceUrl }): Part => {
+    const at = `video-mcp/licenses/${file}`
+    return { component: { type: "library", "bom-ref": `service:video:${file}`, name, ...(FETCHED.test(file) ? { scope: "optional" } : {}), licenses: [inWords(at, provenanceUrl)] }, at: [at] }
   })
-  const drawn = files.find((file) => file.path === ENGINE_FILES.drawingComponents)
-  const libraries = drawn ? (JSON.parse(drawn.bytes.toString("utf8")) as { name: string; version: string; license: string }[]).map(npmComponent) : []
-  return [...new Map([...programs, ...video, ...packages, ...libraries].map((component) => [component["bom-ref"], component])).values()]
+  const packages = files.flatMap((file): Part[] => {
+    const component = /(^|\/)node_modules\/(.*\/)?package\.json$/.test(file.path) ? npmPackage(file) : /\.dist-info\/METADATA$/.test(file.path) ? pythonPackage(file) : undefined
+    return component ? [{ component, at: posix.dirname(file.path) }] : []
+  })
+  const packed = files.filter((file) => /^([\w-]+\/)?[^/]+$/.test(file.path) && posix.basename(file.path) === COMPONENTS_FILE)
+    .flatMap((list) => (JSON.parse(list.bytes.toString("utf8")) as PackedPackage[]).map((one): Part => ({ component: npmComponent(one) })))
+  return [...programs, ...video, ...packages, ...packed]
 }
+
+/** The same for the bill, which names each of them once. */
+export const serviceComponents = (files: readonly BundleFile[], read: (path: string) => string): Component[] =>
+  [...new Map(engineParts(files, read).map(({ component }) => [component["bom-ref"], component])).values()]

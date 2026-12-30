@@ -611,6 +611,12 @@ impl SessionTimeline {
         files.collect()
     }
 
+    /// Whether files the user sent with the message `id` can go out once more.
+    pub fn files_go_again(&self, id: &MessageId) -> bool {
+        let is_said = self.message(id).is_some_and(|message| message.role == MessageRole::User);
+        is_said && self.sent_with(id).into_iter().any(AttachmentPart::may_go_again)
+    }
+
     /// The highest sequence applied in the current generation; it never moves back within one.
     pub const fn last_seq(&self) -> Option<EventSeq> {
         self.last_seq

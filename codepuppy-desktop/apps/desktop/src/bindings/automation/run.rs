@@ -1,6 +1,6 @@
 //! One run by itself, in the words of the released client (`automation-run-sheet.tsx`).
 
-use codepuppy_automation::{RunRead, RunRecord, RunStage};
+use codepuppy_automation::{RunLeft as Left, RunRecord, RunStage};
 use codepuppy_ui::ChoiceLabel;
 use feature_automation::{RunLeft, RunSheetView};
 
@@ -35,24 +35,20 @@ impl Shown<'_> {
         let is_looking = self.part.waits_for(&Press::Look(run.run_id.clone()));
         let has_chat = run.chat().is_some();
         let catalog = I18nCatalog::new(self.locale);
-        let left = match sheet.left() {
-            _ if run.left_in().is_none() => RunLeft::Nothing,
-            RunRead::Unasked | RunRead::Reading => RunLeft::Reading,
-            RunRead::Failed => {
-                // What another run is remembered by may be the raw words of an error.
-                let kept = run.summary.as_ref().filter(|_| matches!(run.phase, RunPhase::Succeeded { .. }));
-                RunLeft::Unread(kept.map_or_else(
-                    || Message::AutomationRunUnread.into(),
-                    |kept| catalog.filled(Message::AutomationRunUnreadSummary, kept).into(),
-                ))
-            }
-            RunRead::Gone => RunLeft::Gone,
-            RunRead::Is { said, files, unread } => RunLeft::Is {
-                said: said.clone(),
-                files: files
-                    .clone()
-                    .map(|files| (catalog.filled(Message::AutomationRunFiles, &files.len().to_string()), files)),
-                unread: (*unread > 0).then(|| catalog.filled(Message::AutomationRunHelpersUnread, &unread.to_string())),
+        let left = match sheet.left(run) {
+            Left::Nothing => RunLeft::Nothing,
+            Left::Reading => RunLeft::Reading,
+            Left::Unread { kept } => RunLeft::Unread(kept.map_or_else(
+                || Message::AutomationRunUnread.into(),
+                |kept| catalog.filled(Message::AutomationRunUnreadSummary, kept).into(),
+            )),
+            Left::Gone => RunLeft::Gone,
+            Left::Is { said, files, unread } => RunLeft::Is {
+                said: said.to_owned(),
+                files: files.map(|files| {
+                    (catalog.filled(Message::AutomationRunFiles, &files.len().to_string()), files.to_vec())
+                }),
+                unread: (unread > 0).then(|| catalog.filled(Message::AutomationRunHelpersUnread, &unread.to_string())),
             },
         };
         let word = catalog.text(standing.word);

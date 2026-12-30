@@ -261,7 +261,7 @@ impl HostCore {
     /// Has every window that came into a chat of a project ask about it, if there is something to ask.
     pub(super) fn ask_about_projects(&mut self) {
         // Before the ledger was read nobody knows what the user decided.
-        if self.extensions.reading() != Reading::Known {
+        if self.extensions.ledger() != ReadingState::Known {
             return;
         }
         let now = self.kernel.clock.monotonic();

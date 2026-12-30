@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use codepuppy_account::{ByokKeyStatus, KeyMark, KeySource, StoredKeys};
+use codepuppy_account::{ByokKeyStatus, KeyMark, KeySource, KeyStanding, StoredKeys};
 use codepuppy_contracts::models::{ModelSource, ProviderId};
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_models::{
@@ -108,28 +108,28 @@ impl ProvidersFacts<'_> {
     }
 
     fn rows(&self, catalog: &I18nCatalog) -> Vec<ProviderRow> {
-        let key = |mark: Option<&KeyMark>| match mark {
-            None if self.keys.stored != StoredKeys::Read => KeyView::Unread,
-            None => KeyView::Missing,
-            Some(KeyMark { source: KeySource::Environment, .. }) => KeyView::Environment,
-            Some(KeyMark { source: KeySource::Saved, end }) => KeyView::Saved(end.clone()),
+        let key = |of: KeyStanding<'_>| match of {
+            KeyStanding::Missing => KeyView::Missing,
+            KeyStanding::Unread => KeyView::Unread,
+            KeyStanding::There(KeyMark { source: KeySource::Environment, .. }) => KeyView::Environment,
+            KeyStanding::There(KeyMark { source: KeySource::Saved, end }) => KeyView::Saved(end.clone()),
         };
-        let row = |id: &ProviderId, name: &str, kind, mark| ProviderRow {
+        let row = |id: &ProviderId, name: &str, kind, of| ProviderRow {
             id: id.clone(),
             name: name.to_owned(),
             kind,
-            key: key(mark),
+            key: key(of),
             test: self.test(id, catalog),
             more: catalog.filled(Message::ProvidersMore, name),
         };
         let keyed = self.byok().into_iter().flat_map(|list| &list.providers);
         let direct = keyed.filter_map(|listed| {
-            let mark = self.keys.marks.get(&listed.id)?;
-            Some(row(&listed.id, &listed.name, ProviderKind::Direct { brand: listed.brand.clone() }, Some(mark)))
+            let key = KeyStanding::There(self.keys.marks.get(&listed.id)?);
+            Some(row(&listed.id, &listed.name, ProviderKind::Direct { brand: listed.brand.clone() }, key))
         });
         let own = self.own().into_iter().flat_map(CustomProvidersV1::entries).map(|entry| {
             let kind = ProviderKind::Own { host: entry.host().to_owned(), is_on: entry.enabled };
-            row(&entry.provider_id, &entry.display_name, kind, self.keys.services.get(&place_of(entry)))
+            row(&entry.provider_id, &entry.display_name, kind, self.keys.of_service(&place_of(entry)))
         });
         direct.chain(own).collect()
     }

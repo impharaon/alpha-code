@@ -86,6 +86,19 @@ pub enum Stage {
     },
 }
 
+/// How far a wish to stop a task is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopWish {
+    /// Nobody has it.
+    No,
+    /// The user just said it, and it is not on record yet.
+    Asked,
+    /// It is to end, and the cloud has not said yet that it did.
+    Stopping,
+    /// The task ended, and what it made is on its way: there is nothing to stop.
+    Over,
+}
+
 impl RunActivity {
     /// Where what it made is: the first file of what was answered at once, and the folder of the task of any other. A text
     /// that was answered is nowhere. `None` while nothing of it is here.

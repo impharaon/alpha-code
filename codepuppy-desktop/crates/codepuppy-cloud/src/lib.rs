@@ -50,7 +50,7 @@ pub use calls::{CallAnswer, CallUnderWay, CallsUnderWay, EngineCall, Hearer, Job
 pub use delivery::{Attempt, Delivery, DueRun, MadeFile, STATUS_FILE};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use follow::{Errand, Heard, TaskFollower};
-pub use form::{FormPage, FormSent, FormStep};
+pub use form::{FormPage, FormSent, FormShows, FormStep};
 pub use jobs::{
     CloudAnswer, CloudContext, CloudFailure, CloudJobService, DISPATCH_MAX_ATTEMPTS, DeliveryClaim, DispatchOutcome,
     LedgerExit, LostResult, PendingRun, PendingRunsDocument, PendingState, ReconcileFinding, RecoveryReport,
@@ -60,7 +60,7 @@ pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, Pay
 pub use native_call::InputRefusal;
 pub use outcome::{CallCertainty, CloudCallFailure, CloudCallNext, UnsavedImage};
 pub use preflight::{Admission, AdmissionCache, AdmissionSaid, TaskAdmission, Verdict};
-pub use progress::{Refusal, Stage, Trouble};
+pub use progress::{Refusal, Stage, StopWish, Trouble};
 pub use returns::{BackDue, RunReturn, TakingEngine};
 pub use schedules::{
     FiredJob, KeptSchedule, OrphanProgress, OrphanSchedule, PassedOver, ScheduleCreation, ScheduleForm,

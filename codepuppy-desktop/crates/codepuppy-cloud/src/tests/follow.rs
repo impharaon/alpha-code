@@ -5,10 +5,12 @@ use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use serde_json::{Value, json};
 
+use super::activity::a_run;
 use super::{Harness, account, epoch, job};
-use crate::activity::{JobPhase, Stopping};
+use crate::activity::{JobPhase, RunActivity, RunPhase, Stopping};
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService};
 use crate::limits::CheckedLimits;
+use crate::progress::StopWish;
 use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, FirstPartyCloudTool, UploadConsentLedger};
 use crate::{AccountEpochPort, DomainError, Errand, Heard, Hearer, PendingRun, TaskFollower};
@@ -92,6 +94,20 @@ fn a_stop_does_not_wait_for_the_next_look_and_one_during_a_look_is_told_right_af
     assert!(!follower.is_stop_asked(&wished), "the user may ask again");
     // One that ended before its wish came to the record is no failure.
     assert_eq!(service.want_stop(&job("job_gone"), &account(1)), Ok(()));
+}
+
+/// What is on record is said before what the user just wished for, and of a task that ended there is nothing to stop.
+#[test]
+fn a_wish_to_stop_a_task_is_told_as_far_as_it_is() {
+    let mut follower = TaskFollower::default();
+    let works = RunActivity { job: Some(job("job_1")), ..a_run(RunPhase::Job(JobPhase::Running)) };
+    let stops = RunActivity { is_stopping: true, ..works.clone() };
+    let ended = RunActivity { phase: RunPhase::Job(JobPhase::Completed), ..stops.clone() };
+    let unknown = RunActivity { job: None, ..works.clone() };
+    let of = |follower: &TaskFollower| [&works, &stops, &ended, &unknown].map(|run| follower.stop_of(run));
+    assert_eq!(of(&follower), [StopWish::No, StopWish::Stopping, StopWish::Over, StopWish::No]);
+    follower.stop_asked(job("job_1"));
+    assert_eq!(of(&follower), [StopWish::Asked, StopWish::Stopping, StopWish::Over, StopWish::No]);
 }
 
 #[test]

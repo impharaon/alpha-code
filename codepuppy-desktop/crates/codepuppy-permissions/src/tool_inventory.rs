@@ -38,6 +38,15 @@ pub enum ManagedRules {
     },
 }
 
+/// Why no rule of a tool can be set now. All those the user could set are off until then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RulesHeld {
+    /// The user's document is damaged. They can have it put aside.
+    Damaged,
+    /// What an administrator laid down for this computer cannot be read.
+    ManagedUnread,
+}
+
 /// Which of the user's choices a tool goes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -349,9 +358,20 @@ impl ToolInventory {
         }
     }
 
+    /// Why nothing can be chosen now. What the user can do something about is said first.
+    pub const fn held(&self) -> Option<RulesHeld> {
+        match (&self.user, &self.managed) {
+            (ToolRulesFile::Quarantined { .. }, _) => Some(RulesHeld::Damaged),
+            (ToolRulesFile::Ok | ToolRulesFile::Absent, ManagedRules::Unreadable { .. }) => {
+                Some(RulesHeld::ManagedUnread)
+            }
+            (ToolRulesFile::Ok | ToolRulesFile::Absent, ManagedRules::Ok) => None,
+        }
+    }
+
     /// Whether anything can be chosen now.
     pub const fn can_be_set(&self) -> bool {
-        matches!((&self.user, &self.managed), (ToolRulesFile::Ok | ToolRulesFile::Absent, ManagedRules::Ok))
+        self.held().is_none()
     }
 
     /// Whether the folder it was asked for has rules of its own beside those for every place.
@@ -562,9 +582,19 @@ mod tests {
         assert_eq!(inventory.class_record(ToolClass::Builtin), None);
         assert_eq!(inventory.unknown.entries[0].technical_id, "x");
         assert!(!answer(|answer| answer["partition"]["workspace"] = json!("user-global")).unwrap().is_of_a_project());
-        for (part, status) in [("user", "quarantined"), ("managed", "unreadable")] {
-            let held = answer(|answer| answer[part] = json!({ "status": status, "reason": "damaged" })).unwrap();
-            assert!(!held.can_be_set(), "{part}");
+        assert_eq!(inventory.held(), None);
+        let is = |status: &str| json!({ "status": status, "reason": "damaged" });
+        for (user, managed, held) in [
+            (is("quarantined"), is("ok"), RulesHeld::Damaged),
+            (is("absent"), is("unreadable"), RulesHeld::ManagedUnread),
+            (is("quarantined"), is("unreadable"), RulesHeld::Damaged),
+        ] {
+            let of = |answer: &mut Value| {
+                answer["user"] = user.clone();
+                answer["managed"] = managed.clone();
+            };
+            let inventory = answer(of).unwrap();
+            assert_eq!((inventory.held(), inventory.can_be_set()), (Some(held), false), "{user} {managed}");
         }
     }
 

@@ -38,7 +38,7 @@ pub use claims::{
 pub use credentials::{
     AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, ChangedKeys, CredentialError, CredentialGeneration,
     CredentialRevision, CredentialTable, EnvSecretName, EnvironmentKey, HeldKey, IssuedCredentials, KeyMark, KeySource,
-    PkceChallengeState, PlatformPurposeScope, ServiceAt, StagedServiceKey, StoredKeys, TokenPurpose,
+    KeyStanding, PkceChallengeState, PlatformPurposeScope, ServiceAt, StagedServiceKey, StoredKeys, TokenPurpose,
 };
 pub use environments::{
     DiscoveredEndpoints, Edition, EndpointError, EndpointInputs, EndpointKey, EndpointSet, EndpointSource, EndpointUrl,
@@ -54,7 +54,7 @@ pub use sealing::{CredentialSealer, SealError, UnavailableSealer};
 pub use service::{
     AccountOrigin, AccountReading, AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange,
     PlatformModels, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount,
-    SignInChange, SignInGrant, SignInLeft, SignInOutcome, StoredAuth, StoredKeysReader,
+    SignInChange, SignInGrant, SignInLeft, SignInOutcome, SignInStanding, StoredAuth, StoredKeysReader,
 };
 
 /// Authentication state of the current identity.

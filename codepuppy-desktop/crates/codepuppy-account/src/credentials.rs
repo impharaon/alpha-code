@@ -712,6 +712,27 @@ pub struct ByokKeyStatus {
     pub services: BTreeMap<ServiceAt, KeyMark>,
 }
 
+/// What may be said of the key of a service the user added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyStanding<'a> {
+    /// There is none that can be used.
+    Missing,
+    /// None that could be read. There may be one.
+    Unread,
+    There(&'a KeyMark),
+}
+
+impl ByokKeyStatus {
+    /// The key of `service`. One that is missing may be among those that could not be read.
+    pub fn of_service(&self, service: &ServiceAt) -> KeyStanding<'_> {
+        match (self.services.get(service), self.stored) {
+            (Some(mark), _) => KeyStanding::There(mark),
+            (None, StoredKeys::Read) => KeyStanding::Missing,
+            (None, StoredKeys::PartlyRead | StoredKeys::Unread) => KeyStanding::Unread,
+        }
+    }
+}
+
 /// Names that load code into a starting process, switch TLS verification off or flip a
 /// development switch (`env-injection-guard.ts`), plus `PATH`; compared case-insensitively.
 const DENIED_ENV_NAMES: [&str; 8] = [

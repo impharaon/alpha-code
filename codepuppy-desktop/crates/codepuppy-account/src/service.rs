@@ -114,11 +114,28 @@ pub enum AccountOrigin {
     SignedIn(AccountId),
 }
 
+/// Who is signed in, as every window says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignInStanding {
+    /// Nobody looked at what is stored of it yet: that is not nobody.
+    Reading,
+    Nobody,
+    /// Nobody, as what is stored of it could not be read.
+    Unread,
+    /// Nobody yet: a sign-in is open in the browser under `nonce`. `is_unread` as [`Self::Unread`] has it.
+    Pending {
+        nonce: String,
+        is_unread: bool,
+    },
+    /// Somebody is, also who has to sign in again.
+    SignedIn,
+}
+
 /// Atomic point-in-time reading of the account state needed to project a frame or judge a press.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountReading {
     pub snapshot: Snapshot,
-    pub pending_nonce: Option<String>,
+    pub standing: SignInStanding,
     pub chosen_edition: Edition,
 }
 
@@ -375,6 +392,22 @@ impl State {
         self.provider_keys().into_keys().chain(services).collect::<BTreeSet<_>>().into_iter().collect()
     }
 
+    /// See [`AccountService::is_sign_in_unread`].
+    fn is_sign_in_unread(&self) -> bool {
+        !self.auth_known && self.unreadable.contains(&LayoutKey::Auth)
+    }
+
+    /// Who is signed in by what was read. Whoever is there goes before a sign-in that is open, and that before nobody.
+    fn standing(&self) -> SignInStanding {
+        let is_unread = self.is_sign_in_unread();
+        match (&self.identity, &self.pkce) {
+            (Some(_), _) => SignInStanding::SignedIn,
+            (None, Some(pending)) => SignInStanding::Pending { nonce: pending.state_nonce.clone(), is_unread },
+            (None, None) if is_unread => SignInStanding::Unread,
+            (None, None) => SignInStanding::Nobody,
+        }
+    }
+
     fn snapshot(&self, other_edition: Edition) -> Snapshot {
         let auth_mode = if self.auth == AuthState::SignedIn && self.credentials.holds_platform_access() {
             CloudAuthMode::PlatformAccess
@@ -531,11 +564,12 @@ impl AccountService {
         self.state().snapshot(self.registry.other_edition())
     }
 
-    pub fn reading(&self) -> AccountReading {
+    /// The account at this moment, for whoever `has_looked` at what is stored of the sign-in, or did not yet.
+    pub fn reading(&self, has_looked: bool) -> AccountReading {
         let state = self.state();
         AccountReading {
             snapshot: state.snapshot(self.registry.other_edition()),
-            pending_nonce: state.pkce.as_ref().map(|pending| pending.state_nonce.clone()),
+            standing: if has_looked { state.standing() } else { SignInStanding::Reading },
             chosen_edition: state.chosen_edition,
         }
     }
@@ -1303,8 +1337,7 @@ impl AccountService {
     /// Whether nobody is signed in only as what is stored of it could not be read: nobody signed in, signed out or
     /// cleared it since.
     pub fn is_sign_in_unread(&self) -> bool {
-        let state = self.state();
-        !state.auth_known && state.unreadable.contains(&LayoutKey::Auth)
+        self.state().is_sign_in_unread()
     }
 
     /// Whether stored provider and service keys are known in memory.

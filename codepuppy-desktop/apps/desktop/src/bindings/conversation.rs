@@ -690,6 +690,7 @@ pub fn turns(
             kept: tokens.and_then(|tokens| tokens.kept()),
             is_whole: span.ended.is_some(),
             is_stopped_by_user: timeline.message(&row.message).is_some_and(|begun| session.is_stopped_by_user(begun)),
+            files_go_again: timeline.files_go_again(&row.message),
             files: files(&row.message, &made).into_iter().map(turn_file).collect(),
         };
         (row.message.clone(), view)
@@ -988,13 +989,14 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                 }
             })
             .collect();
-        if let Some(message) = timeline.begins_with().and_then(|first| MessageId::new(first.id.as_str()).ok()) {
+        if let Some(first) = timeline.begins_with()
+            && let Ok(message) = MessageId::new(first.id.as_str())
+        {
             // It does not wait like the others. A message keeps the id it waits with.
             let QueuedPromptView { text, .. } = props.queued.remove(0);
             if props.sending.iter().all(|sent| sent.message != message) {
-                props
-                    .sending
-                    .insert(0, SendingView { message, text, attachments: Vec::new(), waits: false, goes_on: false });
+                let attachments = files::in_queue(&first.files, &message);
+                props.sending.insert(0, SendingView { message, text, attachments, waits: false, goes_on: false });
             }
         }
     }
@@ -1271,7 +1273,7 @@ pub fn models_view(
     });
     ModelsView {
         chosen,
-        is_loading: models_binding::readiness(models) == feature_models::Readiness::Loading,
+        is_loading: models.is_loading(),
         efforts: models.variant_choices.clone(),
         effort: models.variant.clone(),
         without_platform: without_catalog.map(providers_binding::why_unlisted),
@@ -1421,10 +1423,15 @@ mod tests {
                 parts: vec![HistoryPart { id: PartId::new(format!("prt_{number}")).unwrap(), payload: said }],
             }
         });
+        chat_of(messages.collect(), execution)
+    }
+
+    /// The chat `ses_1` with `messages`.
+    fn chat_of(messages: Vec<HistoryMessage>, execution: HistoryExecution) -> SessionTimeline {
         let history = HistorySnapshot {
             generation: EngineGeneration::new(1),
             seq: EventSeq::new(1),
-            messages: messages.collect(),
+            messages,
             execution,
             inbox: Vec::new(),
             checkpoint: None,
@@ -1523,6 +1530,7 @@ mod tests {
             kept: Some(75),
             is_whole: true,
             is_stopped_by_user: false,
+            files_go_again: false,
             files: vec![file(FileMuch::Bytes(9), true), file(FileMuch::Lines { added: 0, removed: 2 }, false)],
         };
         let second = TurnView {
@@ -1536,6 +1544,7 @@ mod tests {
             kept: None,
             is_whole: false,
             is_stopped_by_user: false,
+            files_go_again: false,
             files: Vec::new(),
         };
         let all = [(message(1), first.clone()), (message(4), second), (message(6), TurnView::default())];
@@ -1543,6 +1552,33 @@ mod tests {
         // A page that begins within a turn says who wrote it, and not when it was asked.
         let cut = TurnView { time: TimeView::default(), hour: None, tokens: Some(617), files: Vec::new(), ..first };
         assert_eq!(told(2..3), BTreeMap::from([(message(3), cut)]));
+    }
+
+    /// A message of files alone is edited for these. So the page hears of each whether they can go out once more.
+    #[test]
+    fn a_turn_says_whether_the_files_of_its_question_can_go_again() {
+        let sent = |number, url: &str| HistoryMessage {
+            id: message(number),
+            role: MessageRole::User,
+            turn_id: None,
+            facts: MessageFacts::default(),
+            parts: vec![HistoryPart {
+                id: PartId::new(format!("prt_{number}")).unwrap(),
+                payload: PartPayload::Attachment(AttachmentPart { url: url.to_owned(), ..AttachmentPart::default() }),
+            }],
+        };
+        let chat = chat_of(vec![sent(1, "file:///work/a.csv"), sent(2, "")], HistoryExecution::Idle);
+        let rows = chat.rows(0..2).into_iter().map(|row| TimelineRowView {
+            part: row.part.id.clone(),
+            message: row.message.id.clone(),
+            is_users: true,
+            begins_turn: row.begins_turn(),
+            item: TimelineItemView::Attachment(feature_conversation::AttachmentChipView::default()),
+        });
+        let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
+        let models = ModelsSnapshot::initial(AccountEpoch::new(1));
+        let told = turns(&page, &SessionSnapshot::default(), &chat, &models, |_| String::new(), |_, _| Vec::new());
+        assert_eq!([1, 2].map(|number| told[&message(number)].files_go_again), [true, false]);
     }
 
     /// The engine stores of a turn that it was stopped, and not by whom. What an earlier run kept of the press says that,
@@ -1654,6 +1690,57 @@ mod tests {
         assert_eq!(rows.collect::<Vec<_>>(), [("", in_queue, false), ("", on_its_way, true)]);
         let aside = SetAside { message: &message(2), said: &said, tier: None, comments: 0 };
         assert_eq!(set_aside(aside, None).unwrap().files, ["数据.csv"]);
+    }
+
+    /// The first message of a chat stands there as said although the engine has it in its queue. Its files stand with it,
+    /// by what they are once it arrived, so that what a picture looks like stays.
+    #[test]
+    fn a_message_a_chat_begins_with_shows_its_files_while_it_waits() {
+        let chat = SessionId::new("ses_1").unwrap();
+        let key = DraftKey {
+            window: WindowId::new(1),
+            workspace: WorkspaceId::new("ws_1").unwrap(),
+            session: Some(chat.clone()),
+        };
+        let file = |mime: &str, url: &str, name: &str, reader| AttachmentPart {
+            mime: mime.to_owned(),
+            url: url.to_owned(),
+            filename: Some(name.to_owned()),
+            size: Some(4),
+            reader,
+        };
+        let picture = "data:image/png;base64,iVBORw==";
+        let copy = ".codepuppy/attachments/1/计划.docx";
+        let item = QueuedPrompt {
+            id: InboxItemId::new("msg_first").unwrap(),
+            text: String::from("看看这些"),
+            files: vec![
+                file("image/png", picture, "截图.png", None),
+                file("text/csv", "file:///work/a.csv", "a.csv", None),
+                file("", copy, "计划.docx", Some("document")),
+            ],
+            delivery: PromptDelivery::Queue,
+        };
+        let mut sessions = SessionService::new();
+        let event = TimelineEvent::Inbox(InboxEvent::Enqueued { item });
+        let event = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(1), event };
+        assert_eq!(sessions.apply_live_event(chat, event), LiveOutcome::Applied);
+
+        let page = props(sessions.snapshot(), Some(&key), None);
+        assert!(page.queued.is_empty(), "nothing comes before it");
+        let [first] = page.sending.as_slice() else { panic!("{:?}", page.sending) };
+        assert_eq!((first.message.as_str(), first.text.as_str(), first.waits), ("msg_first", "看看这些", false));
+        let shown = first.attachments.iter().map(|file| (file.name.as_str(), file.url.as_str(), file.way, file.size));
+        let (sent, read) = (Message::ConversationAttachmentInline, Message::ConversationAttachmentLocal);
+        let expected = [
+            ("截图.png", picture, None, Some(4)),
+            ("a.csv", "file:///work/a.csv", Some(sent), Some(4)),
+            ("计划.docx", copy, Some(read), Some(4)),
+        ];
+        assert_eq!(shown.collect::<Vec<_>>(), expected);
+        let parts = first.attachments.iter().map(|file| file.part.clone());
+        let arrived = (0..3).map(|index| codepuppy_engine::file_part(&first.message, index));
+        assert!(parts.eq(arrived), "a file goes by the name it has once the message arrived");
     }
 
     #[test]

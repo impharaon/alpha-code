@@ -4,13 +4,13 @@
 use codepuppy_contracts::entities::ProjectId;
 use codepuppy_contracts::session::InstallCall;
 use codepuppy_extensions::assistant::{InstallPlan, PackageKind, Publisher, Reaches, RunsItself};
-use codepuppy_extensions::chat_install::{CardSays, ChatInstallFailure, InChat, card_is_of};
+use codepuppy_extensions::catalog::ReadingState;
+use codepuppy_extensions::chat_install::{CardSays, ChatInstallFailure, InstalledNow};
 use codepuppy_extensions::provenance::SourceKind;
 use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_ui::components::{Mark, Status};
 use codepuppy_ui::{BrandName, I18nCatalog, IconName, Locale, Message};
 use feature_conversation::{InstallHelp, InstallView};
-use feature_customization::Reading;
 
 use super::customization::{name_of, status};
 use super::problems::action;
@@ -97,31 +97,9 @@ fn goes_to(reaches: &Reaches, catalog: &I18nCatalog) -> String {
 pub(crate) struct Known<'a> {
     pub view: &'a ExtensionsView,
     /// How far they were read.
-    pub ledger: Reading,
+    pub ledger: ReadingState,
     /// The project of the chat.
     pub project: Option<&'a ProjectId>,
-}
-
-/// The extension of an install as it is now.
-enum Now<'a> {
-    IsRead,
-    Unread,
-    /// Nobody said which it is.
-    Unnamed,
-    Gone,
-    There(&'a PackageView),
-}
-
-impl<'a> Known<'a> {
-    fn now(&self, call: &InstallCall, asked: Option<&InChat>) -> Now<'a> {
-        let Some((scope, package)) = card_is_of(call, asked, self.project) else { return Now::Unread };
-        match (self.ledger, package) {
-            (Reading::Loading, _) => Now::IsRead,
-            (Reading::Failed, _) => Now::Unread,
-            (Reading::Known, None) => Now::Unnamed,
-            (Reading::Known, Some(id)) => self.view.package(id, &scope).map_or(Now::Gone, Now::There),
-        }
-    }
 }
 
 /// What a card says of an install that came to nothing, and what helps then.
@@ -179,8 +157,8 @@ fn installed(row: &PackageView, catalog: &I18nCatalog) -> (String, (IconName, St
 /// The card of `call`. A package goes by its name and never by its id, which tells the user nothing.
 pub(crate) fn card(call: &InstallCall, known: &Known<'_>, catalog: &I18nCatalog) -> InstallView {
     let asked = call.request.as_ref().and_then(|request| known.view.in_chats.get(request));
-    let now = known.now(call, asked);
-    let row = if let Now::There(row) = now { Some(row) } else { None };
+    let now = InstalledNow::of(call, asked, known.project, known.ledger, |id, scope| known.view.package(id, scope));
+    let row = if let InstalledNow::There(row) = now { Some(row) } else { None };
     let name = row.map_or_else(|| call.name.clone(), |row| name_of(&row.package, language(catalog.locale())));
     let brand = BrandName::of(&name).map(Mark::from);
     let from = match call.source.as_deref() {
@@ -234,11 +212,11 @@ pub(crate) fn card(call: &InstallCall, known: &Known<'_>, catalog: &I18nCatalog)
         }
         CardSays::Over { is_sure } => {
             let state = match now {
-                Now::IsRead => (Message::ShellPackagesLoading, Status::Running),
-                Now::Unread => (Message::InstallCardUnread, Status::Error),
-                Now::Unnamed => (Message::InstallCardUnseen, Status::Idle),
-                Now::Gone => (Message::InstallCardRemoved, Status::Cancelled),
-                Now::There(row) => match row.standing.state() {
+                InstalledNow::Reads => (Message::ShellPackagesLoading, Status::Running),
+                InstalledNow::Unread => (Message::InstallCardUnread, Status::Error),
+                InstalledNow::Unnamed => (Message::InstallCardUnseen, Status::Idle),
+                InstalledNow::Gone => (Message::InstallCardRemoved, Status::Cancelled),
+                InstalledNow::There(row) => match row.standing.state() {
                     // It may run, and no engine said yet that it works.
                     PackageRuntimeState::Active => (Message::InstallCardUnseen, Status::Idle),
                     state => status(state).word(),
@@ -330,7 +308,7 @@ mod tests {
 
     /// What a card of `call` shows where `installed` is, as far as `ledger` was read: what it says of the extension and
     /// under it, where that is from, how the install ended, how the extension is now and the word on its first button.
-    fn shown(call: &InstallCall, installed: Vec<PackageView>, ledger: Reading) -> [String; 6] {
+    fn shown(call: &InstallCall, installed: Vec<PackageView>, ledger: ReadingState) -> [String; 6] {
         let zh = I18nCatalog::new(Locale::ZhCn);
         let view = ExtensionsView { packages: installed, ..ExtensionsView::default() };
         let card = card(call, &Known { view: &view, ledger, project: None }, &zh);
@@ -355,7 +333,7 @@ mod tests {
     /// to be allowed on the page that nothing could be installed, and to try again, which does not help.
     #[test]
     fn the_card_of_a_call_says_how_the_install_went_and_what_helps() {
-        let says = |stage: InstallStage| shown(&call(stage), Vec::new(), Reading::Known);
+        let says = |stage: InstallStage| shown(&call(stage), Vec::new(), ReadingState::Known);
         assert_eq!(says(InstallStage::Searches), ["正在查找 Git", "", "", "", "", ""]);
         assert_eq!(says(InstallStage::Asks), ["等待你允许安装『Git』", "", "定制中心", "", "", ""]);
         assert_eq!(says(InstallStage::Declined), ["已拒绝，未安装『Git』", "", "定制中心", "", "", ""]);
@@ -385,7 +363,7 @@ mod tests {
             ("npm", ""),
         ] {
             let call = InstallCall { source: Some(source.into()), ..call(InstallStage::Asks) };
-            assert_eq!(shown(&call, Vec::new(), Reading::Known)[2], words, "{source}");
+            assert_eq!(shown(&call, Vec::new(), ReadingState::Known)[2], words, "{source}");
         }
     }
 
@@ -408,7 +386,7 @@ mod tests {
             assert_eq!(lines, "");
             [title, from, outcome, state, help]
         };
-        let (known, done) = (Reading::Known, "已提交安装");
+        let (known, done) = (ReadingState::Known, "已提交安装");
         let works = ["Git 仓库 · 连接器 · 2 个工具", "本地 · 本地文件夹", done, "已就绪", ""];
         assert_eq!(is(committed(), git(on), known), works);
         let named = |state, help| ["Git 仓库 · 连接器", "本地 · 本地文件夹", done, state, help];
@@ -418,8 +396,8 @@ mod tests {
         assert_eq!(is(committed(), git(Standing { is_on: false, ..on }), known), named("已关闭", ""));
         let bare = |outcome, state| ["Git", "", outcome, state, ""];
         assert_eq!(is(committed(), Vec::new(), known), bare(done, "已移除"));
-        assert_eq!(is(committed(), Vec::new(), Reading::Loading), bare(done, "读取中…"));
-        assert_eq!(is(committed(), Vec::new(), Reading::Failed), bare(done, "读取失败"));
+        assert_eq!(is(committed(), Vec::new(), ReadingState::Loading), bare(done, "读取中…"));
+        assert_eq!(is(committed(), Vec::new(), ReadingState::Failed), bare(done, "读取失败"));
         assert_eq!(is(unsaid(), Vec::new(), known), bare("未确认", "已移除"));
         assert_eq!(is(InstallCall { package: None, ..unsaid() }, Vec::new(), known), bare("未确认", "未观测到"));
         // It went to a project nobody knows here: the one for all projects is another.

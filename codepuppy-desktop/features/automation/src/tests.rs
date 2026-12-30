@@ -232,7 +232,7 @@ fn every_state_is_well_formed_and_has_words_in_both_languages() {
         is_stopping,
     };
     for tab in DetailTab::ALL {
-        for state in [TaskState::Waiting, TaskState::Paused, running(false), running(true)] {
+        for state in [TaskState::Waiting, TaskState::Paused, TaskState::Removing, running(false), running(true)] {
             let settings = SettingsView {
                 rows: [Row::When, Row::Place, Row::Name, Row::Prompt].map(failed).to_vec(),
                 ..if tab == DetailTab::Runs { cloud.clone() } else { settings() }

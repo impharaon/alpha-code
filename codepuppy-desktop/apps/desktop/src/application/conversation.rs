@@ -1360,7 +1360,7 @@ impl HostCore {
                 self.conversation.picture_standing(made, folder, runs.get_or_init(|| self.runs_of_mine()))
             };
             let project = self.chat_project(window).map(|(project, ..)| project);
-            let (view, ledger) = (self.extensions.view(), self.extensions.reading());
+            let (view, ledger) = (self.extensions.view(), self.extensions.ledger());
             let known = chat_installs::Known { view, ledger, project: project.as_ref() };
             let calls = conversation_binding::Calls {
                 opened: &part.opened_cards,

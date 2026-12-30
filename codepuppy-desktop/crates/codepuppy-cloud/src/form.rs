@@ -26,6 +26,17 @@ pub enum FormStep {
     Sent { request: RequestId, account: AccountId },
 }
 
+/// What a form shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormShows<'a> {
+    /// Nothing but what is filled in.
+    Open,
+    /// The folder is being chosen, or the task is on its way.
+    Sending,
+    /// How far this task is.
+    Run(&'a RunActivity),
+}
+
 /// What came of sending a task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormSent<F, W> {
@@ -74,6 +85,15 @@ impl<F, W> FormPage<F, W> {
             FormStep::Sent { request, account } => form.attached_run(Some((request, account)), None, runs),
             FormStep::Open | FormStep::Asking { .. } => form.attached_run(None, account, runs),
             FormStep::Choosing { .. } | FormStep::Sending => None,
+        }
+    }
+
+    /// What the form shows, whose run is `run` ([`Self::run`]).
+    pub const fn shows<'a>(&self, run: Option<&'a RunActivity>) -> FormShows<'a> {
+        match (&self.step, run) {
+            (FormStep::Choosing { .. } | FormStep::Sending, _) => FormShows::Sending,
+            (FormStep::Open | FormStep::Asking { .. } | FormStep::Sent { .. }, Some(run)) => FormShows::Run(run),
+            (FormStep::Open | FormStep::Asking { .. } | FormStep::Sent { .. }, None) => FormShows::Open,
         }
     }
 

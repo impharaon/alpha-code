@@ -86,41 +86,6 @@ export const ANSWERS: readonly LayerAnswer[] = [
 /** Not judged, or judged and not moved. What is found besides fails: the list only gets shorter, but for what a rule finds that has
  *  learned to see more. */
 export const UNSETTLED: LayerList = {
-  "bindings/account.rs": [
-    "page_props: AccountViewState by is_unread, reading, shown, shown+shown_reads+locale",
-    "menu_props: MenuAccount by is_unread, reading, shown, snapshot.summary",
-    "state: AccountViewState by snapshot, snapshot.sign_in_pending, snapshot.summary",
-  ],
-  "bindings/automation.rs": [
-    "side: SideList by shown.view, summary",
-    "reading: Reading by plan, said.schedule, said.time",
-    "task_view: TaskState by id+self.now, known",
-  ],
-  "bindings/automation/run.rs": [
-    "run_sheet: RunLeft by run, sheet",
-  ],
-  "bindings/chat_installs.rs": [
-    "now: Now by package, self.ledger",
-  ],
-  "bindings/cloud_task.rs": [
-    "step_of_run: CloudTaskCancel by is_stop_asked, run.is_stopping",
-    "step: CloudTaskStep by shown.page.step, shown.run",
-  ],
-  "bindings/models.rs": [
-    "readiness: Readiness by models.choices, models.engine.facts",
-  ],
-  "bindings/pictures.rs": [
-    "standing: PictureStanding by file+on_shelf, picture.outcome, unsaved",
-  ],
-  "bindings/providers.rs": [
-    "rows: KeyView by mark, self.keys.stored",
-  ],
-  "bindings/settings.rs": [
-    "capability_view: CapabilityDocumentStatus by saving, stored.text, text",
-  ],
-  "bindings/tool_rules.rs": [
-    "held: RulesHeld by inventory.managed, inventory.user",
-  ],
   "composition/connectors.rs": [
     "add: FollowUp by action, engine+name+folder",
     "add: FollowUp by after, engine+name+folder, next",

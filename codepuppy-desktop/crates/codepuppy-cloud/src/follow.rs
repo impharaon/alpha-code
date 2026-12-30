@@ -7,9 +7,10 @@ use codepuppy_contracts::entities::{AccountId, AutomationRunId, CloudJobId, Requ
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 
 use crate::AccountNow;
-use crate::activity::{JobStatus, Stopping};
+use crate::activity::{JobStatus, RunActivity, Stopping};
 use crate::delivery::DueRun;
 use crate::jobs::{CloudContext, CloudJobService, DispatchOutcome, PendingRun};
+use crate::progress::{Stage, StopWish};
 use crate::returns::{BackDue, TakingEngine};
 use crate::tools::CloudRequestPlanner;
 
@@ -105,6 +106,19 @@ impl TaskFollower {
     /// Whether the user just wanted `job` to end, and that is not on record yet.
     pub fn is_stop_asked(&self, job: &CloudJobId) -> bool {
         self.stops.contains(job)
+    }
+
+    /// How far a wish to stop `run` is. One that is on record says more than the one the user just had.
+    pub fn stop_of(&self, run: &RunActivity) -> StopWish {
+        if run.stage().0 == Stage::Fetching {
+            StopWish::Over
+        } else if run.is_stopping {
+            StopWish::Stopping
+        } else if run.job.as_ref().is_some_and(|job| self.is_stop_asked(job)) {
+            StopWish::Asked
+        } else {
+            StopWish::No
+        }
     }
 
     /// The wish that `job` ends is on its way to the record.

@@ -5,8 +5,8 @@ use codepuppy_contracts::primitives::Redacted;
 
 use super::{VERIFIER, at, issued, secret};
 use crate::credentials::{
-    AccessToken, AllowedEnvSecrets, ByokKeyTable, CredentialError, CredentialTable, EnvSecretName, PkceChallengeState,
-    PlatformPurposeScope, TokenPurpose,
+    AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialError, CredentialTable, EnvSecretName,
+    KeyMark, KeySource, KeyStanding, PkceChallengeState, PlatformPurposeScope, ServiceAt, StoredKeys, TokenPurpose,
 };
 
 fn platform(scope: PlatformPurposeScope) -> TokenPurpose {
@@ -176,6 +176,23 @@ fn runtime_injection_names_are_refused_for_environment_secrets() {
     assert_eq!(secrets.names(), std::slice::from_ref(&name));
     assert!(secrets.remove(&name));
     assert!(secrets.names().is_empty());
+}
+
+/// A key nobody found may be one of those that could not be read.
+#[test]
+fn the_key_of_a_service_is_missing_only_when_all_there_are_were_read() {
+    let at = |address: &str| ServiceAt { provider: ProviderId::new("lab").unwrap(), address: address.to_owned() };
+    let mark = KeyMark { source: KeySource::Saved, end: String::from("1234") };
+    for (stored, other) in [
+        (StoredKeys::Read, KeyStanding::Missing),
+        (StoredKeys::PartlyRead, KeyStanding::Unread),
+        (StoredKeys::Unread, KeyStanding::Unread),
+    ] {
+        let services = [(at("https://a.test"), mark.clone())].into();
+        let keys = ByokKeyStatus { stored, services, ..ByokKeyStatus::default() };
+        assert_eq!(keys.of_service(&at("https://a.test")), KeyStanding::There(&mark), "{stored:?}");
+        assert_eq!(keys.of_service(&at("https://b.test")), other, "{stored:?}: a key is for one address");
+    }
 }
 
 #[test]

@@ -5,8 +5,8 @@
 use codepuppy_automation::{
     AutomationService, CloudJobState, CloudPass, CloudRun, CronDays, EndedRun, GONE, Hindrance, LinkedCloudJob,
     LocalTime, LocalZone, OpenRun, PendingTaskWish, Plan, PlanValue, Ran, Repeat, RunFailureReason, RunPhase,
-    RunRecord, RunState, RunWaitReason, SaidTime, ScheduleSpec, TaskOptions, TaskStanding, TaskSummary, limits,
-    read_schedule, run_id_for, upcoming, upcoming_in_cloud,
+    RunRecord, RunState, RunWaitReason, ScheduleSpec, TaskOptions, TaskStanding, TaskSummary, Understood, limits,
+    upcoming, upcoming_in_cloud,
 };
 use codepuppy_contracts::entities::{AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId};
 use codepuppy_contracts::models::EngineModelRef;
@@ -26,7 +26,7 @@ use super::status;
 use crate::application::HostError;
 use crate::application::automation::AutomationWindow;
 use crate::application::automation::page::{Change, NewTask, Page, Press, Saving, TaskPage};
-use crate::application::automation_host::{AutomationError, AutomationView};
+use crate::application::automation_host::{AutomationError, AutomationView, Known};
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
 
 mod run;
@@ -318,10 +318,10 @@ pub fn side(shown: &Shown<'_>) -> SideView {
         _ => None,
     };
     let filter = shown.part.filter();
-    let list = match (summary, shown.view.is_read()) {
-        (None, _) => SideList::Unreadable,
-        (Some(_), false) => SideList::Loading,
-        (Some(summary), true) => {
+    let list = match shown.view.known() {
+        Known::Unreadable => SideList::Unreadable,
+        Known::Unread => SideList::Loading,
+        Known::Are(summary) => {
             let row = |task: &TaskSummary| {
                 let (status, detail) = shown.row_words(task);
                 TaskRow {
@@ -403,7 +403,6 @@ impl Shown<'_> {
         let new = self.part.new_automation().unwrap_or(&fresh);
         let schedule = new.plan.schedule();
         let zone = self.view.zone();
-        let words = schedule.as_ref().map(|schedule| schedule_label(schedule, zone, self.locale));
         let templates: Vec<_> = templates(self.locale).collect();
         let settings = Settings {
             plan: new.plan.clone(),
@@ -422,7 +421,7 @@ impl Shown<'_> {
         });
         NewView {
             sentence: new.sentence.clone(),
-            reading: self.reading(new, words),
+            reading: self.reading(new),
             template: templates.iter().position(|template| template.sentence == new.sentence),
             templates: templates.into_iter().map(|template| (template.name, template.icon)).collect(),
             settings: SettingsView { limit: None, ..settings.view(Vec::new(), self.account.is_some(), self.locale) },
@@ -433,25 +432,20 @@ impl Shown<'_> {
         }
     }
 
-    /// What was understood of the sentence of a new automation. `plan` is what it would be made with, in words.
-    fn reading(&self, new: &NewTask, plan: Option<String>) -> Reading {
-        if new.sentence.trim().is_empty() {
-            return Reading::Nothing;
-        }
-        let heard = |words: String| Reading::Heard(format!("{}{words}", self.said("已识别为 ", "Understood as ")));
-        if new.model_said().is_some() {
-            return plan.map_or(Reading::Nothing, heard);
-        }
-        let said = read_schedule(&new.sentence);
-        match (said.time, said.schedule, plan) {
-            (SaidTime::Impossible(time), _, None) => Reading::NoSuchTime(if self.locale == Locale::ZhCn {
+    /// What was understood of the sentence of a new automation, in words.
+    fn reading(&self, new: &NewTask) -> Reading {
+        match new.understood() {
+            Understood::Nothing => Reading::Nothing,
+            Understood::When(schedule) => {
+                let when = schedule_label(&schedule, self.view.zone(), self.locale);
+                Reading::Heard(format!("{}{when}", self.said("已识别为 ", "Understood as ")))
+            }
+            Understood::NoSuchTime(time) => Reading::NoSuchTime(if self.locale == Locale::ZhCn {
                 format!("未识别的时刻「{time}」，请在下方重新选择，不会自动改为 09:00")
             } else {
                 format!("There is no time “{time}”. Choose one below. It isn’t set to 09:00 for you.")
             }),
-            (_, Some(_), Some(plan)) => heard(plan),
-            (SaidTime::Impossible(_), None, _) | (_, Some(_), None) => Reading::Nothing,
-            (_, None, _) => Reading::NoTime { is_asked: self.part.asks_model() },
+            Understood::NoTime => Reading::NoTime { is_asked: self.part.asks_model() },
         }
     }
 
@@ -461,15 +455,7 @@ impl Shown<'_> {
         let page = self.part.page(id);
         let is_removing = known.open_wish == Some(PendingTaskWish::Removing);
         let state = match known.standing() {
-            TaskStanding::Wish(PendingTaskWish::Removing) => match run_id_for(id, self.now) {
-                Ok(run) => TaskState::Running {
-                    run,
-                    status: Status::Running,
-                    words: self.word(Message::AutomationStopping),
-                    is_stopping: true,
-                },
-                Err(_) => TaskState::Waiting,
-            },
+            TaskStanding::Wish(PendingTaskWish::Removing) => TaskState::Removing,
             TaskStanding::Open(run) => TaskState::Running {
                 run: run.run.clone(),
                 status: standing(run.state).status,

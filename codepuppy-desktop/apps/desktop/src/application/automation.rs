@@ -5704,7 +5704,8 @@ mod tests {
         assert_eq!(says(&host), None, "they were not read yet");
         let (_, _rt) = open(&host);
         rest(&host);
-        assert_eq!((says(&host), host.core.borrow().automations().is_read()), (None, true));
+        assert_eq!(says(&host), None);
+        assert_eq!(host.core.borrow().automations().known(), automation_host::Known::Unreadable);
     }
 
     #[test]

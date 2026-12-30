@@ -61,7 +61,7 @@ pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, contr
 pub use helpers::Helper;
 use left_by_another::Whose;
 pub use left_by_another::{LookUp, LookedUp, SignedIn, TakenOut, ToTakeOut, WaitsThere, take_out};
-pub use made_picture::{MadePicture, NotSaved, PictureOutcome, PictureRefusal};
+pub use made_picture::{MadePicture, NotSaved, PictureNow, PictureOutcome, PictureRefusal, Since};
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use codepuppy_contracts::entities::{ToolAuthority, ToolOrigin};
 use codepuppy_engine::ToolRulesError;
 use codepuppy_permissions::tool_inventory::{
-    BoundLevel, InventoryService, InventoryTool, ManagedRules, RuleOf, ToolInventory, ToolRuleReason, ToolRulesFile,
+    BoundLevel, InventoryService, InventoryTool, RuleOf, RulesHeld as Held, ToolInventory, ToolRuleReason,
 };
 use codepuppy_permissions::tool_policy::{ToolClass, ToolPolicyState};
 use codepuppy_ui::components::SaveStatus;
@@ -372,14 +372,13 @@ impl<'a> Page<'a> {
 
 /// Why nothing of `inventory` can be chosen, where a window has `turned` this and that.
 pub(super) fn held(inventory: &ToolInventory, turned: &Turned<'_>) -> Option<RulesHeld> {
-    match (&inventory.user, &inventory.managed) {
-        (ToolRulesFile::Quarantined { .. }, _) => {
+    inventory.held().map(|held| match held {
+        Held::Damaged => {
             let failed = turned.is_not_reset.then_some(Message::SettingsToolsNotSaved);
-            Some(RulesHeld::Damaged { is_resetting: turned.is_resetting, failed })
+            RulesHeld::Damaged { is_resetting: turned.is_resetting, failed }
         }
-        (_, ManagedRules::Unreadable { .. }) => Some(RulesHeld::ManagedUnread),
-        (ToolRulesFile::Ok | ToolRulesFile::Absent, ManagedRules::Ok) => None,
-    }
+        Held::ManagedUnread => RulesHeld::ManagedUnread,
+    })
 }
 
 /// `inventory` as a window shows it that has `turned` this and that.

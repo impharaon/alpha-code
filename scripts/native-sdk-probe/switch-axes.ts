@@ -102,7 +102,11 @@ export function axisProblems(observed: Observed, only: readonly Axis[] = ["crede
       check("approvals", `${route}: the approved command said its word to the history and to the model`, isDeepStrictEqual(shell?.state.content, [{ type: "text", text: "approved\n" }]) && heard(approved).includes('"approved\\n"'))
     }
     const refused = turn("a tool that is refused")
-    if (refused) check("approvals", `${route}: a refused tool does not run and the model hears of it`, refused.asked.join() === "shell" && parts(refused, "tool")[0]?.state.status === "error" && refused.sent.length === 2)
+    if (refused) {
+      const { status, error } = parts(refused, "tool")[0]?.state ?? {}
+      const said = status === "error" && error?.message === "The user declined this tool call"
+      check("approvals", `${route}: a refused tool does not run, the history says who refused it and the turn ends there`, refused.asked.join() === "shell" && said && refused.sent.length === 1 && refused.messages.at(-1)?.outcome === "interrupted")
+    }
   }
   check("credentials", "a server whose key is gone is not asked, and nobody in its place", observed.withoutKey.requests === 0 && observed.withoutKey.error === "provider.no-route")
   check("approvals", "nothing a refused tool would have written is there", !observed.refusedRan)

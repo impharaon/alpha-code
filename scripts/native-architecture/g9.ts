@@ -321,7 +321,8 @@ export const T12_TURNS = {
   "a tool with a long result": [200, 200],
   "a tool that fails": [200, 200],
   "a tool that has to be approved": [200, 200],
-  "a tool that is refused": [200, 200],
+  // Who refuses ends the turn (docs/specs/unattended-run-permissions/design.md, P-12): the model is not asked again in it.
+  "a tool that is refused": [200],
   "401": [401],
   "400": [400],
   // The engine sums the conversation up and asks again.
@@ -357,6 +358,7 @@ const ENDINGS: Readonly<Record<string, readonly [string, string | null]>> = {
   "400": ["failed", "provider.invalid-request"],
   "an error in the answer": ["failed", "provider.invalid-request"],
   "a frame that is no JSON": ["failed", "provider.invalid-output"],
+  "a tool that is refused": ["interrupted", null],
   "cancelled in the answer": ["interrupted", null],
   "cancelled before the answer": ["interrupted", null],
 }

@@ -22,7 +22,7 @@ import { billedLocks, buildSbom } from "../native-package/sbom"
 import { checkServices } from "../native-package/services"
 import { asCandidate, makeImage } from "./offered"
 import { signAll, signatureProblems } from "./signatures"
-import { AD_HOC, TOOLS, ask, carryOut, named, releaseFolder, type Package, type Tools } from "./steps"
+import { AD_HOC, TOOLS, apart, ask, carryOut, named, releaseFolder, type Package, type Tools } from "./steps"
 
 /** How a candidate is opened and its services are checked: all that is asked of either stands in `scripts/native-package`. */
 interface Checks {
@@ -33,6 +33,7 @@ const CHECKS: Checks = { open: openCandidate, services: checkServices }
 
 export async function sign(input: { candidate: string; release: string; identity: string }, tools: Tools = TOOLS, checks: Checks = CHECKS) {
   const { release, identity } = input
+  apart(release, input.candidate)
   const { channel } = JSON.parse(readFileSync(join(input.candidate, "candidate.json"), "utf8")) as Candidate
   const given = join(input.candidate, appBundle(channel))
   // Throws for another application than the one `candidate.json` speaks of, and for one of which a file changed.

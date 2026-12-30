@@ -3,7 +3,7 @@
 // is what a release does. `scripts/native-architecture/gates.test.ts` runs it.
 import { afterAll, expect, test } from "bun:test"
 import { generateKeyPairSync } from "node:crypto"
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { infoPlist } from "../native-package/build-candidate"
@@ -61,7 +61,7 @@ function signedPart(path: string) {
 /** How this world differs from one in which all goes well. */
 interface Differs {
   /** Changes what is signed. */
-  mark?: (name: string, mark: Mark) => Partial<Mark>
+  mark?: ((name: string, mark: Mark) => Partial<Mark>) | undefined
   /** What Apple says of the submission `id` when it is asked for the `time`-th time. */
   apple?: (id: string, time: number) => Said | string
   /** Changes what somebody finds in an opened image. */
@@ -70,6 +70,8 @@ interface Differs {
   there?: { isDraft: boolean; holds?: string[] }
   /** Changes what is read back. */
   back?: (name: string, bytes: Buffer) => Buffer
+  /** Happens right before a program is asked, and may keep it from answering. */
+  before?: ((command: string, args: string[]) => Said | undefined) | undefined
 }
 
 /** The programs a release asks, and what they were asked. */
@@ -142,7 +144,7 @@ function world(differs: Differs = {}) {
   const tools: Tools = {
     run(command, ...args) {
       asked.push([command, ...args])
-      return played[command]?.(args) ?? TOOLS.run(command, ...args)
+      return differs.before?.(command, args) ?? played[command]?.(args) ?? TOOLS.run(command, ...args)
     },
     now: () => clock,
     sleep: async (milliseconds) => void (clock += milliseconds),
@@ -279,6 +281,9 @@ onMac("the release steps begin only over the very package the step before made",
   await expect(notarize({ release, key: nobody }, one.tools)).rejects.toThrow("a file of it changed")
   expect(one.of("xcrun").filter(([tool]) => tool === "notarytool")).toEqual([])
 
+  // It would not be replaced either, so it is put aside.
+  renameSync(join(release, "signed"), join(release, "changed"))
+
   // Another candidate signed in the same folder: what was notarized before is not of it. That somebody looked into the folder changes nothing.
   await signed(built(), release, one)
   writeFileSync(join(release, "signed", ".DS_Store"), "of the Finder")
@@ -289,6 +294,94 @@ onMac("the release steps begin only over the very package the step before made",
   expect(await pack({ release, key: () => KEY }, one.tools, TRUST)).toMatchObject({ result: "done" })
   appendFileSync(join(release, "packed", "latest-mac.yml"), "\n")
   await expect(verify({ release }, one.tools, TRUST)).rejects.toThrow("a file of it changed")
+}, LIMIT)
+
+onMac("the release steps refuse a candidate in the folder of the release, and a release in that of the candidate, before anything is written", async () => {
+  const [candidate, release, one] = [built(), fresh("release"), world()]
+  await signed(candidate, release, one)
+  // What was signed is a candidate too, and is given to be signed in the same folder. Somebody left a note beside it.
+  const again = { ...candidate, candidate: join(release, "signed") }
+  writeFileSync(join(again.candidate, "notes.txt"), "of somebody")
+  const way = join(fresh("ways"), "release")
+  symlinkSync(release, way)
+  const all = (folder: string) => [digestOf(folder), ...readdirSync(folder)]
+  const before = [all(release), all(candidate.candidate)]
+  for (const identity of [IDENTITY, AD_HOC])
+    for (const [from, to] of [[again.candidate, release], [again.candidate, way], [join(way, "signed"), release], [release, release]] as const)
+      await expect(signed({ ...again, candidate: from }, to, one, identity), `${from} in ${to}`).rejects.toThrow("the folder of the release, in which a step replaces what it made before. Nothing was written")
+  for (const to of [join(candidate.candidate, "0.4.0"), join(candidate.app, "Contents/made/here")])
+    await expect(signed(candidate, to, one), to).rejects.toThrow("which is the candidate. Nothing was written")
+  expect([all(release), all(candidate.candidate)]).toEqual(before)
+  // One beside the other is as good as anywhere else, also when its name begins like that of the other.
+  expect(await signed(candidate, `${candidate.candidate}-release`, one)).toMatchObject({ result: "done" })
+}, LIMIT)
+
+onMac("the release steps replace only what they put there themselves: what else lies there is named and stays, and a step that failed is simply done again", async () => {
+  const [release, differs, candidate] = [fresh("release"), {} as Differs, built()]
+  const one = world(differs)
+  const [place, elsewhere] = [join(release, "signed"), fresh("elsewhere")]
+  const entry = () => read(join(place, NAME), ENGINE_FILES.entry)
+  const holds = (step: string, folder: string, what: string) => `${join(release, folder)} holds what ${step} did not put there, or not as it is now: ${what}. Nothing was replaced`
+  const refused = async (what: string) => {
+    const before = [digestOf(release), ...readdirSync(release)]
+    await expect(signed(built("another entry"), release, one), what).rejects.toThrow(holds("sign", "signed", what))
+    expect([digestOf(release), ...readdirSync(release)], what).toEqual(before)
+  }
+  // A folder that only has the name.
+  mkdirSync(place)
+  writeFileSync(join(place, "notes.txt"), "of somebody")
+  await expect(signed(candidate, release, one)).rejects.toThrow(holds("sign", "signed", "notes.txt"))
+  expect(readdirSync(place)).toEqual(["notes.txt"])
+  renameSync(place, join(elsewhere, "signed"))
+  await signed(candidate, release, one)
+
+  // What somebody puts there afterwards, wherever it is, or changes.
+  for (const what of ["notes.txt", "release/log", `${NAME}/Contents/cache.pyc`]) {
+    writeFileSync(join(place, what), "of somebody")
+    await refused(what)
+    renameSync(join(place, what), join(elsewhere, basename(what)))
+  }
+  symlinkSync(elsewhere, join(place, "way"))
+  await expect(signed(candidate, release, one)).rejects.toThrow(holds("sign", "signed", `way: is a link, and leads to no file of the application: ${elsewhere}`))
+  rmSync(join(place, "way"))
+  const kept = readFileSync(join(place, "candidate.json"))
+  appendFileSync(join(place, "candidate.json"), "\n")
+  await refused("candidate.json")
+  writeFileSync(join(place, "candidate.json"), kept)
+  // Nothing of all that was a run, so what was signed is as good as before.
+  await notarize({ release, key: APPLE }, one.tools)
+
+  // A step that fails leaves what was there, and is done again without anything being put away.
+  differs.mark = (name) => (name === "rg" ? { flags: [] } : {})
+  await expect(signed(built("another entry"), release, one)).rejects.toThrow("it has no hardened runtime")
+  expect([recordOf(release, "sign").result, entry()]).toEqual(["failed", "the entry"])
+  differs.mark = undefined
+  await signed(built("another entry"), release, one)
+  expect([recordOf(release, "sign").result, entry()]).toEqual(["done", "another entry"])
+  // So is one that was broken off after it had put its folder there, and before it had written its record.
+  rmSync(join(release, "sign.json"))
+  await signed(candidate, release, one)
+  expect(entry()).toBe("the entry")
+
+  // While a step is at work something may come as well. It takes its own away again then, and the former stays with what came.
+  differs.before = (command) => void (command === "hdiutil" && writeFileSync(join(place, "late.txt"), "of somebody"))
+  await expect(signed(built("another entry"), release, one)).rejects.toThrow(holds("sign", "signed", "late.txt"))
+  expect([recordOf(release, "sign").result, recordOf(release, "sign").output, entry(), existsSync(join(place, "late.txt"))]).toEqual(["failed", "", "the entry", true])
+  expect(readdirSync(release).filter((name) => /^\.(sign|candidate)-/.test(name))).toEqual([])
+  differs.before = undefined
+  rmSync(join(place, "late.txt"))
+  await signed(candidate, release, one)
+
+  // It is the same for every step, and for the record of each.
+  await notarize({ release, key: APPLE }, one.tools)
+  await pack({ release, key: () => KEY }, one.tools, TRUST)
+  appendFileSync(join(release, "packed", "latest-mac.yml"), "# by hand")
+  await expect(pack({ release, key: () => KEY }, one.tools, TRUST)).rejects.toThrow(holds("pack", "packed", "latest-mac.yml"))
+  renameSync(join(release, "packed"), join(elsewhere, "packed"))
+  await pack({ release, key: () => KEY }, one.tools, TRUST)
+  writeFileSync(join(release, "verify.json"), "what I looked at")
+  await expect(verify({ release }, one.tools, TRUST)).rejects.toThrow(`${join(release, "verify.json")} is no record of verify`)
+  expect(readFileSync(join(release, "verify.json"), "utf8")).toBe("what I looked at")
 }, LIMIT)
 
 onMac("the release steps send again what Apple drops or leaves lying, twice at most, and not what it refuses", async () => {

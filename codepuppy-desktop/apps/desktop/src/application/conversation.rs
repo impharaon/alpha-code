@@ -1244,7 +1244,7 @@ impl HostCore {
         for (window, told) in self.server.nothing_is_awaited() {
             self.windows.take_back(window, told);
         }
-        self.trails_begin_here();
+        self.own::<ShellScope>().trails_begin_here();
         for window in self.windows.ids() {
             let Some(session) = self.chat_session(window) else { continue };
             if let Err(error) = self.read_history(window, &session) {

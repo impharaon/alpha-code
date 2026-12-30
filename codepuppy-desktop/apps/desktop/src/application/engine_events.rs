@@ -1066,7 +1066,7 @@ impl HostCore {
     fn chat_answered(&mut self, session: &SessionId, is_there: bool) {
         for (window, told) in self.server.news.opened.remove(session).unwrap_or_default() {
             self.windows.take_back(window, told);
-            self.chat_is_there(window, session, is_there);
+            self.own::<ShellScope>().chat_is_there(window, session, is_there);
         }
     }
 
@@ -5610,6 +5610,33 @@ mod tests {
         drop(answers);
         settle(&host);
         assert_eq!(waits(&host), Vec::<String>::new(), "what was asked went with the data");
+    }
+
+    /// The application ends while a folder does not answer, and with it what the user allowed there. Nothing of that was
+    /// carried out: both cards wait for them again, and the end counts the one nobody had begun to look into.
+    #[test]
+    fn the_end_of_the_application_gives_back_the_answers_that_wait_for_a_folder() {
+        let (host, engine, _) = chat("silent-end");
+        let [gone, sound] = ["gone", "sound"].map(|name| CanonicalDirectory::new(folder_beside(&host, name)).unwrap());
+        engine.histories.lock().unwrap().push_back(Ok(history(1)));
+        let window = chat_in(&host, &gone, "ses_2");
+        ask_to_write_from(&host, &engine, ("ses_2", &gone), "per_1", &gone);
+        ask_to_write_from(&host, &engine, ("ses_2", &gone), "per_2", &sound);
+        settle(&host);
+        assert_eq!(waits(&host), ["per_1", "per_2"]);
+        let answers = silence(&host, &[&gone]);
+        for _ in 0..2 {
+            host.run_command(window, Command::ApprovalAllowOnce).unwrap();
+        }
+        until(&host, "nobody looks", || looks(&host) == 1);
+        assert_eq!(waits(&host), Vec::<String>::new(), "both were answered");
+
+        let report = host.shutdown(Duration::from_millis(300));
+        drop(answers);
+        let mut again = waits(&host);
+        again.sort();
+        assert_eq!((report.work_not_begun, again), (1, vec!["per_1".to_owned(), "per_2".to_owned()]));
+        assert_eq!(answered(&engine), Vec::<String>::new());
     }
 
     /// The engine's parser states `echo hello pwd` as one command and `echo hello && pwd` as two.

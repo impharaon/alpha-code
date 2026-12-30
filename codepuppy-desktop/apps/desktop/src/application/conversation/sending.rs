@@ -157,7 +157,7 @@ impl HostCore {
             self.kernel.redraw();
             self.conversation.session.follow_started_outgoing(&started);
             let StartedChat { slot, session } = started;
-            self.chat_is_in(slot.window, &session);
+            self.own::<SystemScope>().chat_is_in(slot.window, &session);
             self.own::<ConversationScope>().chat_became(slot.clone(), session.clone());
             if self.draft_key(slot.window).as_ref() == Some(&slot) {
                 self.chat_becomes(slot.window, Some(session));
@@ -168,7 +168,7 @@ impl HostCore {
     pub(in crate::application) fn leave_started_chat(&mut self, window: WindowId, workspace: WorkspaceId) {
         let slot = DraftKey { window, workspace, session: None };
         if let Some(session) = self.conversation.session.leave_here_or_unanswered(&slot) {
-            self.chat_is_in(window, &session);
+            self.own::<SystemScope>().chat_is_in(window, &session);
             self.own::<ConversationScope>().chat_became(slot, session);
         }
     }
@@ -194,7 +194,7 @@ impl HostCore {
         key: DraftKey,
         dir: CanonicalDirectory,
     ) -> Result<(), HostError> {
-        let words = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ConversationGoesOn).to_owned();
+        let words = self.kernel.text(Message::ConversationGoesOn);
         self.send_beside(key, dir, PromptDelivery::Queue, |session, key, shown| {
             session.lift_to_go_on(key, &words, shown);
             Ok(())
@@ -247,7 +247,7 @@ impl HostCore {
                 // The engine gets it with the question and has nothing of it to read before.
                 let started = slot.map(|slot| StartedChat { slot, session: session.clone() });
                 self.conversation.became.extend(started);
-                self.chat_is_in(window, &session);
+                self.own::<SystemScope>().chat_is_in(window, &session);
                 self.chat_becomes(window, Some(session));
             }
             Ok(None) => {}

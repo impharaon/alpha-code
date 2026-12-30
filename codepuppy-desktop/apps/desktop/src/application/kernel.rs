@@ -395,6 +395,11 @@ impl Kernel {
         }
     }
 
+    /// `message` as the application says it where no window does.
+    pub(super) fn text(&self, message: Message) -> String {
+        codepuppy_ui::I18nCatalog::new(self.locale).text(message).to_owned()
+    }
+
     /// Whether anything of the account is on its way, or what came of it is not kept yet.
     pub(super) fn is_fetching(&self) -> bool {
         let lanes = [&self.lanes.account, &self.lanes.renewal, &self.lanes.cloud, &self.lanes.host];

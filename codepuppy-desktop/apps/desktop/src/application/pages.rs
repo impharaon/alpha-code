@@ -266,7 +266,9 @@ impl DesktopHost {
                 None => self.take_on_page(window, surface, intent),
             },
             Place::Dialog if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
-            Place::Dialog if about_binding::leaves(intent) => self.core.borrow_mut().show_about(window, false),
+            Place::Dialog if about_binding::leaves(intent) => {
+                self.core.borrow_mut().own::<SystemScope>().show_about(window, false)
+            }
             Place::Dialog if let Some(press) = feature_customization::sign_in::press(intent) => {
                 self.core.borrow_mut().press_in_sign_in(window, press)
             }
@@ -276,7 +278,7 @@ impl DesktopHost {
             }
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),
-                Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
+                Some(DialogPress::Cancel) => self.core.borrow_mut().own::<ShellScope>().leave_dialog(window),
                 Some(DialogPress::AskToClear(level)) => self.core.borrow_mut().ask_to_clear(window, level),
                 Some(DialogPress::Clear(level)) => self.clear_as_asked(window, level),
                 Some(DialogPress::ClearNothing) => self.core.borrow_mut().own::<ClearScope>().clear_nothing(window),
@@ -300,7 +302,7 @@ impl DesktopHost {
         match updates_binding::press(intent) {
             Some(UpdatePress::Install) => return core.install_update(window),
             Some(UpdatePress::Check) => return core.ask_for_updates(window),
-            Some(UpdatePress::Dismiss) => core.dismiss_update(window),
+            Some(UpdatePress::Dismiss) => core.own::<SystemScope>().dismiss_update(window),
             Some(UpdatePress::ShowNews) => core.show_news(window),
             Some(UpdatePress::LeaveNews) => core.leave_news(window),
             None => {}

@@ -43,6 +43,12 @@ impl LookUps {
     pub(super) fn waiting(&self) -> usize {
         self.waiting.len()
     }
+
+    /// Gives up what was not begun, as the application quits.
+    pub(super) fn end(&mut self) -> Vec<LaneOutcome<Option<HostReceipt>, Ticket>> {
+        let waiting = std::mem::take(&mut self.waiting);
+        waiting.into_iter().map(|waiting| LaneOutcome::NotBegun { meta: waiting.ticket }).collect()
+    }
 }
 
 impl HostCore {
@@ -104,11 +110,5 @@ impl HostCore {
                 self.absorb_jobs(ended);
             }
         }
-    }
-
-    /// Gives up what was not begun, as the application quits.
-    pub(super) fn end_look_ups(&mut self) -> Vec<LaneOutcome<Option<HostReceipt>, Ticket>> {
-        let waiting = std::mem::take(&mut self.kernel.look_ups.waiting);
-        waiting.into_iter().map(|waiting| LaneOutcome::NotBegun { meta: waiting.ticket }).collect()
     }
 }

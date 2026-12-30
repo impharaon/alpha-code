@@ -102,6 +102,11 @@ impl ShellWindow {
         self.toast.as_ref().map(|(toast, _)| toast)
     }
 
+    /// Where the window was before it went to the settings.
+    pub(crate) fn before_settings(&self) -> Surface {
+        self.before_settings.unwrap_or(Surface::Conversation)
+    }
+
     /// What is typed in the dialog, while it can be typed in.
     pub(crate) fn typed_name(&self) -> Option<&str> {
         self.dialog.as_ref().filter(|dialog| !dialog.is_busy)?.name()
@@ -189,6 +194,87 @@ pub(super) fn arrange_columns(layout: &SidebarLayoutV1, columns: &mut Columns) {
     columns.arrange_sidebar(layout.is_closed, layout.width.map(f32::from));
 }
 
+impl Own<'_, ShellScope> {
+    /// Changes what the frame of `window` has open.
+    fn change_frame(&mut self, window: WindowId, change: impl FnOnce(&mut ShellWindow)) -> Result<(), HostError> {
+        change(self.window(window).ok_or(HostError::UnknownWindow)?);
+        self.redraw(window);
+        Ok(())
+    }
+
+    pub(super) fn show_all_chats(&mut self, window: WindowId, folder: CanonicalDirectory) -> Result<(), HostError> {
+        self.change_frame(window, |part| part.expanded.extend([folder]))
+    }
+
+    /// Types `name` in the dialog of `window`.
+    pub(super) fn type_chat_name(&mut self, window: WindowId, name: String) {
+        if let Some(dialog) = self.window(window).and_then(|part| part.dialog.as_mut()) {
+            dialog.type_name(name);
+        }
+    }
+
+    /// Closes the dialog of `window`. What was asked of the engine goes on.
+    pub(super) fn leave_dialog(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.change_frame(window, |part| part.dialog = None)
+    }
+
+    /// `window` goes from the page `before` to `surface`: the way back from the settings leads to where it was.
+    pub(super) fn keep_way_back(&mut self, window: WindowId, before: Surface, surface: Surface) {
+        if surface.mode() == SurfaceMode::Settings
+            && before.mode() != SurfaceMode::Settings
+            && let Some(part) = self.window(window)
+        {
+            part.before_settings = Some(before);
+        }
+    }
+
+    /// The engine has the chat `session` that `window` went to, or does not.
+    pub(super) fn chat_is_there(&mut self, window: WindowId, session: &SessionId, is_there: bool) {
+        let Some(part) = self.window(window) else { return };
+        if part.misses(Some(session)) == is_there {
+            part.missing = (!is_there).then(|| session.clone());
+            self.redraw(window);
+        }
+    }
+
+    /// Where the chat of `window` is.
+    fn stop_of(&self, window: WindowId) -> Option<Stop> {
+        let chat = self.chat(window)?;
+        Some((chat.directory.clone(), chat.session.clone()))
+    }
+
+    /// Keeps where `window` is.
+    fn follow_trail(&mut self, window: WindowId) {
+        let Some(here) = self.stop_of(window) else { return };
+        if let Some(part) = self.window(window) {
+            part.trail.follow(here);
+        }
+    }
+
+    /// Where `window` was became where it is, without anybody going there.
+    fn stay_on_trail(&mut self, window: WindowId) {
+        let Some(here) = self.stop_of(window) else { return };
+        if let Some(part) = self.window(window) {
+            part.trail.stay(here);
+        }
+    }
+
+    /// The chat `window` was in before the one it is in, or after it.
+    pub(super) fn stop_beside(&mut self, window: WindowId, step: TrailStep) -> Option<Stop> {
+        self.follow_trail(window);
+        self.window(window)?.trail.step(step)
+    }
+
+    /// No window has a way back or forward any more: it begins where each is.
+    pub(super) fn trails_begin_here(&mut self) {
+        for window in self.windows() {
+            if let Some(part) = self.window(window) {
+                part.trail = Trail::default();
+            }
+        }
+    }
+}
+
 impl DesktopHost {
     /// How large every window is drawn: 1 is as it was made.
     pub(crate) fn zoom(&self) -> f32 {
@@ -234,17 +320,8 @@ impl HostCore {
     /// The data root was emptied, and with it how the windows were arranged and the chats they were in.
     pub(super) fn arrangement_cleared(&mut self) {
         self.shell.cleared();
-        self.trails_begin_here();
+        self.own::<ShellScope>().trails_begin_here();
         self.shell_effect(ShellEffect::Arranged(None)).ok();
-    }
-
-    /// No window has a way back or forward any more: it begins where each is.
-    pub(super) fn trails_begin_here(&mut self) {
-        for window in self.windows.ids() {
-            if let Some(part) = self.own::<ShellScope>().window(window) {
-                part.trail = Trail::default();
-            }
-        }
     }
 
     /// Nothing of the data root was removed after all: the windows are arranged as it still has it.
@@ -274,47 +351,14 @@ impl HostCore {
         }
     }
 
-    /// Where the chat of `window` is.
-    fn stop_of(&self, window: WindowId) -> Option<Stop> {
-        let chat = self.windows.get(&window)?.chat.as_ref()?;
-        Some((chat.directory.clone(), chat.session.clone()))
-    }
-
-    /// Keeps where `window` is.
-    fn follow_trail(&mut self, window: WindowId) {
-        let Some(here) = self.stop_of(window) else { return };
-        if let Some(part) = self.own::<ShellScope>().window(window) {
-            part.trail.follow(here);
-        }
-    }
-
-    /// The chat `window` was in before the one it is in, or after it.
-    pub(super) fn stop_beside(&mut self, window: WindowId, step: TrailStep) -> Option<Stop> {
-        self.follow_trail(window);
-        self.own::<ShellScope>().window(window)?.trail.step(step)
-    }
-
     /// The chat `window` is in became `session` without anybody going there: a new chat has begun, or the one
     /// it showed was deleted. The way back leads past that.
     pub(super) fn chat_becomes(&mut self, window: WindowId, session: Option<SessionId>) {
-        self.follow_trail(window);
+        self.own::<ShellScope>().follow_trail(window);
         if let Some(chat) = self.windows.get_mut(&window).and_then(|state| state.chat.as_mut()) {
             chat.session = session;
         }
-        let Some(here) = self.stop_of(window) else { return };
-        if let Some(part) = self.own::<ShellScope>().window(window) {
-            part.trail.stay(here);
-        }
-    }
-
-    /// The engine has the chat `session` that `window` went to, or does not.
-    pub(super) fn chat_is_there(&mut self, window: WindowId, session: &SessionId, is_there: bool) {
-        let mut own = self.own::<ShellScope>();
-        let Some(part) = own.window(window) else { return };
-        if part.misses(Some(session)) == is_there {
-            part.missing = (!is_there).then(|| session.clone());
-            self.windows.redraw(window);
-        }
+        self.own::<ShellScope>().stay_on_trail(window);
     }
 
     /// Hands the changes of the arrangement to the lane that writes them; what it does not take is offered
@@ -377,7 +421,7 @@ impl HostCore {
         }
         self.write_arrangement();
         for window in self.windows.ids() {
-            self.follow_trail(window);
+            self.own::<ShellScope>().follow_trail(window);
             self.reveal_chat(window);
             self.take_toast_away(window);
         }
@@ -440,34 +484,6 @@ impl HostCore {
         self.windows.redraw(window);
     }
 
-    /// `window` goes to `surface`: the way back from the settings leads to where it was.
-    pub(super) fn keep_way_back(&mut self, window: WindowId, surface: Surface) {
-        let Some(before) = self.windows.get(&window).map(|state| state.summary.surface) else { return };
-        if surface.mode() == SurfaceMode::Settings
-            && before.mode() != SurfaceMode::Settings
-            && let Some(part) = self.own::<ShellScope>().window(window)
-        {
-            part.before_settings = Some(before);
-        }
-    }
-
-    /// Where `window` was before it went to the settings.
-    pub(super) fn before_settings(&self, window: WindowId) -> Surface {
-        let part = self.windows.get(&window).and_then(|state| state.parts.shell().before_settings);
-        part.unwrap_or(Surface::Conversation)
-    }
-
-    /// Changes what the frame of `window` has open.
-    pub(super) fn change_frame(
-        &mut self,
-        window: WindowId,
-        change: impl FnOnce(&mut ShellWindow),
-    ) -> Result<(), HostError> {
-        change(self.own::<ShellScope>().window(window).ok_or(HostError::UnknownWindow)?);
-        self.windows.redraw(window);
-        Ok(())
-    }
-
     /// `window` says for a moment that `what` went well.
     pub(super) fn say_done(&mut self, window: WindowId, what: Message) {
         self.say(window, done(what));
@@ -476,7 +492,7 @@ impl HostCore {
     /// `window` says `toast` for a moment.
     pub(super) fn say(&mut self, window: WindowId, toast: Toast) {
         let now = self.kernel.clock.monotonic();
-        self.change_frame(window, |part| part.toast = Some((toast, now))).ok();
+        self.own::<ShellScope>().change_frame(window, |part| part.toast = Some((toast, now))).ok();
     }
 
     /// What `window` says for a moment leaves by itself.
@@ -487,36 +503,20 @@ impl HostCore {
         };
         let shown_for = self.kernel.clock.monotonic().nanos().saturating_sub(since.nanos());
         if toast.seconds().is_some_and(|seconds| shown_for >= u64::from(seconds) * 1_000_000_000) {
-            self.change_frame(window, |part| part.toast = None).ok();
+            self.own::<ShellScope>().change_frame(window, |part| part.toast = None).ok();
         }
-    }
-
-    pub(super) fn show_all_chats(&mut self, window: WindowId, folder: CanonicalDirectory) -> Result<(), HostError> {
-        self.change_frame(window, |part| part.expanded.extend([folder]))
     }
 
     /// Asks in `window` what the chat `session` is to be called.
     pub(super) fn ask_for_name(&mut self, window: WindowId, session: SessionId) -> Result<(), HostError> {
         let name = self.conversation.snapshot().chat_name(&session).unwrap_or_default();
-        self.change_frame(window, |part| part.ask(session, ChatQuestion::Rename(name)))
+        self.own::<ShellScope>().change_frame(window, |part| part.ask(session, ChatQuestion::Rename(name)))
     }
 
     /// Asks in `window` whether the chat `session` is to be deleted.
     pub(super) fn ask_to_delete(&mut self, window: WindowId, session: SessionId) -> Result<(), HostError> {
         let name = self.conversation.snapshot().chat_name(&session);
-        self.change_frame(window, |part| part.ask(session, ChatQuestion::Delete(name)))
-    }
-
-    /// Types `name` in the dialog of `window`.
-    pub(super) fn type_chat_name(&mut self, window: WindowId, name: String) {
-        if let Some(dialog) = self.own::<ShellScope>().window(window).and_then(|part| part.dialog.as_mut()) {
-            dialog.type_name(name);
-        }
-    }
-
-    /// Closes the dialog of `window`. What was asked of the engine goes on.
-    pub(super) fn leave_dialog(&mut self, window: WindowId) -> Result<(), HostError> {
-        self.change_frame(window, |part| part.dialog = None)
+        self.own::<ShellScope>().change_frame(window, |part| part.ask(session, ChatQuestion::Delete(name)))
     }
 
     /// Does what the dialog of `window` asks about. It closes once that is done, and says when it is not.
@@ -530,7 +530,7 @@ impl HostCore {
             (None, control) => control.cloned(),
         };
         let Some(engine) = engine else {
-            return self.change_frame(window, |part| part.dialog_ended(asked.number, false));
+            return self.own::<ShellScope>().change_frame(window, |part| part.dialog_ended(asked.number, false));
         };
         let (session, asked) = (asked.session.clone(), asked.number);
         let work = move || -> Settle<ShellScope> {
@@ -556,7 +556,7 @@ impl HostCore {
             }
         });
         let queued = self.submit(work).is_ok();
-        self.change_frame(window, |part| {
+        self.own::<ShellScope>().change_frame(window, |part| {
             if let Some(dialog) = part.dialog.as_mut() {
                 (dialog.is_busy, dialog.has_failed) = (queued, !queued);
             }

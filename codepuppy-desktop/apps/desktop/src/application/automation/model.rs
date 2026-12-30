@@ -83,7 +83,7 @@ impl HostCore {
     }
 
     pub(super) fn follow_questions(&mut self) -> bool {
-        let open = self.automations().questions().to_vec();
+        let open = self.automation.view().questions().to_vec();
         if open.is_empty() {
             return false;
         }

@@ -452,7 +452,9 @@ test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one t
     ["conversation/sending.rs", "impl HostCore {\n    fn forget(&mut self) {\n        std::mem::take(&mut self.approvals);\n        self.models.is_known();\n    }\n}", "mem::take", "use-case-state"],
     ["startup.rs", "impl HostCore {\n    fn is_known(&self) -> bool {\n        self.models.is_known()\n    }\n}", "fn is_known", "host-core-method"],
     ["runtimes.rs", "impl HostCore {\n    fn leak_runtime(&self) -> bool {\n        self.runtimes.drawn.is_empty()\n    }\n}", "fn leak_runtime", "host-core-method"],
-    ["data_clear/steps.rs", "impl HostCore {\n    fn wait(&mut self) {\n        self.kernel.lane(LaneName::Files).close();\n    }\n}", "self.kernel.lane", "host-core-reach"],
+    ["shell.rs", "impl HostCore {\n    fn is_arranged(&self) -> bool {\n        self.shell.is_known\n    }\n}", "fn is_arranged", "host-core-method"],
+    // It joins the windows with the kernel, so that all there is to say is what it changes of that.
+    ["data_clear/steps.rs", "impl HostCore {\n    fn wait(&mut self) {\n        self.windows.ids();\n        self.kernel.lane(LaneName::Files).close();\n    }\n}", "self.kernel.lane", "host-core-reach"],
   ] as const) {
     const changed = add(file, code)(real)
     expect(foundReal(changed), file).toEqual([expect.stringContaining(rule + " " + at(changed, file, mark))])

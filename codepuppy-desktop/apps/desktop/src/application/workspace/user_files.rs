@@ -316,7 +316,7 @@ impl HostCore {
     /// files of the project the run worked in.
     pub(super) fn follow_link_of_file(&mut self, window: WindowId, link: &str) -> Result<(), HostError> {
         let shown = self.workspace.shown_resource(window);
-        let run = shown.as_ref().and_then(|shown| self.automations().service()?.run_of_report(shown));
+        let run = shown.as_ref().and_then(|shown| self.automation.view().service()?.run_of_report(shown));
         if let Some(project) = run.map(|run| run.project.clone()) {
             let Some(path) = self.go_to(window, link_target(link, project.as_ref(), ""))? else { return Ok(()) };
             self.show_file_of(window, project.ok_or(HostError::NoWorkspace)?, path);

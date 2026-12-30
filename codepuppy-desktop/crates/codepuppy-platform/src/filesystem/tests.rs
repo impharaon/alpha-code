@@ -493,6 +493,26 @@ impl FileReplacePort for TestGitStore {
     }
 }
 
+/// The system says which file a program can still write into, by the file and not by its name: one that is moved aside
+/// while it is open, and neither one that is only read nor the new one at its place.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_a_program_can_still_write_into_is_known_wherever_it_was_moved() {
+    let scratch = Scratch::new("still-open");
+    let [file, moved] = ["a.txt", "moved.txt"].map(|name| scratch.path().join(name));
+    let is_open = || [&file, &moved].map(|path| PlatformWorkspaceFs.is_open_to_write(path));
+    std::fs::write(&file, "one").unwrap();
+    let reads = std::fs::File::open(&file).unwrap();
+    assert_eq!(is_open(), [false, false], "it is only read");
+    let writes = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+    assert_eq!(is_open(), [true, false]);
+    std::fs::rename(&file, &moved).unwrap();
+    std::fs::write(&file, "two").unwrap();
+    assert_eq!(is_open(), [false, true]);
+    drop((reads, writes));
+    assert_eq!(is_open(), [false, false]);
+}
+
 /// What is not committed is looked through first, whichever folder of the repository was chosen, and the last commit
 /// once nothing is open. A file git does not know stays here.
 #[test]

@@ -4,8 +4,6 @@
 //! folders, and the folders of an answered card are looked at before the desk decides it, so no decision
 //! waits for a disk that does not answer.
 
-use std::sync::TryLockError;
-
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, McpAppViewId, PartId};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_permissions::directory_fence::{
@@ -30,6 +28,7 @@ use super::*;
 use crate::bindings::{allowed, status};
 use crate::composition::engine::{AllowedInstallGrant, EngineToolRules};
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
+use crate::runtime::lock_at_once;
 use crate::windows::ChatSlot;
 
 /// What the desk reads and writes, for a job of the decision lane.
@@ -665,12 +664,8 @@ impl HostCore {
     /// The desk, unless a decision is on its way or an engine is about to start: then it is theirs. No frame waits for what
     /// they write, the next one looks again.
     pub(super) fn desk_at_once(&self) -> Option<MutexGuard<'_, ApprovalDesk>> {
-        match self.approvals.desk.try_lock() {
-            _ if self.kernel.lanes.decision.pending() > 0 => None,
-            Ok(desk) => Some(desk),
-            Err(TryLockError::Poisoned(desk)) => Some(desk.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
+        let is_decided = self.kernel.lanes.decision.pending() == 0;
+        is_decided.then(|| lock_at_once(&self.approvals.desk)).flatten()
     }
 
     /// Shows the connections the egress proxy holds now in every chat on screen, takes back the cards
@@ -757,7 +752,7 @@ impl HostCore {
             rules: rules.filter(|(rule, _)| rule.is_everywhere || !is_everywhere).map(row).collect(),
             is_unread: listed == Some(None),
             failed: part.kept.clone(),
-            has_folder_taken_back: self.folder_taken_back(),
+            has_folder_taken_back: self.server.keeps_a_folder_taken_back(),
         }
     }
 
@@ -1154,7 +1149,7 @@ impl DesktopHost {
     pub(super) fn submit_approval(&self, window: WindowId, answer: ApprovalAnswer) -> Result<(), HostError> {
         let core = &mut *self.core.borrow_mut();
         if let Some(video) = core.presented_upload(window) {
-            core.mark(StartupMilestone::InputReady);
+            core.kernel.mark(StartupMilestone::InputReady);
             core.answer_upload(&video, answer != ApprovalAnswer::Deny);
             return Ok(());
         }
@@ -1170,7 +1165,7 @@ impl DesktopHost {
                 }
             },
         };
-        core.mark(StartupMilestone::InputReady);
+        core.kernel.mark(StartupMilestone::InputReady);
         core.submit_decision(Some(window), target, choice)
     }
 
@@ -1833,7 +1828,7 @@ pub(super) mod tests {
                 says(TimelineEvent::PartUpserted {
                     message_id: message_id.clone(),
                     part_id: call,
-                    part: PartPayload::ToolCall(ReportedToolCall {
+                    part: PartPayload::ToolCall(Box::new(ReportedToolCall {
                         canonical_id: CanonicalToolId::new(tool).unwrap(),
                         origin: ToolOrigin::Builtin,
                         claimed_authority: ToolAuthority::NotAsserted,
@@ -1843,7 +1838,7 @@ pub(super) mod tests {
                         title: String::from("shell"),
                         summary: command.to_owned(),
                         facts: CallFacts::default(),
-                    }),
+                    })),
                 });
                 host.poll_background();
                 host.flush_background();

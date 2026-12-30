@@ -51,16 +51,19 @@ cargo test --manifest-path codepuppy-desktop/Cargo.toml -p codepuppy-desktop --t
 
 <!-- candidates: prove-candidates.ts --records -->
 
-|  | `native267` | `native267RustAi` |
-| --- | --- | --- |
-| 应用 | 240.9 MB，56 个文件 | 245.5 MB，57 个文件 |
-| 其中桌面程序 | 49.4 MB | 49.4 MB |
-| zip / dmg | 81.6 MB / 81.1 MB | 83.6 MB / 83.1 MB |
-| `build` | 1/1 通过，33 秒 | 1/1 通过，33 秒 |
-| `verify` | 1/1 通过，28 秒 | 1/1 通过，28 秒 |
-| `upgrade` | 1/1 通过，90 秒 | 1/1 通过，101 秒 |
-| `benchmarks` | 1/1 通过，399 秒 | — |
-| `journey` | 10/10 通过，43–56 秒 | 10/10 通过，46–52 秒 |
+|  | `native267` |
+| --- | --- |
+| 应用 | 647.7 MB，7281 个文件 |
+| 其中桌面程序 | 83.9 MB |
+| zip / dmg | 252.2 MB / 243.4 MB |
+| `build` | 1/1 通过，74 秒 |
+| `verify` | 1/1 通过，42 秒 |
+| `services` | 1/1 通过，226 秒 |
+| `upgrade` | 1/1 通过，193 秒 |
+| `prepare` | 1/1 通过，2 秒 |
+| `cases` | 1/1 通过，1111 秒 |
+| `benchmarks` | 1/1 通过，610 秒 |
+| `journey` | 1/1 通过，88 秒 |
 
 <!-- /candidates -->
 

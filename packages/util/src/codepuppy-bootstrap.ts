@@ -113,6 +113,11 @@ export type CodePuppyBootstrap = {
   modelTimeouts?: { headersMs: number; chunkMs: number }
   /** ADR-045 §4 的一键关(CODEPUPPY_MEMORY_INJECT_DISABLE / ALPHA_MEMORY_INJECT_DISABLE):在场 ⇒ ext 不把长期记忆带进对话;缺席 = 带 */
   memory?: { injectDisabled: true }
+  /**
+   * 用户自己的远程连接器写在哪里。在场(原生端)⇒ 就写在 `paths.userConfig` 那份文件里,没有第二份真源,围栏内也写不了那份文件;
+   * 缺席(0.3.x)⇒ 真源是 main 的 `mcp-servers/<env>.json`,那份文件里的远程条目不算(`#1381`)。
+   */
+  ownConnectors?: { inUserConfig: true }
 }
 
 export type DocumentBootstrap = {
@@ -206,7 +211,7 @@ const slot = globalThis as unknown as Record<symbol, unknown>
 export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
   const root = record(value, "")
   if (root.v !== CODEPUPPY_BOOTSTRAP_VERSION) throw new CodePuppyBootstrapError("version", "v")
-  only(root, ["v", "purpose", "paths", "registryChannel", "engine", "platform", "cloudMcp", "webSearch", "skills", "policy", "permission", "network", "switches", "sidecarGeneration", "documents", "launchers", "modelTimeouts", "memory"], "")
+  only(root, ["v", "purpose", "paths", "registryChannel", "engine", "platform", "cloudMcp", "webSearch", "skills", "policy", "permission", "network", "switches", "sidecarGeneration", "documents", "launchers", "modelTimeouts", "memory", "ownConnectors"], "")
   const paths = record(root.paths, "paths")
   only(paths, ["userData", "globalRoot", "runtimeSnapshot", "userConfig", "initialDirectory", "database", "engineConfigDirectory", "engineStorage", "standaloneConfigDirectory", "extPlugin", "extBundledManifest", "officeMcpManifest"], "paths")
   const storage = record(paths.engineStorage, "paths.engineStorage")
@@ -261,6 +266,12 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
     if (settings.injectDisabled !== true) throw new CodePuppyBootstrapError("invalid", `${at}.injectDisabled`)
     return { injectDisabled: true as const }
   })
+  const ownConnectors = optional(root, "ownConnectors", "", (value, at) => {
+    const place = record(value, at)
+    only(place, ["inUserConfig"], at)
+    if (place.inUserConfig !== true) throw new CodePuppyBootstrapError("invalid", `${at}.inUserConfig`)
+    return { inUserConfig: true as const }
+  })
   return deepFreeze({
     v: CODEPUPPY_BOOTSTRAP_VERSION,
     purpose: matching(/^(interactive|automation)$/)(root.purpose, "purpose") as CodePuppyBootstrap["purpose"],
@@ -299,6 +310,7 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
     ...(launchers === undefined ? {} : { launchers }),
     ...(modelTimeouts === undefined ? {} : { modelTimeouts }),
     ...(memory === undefined ? {} : { memory }),
+    ...(ownConnectors === undefined ? {} : { ownConnectors }),
   })
 }
 

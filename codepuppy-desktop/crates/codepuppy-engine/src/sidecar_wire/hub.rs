@@ -7,19 +7,22 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::PackageId;
-use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_extensions::admission::LedgerEntryKind;
-use codepuppy_extensions::assistant::{Found, InstallPlan, PackageKind, Publisher, Reaches};
-use codepuppy_extensions::chat_install::{ChatInstall, ChatInstallFailure, InstallFailure, Told};
+use codepuppy_extensions::assistant::{Author, InstallPlan, PackageKind, Publisher, Reaches};
+use codepuppy_extensions::chat_install::{ChatInstall, ChatInstallFailure, InstallFailure, NoInstall, Shown, Told};
 use codepuppy_extensions::connector_failure::ConnectorFailure;
+use codepuppy_extensions::container::DockerState;
 use codepuppy_extensions::governance::InstallSubject;
+use codepuppy_extensions::provenance::{NotRunning, NotRunningReason, Provenance, SourceKind};
 use codepuppy_extensions::settings::SettingKind;
+use codepuppy_extensions::sources::search::{self, Stage};
+use codepuppy_extensions::sources::searched;
 use codepuppy_extensions::standing::{ConnectorWait, Held, Standing, Works};
 use codepuppy_extensions::wants::{Want, Wanted};
 use codepuppy_storage::{RuntimeEntry, RuntimePackage};
 use serde::{Deserialize, Serialize};
 
-use super::{HubStatusItem, InstallSubjectFailure, JsonDocument, StatusObservation};
+use super::{HostReply, HubStatusItem, InstallSubjectFailure, JsonDocument, StatusObservation};
 
 const fn kind_word(kind: PackageKind) -> &'static str {
     match kind {
@@ -39,7 +42,7 @@ pub struct SourcesSearchRequest {
     pub query: String,
 }
 
-/// A place there are packages.
+/// Where a package is from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PackagePlace {
@@ -48,21 +51,30 @@ pub enum PackagePlace {
     CodexMarketplace,
     OpencodeNpm,
     McpRegistry,
+    /// The assistant made it for the user. No search finds it.
+    Created,
 }
 
-/// Those besides the catalog. This application looks in none of them.
-const ELSEWHERE: [PackagePlace; 4] = [
-    PackagePlace::ClaudeMarketplace,
-    PackagePlace::CodexMarketplace,
-    PackagePlace::OpencodeNpm,
-    PackagePlace::McpRegistry,
-];
+impl PackagePlace {
+    /// Where what came by `kind` is from. A folder and an address are no places the assistant asks.
+    const fn of(kind: SourceKind) -> Self {
+        match kind {
+            SourceKind::ClaudeMarket => Self::ClaudeMarketplace,
+            SourceKind::CodexMarket => Self::CodexMarketplace,
+            SourceKind::Npm => Self::OpencodeNpm,
+            SourceKind::Registry => Self::McpRegistry,
+            SourceKind::Own => Self::Created,
+            SourceKind::Catalog | SourceKind::Folder | SourceKind::Git => Self::Catalog,
+        }
+    }
+}
 
 /// Why one of them says nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PlaceFault {
     Network,
+    Http,
     Format,
 }
 
@@ -72,6 +84,38 @@ pub enum PlaceFault {
 pub enum PlaceAsked {
     Ok { source: PackagePlace, matched: usize, skipped: usize },
     Failed { source: PackagePlace, reason: PlaceFault, detail: String },
+}
+
+impl PlaceAsked {
+    /// What came of asking the catalog, where so many fit; `None` where there is none to look in.
+    fn catalog(matched: Option<usize>) -> Self {
+        let source = PackagePlace::Catalog;
+        matched.map_or_else(
+            || {
+                let detail = String::from("Customization catalog is unavailable");
+                Self::Failed { source, reason: PlaceFault::Format, detail }
+            },
+            |matched| Self::Ok { source, matched, skipped: 0 },
+        )
+    }
+
+    /// What came of asking another place. One that did not say all it has did not answer, whatever it said so far.
+    fn of(told: &search::Told<'_>) -> Self {
+        let source = PackagePlace::of(told.from.kind());
+        let late = || (PlaceFault::Network, String::from("the source did not finish in time"));
+        let failed = told.failed.map(|failed| {
+            let reason = match failed.stage() {
+                Stage::Connection => PlaceFault::Network,
+                Stage::Status => PlaceFault::Http,
+                Stage::Content => PlaceFault::Format,
+            };
+            (reason, failed.why.to_string())
+        });
+        match failed.or_else(|| told.is_asking.then(late)) {
+            Some((reason, detail)) => Self::Failed { source, reason, detail },
+            None => Self::Ok { source, matched: told.found, skipped: told.skipped },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -92,9 +136,51 @@ struct ImageRef {
     image: String,
 }
 
+/// Whose it is, as far as its place vouches for that.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum Account {
+    Github { account: String },
+    Domain { domain: String },
+}
+
+impl Account {
+    /// A name that anybody may have given themselves says nothing.
+    fn of(author: Author) -> Option<Self> {
+        match author {
+            Author::GitHub(account) => Some(Self::Github { account }),
+            Author::Domain(domain) => Some(Self::Domain { domain }),
+            Author::Named(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Upstream {
-    version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    npm: Option<String>,
+}
+
+impl Upstream {
+    /// Of the `version` that came of `source`.
+    fn of(version: Option<String>, source: Option<&serde_json::Value>) -> Self {
+        let said = |field: &str| {
+            let said = source?.get(field)?.as_str()?;
+            (!said.is_empty()).then(|| said.to_owned())
+        };
+        let is_of_npm = said("kind").as_deref() == Some("npm");
+        let (repository, path, server_name) = (said("repository"), said("pluginPath"), said("serverName"));
+        Self { repository, path, server_name, version, npm: said("locator").filter(|_| is_of_npm) }
+    }
 }
 
 /// A package a search found (`CandidateV1`).
@@ -108,7 +194,11 @@ pub struct Candidate {
     description: String,
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    same_as: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     installed: Option<InstalledAs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publisher: Option<Account>,
     #[serde(skip_serializing_if = "Option::is_none")]
     runs: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -124,25 +214,28 @@ pub struct Candidate {
     upstream: Upstream,
 }
 
-impl Candidate {
-    /// `found` in the catalog; `installed` says whether it is on, where it is installed.
-    pub fn of(found: Found, installed: Option<bool>) -> Self {
-        let id = found.id.as_str().to_owned();
+impl From<searched::Candidate> for Candidate {
+    fn from(candidate: searched::Candidate) -> Self {
+        let searched::Candidate { found, installed, same_as } = candidate;
+        let as_installed =
+            |(id, enabled): (PackageId, bool)| InstalledAs { package_id: id.as_str().to_owned(), enabled };
         Self {
-            installed: installed.map(|enabled| InstalledAs { package_id: id.clone(), enabled }),
-            id,
-            source: PackagePlace::Catalog,
+            upstream: Upstream::of(found.version, found.source.as_ref()),
+            id: found.id,
+            source: PackagePlace::of(found.from),
             name: found.name,
             display_name: found.shown.name,
             description: found.shown.description,
             kind: kind_word(found.kind),
+            same_as,
+            installed: installed.map(as_installed),
+            publisher: found.publisher.and_then(Account::of),
             runs: found.is_hosted.map(|is_hosted| if is_hosted { "cloud" } else { "local" }),
-            needs_login: found.is_hosted.map(|_| found.needs_login),
+            needs_login: found.is_hosted.map(|_| found.needs_sign_in || found.needs_key),
             setup: found.setup.map(JsonDocument),
             loopback_ports: found.ports,
             app_endpoints: found.app.map(|bundle_id| AppPlace { bundle_id }),
             container: found.image.map(|image| ImageRef { image }),
-            upstream: Upstream { version: found.version },
         }
     }
 }
@@ -155,34 +248,41 @@ pub struct SearchResult {
     pub query: String,
     pub sources: Vec<PlaceAsked>,
     pub candidates: Vec<Candidate>,
+    /// How it is with Docker, where one of them runs in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    docker: Option<&'static str>,
 }
 
 impl SearchResult {
-    /// What the search `search_id` for `query` `found` in the catalog; `None` where there is none to look in. `is_on`
-    /// says of a package whether it is on, where it is installed. That nobody looked anywhere else is said as well, so
-    /// that what is only there is not taken for missing.
-    pub fn of_catalog(
+    /// What the search `search_id` for `query` came to: so many `in_catalog`, `None` where there is none to look in, and
+    /// what the other places `told`. A place that did not answer is said as well, so that what is only there is not
+    /// taken for missing.
+    pub fn of<'a>(
         search_id: String,
         query: String,
-        found: Option<Vec<Found>>,
-        is_on: impl Fn(&PackageId) -> Option<bool>,
+        in_catalog: Option<usize>,
+        told: impl IntoIterator<Item = search::Told<'a>>,
+        candidates: Vec<searched::Candidate>,
     ) -> Self {
-        let failed = |source, reason, detail: &str| PlaceAsked::Failed { source, reason, detail: detail.to_owned() };
-        let catalog = found.as_ref().map_or_else(
-            || failed(PackagePlace::Catalog, PlaceFault::Format, "Customization catalog is unavailable"),
-            |found| PlaceAsked::Ok { source: PackagePlace::Catalog, matched: found.len(), skipped: 0 },
-        );
-        let elsewhere = ELSEWHERE.map(|place| failed(place, PlaceFault::Network, "This app does not search there"));
-        let candidates = found.into_iter().flatten().map(|found| {
-            let installed = is_on(&found.id);
-            Candidate::of(found, installed)
-        });
+        let elsewhere = told.into_iter().map(|told| PlaceAsked::of(&told));
         Self {
             search_id,
             query,
-            candidates: candidates.collect(),
-            sources: [catalog].into_iter().chain(elsewhere).collect(),
+            sources: [PlaceAsked::catalog(in_catalog)].into_iter().chain(elsewhere).collect(),
+            candidates: candidates.into_iter().map(Candidate::from).collect(),
+            docker: None,
         }
+    }
+
+    #[must_use]
+    fn with_docker(self, state: impl FnOnce() -> Option<DockerState>) -> Self {
+        let is_wanted = self.candidates.iter().any(|candidate| candidate.container.is_some());
+        let docker = is_wanted.then(state).flatten().map(|state| match state {
+            DockerState::Answers => "ready",
+            DockerState::Stopped | DockerState::Unclear => "not-running",
+            DockerState::Missing => "not-installed",
+        });
+        Self { docker, ..self }
     }
 }
 
@@ -191,6 +291,20 @@ impl SearchResult {
 pub enum SourcesSearchReply {
     Found { result: SearchResult },
     Failed { error: String },
+}
+
+impl HostReply {
+    /// What a search found with how it is with Docker, for which nobody asks unless something of it runs there. Any other
+    /// answer stays as it is.
+    #[must_use]
+    pub fn with_docker(self, state: impl FnOnce() -> Option<DockerState>) -> Self {
+        match self {
+            Self::SourcesSearch(SourcesSearchReply::Found { result }) => {
+                Self::SourcesSearch(SourcesSearchReply::Found { result: result.with_docker(state) })
+            }
+            other => other,
+        }
+    }
 }
 
 // ── what an install is of, and what became of it ────────────────────────────────────────────
@@ -250,7 +364,7 @@ impl From<InstallPlan> for InstallSubjectShown {
         });
         Self {
             name: plan.name,
-            source: PackagePlace::Catalog,
+            source: PackagePlace::of(plan.from),
             kind: kind_word(plan.kind),
             contents: (connectors + skills + agents + commands + tools > 0).then_some(contents),
             needs: needs.into_iter().flatten().collect(),
@@ -283,8 +397,13 @@ impl From<ChatInstallFailure> for InstallSubjectFailure {
 }
 
 impl HubInstallSubjectReply {
-    pub fn shown(plan: InstallPlan, definition: &Sha256Digest) -> Self {
-        Self::Shown { ok: true, subject: Box::new(plan.into()), reference_digest: definition.to_prefixed() }
+    pub fn of(shown: Result<Shown, NoInstall>) -> Self {
+        match shown {
+            Ok(Shown { plan, digest, .. }) => {
+                Self::Shown { ok: true, subject: Box::new(plan.into()), reference_digest: digest.to_prefixed() }
+            }
+            Err(nothing) => Self::failed(nothing.failure.into()),
+        }
     }
 
     pub const fn failed(code: InstallSubjectFailure) -> Self {
@@ -327,6 +446,47 @@ struct PackageOrigin {
     kind: PackagePlace,
 }
 
+/// Something of a package that does not run here (`PackageNotRunningV1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartNotRunning {
+    kind: &'static str,
+    source_name: String,
+    reason: &'static str,
+}
+
+impl From<&NotRunning> for PartNotRunning {
+    fn from(part: &NotRunning) -> Self {
+        let (kind, reason) = match part.reason {
+            NotRunningReason::ForeignCode => ("plugin", "native-js-plugin"),
+            NotRunningReason::AppId => ("app", "unresolved-app-id"),
+            NotRunningReason::Definition => ("definition", "invalid-definition"),
+            NotRunningReason::Missing => ("definition", "missing-entry"),
+            NotRunningReason::Trigger => ("definition", "unavailable-trigger"),
+            NotRunningReason::Protocol => ("definition", "unsupported-host-capability"),
+            NotRunningReason::Setting => ("definition", "unsupported-setting"),
+        };
+        Self { kind, source_name: part.name.clone(), reason }
+    }
+}
+
+/// What is there of a package a chat asked for, once it is installed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstalledNow {
+    /// The assistant made it for the user.
+    pub is_own: bool,
+    pub parts: Vec<InstalledPart>,
+    pub not_running: Vec<PartNotRunning>,
+}
+
+impl InstalledNow {
+    /// Of a package that is from there, with its `parts`.
+    pub fn of(from: &Provenance, parts: Vec<InstalledPart>) -> Self {
+        let not_running = from.not_running.iter().map(Into::into).collect();
+        Self { is_own: from.kind == SourceKind::Own, parts, not_running }
+    }
+}
+
 /// How an install ended (`InstallOutcomeV1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged, rename_all_fields = "camelCase")]
@@ -337,7 +497,7 @@ enum InstallOutcome {
         display_name: String,
         source: PackageOrigin,
         installed: Vec<InstalledPart>,
-        not_running: [&'static str; 0],
+        not_running: Vec<PartNotRunning>,
         #[serde(skip_serializing_if = "Option::is_none")]
         already_installed: Option<bool>,
     },
@@ -345,6 +505,8 @@ enum InstallOutcome {
         ok: bool,
         code: &'static str,
         detail: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        not_running: Option<Vec<PartNotRunning>>,
     },
 }
 
@@ -362,16 +524,18 @@ pub struct HubRequestRecord {
 }
 
 impl HubRequestRecord {
-    /// How the install goes that a tool asked for as `request`. `parts` are those of what is installed.
+    /// How the install goes that a tool asked for as `request`. `now` says what is there of it once it is installed.
     pub fn of<Q, E: InstallFailure + Clone>(
         request: String,
         install: &ChatInstall<Q, E>,
-        parts: impl FnOnce(&InstallSubject) -> Vec<InstalledPart>,
+        now: impl FnOnce(&InstallSubject) -> Option<InstalledNow>,
     ) -> Self {
         let record = Self::submitted(request, install.name.clone());
         match install.goes.told() {
             Told::OnItsWay => record,
-            Told::Installed { subject, was_there } => record.installed(&subject.id, parts(subject), was_there),
+            Told::Installed { subject, was_there } => {
+                record.installed(&subject.id, now(subject).unwrap_or_default(), was_there)
+            }
             Told::Failed(failure, detail) => record.failed(failure, detail),
         }
     }
@@ -381,16 +545,17 @@ impl HubRequestRecord {
         Self { request_id: request, stage: "submitted", display_name: name, package_id: None, outcome: None }
     }
 
-    /// It is there with its `parts`; `was_there` says that it was before anybody asked for it.
-    pub fn installed(self, package: &PackageId, parts: Vec<InstalledPart>, was_there: bool) -> Self {
+    /// It is there as `now` says; `was_there` says that it was before anybody asked for it.
+    pub fn installed(self, package: &PackageId, now: InstalledNow, was_there: bool) -> Self {
         let id = package.as_str().to_owned();
+        let kind = if now.is_own { PackagePlace::Created } else { PackagePlace::Catalog };
         let outcome = InstallOutcome::Installed {
             ok: true,
             package_id: id.clone(),
             display_name: self.display_name.clone(),
-            source: PackageOrigin { kind: PackagePlace::Catalog },
-            installed: parts,
-            not_running: [],
+            source: PackageOrigin { kind },
+            installed: now.parts,
+            not_running: now.not_running,
             already_installed: was_there.then_some(true),
         };
         Self { stage: "committed", package_id: Some(id), outcome: Some(outcome), ..self }
@@ -398,7 +563,9 @@ impl HubRequestRecord {
 
     /// Nothing was installed.
     pub fn failed(self, failure: ChatInstallFailure, detail: String) -> Self {
-        let outcome = InstallOutcome::Failed { ok: false, code: failure.code(), detail };
+        // Its tool takes the one failure only with a list of what does not run, and reads nothing in it.
+        let not_running = (failure == ChatInstallFailure::NothingRunnable).then(Vec::new);
+        let outcome = InstallOutcome::Failed { ok: false, code: failure.code(), detail, not_running };
         Self { stage: "failed", outcome: Some(outcome), ..self }
     }
 }

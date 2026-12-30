@@ -3,6 +3,12 @@
 
 use crate::connector_failure::ConnectorFailure;
 
+/// A start failed because the connector's service wants the user to sign in.
+pub const CONNECTOR_NEEDS_SIGN_IN: &str = "connector-needs-sign-in";
+/// A start failed before the connector could show anything: what runs it cannot be asked, or does
+/// not have it yet.
+pub const CONNECTOR_OUT_OF_REACH: &str = "connector-out-of-reach";
+
 /// What asking a connector came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -17,6 +23,15 @@ pub enum Verdict {
 }
 
 impl Verdict {
+    /// What a start that failed with `code` says of the connector.
+    pub fn of_failed_start(code: &str) -> Self {
+        match code {
+            CONNECTOR_OUT_OF_REACH => Self::Unknown,
+            CONNECTOR_NEEDS_SIGN_IN => Self::NeedsAuth,
+            code => Self::Failed(ConnectorFailure::of_code(code)),
+        }
+    }
+
     /// What is said of connectors that were asked together. One that failed decides before one that waits, and
     /// one nobody could tell about keeps the others from being called healthy.
     pub fn of_all(verdicts: impl IntoIterator<Item = Self>) -> Self {
@@ -33,6 +48,18 @@ impl Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_that_failed_says_what_is_missing_or_that_nobody_could_tell() {
+        for (code, verdict) in [
+            ("connector-out-of-reach", Verdict::Unknown),
+            ("connector-needs-sign-in", Verdict::NeedsAuth),
+            (ConnectorFailure::ProgramMissing.code(), Verdict::Failed(Some(ConnectorFailure::ProgramMissing))),
+            ("something else", Verdict::Failed(None)),
+        ] {
+            assert_eq!(Verdict::of_failed_start(code), verdict, "{code}");
+        }
+    }
 
     #[test]
     fn several_connectors_are_only_called_healthy_when_each_of_them_answered() {

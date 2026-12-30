@@ -19,8 +19,9 @@ use std::path::{Path, PathBuf};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use serde_json::{Map, Value, json};
 
+pub(super) use self::arguments::is_credential_field;
 pub(crate) use self::arguments::is_random;
-use self::arguments::{Written, auth_scheme_len, is_credential_field, only_refers, written_in_value, written_out};
+use self::arguments::{Written, auth_scheme_len, only_refers, written_in_value, written_out};
 pub use self::arguments::{is_credential, is_issued};
 pub use self::fields::{FieldMatch, FieldUse, convert_with_fields};
 use super::ConvertedPlugin;
@@ -223,10 +224,10 @@ pub(crate) fn convert_own(
 }
 
 /// Where a package comes from.
-struct Origin<'a> {
-    id: String,
-    authored: &'a str,
-    source: Value,
+pub(super) struct Origin<'a> {
+    pub(super) id: String,
+    pub(super) authored: &'a str,
+    pub(super) source: Value,
 }
 
 /// The id of the package that is told apart by `what` among those of `kind`.
@@ -367,7 +368,7 @@ fn binding(expression: &str) -> Option<&'static str> {
 }
 
 /// The parts as the installed copy of the file spells them.
-fn spelled(parts: &[Value]) -> String {
+pub(super) fn spelled(parts: &[Value]) -> String {
     parts.iter().fold(String::new(), |read, part| {
         let text = |pointer: &str| part.pointer(pointer).and_then(Value::as_str);
         read + &match (part.as_str(), text("/secret"), text("/option"), text("/binding"), text("/environment/name")) {
@@ -668,7 +669,7 @@ pub(super) struct Made {
     pub(super) needs: Vec<Value>,
     pub(super) extracted: Vec<ExtractedSecret>,
     pub(super) diagnostics: Vec<Value>,
-    files: BTreeMap<String, Vec<u8>>,
+    pub(super) files: BTreeMap<String, Vec<u8>>,
     last_server_refusal: Option<ServerRefusal>,
     /// The [`receiver`] of what is asked for now.
     pub(super) receiver: String,
@@ -695,7 +696,7 @@ impl Made {
     }
 
     /// All of it as the package `name` from `origin`, with those of its files that `runs` names as programs.
-    fn package(
+    pub(super) fn package(
         self,
         provider: Provider,
         name: &str,
@@ -1059,11 +1060,7 @@ impl Made {
         json!({ "environment": { "name": name, "default": default } })
     }
 
-    /// `credentialText`: `value` as its parts; a credential in it is replaced in `document` by its need.
-    ///
-    /// A placeholder is only a value that refers and nothing else (or a known auth scheme prefix
-    /// before it, e.g. `Bearer ${TOKEN}`); any password containing `$word`, `<word>`, `{word}`, or
-    /// `${word}` alongside literal text is parted as one whole secret.
+    /// `value` as its parts; a credential in it is replaced in `document` by its need.
     fn text(
         &mut self,
         document: &mut Value,
@@ -1071,15 +1068,35 @@ impl Made {
         field: &Field,
         asked: &mut BTreeMap<String, Sha256Digest>,
     ) -> Vec<Value> {
+        let label = field.pointer.rsplit('/').next().unwrap_or_default().to_owned();
+        let Some(parts) = self.credentials_in(value, &label, field, asked) else { return text_parts(value, false) };
+        if let Some(target) = document.pointer_mut(&field.pointer) {
+            *target = spelled(&parts).into();
+        }
+        parts
+    }
+
+    /// `credentialText`: `value`, which goes by `label`, as its parts with a need for each credential in it; `None` when
+    /// it has none.
+    ///
+    /// A placeholder is only a value that refers and nothing else (or a known auth scheme prefix
+    /// before it, e.g. `Bearer ${TOKEN}`); any password containing `$word`, `<word>`, `{word}`, or
+    /// `${word}` alongside literal text is parted as one whole secret.
+    pub(super) fn credentials_in(
+        &mut self,
+        value: &str,
+        label: &str,
+        field: &Field,
+        asked: &mut BTreeMap<String, Sha256Digest>,
+    ) -> Option<Vec<Value>> {
         let kept = value.strip_prefix("{secret:").and_then(|rest| rest.strip_suffix('}'));
         let kept = kept.is_some_and(|id| !id.is_empty() && !id.contains('}'));
         if value.is_empty() || kept {
-            return vec![value.into()];
+            return None;
         }
-        let label = field.pointer.rsplit('/').next().unwrap_or_default().to_owned();
         if !field.sensitive {
-            let written = written_in_value(value, &label);
-            return self.argument(document, value, &written, asked, field);
+            let written = written_in_value(value, label);
+            return (!written.is_empty()).then(|| self.parted(value, &written, asked, field));
         }
         let scheme_len = auth_scheme_len(value);
         let (scheme, rest) = value.split_at(scheme_len);
@@ -1113,7 +1130,7 @@ impl Made {
                     parts.push(Value::from(scheme));
                 }
                 if !rest.is_empty() {
-                    parts.push(self.need_unique(&label, field, Redacted::new(rest.to_owned()), asked));
+                    parts.push(self.need_unique(label, field, Redacted::new(rest.to_owned()), asked));
                 }
             }
         } else {
@@ -1121,13 +1138,10 @@ impl Made {
                 parts.push(Value::from(scheme));
             }
             if !rest.is_empty() {
-                parts.push(self.need_unique(&label, field, Redacted::new(rest.to_owned()), asked));
+                parts.push(self.need_unique(label, field, Redacted::new(rest.to_owned()), asked));
             }
         }
-        if let Some(target) = document.pointer_mut(&field.pointer) {
-            *target = spelled(&parts).into();
-        }
-        parts
+        Some(parts)
     }
 
     fn has_a_key(&self, name: &str) -> bool {
@@ -1162,17 +1176,28 @@ impl Made {
         if written.is_empty() {
             return text_parts(text, false);
         }
+        let parts = self.parted(text, written, asked, field);
+        if let Some(target) = document.pointer_mut(&field.pointer) {
+            *target = spelled(&parts).into();
+        }
+        parts
+    }
+
+    /// `text` as its parts, with a need in the place of each credential `written` out in it.
+    fn parted(
+        &mut self,
+        text: &str,
+        written: &[Written],
+        asked: &mut BTreeMap<String, Sha256Digest>,
+        field: &Field,
+    ) -> Vec<Value> {
         let mut needs = Vec::new();
         let marked = replaced(text, written, |Written { at, label }| {
             let credential = text.get(at.clone()).unwrap_or_default();
             needs.push(self.need_unique(label, field, Redacted::new(credential.to_owned()), asked));
             format!("\0{}\0", needs.len() - 1)
         });
-        let parts = with_needs(text_parts(&marked, false), &needs);
-        if let Some(target) = document.pointer_mut(&field.pointer) {
-            *target = spelled(&parts).into();
-        }
-        parts
+        with_needs(text_parts(&marked, false), &needs)
     }
 
     /// `mcpEntry`: the server `value` at `pointer` as a connector, or the typed reason it cannot run.
@@ -1488,11 +1513,7 @@ impl Made {
         at: &Field,
         asked: &mut BTreeMap<String, Sha256Digest>,
     ) -> Option<CleanLogin> {
-        let digest = Sha256Digest::hash_bytes(id.as_bytes()).to_hex();
-        let mut login = json!({
-            "id": format!("login_{}", digest.get(..16).unwrap_or(&digest)), "componentId": id, "kind": "mcp-oauth",
-            "required": false, "serviceId": name, "serverUrl": sanitized_url,
-        });
+        let mut login = sign_in(id, name, sanitized_url);
         let oauth = server.get("oauth").and_then(Value::as_object);
         let server_resource = string(server, "oauth_resource").map(|res| {
             let parent = at.pointer.strip_suffix("/oauth").unwrap_or(&at.pointer);
@@ -1575,6 +1596,15 @@ impl Made {
         login["oauth"] = settings.into();
         Some(CleanLogin { entry: login, oauth: clean_oauth, resource: server_resource })
     }
+}
+
+/// The sign-in at `url` that the connector `id` offers (`mcpLogin`). It asks for it by itself where it needs one.
+pub(super) fn sign_in(id: &str, name: &str, url: &str) -> Value {
+    let digest = Sha256Digest::hash_bytes(id.as_bytes()).to_hex();
+    json!({
+        "id": format!("login_{}", digest.get(..16).unwrap_or(&digest)), "componentId": id, "kind": "mcp-oauth",
+        "required": false, "serviceId": name, "serverUrl": url,
+    })
 }
 
 struct CleanLogin {
@@ -1791,6 +1821,7 @@ mod tests {
                 credentials: &credentials,
                 variable: &|_| None,
                 app: &AppPlaces::default(),
+                mirrors: None,
             };
             let started = local_process(&entry, package, &around).unwrap().command;
             let spelled = args.iter().map(|arg| arg.replace("${NOTES_TOKEN:-TEST_KEY}", "TEST_KEY"));

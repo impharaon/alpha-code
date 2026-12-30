@@ -14,13 +14,13 @@ pub mod tool_rules;
 
 pub use full::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, EditorChoice, FeatureAction,
-    MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, RowSave, SavedRuleView, SettingsTextField,
-    ViewProps, intent_action, view,
+    RowSave, SavedRuleView, SettingsTextField, ViewProps, intent_action, view,
 };
 pub use sections::{
     AlertKind, CAPABILITY_CLASHES, ComponentAction, ComponentId, ComponentState, ComponentView, GeneralToggle,
-    MEMORY_INJECT_KEY, MEMORY_LIMIT_KEY, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, ProblemView, SettingsSectionTab,
-    ShortcutProblem, ShortcutRecording, StartedView, StorageView, Told, VersionView, shortcut_field_key,
+    MEMORY_INJECT_KEY, MEMORY_LIMIT_KEY, MEMORY_MAX_ITEMS, MemoryCounts, MemoryDraftView, MemoryListView,
+    MemoryRowView, MemoryScopeView, MemoryView, NO_OS_SANDBOX, ProblemView, SettingsSectionTab, ShortcutProblem,
+    ShortcutRecording, StartedView, StorageView, Told, VersionView, first_waiting_memory, shortcut_field_key,
     shortcut_taken_by,
 };
 

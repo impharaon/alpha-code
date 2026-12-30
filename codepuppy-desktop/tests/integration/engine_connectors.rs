@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, PackageId, ServerConnectionKey,
-    ServerEndpoint, ServerOwner, SessionId, WindowId, WorkspaceId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, InstallScope, PackageId,
+    ServerConnectionKey, ServerEndpoint, ServerOwner, SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -33,8 +33,7 @@ use serde_json::json;
 
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::extensions_host::{
-    CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorSignIns, ConnectorTurn,
+    ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorTurn,
 };
 use codepuppy_desktop::composition::connectors::{EngineConnectorLauncher, EngineConnectors};
 use codepuppy_desktop::composition::egress::{EgressListener, KnownDestinations};
@@ -48,9 +47,15 @@ use codepuppy_desktop::runtime::{
     StartFailure, StopReport, ThreadExecutor,
 };
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
-use codepuppy_extensions::connection::{AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort};
+use codepuppy_extensions::connection::{
+    AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort, ConnectorOf, SignedIn,
+};
+use codepuppy_extensions::connector_verdict::{CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH};
+use codepuppy_extensions::key::PackageKey;
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
+use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::reach::ConnectorService;
+use codepuppy_extensions::sign_in::{AddressRefusal, SignIn, SignInCourse, SignInFault, SignInStage, SignInWish};
 use codepuppy_extensions::standing::Works;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressProxyHost, EgressTarget, ProxyFence};
@@ -72,16 +77,27 @@ struct Said {
     state: &'static str,
     /// The state a request to connect leads to; empty where the engine refuses one.
     connects_to: &'static str,
-    /// What the engine says about a connector that is not connected.
+    /// What the engine says about a connector that is not connected, or about a sign-in that failed.
     why: &'static str,
-    /// The states of the sign-in, one for each time it is asked; the last one stays.
+    /// The states of the sign-in, one for each time it is asked; the last one stays. Nothing is known of one that was
+    /// given up before the user finished it.
     sign_in: Vec<&'static str>,
+    /// What was asked for as a sign-in began, in order.
+    wishes: Vec<Value>,
     /// The connector is a process of the engine's: there is no service to sign in with.
     local: bool,
     /// A request to disconnect is refused.
     keeps: bool,
     /// The user signed in with its service, which the engine keeps until it is disconnected.
     signed_in: bool,
+    /// Asked what it knows about the sign-ins with its service, it fails.
+    unsaid: bool,
+    /// Its service asks for a sign-in as before once the user finished one.
+    stays_out: bool,
+    /// The address the browser ends at, for a sign-in that takes it from the user.
+    takes: &'static str,
+    /// Why the engine refuses what it was asked last.
+    refuses: Option<&'static str>,
     /// Where it was last said to be.
     address: String,
     /// The connectors that are processes of the engine's, when it is asked about those.
@@ -267,7 +283,12 @@ impl Said {
             }
             "PUT /api/experimental/mcp/notes" => {
                 let address = body.pointer("/config/url").and_then(Value::as_str).unwrap_or_default();
-                if *body != json!({ "config": { "type": "remote", "url": address } }) {
+                let mut config = json!({ "type": "remote", "url": address });
+                // One that is left to the user is not even listed where they have none.
+                if address == NOWHERE && body.pointer("/config/disabled").is_some() {
+                    config["disabled"] = json!(true);
+                }
+                if *body != json!({ "config": config }) {
                     return None;
                 }
                 if address == self.address {
@@ -294,17 +315,43 @@ impl Said {
                 self.signed_in = false;
                 Value::Null
             }
+            "GET /api/integration/mcp_1" if self.unsaid => return None,
             "GET /api/integration/mcp_1" => {
-                json!({ "data": { "id": "mcp_1", "methods": [{ "type": "oauth", "id": "m" }] } })
+                let held = json!({ "type": "credential", "method": "oauth", "id": "cred_1", "label": "notes" });
+                let held = if self.signed_in { vec![held] } else { Vec::new() };
+                let methods = json!([{ "type": "oauth", "id": "m" }]);
+                json!({ "data": { "id": "mcp_1", "methods": methods, "connections": held } })
+            }
+            "DELETE /api/credential/cred_1" if self.signed_in => {
+                self.signed_in = false;
+                Value::Null
             }
             "POST /api/integration/mcp_1/connect/oauth" => {
-                json!({ "data": { "attemptID": "con_1", "url": "https://notes.example/authorize?state=s" } })
+                self.wishes.push(body.clone());
+                let (page, takes) = ("https://notes.example/authorize?state=s", !self.takes.is_empty());
+                json!({ "data": { "attemptID": "con_1", "url": page, "paste": takes } })
+            }
+            "POST /api/integration/mcp_1/connect/oauth/con_1/complete" => {
+                if *body != json!({ "code": self.takes }) {
+                    // `InvalidRequestError` of `packages/server/src/handlers/integration.ts`.
+                    self.refuses = Some("This URL belongs to a different sign-in");
+                    return None;
+                }
+                self.sign_in = vec!["complete"];
+                Value::Null
             }
             "GET /api/integration/mcp_1/connect/oauth/con_1" => {
-                let state = if self.sign_in.len() > 1 { self.sign_in.remove(0) } else { self.sign_in[0] };
-                json!({ "data": { "status": state } })
+                let state = if self.sign_in.len() > 1 { self.sign_in.remove(0) } else { *self.sign_in.first()? };
+                if state == "complete" && self.state == "needs_auth" && !self.stays_out {
+                    // It connects by itself then.
+                    (self.state, self.signed_in) = ("connected", true);
+                }
+                json!({ "data": { "status": state, "message": self.why } })
             }
-            "DELETE /api/integration/mcp_1/connect/oauth/con_1" => Value::Null,
+            "DELETE /api/integration/mcp_1/connect/oauth/con_1" => {
+                self.sign_in.retain(|state| *state == "complete");
+                Value::Null
+            }
             _ => return None,
         })
     }
@@ -363,16 +410,22 @@ impl Engine {
                 let Some(engine) = served.upgrade() else { return };
                 let line = line.trim_end().trim_end_matches(" HTTP/1.1").to_owned();
                 let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let (answer, drop_response) = {
+                let (answer, refuses, drop_response) = {
                     let mut said = engine.said.lock().unwrap();
                     let answer = said.answer(&line, &body);
                     let drop_response = said.runs.as_ref().is_some_and(|runs| runs.drop_response);
-                    (answer, drop_response)
+                    (answer, said.refuses.take(), drop_response)
                 };
                 if drop_response {
                     continue;
                 }
-                let status = if answer.is_some() { "200 OK" } else { "404 Not Found" };
+                let status = match (&answer, refuses) {
+                    (Some(_), _) => "200 OK",
+                    (None, Some(_)) => "400 Bad Request",
+                    (None, None) => "404 Not Found",
+                };
+                let refused = |words| json!({ "_tag": "InvalidRequestError", "message": words });
+                let answer = answer.or_else(|| refuses.map(refused));
                 let body =
                     answer.filter(|answer| !answer.is_null()).map_or_else(String::new, |answer| answer.to_string());
                 let length = body.len();
@@ -521,27 +574,212 @@ fn desk_with(
 
 fn request() -> AuthorizationRequest {
     AuthorizationRequest {
-        package: PackageId::new(PACKAGE).unwrap(),
-        entry_id: "mcp:notes".into(),
+        of: ConnectorOf::Package {
+            package: PackageKey { id: PackageId::new(PACKAGE).unwrap(), scope: InstallScope::Global },
+            entry: "mcp:notes".into(),
+            login: LoginNeed { service_id: "notes".into(), server_url: ADDRESS.into() },
+        },
         name: "notes".into(),
         project: None,
         connector: "Notes".into(),
-        login: LoginNeed { service_id: "notes".into(), server_url: ADDRESS.into() },
     }
+}
+
+/// The sign-in of `request` that nobody watches.
+fn authorize(desk: &Desk, request: &AuthorizationRequest) -> Result<SignedIn, AuthorizationFailure> {
+    desk.connectors.authorize_in_turn(desk.connectors.take_turn(), request, &SignInCourse::default())
 }
 
 #[test]
 fn the_engine_signs_in_to_a_connector_it_did_not_know_yet_and_keeps_the_credential() {
     let engine = Engine::start(Said { sign_in: vec!["pending", "complete"], ..Said::default() });
     let desk = desk("sign-in", &engine);
-    let account = desk.connectors.authorize(&request()).unwrap();
+    let SignedIn { account, is_confirmed } = authorize(&desk, &request()).unwrap();
+    assert!(is_confirmed, "there was nothing to take back");
     assert_eq!((account.service_id.as_str(), account.account_label.as_str()), ("notes", "Notes"));
     assert_eq!(*engine.pages.lock().unwrap(), ["https://notes.example/authorize?state=s"]);
     let asked = ["PUT /api/experimental/mcp/notes", "POST /api/integration/mcp_1/connect/oauth"];
     assert_eq!(engine.done(), asked, "a finished sign-in is not given up");
+}
 
-    engine.said.lock().unwrap().sign_in = vec!["failed"];
-    assert_eq!(desk.connectors.authorize(&request()), Err(AuthorizationFailure::Refused));
+fn until(what: &str, is_so: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while !is_so() {
+        assert!(Instant::now() < until, "{what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The sign-in `course` with the service of the connector `notes`, once the user has its page.
+fn signs_in(desk: &Desk, course: &SignInCourse) -> thread::JoinHandle<Result<SignedIn, AuthorizationFailure>> {
+    let (connectors, turn, own) = (Arc::clone(&desk.connectors), desk.connectors.take_turn(), course.clone());
+    let signs_in = thread::spawn(move || connectors.authorize_in_turn(turn, &request(), &own));
+    until("no page was shown", || matches!(course.now().stage(), SignInStage::InBrowser { .. }));
+    signs_in
+}
+
+const SIGN_IN: &str = "POST /api/integration/mcp_1/connect/oauth";
+/// What a sign-out has the engine do with the connector.
+const LEAVES: [&str; 2] = ["POST /api/experimental/mcp/notes/disconnect", "POST /api/experimental/mcp/notes/connect"];
+const GIVE_UP: &str = "DELETE /api/integration/mcp_1/connect/oauth/con_1";
+
+/// The browser that finished the sign-in and did not find its way back: the user opens the page again, or hands in the
+/// address it ended at.
+#[test]
+fn a_page_is_opened_again_and_the_address_the_browser_ended_at_ends_the_sign_in() {
+    const BACK: &str = "http://127.0.0.1:19876/callback?code=c&state=s";
+    let said = Said { state: "needs_auth", sign_in: vec!["pending"], takes: BACK, ..Said::default() };
+    let engine = Engine::start(said);
+    let desk = desk("handed-in", &engine);
+    let course = SignInCourse::default();
+    let waiting = signs_in(&desk, &course);
+    assert_eq!(course.now().stage(), &SignInStage::InBrowser { takes_address: true });
+    assert!(course.ask(SignInWish::OpenAgain));
+    until("the page is not shown again", || engine.pages.lock().unwrap().len() == 2);
+
+    let hands_in = |address: &str| course.ask(SignInWish::HandIn(Redacted::new(address.to_owned())));
+    assert!(hands_in("http://127.0.0.1:19876/callback?code=c&state=another"));
+    until("nobody says that it was not taken", || course.now().refused() == Some(AddressRefusal::OfAnother));
+    assert!(!waiting.is_finished(), "it goes on");
+    assert!(hands_in(&format!(" {BACK}\n")));
+    waiting.join().unwrap().unwrap();
+    assert_eq!(engine.said.lock().unwrap().state, "connected");
+    assert!(!engine.done().contains(&GIVE_UP.to_owned()), "a finished sign-in is not given up");
+}
+
+#[test]
+fn a_sign_in_the_user_gives_up_ends_in_the_engine_as_well() {
+    let engine = Engine::start(Said { state: "needs_auth", sign_in: vec!["pending"], ..Said::default() });
+    let desk = desk("given-up", &engine);
+    let course = SignInCourse::default();
+    let waiting = signs_in(&desk, &course);
+    assert!(course.ask(SignInWish::GiveUp));
+    assert_eq!(waiting.join().unwrap(), Err(AuthorizationFailure::Cancelled));
+    assert_eq!(engine.done(), [SIGN_IN, GIVE_UP]);
+}
+
+/// The service takes its time for the page, and the user is not shown one they gave up meanwhile.
+#[test]
+fn no_page_opens_for_a_sign_in_that_was_given_up_by_then() {
+    let engine = Engine::start(Said { state: "needs_auth", sign_in: vec!["pending"], ..Said::default() });
+    let desk = desk("given-up-first", &engine);
+    let (course, turn) = (SignInCourse::default(), desk.connectors.take_turn());
+    assert!(course.ask(SignInWish::GiveUp));
+    let given_up = desk.connectors.authorize_in_turn(turn, &request(), &course);
+    assert_eq!(given_up, Err(AuthorizationFailure::Cancelled));
+    assert_eq!((engine.pages.lock().unwrap().len(), engine.done()), (0, vec![SIGN_IN.to_owned(), GIVE_UP.to_owned()]));
+}
+
+/// The browser had come back as the user gave up. The engine keeps what they finished, so it counts.
+#[test]
+fn a_sign_in_the_user_finished_as_they_gave_it_up_counts() {
+    let states = vec!["pending", "pending", "pending", "complete"];
+    let engine = Engine::start(Said { state: "needs_auth", sign_in: states, ..Said::default() });
+    let desk = desk("finished-first", &engine);
+    let (course, turn) = (SignInCourse::default(), desk.connectors.take_turn());
+    assert!(course.ask(SignInWish::GiveUp));
+    assert!(desk.connectors.authorize_in_turn(turn, &request(), &course).is_ok());
+    assert!(engine.said.lock().unwrap().signed_in);
+}
+
+/// What the engine says of the end is what the user is told, and one they finished is none if the service asks for it as
+/// before.
+#[test]
+fn a_sign_in_that_came_to_nothing_says_why() {
+    let denied = "[codepuppy:access_denied] Authorization was denied";
+    let refused = "[codepuppy:invalid_client] The provider rejected this connector's OAuth client";
+    for (state, why, end) in [
+        ("failed", denied, Some((SignInFault::Denied, "access_denied: Authorization was denied"))),
+        (
+            "failed",
+            refused,
+            Some((SignInFault::ClientInvalid, "invalid_client: The provider rejected this connector's OAuth client")),
+        ),
+        ("failed", "[codepuppy:cancelled] Authorization was cancelled", None),
+        ("expired", "", Some((SignInFault::Expired, "expired"))),
+        ("complete", "HTTP 401", Some((SignInFault::StillWanted, "needs_auth: HTTP 401"))),
+    ] {
+        let said = Said { state: "needs_auth", sign_in: vec![state], why, stays_out: true, ..Said::default() };
+        let engine = Engine::start(said);
+        let desk = desk("came-to-nothing", &engine);
+        let failure = authorize(&desk, &request()).unwrap_err();
+        let told = match &failure {
+            AuthorizationFailure::Failed(failure) => Some((failure.fault, failure.diagnosis())),
+            AuthorizationFailure::Cancelled => None,
+        };
+        assert_eq!(told, end.map(|(fault, passed_on)| (fault, passed_on.to_owned())), "{state} {why}");
+    }
+}
+
+/// The service does not take the client this app registered there, or the user wants another account: the engine
+/// registers another one. Nothing of what is signed in goes before that: the user may still give it up.
+#[test]
+fn a_sign_in_that_begins_anew_has_the_engine_register_there_again_and_takes_nothing_away_before() {
+    let anew = json!({ "methodID": "m", "answer": { "codepuppy.anew": true } });
+    for (sign_in, wish) in [(SignIn::default(), json!({ "methodID": "m" })), (SignIn::anew(), anew)] {
+        let said = Said { state: "connected", signed_in: true, sign_in: vec!["complete"], ..Said::default() };
+        let engine = Engine::start(said);
+        let desk = desk("anew", &engine);
+        let (course, turn) = (SignInCourse::new(sign_in, || {}), desk.connectors.take_turn());
+        let signed_in = desk.connectors.authorize_in_turn(turn, &request(), &course).unwrap();
+        assert!(!signed_in.is_confirmed, "this engine cannot say what the service said of the sign-in before");
+        assert_eq!((engine.done(), &engine.said.lock().unwrap().wishes), (vec![SIGN_IN.to_owned()], &vec![wish]));
+    }
+}
+
+/// The engine has the service take back what it gave and forgets that, and the connector asks for a sign-in from then on.
+/// One that is off stays so.
+#[test]
+fn a_sign_out_ends_the_sign_in_in_the_engine_and_leaves_the_connector_as_it_was() {
+    let said = || Said { state: "connected", signed_in: true, connects_to: "needs_auth", ..Said::default() };
+    let engine = Engine::start(said());
+    let desk_of_it = desk("signs-out", &engine);
+    assert_eq!(desk_of_it.connectors.sign_out(&request()), Ok(false), "this engine cannot say what the service said");
+    assert_eq!(engine.done(), LEAVES);
+    let now = engine.said.lock().unwrap();
+    assert_eq!((now.state, now.signed_in), ("needs_auth", false));
+    drop(now);
+
+    // The engine does not do it: nobody is told that they are signed out.
+    let engine = Engine::start(Said { keeps: true, ..said() });
+    let desk = desk("stays-in", &engine);
+    let failure = desk.connectors.sign_out(&request()).unwrap_err();
+    assert_eq!(failure.fault, SignInFault::OutOfReach);
+    assert!(engine.said.lock().unwrap().signed_in);
+}
+
+/// A connector the user wrote into the configuration the engine has from there. The sign-in is with that as it stands, and
+/// so is the way out: nobody tells the engine of another one. Whether it keeps a sign-in it says with how the connector is.
+#[test]
+fn the_user_signs_in_to_a_connector_of_their_own_and_out_of_it_as_the_engine_has_it() {
+    let own = |name: &str| {
+        let written = Sha256Digest::hash_bytes(b"as it is written");
+        let of = ConnectorOf::Written { name: name.into(), written };
+        AuthorizationRequest { of, name: name.into(), project: None, connector: name.into() }
+    };
+    let sign_in = vec!["pending", "complete"];
+    let engine = Engine::start(Said { state: "needs_auth", connects_to: "needs_auth", sign_in, ..Said::default() });
+    let desk = desk("own-account", &engine);
+    let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let says = || launcher.listed(&[], &[String::from("notes")]).map(|listed| listed.written);
+    assert_eq!(says(), Some(vec![(Works::NeedsSignIn, Some(false))]));
+    assert_eq!(authorize(&desk, &own("notes")).unwrap().account.service_id, "notes");
+    assert_eq!((engine.done(), says()), (vec![SIGN_IN.to_owned()], Some(vec![(Works::Yes, Some(true))])));
+    // It fails to say so once, which is no answer.
+    for (unsaid, is_signed_in) in [(true, None), (false, Some(true))] {
+        engine.said.lock().unwrap().unsaid = unsaid;
+        assert_eq!(says(), Some(vec![(Works::Yes, is_signed_in)]));
+    }
+    assert_eq!(desk.connectors.sign_out(&own("notes")), Ok(false), "this engine cannot say what the service said");
+    let asks = Some(vec![(Works::NeedsSignIn, Some(false))]);
+    assert_eq!((engine.done(), says()), (LEAVES.map(String::from).to_vec(), asks));
+    assert_eq!(engine.said.lock().unwrap().done_in, ["/work"; 3]);
+
+    // One it does not have stays as unknown to it.
+    let unknown = authorize(&desk, &own("another")).unwrap_err();
+    assert!(matches!(unknown, AuthorizationFailure::Failed(failure) if failure.fault == SignInFault::OutOfReach));
+    assert_eq!(engine.done(), Vec::<String>::new());
 }
 
 #[test]
@@ -553,7 +791,7 @@ fn a_sign_in_is_for_the_connector_of_the_project_it_was_asked_for() {
             project: project.map(|folder| CanonicalDirectory::new(folder).unwrap()),
             ..request()
         };
-        desk.connectors.authorize(&request).unwrap();
+        authorize(&desk, &request).unwrap();
         let told = engine.said.lock().unwrap().done_in[0].clone();
         assert_eq!(told, project.unwrap_or_default(), "the engine has one of that name for everybody and one here");
     }
@@ -564,20 +802,16 @@ fn a_later_sign_in_ends_the_one_whose_page_was_closed() {
     let engine = Engine::start(Said { state: "needs_auth", sign_in: vec!["pending"], ..Said::default() });
     let desk = desk("closed-page", &engine);
     let (waits, skipped) = (desk.connectors.take_turn(), desk.connectors.take_turn());
-    assert_eq!(desk.connectors.authorize_in_turn(waits, &request()), Err(AuthorizationFailure::Cancelled));
+    let course = SignInCourse::default();
+    assert_eq!(desk.connectors.authorize_in_turn(waits, &request(), &course), Err(AuthorizationFailure::Cancelled));
     assert_eq!(engine.done(), Vec::<String>::new(), "its turn was over before it began");
 
     let connectors = Arc::clone(&desk.connectors);
-    let waiting = thread::spawn(move || connectors.authorize_in_turn(skipped, &request()));
-    let until = Instant::now() + Duration::from_secs(30);
-    while engine.pages.lock().unwrap().is_empty() {
-        assert!(Instant::now() < until, "no page was shown");
-        thread::sleep(Duration::from_millis(5));
-    }
+    let waiting = thread::spawn(move || connectors.authorize_in_turn(skipped, &request(), &course));
+    until("no page was shown", || !engine.pages.lock().unwrap().is_empty());
     desk.connectors.take_turn();
     assert_eq!(waiting.join().unwrap(), Err(AuthorizationFailure::Cancelled));
-    let given_up = "DELETE /api/integration/mcp_1/connect/oauth/con_1";
-    assert_eq!(engine.done().last().map(String::as_str), Some(given_up));
+    assert_eq!(engine.done().last().map(String::as_str), Some(GIVE_UP));
 }
 
 /// What a test of the connector `notes` is started from.
@@ -609,7 +843,7 @@ fn launch_of(desk: &Desk) -> (ConnectorLaunch, StartContext) {
         grants: Vec::new(),
     };
     let connector = connector_definitions(&[entry()], &[]).remove(0);
-    let launch = ConnectorLaunch { package, connector, credentials: BTreeMap::new(), directory: None };
+    let launch = ConnectorLaunch { package, connector, credentials: BTreeMap::new(), directory: None, mirrors: None };
     let base = KeyBase::local(BuildChannel::Dev, DataRootKey::of_path(&desk.root));
     let context = StartContext {
         key: ResourceKey::new(
@@ -794,6 +1028,38 @@ fn a_connector_ends_with_its_package_and_comes_back_with_it_without_a_new_sign_i
     }
 }
 
+/// The user has written one of the name a connector of a package runs under, and the engine runs theirs there. Where the
+/// package's ends, only what the engine was told of that goes: theirs is not disconnected, nor removed. From then on what
+/// is there under the name is the user's.
+#[test]
+fn a_connector_that_ends_under_a_name_the_user_has_taken_ends_nothing_of_theirs() {
+    let engine = Engine::start(Said::default());
+    let desk = desk("gives-way", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (launch, context) = launch_of(&desk);
+    launcher.launch(&launch, &context).err().unwrap();
+    let work = CanonicalDirectory::new("/work").unwrap();
+    let name = String::from("notes");
+    let theirs = || launcher.listed(&[], std::slice::from_ref(&name)).unwrap().written[0].0;
+    for local in [true, false] {
+        let said = Said { connects_to: "connected", local, signed_in: true, ..Said::default() };
+        *engine.said.lock().unwrap() = said;
+        launcher.leave_to_the_user(BTreeSet::new());
+        launcher.opened(std::slice::from_ref(&work), std::slice::from_ref(&launch));
+        assert_eq!((engine.done(), engine.said.lock().unwrap().state), (vec![ADD.to_owned()], "connected"));
+
+        launcher.leave_to_the_user(BTreeSet::from([name.clone()]));
+        assert_eq!(theirs(), Works::Unseen, "what is there was told of the package's");
+        assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
+        assert_eq!((engine.done(), &*engine.said.lock().unwrap().address), (vec![ADD.to_owned()], NOWHERE));
+        // The engine goes by what the user wrote, whatever it was told before.
+        engine.said.lock().unwrap().state = "connected";
+        assert_eq!(theirs(), Works::Yes);
+        assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
+        assert_eq!(engine.done(), Vec::<String>::new(), "it ends once");
+    }
+}
+
 /// A package that waits for another sign-in is out of use until then, and so is its connector.
 #[test]
 fn a_connector_that_is_off_can_be_signed_in_to_and_stays_off_until_its_package_is_in_use() {
@@ -806,11 +1072,9 @@ fn a_connector_that_is_off_can_be_signed_in_to_and_stays_off_until_its_package_i
     assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
     assert_eq!(engine.done(), [ADD, ADD]);
 
-    const SIGN_IN: &str = "POST /api/integration/mcp_1/connect/oauth";
-    const GIVE_UP: &str = "DELETE /api/integration/mcp_1/connect/oauth/con_1";
     for (ends, asked) in [("failed", &[ADD, SIGN_IN, GIVE_UP, ADD][..]), ("complete", &[ADD, SIGN_IN, ADD][..])] {
         engine.said.lock().unwrap().sign_in = vec![ends];
-        assert_eq!(desk.connectors.authorize(&request()).is_ok(), ends == "complete");
+        assert_eq!(authorize(&desk, &request()).is_ok(), ends == "complete");
         assert_eq!(engine.done(), asked, "{ends}");
         assert_eq!(engine.said.lock().unwrap().address, NOWHERE, "{ends}");
     }
@@ -853,7 +1117,7 @@ fn process(id: &str, name: &str, scope: RuntimeScope, key: Option<&str>) -> Conn
     };
     let connector = connector_definitions(&[entry], &[need]).remove(0);
     let credentials = key.map(|key| ("key".to_owned(), Redacted::new(key.to_owned()))).into_iter().collect();
-    ConnectorLaunch { package, connector, credentials, directory: None }
+    ConnectorLaunch { package, connector, credentials, directory: None, mirrors: None }
 }
 
 fn turn_of(launch: &ConnectorLaunch, is_on: bool) -> ConnectorTurn {
@@ -912,9 +1176,51 @@ fn a_connector_that_is_a_process_runs_wherever_its_package_applies_and_nowhere_o
     launcher.follow(&[turn_of(&global(Some("FAKE-2")), true)], &[global(Some("FAKE-2"))]);
     assert!(told("/work/site", "FAKE-2") && told("/other", "FAKE-2"));
 
+    // It downloads from where the application says.
+    let registry = || {
+        let engine = engine.said.lock().unwrap();
+        let config = engine.runs.as_ref().unwrap().config("/other", "notes").unwrap();
+        config["environment"].get("npm_config_registry").cloned()
+    };
+    assert_eq!(registry(), None);
+    let in_china = ConnectorLaunch { mirrors: DownloadMirrors::of("zh"), ..global(Some("FAKE-2")) };
+    launcher.follow(&[turn_of(&in_china, true)], std::slice::from_ref(&in_china));
+    assert_eq!(registry(), Some(json!("https://registry.npmmirror.com")));
+    assert!(told("/other", "FAKE-2"));
+
     // Without the key it cannot do without, it does not go on with the one it had.
     launcher.follow(&[turn_of(&global(None), true)], &[global(None)]);
     assert!(engine.said.lock().unwrap().runs.as_ref().unwrap().held.is_empty());
+}
+
+/// Where the settings of a project name a registry, npm takes that one there: what is told by a variable would count
+/// over it.
+#[test]
+fn a_connector_downloads_from_where_the_user_set_it_to_and_else_from_where_the_application_says() {
+    let shop = std::env::temp_dir().join("cp-connectors-registry").join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::write(shop.with_file_name(".npmrc"), "registry=https://own.example/\n").unwrap();
+    let shop: &'static str = String::leak(shop.to_str().unwrap().to_owned());
+    let runs = Runs { folders: vec![shop, "/other"], ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("registries", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (_, context) = launch_of(&desk);
+    let in_china = ConnectorLaunch {
+        mirrors: DownloadMirrors::of("zh"),
+        ..process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"))
+    };
+    let used = ConnectorLaunch { directory: Some(CanonicalDirectory::new("/other").unwrap()), ..in_china.clone() };
+    launcher.launch(&used, &context).unwrap();
+    launcher.follow(&[turn_of(&in_china, true)], std::slice::from_ref(&in_china));
+    let told = |folder: &str| {
+        let engine = engine.said.lock().unwrap();
+        let config = engine.runs.as_ref().unwrap().config(folder, "notes").unwrap();
+        ["npm_config_registry", "PIP_INDEX_URL"].map(|name| config["environment"].get(name).cloned())
+    };
+    let (npm, python) = ("https://registry.npmmirror.com", "https://pypi.tuna.tsinghua.edu.cn/simple");
+    assert_eq!(told("/other"), [Some(json!(npm)), Some(json!(python))]);
+    assert_eq!(told(shop), [None, Some(json!(python))]);
 }
 
 #[test]
@@ -1028,7 +1334,7 @@ fn the_engine_says_how_the_connectors_are_that_it_was_told_of_as_they_are_set_no
     // Of those the user has in the configuration it says how they are as well, and of no package under such a name.
     let own = ["tracker", "notes", "nowhere"].map(String::from);
     let of_the_user = |on: &[ConnectorLaunch]| launcher.listed(on, &own).map(|listed| listed.written);
-    let says_so = |tracker| Some(vec![tracker, Works::Unseen, Works::Unseen]);
+    let says_so = |tracker| Some([tracker, Works::Unseen, Works::Unseen].map(|works| (works, Some(false))).to_vec());
     assert_eq!((of_the_user(&on), of_the_user(&[])), (says_so(Works::Failed(None)), says_so(Works::Failed(None))));
     for path in ["/work/a", "/work/b"] {
         let mut said = engine.said.lock().unwrap();
@@ -1038,6 +1344,38 @@ fn the_engine_says_how_the_connectors_are_that_it_was_told_of_as_they_are_set_no
         assert_eq!(of_the_user(&[]), says_so(if is_everywhere { Works::Yes } else { Works::Failed(None) }), "{path}");
     }
     assert_eq!(engine.done(), Vec::<String>::new(), "to ask does nothing");
+}
+
+/// A connector of the user's own is started once more in the folder that is asked for, also in one the engine is only
+/// opening for that. An answer that does not come says nothing of the start, which goes on. No engine is started for it.
+#[test]
+fn a_connector_of_the_users_own_is_started_once_more_where_that_is_asked_for() {
+    let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
+    let own = |path: &str| {
+        let entry = json!({ "type": "local", "command": ["my-tracker"] });
+        ((path.to_owned(), String::from("tracker")), (entry, "failed"))
+    };
+    let runs = Runs {
+        folders: vec!["/work/site", "/work/new"],
+        opening: BTreeMap::from([("/work/new", 2)]),
+        held: ["/work/site", "/work/new"].map(own).into(),
+        ..Runs::default()
+    };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("once-more", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    assert!(!launcher.start_again("tracker", &folder("/work/site")));
+    assert_eq!(engine.starts.load(Ordering::SeqCst), 0);
+
+    let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+    for path in ["/work/site", "/work/new"] {
+        assert!(launcher.start_again("tracker", &folder(path)), "{path}");
+        assert_eq!(engine.done(), [format!("connect tracker in {path}")]);
+    }
+    assert!(!launcher.start_again("notes", &folder("/work/site")), "it knows none of that name");
+    engine.said.lock().unwrap().runs.as_mut().unwrap().drop_connect_answer_as = Some(("pending", ""));
+    assert!(launcher.start_again("tracker", &folder("/work/site")));
+    assert_eq!(engine.done(), ["connect tracker in /work/site"]);
 }
 
 /// An engine that does not say what a folder has, or has not opened it in time, did not say that the name is free.
@@ -1372,12 +1710,15 @@ fn a_package_is_neither_tested_nor_signed_in_to_through_a_connector_of_the_users
     let launch = ConnectorLaunch { directory: Some(site.clone()), ..launch };
     let tested = EngineConnectorLauncher(Arc::clone(&desk.connectors)).launch(&launch, &context);
     let request = AuthorizationRequest { project: Some(site), ..request() };
-    let signed_in = desk.connectors.authorize(&request);
+    let fault = match authorize(&desk, &request) {
+        Err(AuthorizationFailure::Failed(failure)) => Some(failure.fault),
+        Ok(_) | Err(AuthorizationFailure::Cancelled) => None,
+    };
     let said = engine.said.lock().unwrap();
     let stands = said.runs.as_ref().unwrap().config("/work/site", "notes").cloned();
     assert_eq!(
-        (tested.err().map(|failure| failure.code.as_str().to_owned()), signed_in.err(), stands),
-        (Some(CONNECTOR_OUT_OF_REACH.to_owned()), Some(AuthorizationFailure::Refused), Some(own))
+        (tested.err().map(|failure| failure.code.as_str().to_owned()), fault, stands),
+        (Some(CONNECTOR_OUT_OF_REACH.to_owned()), Some(SignInFault::OutOfReach), Some(own))
     );
 }
 

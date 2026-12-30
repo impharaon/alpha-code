@@ -18,7 +18,7 @@ mod taken_back;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::{AccountId, MessageId, SessionId, WindowId};
+use codepuppy_contracts::entities::{MessageId, SessionId, WindowId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
@@ -29,17 +29,18 @@ use serde::{Deserialize, Serialize};
 use crate::called::{self, KeptCall};
 use crate::comments::{Claim, CommentWriting, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
-use crate::left_by_another::{AccountSeen, Left};
+use crate::left_by_another::{AccountSeen, Left, Whose};
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::outgoing::{ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::service::PreparedPrompt;
+use crate::stopped::{self, StoppedTurn};
 use crate::{
     AttachmentRef, CommandSent, Draft, DraftKey, GoesOn, LastModel, LastPress, ModelPick, Press, SessionService,
     Snapshot, SubmissionRecord, SubmissionState,
 };
 
 /// `v` of the document this build reads and writes. It reads no other one.
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 
 /// A message the user edits in a composer, and what that had before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +248,8 @@ impl From<PersistedRepeated> for Repeated {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PersistedUnclear {
     pressed: Press,
+    #[serde(default)]
+    pub(crate) whose: Whose,
     submission: PromptSubmissionSnapshot,
     draft: Draft,
     comments: PersistedClaim,
@@ -261,6 +264,7 @@ impl From<&Unclear> for PersistedUnclear {
     fn from(u: &Unclear) -> Self {
         Self {
             pressed: u.pressed,
+            whose: u.whose.clone(),
             submission: u.submission.clone(),
             draft: u.draft.clone(),
             comments: PersistedClaim::from(&u.comments),
@@ -274,6 +278,7 @@ impl From<PersistedUnclear> for Unclear {
     fn from(u: PersistedUnclear) -> Self {
         Self {
             pressed: u.pressed,
+            whose: u.whose,
             submission: u.submission,
             draft: u.draft,
             comments: Claim::from(u.comments),
@@ -288,6 +293,8 @@ impl From<PersistedUnclear> for Unclear {
 pub(crate) struct PersistedOutgoing {
     pub(crate) key: DraftKey,
     pub(crate) pressed: Press,
+    #[serde(default)]
+    pub(crate) whose: Whose,
     pub(crate) submission: PromptSubmissionSnapshot,
     pub(crate) confirmed: Draft,
     #[serde(default)]
@@ -316,6 +323,7 @@ impl PersistedOutgoing {
         Self {
             key: rec.key.clone(),
             pressed: rec.pressed,
+            whose: rec.whose.clone(),
             submission: rec.submission.clone(),
             confirmed: rec.confirmed.clone(),
             comments: PersistedClaim::from(&rec.comments),
@@ -335,6 +343,7 @@ impl PersistedOutgoing {
         OutgoingRecord {
             key: self.key,
             pressed: self.pressed,
+            whose: self.whose,
             submission: self.submission,
             confirmed: self.confirmed,
             comments: Claim::from(self.comments),
@@ -352,6 +361,7 @@ impl PersistedOutgoing {
             held_since: None,
             saved_for: None,
             disk_dirty: false,
+            is_unwritten: false,
             active_step: None,
             failures: 0,
             retry_at_ms: None,
@@ -392,8 +402,14 @@ pub(crate) struct Written {
     before_edit: Option<Aside>,
 }
 
+/// Whether the user sees anything in `draft` and its `comments` that they wrote or attached.
+fn is_seen(draft: &Draft, comments: &[ReviewComment]) -> bool {
+    draft.says_something() || !comments.is_empty()
+}
+
+/// Whether there is anything of the user in them, whether they see it yet or not.
 fn has_content(draft: &Draft, comments: &[ReviewComment]) -> bool {
-    !draft.text.trim().is_empty() || !draft.attachments.is_empty() || !comments.is_empty()
+    is_seen(draft, comments) || draft.is_unseen()
 }
 
 impl Written {
@@ -453,6 +469,7 @@ impl Written {
             self.comments.retain(|comment| !sent.taken().iter().any(|taken| taken.is_same_revision(comment)));
         }
         self.draft.prune_revisions();
+        self.draft.awaits_files_of.retain(|id| !is_taken(id));
         self.draft.loses_agent_of(is_gone);
         self.back.retain(|repeated| !is_gone(&repeated.message));
         self.unclear.retain(|sent| !is_gone(&sent.submission.message_id));
@@ -489,6 +506,19 @@ struct KeptDraft {
     written: Written,
 }
 
+impl KeptDraft {
+    /// Takes the messages `over` out of it. Whether something is left that somebody wrote.
+    fn is_left_without(&mut self, over: &BTreeSet<MessageId>) -> bool {
+        if !self.written.back.iter().any(|repeated| over.contains(&repeated.message)) {
+            return true;
+        }
+        self.written.lose(|id| over.contains(id));
+        // Where it is in a composer this goes on with the change as its own.
+        self.revision += u64::from(self.waits.is_some() || self.is_left);
+        !self.written.is_choice()
+    }
+}
+
 /// The drafts and the messages on their way, as the disk is to have them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnsentTexts {
@@ -496,7 +526,7 @@ pub struct UnsentTexts {
     pressed: Press,
     drafts: BTreeMap<DraftId, KeptDraft>,
     /// The comments that are being written, with what the user typed in them.
-    writing: Vec<CommentWriting>,
+    pub(crate) writing: Vec<CommentWriting>,
     pub(crate) outgoing: BTreeMap<MessageId, PersistedOutgoing>,
     /// Those of all these messages that are commands.
     commands: BTreeMap<MessageId, CommandSent>,
@@ -510,13 +540,15 @@ pub struct UnsentTexts {
     models: BTreeMap<SessionId, (Press, LastModel)>,
     /// What is to be taken out of the queues of the engines, by its chat.
     left: BTreeMap<SessionId, Left>,
-    /// Whose the messages on their way are and what else the engines have in their queues: the account the last press
-    /// was checked for, or none.
-    pub(crate) account: Option<AccountId>,
-    /// The chats with a request to sum them up that may wait in the queue of an engine still.
-    pub(crate) summaries: BTreeSet<SessionId>,
+    /// The chats with a request to sum them up that may wait in the queue of an engine still, and whose that is.
+    pub(crate) summaries: BTreeMap<SessionId, Whose>,
+    /// The messages an engine had in these chats that were nobody's as far as this could be read, and are drafts since:
+    /// what is read later brings none of them once more.
+    pub(crate) given_back: BTreeMap<MessageId, SessionId>,
     /// What was called by its name in the messages that commands made, the oldest first.
     pub(crate) called: Vec<KeptCall>,
+    /// The turns the user stopped, the oldest first.
+    pub(crate) stopped: Vec<StoppedTurn>,
     /// Chats that were deleted. What comes back there is for the window that still shows one, and not for the disk.
     deleted: BTreeSet<SessionId>,
 }
@@ -542,12 +574,92 @@ struct Document {
     models: BTreeMap<SessionId, (Press, LastModel)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     left: BTreeMap<SessionId, Left>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    account: Option<AccountId>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    summaries: BTreeSet<SessionId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    summaries: BTreeMap<SessionId, Whose>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    given_back: BTreeMap<MessageId, SessionId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     called: Vec<KeptCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stopped: Vec<StoppedTurn>,
+}
+
+#[cfg(test)]
+impl UnsentTexts {
+    /// The kinds of things of which nothing is in here. Whoever gives it another kind names that here as well.
+    pub(crate) fn lacks(&self) -> Vec<&'static str> {
+        let Self {
+            pressed,
+            drafts,
+            writing,
+            outgoing,
+            commands,
+            goes_on,
+            last,
+            models,
+            left,
+            summaries,
+            given_back,
+            called,
+            stopped,
+            deleted: _,
+        } = self;
+        let mut has = BTreeMap::from([
+            ("pressed", *pressed != Press::default()),
+            ("writing", !writing.is_empty()),
+            ("outgoing", !outgoing.is_empty()),
+            ("commands", !commands.is_empty()),
+            ("goes on", !goes_on.is_empty()),
+            ("last", !last.is_empty()),
+            ("models", !models.is_empty()),
+            ("left", !left.is_empty()),
+            ("summaries", !summaries.is_empty()),
+            ("given back", !given_back.is_empty()),
+            ("called", !called.is_empty()),
+            ("stopped", !stopped.is_empty()),
+        ]);
+        for KeptDraft { after, waits, is_left, is_beneath, written, .. } in drafts.values() {
+            let Written { draft, comments, tier, pick, back, unclear, before_edit } = written;
+            let Draft {
+                text,
+                attachments,
+                agent,
+                agent_of,
+                model,
+                variant,
+                mentions,
+                revisions,
+                named: _,
+                made_of,
+                awaits_files_of,
+            } = draft;
+            for (kind, is_there) in [
+                ("draft: after", after.is_some()),
+                ("draft: waits", waits.is_some()),
+                ("draft: left", *is_left),
+                ("draft: beneath", *is_beneath),
+                ("draft: text", !text.is_empty()),
+                ("draft: attachments", !attachments.is_empty()),
+                ("draft: agent", agent.is_some()),
+                ("draft: agent of", agent_of.is_some()),
+                ("draft: model", model.is_some()),
+                ("draft: variant", variant.is_some()),
+                ("draft: mentions", !mentions.is_empty()),
+                ("draft: revisions", !revisions.is_empty()),
+                ("draft: made of", made_of.is_some()),
+                ("draft: awaits files of", !awaits_files_of.is_empty()),
+                ("draft: comments", !comments.is_empty()),
+                ("draft: tier", tier.is_some()),
+                ("draft: pick", pick.is_some()),
+                ("draft: back", !back.is_empty()),
+                ("draft: unclear", !unclear.is_empty()),
+                ("draft: before an edit", before_edit.is_some()),
+            ] {
+                *has.entry(kind).or_default() |= is_there;
+            }
+        }
+        has.into_iter().filter(|(_, is_there)| !is_there).map(|(kind, _)| kind).collect()
+    }
 }
 
 impl UnsentTexts {
@@ -568,8 +680,9 @@ impl UnsentTexts {
             models: document.models,
             left: document.left,
             called: document.called,
-            account: document.account,
+            stopped: document.stopped,
             summaries: document.summaries,
+            given_back: document.given_back,
             deleted: BTreeSet::new(),
         })
     }
@@ -586,10 +699,11 @@ impl UnsentTexts {
         commands.retain(|_, of| !self.deleted.contains(&of.chat));
         let (pressed, outgoing, goes_on) = (self.pressed, outgoing.cloned().collect(), self.goes_on.clone());
         let (writing, mut left) = (self.writing.clone(), self.left.clone());
-        let (account, mut summaries) = (self.account.clone(), self.summaries.clone());
+        let (mut summaries, given_back) = (self.summaries.clone(), self.given_back.clone());
         left.retain(|chat, _| !self.deleted.contains(chat));
-        summaries.retain(|chat| !self.deleted.contains(chat));
+        summaries.retain(|chat, _| !self.deleted.contains(chat));
         let called = self.called.iter().filter(|call| !self.deleted.contains(&call.chat)).cloned().collect();
+        let stopped = self.stopped.iter().filter(|turn| !self.deleted.contains(&turn.chat)).cloned().collect();
         let document = Document {
             v: VERSION,
             pressed,
@@ -602,8 +716,9 @@ impl UnsentTexts {
             models,
             left,
             called,
-            account,
+            stopped,
             summaries,
+            given_back,
         };
         serde_json::to_vec(&document).unwrap_or_default()
     }
@@ -638,16 +753,69 @@ impl UnsentTexts {
         written.max_by_key(|kept| kept.typed).map(|kept| kept.written.draft.text.as_str())
     }
 
-    /// The messages nobody knows the outcome of that came back into a draft, wherever that is.
-    pub(crate) fn unknown_in_drafts(&self) -> impl Iterator<Item = &PromptSubmissionSnapshot> {
+    /// The messages nobody knows the outcome of that came back into a draft, wherever that is, and whose they are.
+    pub(crate) fn unknown_in_drafts(&self) -> impl Iterator<Item = (&Whose, &PromptSubmissionSnapshot)> {
         let back = self.drafts.values().flat_map(|kept| &kept.written.unclear);
-        back.filter(|sent| sent.refused.is_none()).map(|sent| &sent.submission)
+        back.filter(|sent| sent.refused.is_none()).map(|sent| (&sent.whose, &sent.submission))
+    }
+
+    /// Whose each of the messages in the drafts that went out is, and each request to sum a chat up.
+    pub(crate) fn whose_mut(&mut self) -> impl Iterator<Item = &mut Whose> {
+        let back = self.drafts.values_mut().flat_map(|kept| &mut kept.written.unclear).map(|sent| &mut sent.whose);
+        back.chain(self.summaries.values_mut())
+    }
+
+    /// What is to be taken out of the queue of `chat`, as the disk has it.
+    pub(crate) fn left_in(&self, chat: &SessionId) -> Option<&Left> {
+        self.left.get(chat)
     }
 
     /// No engine has the messages `gone`: what came back of them into a draft is that of none any more.
     pub(crate) fn are_known_to_be_nowhere(&mut self, gone: &[MessageId]) {
         for kept in self.drafts.values_mut() {
             kept.written.unclear.retain(|sent| !gone.contains(&sent.submission.message_id));
+        }
+    }
+
+    /// The draft the message `gone` came back into is one without it.
+    pub(crate) fn loses(&mut self, gone: &MessageId) {
+        self.drafts.retain(|_, kept| kept.is_left_without(&BTreeSet::from([gone.clone()])));
+    }
+
+    /// Every message in it that was sent, as it went out: those on their way, and those a draft has of which nobody knows
+    /// the outcome.
+    pub(crate) fn sent(&self) -> impl Iterator<Item = Unclear> {
+        let on_their_way = self.outgoing.values().map(|rec| Unclear::of(rec.clone().into_record().to_prepared()));
+        let back = self.drafts.values().flat_map(|kept| &kept.written.unclear);
+        on_their_way.chain(back.cloned().map(Unclear::from))
+    }
+
+    /// Where the draft is that is the message `id` and nothing else, unchanged since that came back.
+    pub(crate) fn untouched(&self, id: &MessageId) -> Option<&DraftKey> {
+        let is_it = |kept: &&KeptDraft| kept.written.draft.made_of.as_ref() == Some(id);
+        self.drafts.values().find(is_it).map(|kept| &kept.key)
+    }
+
+    /// The draft that is the message `id` and nothing else is none any more.
+    pub(crate) fn is_replaced(&mut self, id: &MessageId) {
+        self.drafts.retain(|_, kept| kept.written.draft.made_of.as_ref() != Some(id));
+    }
+
+    /// Whether one of the drafts waits for the files of the message `id`.
+    pub(crate) fn drafts_await_files_of(&self, id: &MessageId) -> bool {
+        self.drafts.values().any(|kept| kept.written.draft.awaits_files_of.contains(id))
+    }
+
+    /// The message `sent` is known by now as the draft `confirmed` it was sent from: its files come into those drafts that
+    /// wait for them and that no composer has.
+    pub(crate) fn files_come(&mut self, sent: &PromptSubmissionSnapshot, confirmed: &Draft) {
+        let id = &sent.message_id;
+        for kept in self.drafts.values_mut().filter(|kept| kept.written.draft.awaits_files_of.contains(id)) {
+            kept.written.draft.files_come(id, confirmed);
+            for before in kept.written.unclear.iter_mut().filter(|before| before.submission.message_id == *id) {
+                (before.submission, before.draft) = (sent.clone(), confirmed.clone());
+            }
+            kept.revision += 1;
         }
     }
 
@@ -916,13 +1084,7 @@ impl Snapshot {
         let mut drafts = std::mem::take(&mut self.unsent.drafts);
         drafts.retain(|_, kept| {
             let over = self.over_in(&kept.written.back);
-            if over.is_empty() {
-                return true;
-            }
-            kept.written.lose(|id| over.contains(id));
-            // Where it is in a composer this goes on with the change as its own.
-            kept.revision += u64::from(kept.waits.is_some() || kept.is_left);
-            !kept.written.is_choice()
+            kept.is_left_without(&over)
         });
         (self.unsent.drafts, self.unsent.outgoing) = (drafts, outgoing);
         let left = self.engines.left.iter().map(|(chat, left)| (chat.clone(), left.unasked()));
@@ -1120,12 +1282,16 @@ impl SessionService {
     /// The user changed the draft of `key`: it is what the disk is to have, with everything in it. Once nothing is
     /// left of what was there, nothing is of the messages it was made of, nor of the model one brought along.
     pub(crate) fn keep_draft(&mut self, key: &DraftKey) {
-        let had = self.typed.composers.get(key).is_some_and(|composer| composer.was.has_content());
+        let was = self.typed.composers.get(key).map(|composer| &composer.was);
+        let had = was.is_some_and(|was| is_seen(&was.draft, &was.comments));
         let Snapshot { drafts, comments, .. } = &mut self.snapshot;
         let comments = comments.get(key).map(Vec::as_slice).unwrap_or_default();
-        if had && !drafts.get(key).map_or(!comments.is_empty(), |draft| has_content(draft, comments)) {
+        if had && !drafts.get(key).map_or(!comments.is_empty(), |draft| is_seen(draft, comments)) {
             self.back.remove(key);
-            drafts.entry(key.clone()).and_modify(|draft| (draft.model, draft.variant) = (None, None));
+            drafts.entry(key.clone()).and_modify(|draft| {
+                (draft.model, draft.variant) = (None, None);
+                draft.awaits_files_of.clear();
+            });
             drafts.retain(|_, draft| *draft != Draft::default());
         }
         let back = self.back_in(key);
@@ -1394,15 +1560,22 @@ impl SessionService {
             goes_on,
             last,
             models,
-            mut left,
+            left,
             called,
+            stopped,
             ..
         } = texts;
         called::go_on_with(called, &mut self.snapshot.unsent.called);
-        self.snapshot.unsent.summaries.extend(texts.summaries);
-        if self.account_seen != AccountSeen::Known {
-            self.snapshot.unsent.account = texts.account;
+        stopped::go_on_with(stopped, &mut self.snapshot.unsent.stopped);
+        for (chat, whose) in texts.summaries {
+            let of_chat = self.snapshot.unsent.summaries.entry(chat).or_insert_with(|| whose.clone());
+            if *of_chat != whose {
+                // Which of them waits there nobody can say.
+                *of_chat = Whose::NotKnown;
+            }
         }
+        let given_back: BTreeSet<_> = self.snapshot.unsent.given_back.keys().cloned().collect();
+        self.snapshot.unsent.given_back.extend(texts.given_back);
         self.snapshot.presses_go_on_from(pressed);
         self.snapshot.unsent.goes_on_from(pressed);
         self.snapshot.goes_on.extend(goes_on);
@@ -1429,8 +1602,7 @@ impl SessionService {
             key.window = *windows.entry(key.window).or_insert(next);
             self.closed.insert(key.window);
         };
-        let went = commands.values_mut().chain(left.values_mut().flat_map(Left::commands_mut));
-        went.filter_map(|of| of.said.as_mut()).for_each(|said| closed(&mut said.key));
+        commands.values_mut().filter_map(|of| of.said.as_mut()).for_each(|said| closed(&mut said.key));
         self.snapshot.commands.extend(commands);
         for (chat, left) in left {
             self.snapshot.engines.left.entry(chat).or_default().goes_on_with(left);
@@ -1438,6 +1610,9 @@ impl SessionService {
         let (mut unknown, mut refused, mut not_begun) = (Vec::new(), Vec::new(), Vec::new());
         for (id, mut kept) in drafts {
             closed(&mut kept.key);
+            if !kept.is_left_without(&given_back) {
+                continue;
+            }
             kept.is_left |= kept.waits.is_some();
             numbers.extend(kept.written.comments.iter().map(|comment| comment.id.0));
             for sent in &kept.written.unclear {
@@ -1450,7 +1625,7 @@ impl SessionService {
             self.snapshot.unsent.drafts.insert(id, kept);
         }
         for (id, persisted) in outgoing {
-            if self.snapshot.outgoing.contains_key(&id) || self.snapshot.is_admitted(&id) {
+            if self.snapshot.outgoing.contains_key(&id) || self.snapshot.is_admitted(&id) || given_back.contains(&id) {
                 continue;
             }
             let mut rec = persisted.into_record();
@@ -1530,6 +1705,7 @@ impl SessionService {
             key,
             seq: self.handed_over_at(&id, sent.pressed),
             pressed: sent.pressed,
+            whose: sent.whose,
             submission: sent.submission,
             confirmed: sent.draft,
             state,

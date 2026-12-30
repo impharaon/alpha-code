@@ -16,6 +16,7 @@
 //! switched on for whoever uses it here, and off again when nobody does any more.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -35,15 +36,21 @@ use codepuppy_extensions::change::{
     ListedConnector, PrepareAction, PutNext, SendOutcome,
 };
 use codepuppy_extensions::connection::{
-    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
+    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort, ConnectorOf, SignedIn,
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
+use codepuppy_extensions::connector_verdict::{CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH};
 use codepuppy_extensions::definition::ConnectorEndpoint;
 use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::local_app::NeededApp;
+use codepuppy_extensions::mirrors::OwnSettings;
 use codepuppy_extensions::process::{AppPlaces, LocalProcess, ProcessPackage, Surroundings, local_process};
 use codepuppy_extensions::reach::{ConnectorReach, ConnectorService};
+use codepuppy_extensions::sign_in::{AddressRefusal, SignInCourse, SignInFailure, SignInFault, SignInWish};
 use codepuppy_extensions::standing::Works;
+use codepuppy_extensions::start::Starts;
+use codepuppy_extensions::written::signed_in_by;
+use codepuppy_platform::filesystem::read_named_file;
 use codepuppy_platform::{BrowserOpener, HttpUrl};
 
 use super::engine::{ConnectorCredentials, ConnectorCredentialsUnavailable, EngineDemand, LazyEngine};
@@ -51,8 +58,7 @@ use super::launches::ConnectorPrograms;
 use crate::application::SidecarAnswers;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{
-    CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorSignIns, ConnectorTurn, ListedConnectors,
+    ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorTurn, ListedConnectors,
 };
 use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -84,6 +90,8 @@ const SIGN_IN_LIMIT: Duration = Duration::from_secs(15 * 60);
 const CONNECT_POLL: Duration = Duration::from_millis(200);
 /// How long the engine may take to connect one (`packages/core/src/mcp/client.ts`).
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+/// No file of settings of a package manager is larger.
+const SETTINGS_MAX: u64 = 1024 * 1024;
 /// Where a connector with a sign-in points while its package is out of use. Nothing answers there, and the
 /// extension takes the address for a connector that is switched off (`NEUTRALIZED_MCP_SERVER` of
 /// `packages/ext/host/main/mcp-default-deny.ts`). To disconnect it would sign the user out.
@@ -215,7 +223,7 @@ fn process_of(
     app: &AppPlaces,
     variable: &dyn Fn(&str) -> Option<String>,
 ) -> Option<LocalConnector> {
-    let ConnectorLaunch { package, connector, credentials, .. } = launch;
+    let ConnectorLaunch { package, connector, credentials, mirrors, .. } = launch;
     let data = package.data_folder();
     let of = ProcessPackage {
         is_bundled: package.provider == "bundled",
@@ -226,6 +234,12 @@ fn process_of(
         options: &package.options,
         needs: &package.secrets,
     };
+    let text = |file: &Path| {
+        let (_, content) = read_named_file(file, SETTINGS_MAX).ok()?;
+        String::from_utf8(content).ok()
+    };
+    let user = OwnSettings { folder: Path::new(folder.as_str()), variable, file: &text };
+    let mirrors = mirrors.map(|mirrors| mirrors.left_open_by(&user));
     let around = Surroundings {
         project: folder.as_str(),
         version: package
@@ -236,6 +250,7 @@ fn process_of(
         credentials,
         variable,
         app,
+        mirrors: mirrors.as_ref(),
     };
     let LocalProcess { command, folder, environment, timeouts } =
         local_process(&launch.entry()?.entry, of, &around).ok()?;
@@ -627,8 +642,12 @@ impl EngineConnectors {
     /// What `engine` says of each of `on` as it is set now, by the folders it was told of it in, and of each connector
     /// that is there under a name of `written` and came with no package, by the folders it has open.
     fn listed(&self, engine: &EngineConnectionHandle, on: &[ConnectorLaunch], written: &[String]) -> ListedConnectors {
-        let (mut said, mut own) = (vec![Vec::new(); on.len()], vec![Vec::new(); written.len()]);
-        for folder in self.folders(engine).unwrap_or_default() {
+        let (mut said, mut own) = (vec![Vec::new(); on.len()], vec![(Vec::new(), Vec::new()); written.len()]);
+        let folders = self.folders(engine);
+        if folders.is_err() {
+            own.iter_mut().for_each(|(_, accounts)| accounts.push(None));
+        }
+        for folder in folders.unwrap_or_default() {
             let is_owned = |launch: &ConnectorLaunch| {
                 let Some(name) = name_of(launch) else { return false };
                 let setup = launch.turned_on().map(|turn| turn.setup);
@@ -644,7 +663,10 @@ impl EngineConnectors {
             if here.peek().is_none() && written.is_empty() {
                 continue;
             }
-            let Ok(listed) = engine.connectors(&folder) else { continue };
+            let Ok(listed) = engine.connectors(&folder) else {
+                own.iter_mut().for_each(|(_, accounts)| accounts.push(None));
+                continue;
+            };
             for (launch, said) in here {
                 let Some(name) = name_of(launch) else { continue };
                 let found = listed.get(name);
@@ -656,15 +678,24 @@ impl EngineConnectors {
                     said.push(self.works(engine.generation(), launch, found));
                 }
             }
-            for (name, own) in written.iter().zip(&mut own) {
+            for (name, (said, accounts)) in written.iter().zip(&mut own) {
                 let is_the_users = |found: &&EngineConnector| {
                     self.registrations().is_the_users(&place_of(engine, name, &folder), listed_of(Some(found)))
                 };
-                own.extend(listed.get(name).filter(is_the_users).map(said_by));
+                let Some(found) = listed.get(name).filter(is_the_users) else { continue };
+                said.push(said_by(found));
+                // No ledger has that, and it is so in every folder.
+                if found.signs_in() && found.state != ConnectorState::NeedsAuth {
+                    accounts.push(engine.is_signed_in(found).ok());
+                }
             }
         }
-        let works = |said: Vec<Vec<Works>>| said.into_iter().map(Works::of_folders).collect();
-        ListedConnectors { by: engine.generation(), of_packages: works(said), written: works(own) }
+        let own = own.into_iter().map(|(said, accounts)| (Works::of_folders(said), signed_in_by(accounts)));
+        ListedConnectors {
+            by: engine.generation(),
+            of_packages: said.into_iter().map(Works::of_folders).collect(),
+            written: own.collect(),
+        }
     }
 
     /// How the connector of `launch` is that the engine of `generation` lists as `found`. A program that waits for its
@@ -701,6 +732,11 @@ impl EngineConnectors {
         let Some(is_remote) = self.registrations().active_is_remote(&place, project) else {
             return Ok(());
         };
+        if self.registrations().gives_way(name) {
+            engine.leave_connector(name, NOWHERE, folder)?;
+            self.registrations().remove(&place);
+            return Ok(());
+        }
         let listed = engine.connector(name, Some(folder))?;
         if !is_remote {
             self.take_back(engine, &place, listed.as_ref())
@@ -809,7 +845,8 @@ impl EngineConnectors {
         engine: &EngineConnectionHandle,
         request: &AuthorizationRequest,
     ) -> Result<(EngineConnector, Option<ConnectorPlace>), EngineReadError> {
-        let AuthorizationRequest { name, project, login, .. } = request;
+        let AuthorizationRequest { of, name, project, .. } = request;
+        let ConnectorOf::Package { login, .. } = of else { return Ok((self.of_the_users(engine, name)?, None)) };
         let url = login.server_url.as_str();
         let find = || engine.connector(name, project.as_ref());
         let spec =
@@ -838,44 +875,128 @@ impl EngineConnectors {
         Ok((find()?.ok_or(EngineReadError::Refused)?, None))
     }
 
-    /// Shows the page of `sign_in` and waits for the user.
+    /// The connector the user wrote themselves as `name`, as `engine` has it from the configuration: nothing of it is told to
+    /// it anew. A sign-in counts in every folder; it goes by the first where its service asks for one, and with none open by
+    /// the one it works in when it is told none.
+    fn of_the_users(&self, engine: &EngineConnectionHandle, name: &str) -> Result<EngineConnector, EngineReadError> {
+        let is_the_users = |folder: &CanonicalDirectory, found: &EngineConnector| {
+            self.registrations().is_the_users(&place_of(engine, name, folder), listed_of(Some(found)))
+        };
+        let find = |folder: &CanonicalDirectory| {
+            let found = engine.connector(name, Some(folder))?.filter(EngineConnector::signs_in);
+            found.filter(|found| is_the_users(folder, found)).ok_or(EngineReadError::Refused)
+        };
+        let mut theirs: Vec<_> = self.folders(engine)?.iter().filter_map(|folder| find(folder).ok()).collect();
+        if theirs.is_empty() {
+            return find(engine.default_directory().ok_or(EngineReadError::Refused)?);
+        }
+        let asks = theirs.iter().position(|found| found.state == ConnectorState::NeedsAuth);
+        Ok(theirs.swap_remove(asks.unwrap_or_default()))
+    }
+
+    /// Shows the page of `sign_in` and waits for the user, and does meanwhile what they want of it in `course`.
     fn wait_for_user(
         &self,
         engine: &EngineConnectionHandle,
         sign_in: &ConnectorSignIn,
         turn: u64,
+        course: &SignInCourse,
     ) -> Result<(), AuthorizationFailure> {
-        let page = HttpUrl::parse(&sign_in.page).map_err(|_| AuthorizationFailure::Refused)?;
-        self.browser.open(&page).map_err(|_| AuthorizationFailure::BrowserFailed)?;
+        let page = HttpUrl::parse(&sign_in.page).map_err(|_| SignInFault::OutOfReach)?;
+        let open = || self.browser.open(&page).map_err(|_| SignInFault::NoBrowser);
+        // They may have given it up while its service was asked for the page.
+        if !self.is_turn(turn) || course.wait(Duration::ZERO) == Some(SignInWish::GiveUp) {
+            return Err(AuthorizationFailure::Cancelled);
+        }
+        open()?;
+        course.tell(|it| it.is_shown(sign_in.takes_page));
         let until = Instant::now() + SIGN_IN_LIMIT;
-        while Instant::now() < until && self.is_turn(turn) {
+        while self.is_turn(turn) {
+            if Instant::now() >= until {
+                return Err(SignInFault::Expired.into());
+            }
+            match course.wait(SIGN_IN_POLL) {
+                Some(SignInWish::GiveUp) => break,
+                Some(SignInWish::OpenAgain) => open()?,
+                Some(SignInWish::HandIn(address)) => {
+                    let why =
+                        engine.hand_in_page(sign_in, address.expose_secret().trim()).err().map(
+                            |refused| match refused {
+                                SignInRefusal::Said(words) => AddressRefusal::in_words(&words),
+                                SignInRefusal::Read(_) => AddressRefusal::Unsaid,
+                            },
+                        );
+                    if let Some(why) = why {
+                        course.tell(|it| it.refuses(why));
+                    }
+                }
+                None => {}
+            }
             match engine.sign_in_state(sign_in).map_err(unanswered)? {
-                SignInState::Pending => thread::sleep(SIGN_IN_POLL),
+                SignInState::Pending => {}
                 SignInState::Complete => return Ok(()),
-                SignInState::Failed(_) => return Err(AuthorizationFailure::Refused),
-                SignInState::Expired => break,
+                SignInState::Failed(words) => return Err(ended(&words)),
+                SignInState::Expired => return Err(SignInFault::Expired.into()),
             }
         }
         Err(AuthorizationFailure::Cancelled)
     }
+
+    /// Waits until `engine` has connected `connector` with what the user signed in to, and fails if its service asks for
+    /// a sign-in as before. That a connector does not run for another reason says nothing about the sign-in. Nobody
+    /// waits for that any more once they gave it up.
+    fn takes_effect(
+        &self,
+        engine: &EngineConnectionHandle,
+        connector: &EngineConnector,
+        turn: u64,
+        course: &SignInCourse,
+    ) -> Result<(), AuthorizationFailure> {
+        let until = Instant::now() + CONNECT_LIMIT;
+        let mut asked_before = false;
+        while Instant::now() < until && self.is_turn(turn) {
+            // The engine begins to connect it a moment after that.
+            if course.wait(SIGN_IN_POLL) == Some(SignInWish::GiveUp) {
+                break;
+            }
+            let Ok(Some(now)) = engine.look_again(connector) else { break };
+            match now.state {
+                ConnectorState::Pending => asked_before = false,
+                ConnectorState::NeedsAuth if asked_before => {
+                    let (_, said) = ConnectorFailure::split(now.why().unwrap_or_default());
+                    return Err(SignInFailure::saying(SignInFault::StillWanted, said).into());
+                }
+                ConnectorState::NeedsAuth => asked_before = true,
+                ConnectorState::Connected | ConnectorState::Failed | ConnectorState::Disabled => break,
+            }
+        }
+        Ok(())
+    }
 }
 
-const fn unanswered(error: EngineReadError) -> AuthorizationFailure {
-    match error {
-        EngineReadError::Refused | EngineReadError::SessionNotFound => AuthorizationFailure::Refused,
-        EngineReadError::Unavailable(_) | EngineReadError::Malformed | EngineReadError::Opening => {
-            AuthorizationFailure::Unreachable
-        }
-    }
+fn unanswered(error: EngineReadError) -> AuthorizationFailure {
+    SignInFailure::saying(SignInFault::OutOfReach, &error.to_string()).into()
+}
+
+/// How a sign-in ended that the engine says this of.
+fn ended(words: &str) -> AuthorizationFailure {
+    SignInFailure::in_words(words).map_or(AuthorizationFailure::Cancelled, AuthorizationFailure::Failed)
 }
 
 impl ConnectorAuthorizerPort for EngineConnectors {
-    fn authorize(&self, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure> {
-        self.authorize_in_turn(self.take_turn(), request)
+    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, SignInFailure> {
+        let is_out = self.on_engine(|engine| {
+            let (connector, was_off_at) = self.to_sign_in(engine, request)?;
+            let is_out = engine.sign_out(&connector);
+            if let Some(place) = was_off_at {
+                self.turn_off(engine, &place, Some(&connector)).ok();
+            }
+            is_out
+        });
+        let is_out = is_out.ok_or(SignInFailure::new(SignInFault::OutOfReach))?;
+        is_out.map_err(|error| SignInFailure::saying(SignInFault::OutOfReach, &error.to_string()))
     }
-}
 
-impl ConnectorSignIns for EngineConnectors {
     fn take_turn(&self) -> u64 {
         self.turn.fetch_add(1, Ordering::SeqCst) + 1
     }
@@ -884,40 +1005,42 @@ impl ConnectorSignIns for EngineConnectors {
         &self,
         turn: u64,
         request: &AuthorizationRequest,
-    ) -> Result<AuthorizedAccount, AuthorizationFailure> {
+        course: &SignInCourse,
+    ) -> Result<SignedIn, AuthorizationFailure> {
         if !self.is_turn(turn) {
             return Err(AuthorizationFailure::Cancelled);
         }
-        self.on_engine(|engine| {
-            let found = self.to_sign_in(engine, request).map_err(unanswered)?;
-            let (connector, was_off_at) = found;
-            let sign_in = engine.start_sign_in(&connector).map_err(|refused| match refused {
+        let ended = self.on_engine(|engine| {
+            let (connector, was_off_at) = self.to_sign_in(engine, request).map_err(unanswered)?;
+            let sign_in = engine.start_sign_in(&connector, course.now().is_anew()).map_err(|refused| match refused {
                 SignInRefusal::Read(error) => unanswered(error),
-                SignInRefusal::NotBegun(_) => AuthorizationFailure::Refused,
+                SignInRefusal::Said(words) => ended(&words),
             });
             let ended = sign_in.and_then(|sign_in| {
-                let ended = self.wait_for_user(engine, &sign_in, turn);
-                if ended.is_err() {
-                    // It may have ended by itself, and the engine lets one expire that this cannot reach.
-                    engine.cancel_sign_in(&sign_in).ok();
-                }
-                ended
+                // It may have ended by itself, and the engine lets one expire that this cannot reach. What the user had
+                // finished by then the engine keeps, and so it counts.
+                self.wait_for_user(engine, &sign_in, turn, course)
+                    .or_else(|why| if engine.give_up_sign_in(&sign_in) == Ok(true) { Ok(()) } else { Err(why) })?;
+                let is_confirmed = engine.took_back_before(&connector, &sign_in);
+                self.takes_effect(engine, &connector, turn, course)?;
+                Ok(is_confirmed)
             });
             if let Some(place) = was_off_at {
                 // A sign-in switches nothing on for good: its package does that once it may run.
                 self.turn_off(engine, &place, Some(&connector)).ok();
             }
             ended
-        })
-        .unwrap_or(Err(AuthorizationFailure::Unreachable))?;
-        Ok(AuthorizedAccount {
+        });
+        let is_confirmed = ended.unwrap_or_else(|| Err(SignInFault::OutOfReach.into()))?;
+        let account = AuthorizedAccount {
             handler_id: HANDLER.to_owned(),
-            service_id: request.login.service_id.clone(),
+            service_id: request.service_id().to_owned(),
             // The engine does not learn who signed in, and keeps one sign-in for each connector.
             account_label: request.connector.clone(),
-            reuse_key: request.login.service_id.clone(),
+            reuse_key: request.service_id().to_owned(),
             expires_at: None,
-        })
+        };
+        Ok(SignedIn { account, is_confirmed })
     }
 }
 
@@ -1002,6 +1125,28 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         self.0.engine.running_generation()
     }
 
+    fn engines(&self) -> Vec<EngineGeneration> {
+        self.0.engine.there()
+    }
+
+    fn between_engines(&self, work: &mut dyn FnMut()) -> bool {
+        self.0.engine.between_engines(work)
+    }
+
+    fn starts(&self) -> Arc<Starts> {
+        self.present().map(|generation| self.0.engine.starts_in(generation)).unwrap_or_default()
+    }
+
+    /// The engine starts it anew whatever became of the start before, and answers once that is over. Nobody waits that
+    /// long for one that takes minutes, and it goes on all the same.
+    fn start_again(&self, name: &str, folder: &CanonicalDirectory) -> bool {
+        let sent = self.0.on_running(|engine| {
+            let connector = engine.connector(name, Some(folder)).ok().flatten()?;
+            Some(outcome_of(&engine.connect_connector(&connector)))
+        });
+        matches!(sent.flatten(), Some(SendOutcome::Ok | SendOutcome::Unconfirmed))
+    }
+
     fn listed(&self, on: &[ConnectorLaunch], written: &[String]) -> Option<ListedConnectors> {
         self.0.engine.glance(self.present()?, |engine| self.0.listed(engine, on, written))
     }
@@ -1021,6 +1166,10 @@ impl ConnectorLauncher for EngineConnectorLauncher {
 
     fn hand_over_configuration(&self, builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
         self.0.engine.hand_over_configuration(builtin)
+    }
+
+    fn leave_to_the_user(&self, names: BTreeSet<String>) {
+        self.0.registrations().leave_to_the_user(names);
     }
 
     fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {

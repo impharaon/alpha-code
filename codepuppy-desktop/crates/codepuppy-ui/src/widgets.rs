@@ -276,11 +276,11 @@ pub(crate) fn text_box<S: 'static>(
     let drawn = drawn_text(shown, composing.is_some(), palette);
     let is_selected = shown.is_selected && !shown.content.is_empty();
     let drawn = if is_selected { drawn.fill(paint(palette.accent_subtle)) } else { drawn };
-    // The caret is the ring of an empty box: it shows as long as the field has the focus.
+    // The caret is the ring of an empty box: it shows as long as the field has the focus and the window the keyboard.
     let caret = el()
         .key(caret_key(key))
         .size(CARET, caret_height(shown.font))
-        .focus_ring_for(key, CARET, -CARET, paint(palette.text_primary))
+        .focus_ring_for(key, CARET, -CARET, theme.of_keyboard(palette.text_primary))
         .focus_ring_always()
         .ime_cursor()
         .a11y_hidden();
@@ -387,14 +387,14 @@ pub fn composer_box<S: 'static>(
     theme: &DesktopTheme,
 ) -> El {
     let shown = TextBox { preedit, placeholder, is_selected: selected, ..plain_box(key, label, content, theme) };
-    field_frame(theme.palette, key, text_box::<S>(&shown, None, 0.0, theme))
+    field_frame(theme, key, text_box::<S>(&shown, None, 0.0, theme))
 }
 
 /// A read-only text box (`role="textbox"`, `aria-readonly`) showing `content` as typed, CJK
 /// included, or the muted `placeholder` when empty. Its accessible value is the content.
 pub fn text_preview_box(key: &str, label: &str, content: &str, placeholder: &str, theme: &DesktopTheme) -> El {
     let shown = TextBox { placeholder, is_editable: false, ..plain_box(key, label, content, theme) };
-    field_frame(theme.palette, key, text_box::<()>(&shown, None, 0.0, theme))
+    field_frame(theme, key, text_box::<()>(&shown, None, 0.0, theme))
 }
 
 #[cfg(test)]

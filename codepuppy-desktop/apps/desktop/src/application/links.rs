@@ -95,7 +95,9 @@ impl HostCore {
             }
             _ => match link {
                 Opening::Link { route, by_user } => self.land(window, &route, by_user),
-                Opening::Folder { .. } | Opening::File { .. } => LinkOutcome::Refused(window),
+                Opening::Folder { .. } | Opening::File { .. } | Opening::Question { .. } => {
+                    LinkOutcome::Refused(window)
+                }
             },
         }
     }

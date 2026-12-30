@@ -7,8 +7,9 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
-use codepuppy_preview::{Drawing, Drawn, PageFormat, PageZoom};
+use codepuppy_preview::{BesidePage, Drawing, Drawn, PageFormat, PageZoom};
 
+use super::page_render::{PageCut, PageQuestion};
 use super::partitioned::app_origin_of;
 use super::{
     CaptureFrame, DrawingFailure, SessionCookie, SurfacePlacement, SurfacePolicy, WebSurfaceHandle, url_parts,
@@ -84,6 +85,24 @@ pub(super) enum Order {
         drawing: Drawing,
         done: mpsc::Sender<Result<Drawn, DrawingFailure>>,
     },
+    /// Asks the page the assistant wrote something.
+    Ask {
+        handle: WebSurfaceHandle,
+        asked: PageQuestion,
+        done: mpsc::Sender<String>,
+    },
+    /// Takes a picture of a part of that page.
+    Take {
+        handle: WebSurfaceHandle,
+        cut: PageCut,
+        done: mpsc::Sender<CapturedImage>,
+    },
+    /// Answers the page that asked for the file at `address` beside it, and waits as `task`.
+    Serve {
+        task: u64,
+        address: String,
+        found: Option<Answer>,
+    },
     /// Gives the MCP App a message, a credit for the next one of its own, or both.
     Tell {
         handle: WebSurfaceHandle,
@@ -133,6 +152,8 @@ pub(super) struct Page {
     pub(super) capture: Cell<Option<(CaptureFrame, mpsc::Sender<CapturedImage>)>>,
     /// Who waits until it is loaded. Dropped without a word, it could not be.
     pub(super) loaded: Cell<Option<mpsc::Sender<()>>>,
+    /// The files beside a page the assistant wrote, which are read when it asks for them.
+    pub(super) beside: Option<Arc<BesidePage>>,
 }
 
 /// One document of a registered scheme.
@@ -201,6 +222,47 @@ pub(super) fn judge(policy: &SurfacePolicy, loaded: &str, url: &str, place: Plac
         _ => false,
     };
     if allowed { Verdict::Allow } else { Verdict::Refuse }
+}
+
+/// A key that was pressed while a page had the keyboard.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PagePress<'a> {
+    /// What it types without its modifiers.
+    pub(super) typed: &'a str,
+    /// ⌘ or ⌃ is held with it.
+    pub(super) with_command: bool,
+    /// ⌥ is held with it.
+    pub(super) with_option: bool,
+    /// It is held on and comes again.
+    pub(super) is_repeated: bool,
+    /// An entry of the menu has it. The menu gets every key that a page has no use for.
+    pub(super) is_in_menu: bool,
+}
+
+/// Who gets a key besides the page that has the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HandedOn {
+    /// The window, at once.
+    ToTheWindow,
+    /// The menu and then the window, when the page has no use for it.
+    WhenUnused,
+    ToNobody,
+}
+
+/// Decides who gets `press` too. A key with a modifier may be a shortcut, and only the window knows which are. What
+/// edits text is for the page or for the menu, and what the menu has would run twice. A key that is held on runs its
+/// command once. ⌘↩ sends off what was written in the page, and in the window it would send the draft of the chat.
+pub(super) fn handed_on(press: PagePress<'_>) -> HandedOn {
+    const EDITS: [&str; 6] = ["c", "v", "x", "a", "z", "y"];
+    const RETURNS: [&str; 2] = ["\r", "\u{3}"];
+    let is_one_of = |keys: &[&str]| press.with_command && keys.iter().any(|key| press.typed.eq_ignore_ascii_case(key));
+    if !(press.with_command || press.with_option) || press.is_in_menu || is_one_of(&EDITS) {
+        HandedOn::WhenUnused
+    } else if press.is_repeated || is_one_of(&RETURNS) {
+        HandedOn::ToNobody
+    } else {
+        HandedOn::ToTheWindow
+    }
 }
 
 /// The script of the trusted shell. It runs in a world of its own, which no page can reach, and its only

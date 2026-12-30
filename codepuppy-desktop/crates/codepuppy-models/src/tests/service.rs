@@ -1078,6 +1078,46 @@ fn the_list_says_why_the_platform_is_closed_and_whose_models_are_missing() {
     assert_eq!(ask(Err(ListFailure::Server), list(BYOK_PRODUCER), 20), (Vec::new(), since), "an older one is there");
 }
 
+/// That the platform has no list here is said once nothing tries to get one by itself any more, for as long as there
+/// never was one and to whoever is signed in. One that was asked for again is missed until it is there, and with an older
+/// one nothing is.
+#[test]
+fn the_list_of_the_platform_is_missed_by_who_is_signed_in_until_the_first_one_is_there() {
+    let (mut chat, _) = service(Ok(facts(1, engine_with_proxy())));
+    let epoch = AccountEpoch::new(1);
+    chat.models.configure_start(true, false, epoch);
+    chat.apply(Command::AccountFactsArrived(account(1, true, false, false))).unwrap();
+    let at = |seconds: u64| MonotonicInstant::from_nanos(seconds * 1_000_000_000);
+    let asks = |chat: &mut Chat, event: Event| chat.models.handle(event).unwrap().fetch_platform.unwrap();
+    let comes = |chat: &mut Chat, ticket, seconds, result: Result<Vec<u8>, ListFailure>| {
+        let result = result.map_err(|failure| FetchFailure { failure, is_passing: true });
+        let (now, now_utc) = (at(seconds), UtcTimestamp::from_epoch_millis(0));
+        let came = Event::PlatformCatalogFetched { ticket, now, now_utc, result };
+        let is_told = chat.models.handle(came).unwrap().catalog_trouble_changed;
+        (chat.models.without_catalog(), is_told)
+    };
+    let away = Some(ListFailure::Network);
+    let mut next = Event::BeginPlatformList { epoch, now: at(10) };
+    for (failed, again) in [(11, 14), (15, 25), (26, 56)] {
+        let ticket = asks(&mut chat, next);
+        assert_eq!(comes(&mut chat, ticket, failed, Err(ListFailure::Network)), (None, false), "{failed}");
+        next = Event::FollowLists { epoch, now: at(again) };
+    }
+    let ticket = asks(&mut chat, next);
+    assert_eq!(comes(&mut chat, ticket, 57, Err(ListFailure::Network)), (away, true), "that was the last time");
+
+    for (who, missed) in [(account(1, false, false, true), None), (account(1, true, false, true), away)] {
+        chat.apply(Command::AccountFactsArrived(who.clone())).unwrap();
+        assert_eq!(chat.models.without_catalog(), missed, "{who:?}");
+    }
+    let ticket = asks(&mut chat, Event::AskForLists { epoch, now: at(60) });
+    assert_eq!(chat.models.without_catalog(), away, "it is on its way");
+    let list = fixture_text(V4_PRODUCER).as_bytes().to_vec();
+    assert_eq!(comes(&mut chat, ticket, 61, Ok(list)), (None, true));
+    let ticket = asks(&mut chat, Event::AskForLists { epoch, now: at(70) });
+    assert_eq!(comes(&mut chat, ticket, 71, Err(ListFailure::Server)), (None, false), "there is one to go on with");
+}
+
 /// The models of the platform with their picker facts, whether there is a list with their prices, and its day.
 fn platform_offer(chat: &Chat) -> (Vec<(String, bool)>, bool, Option<UtcTimestamp>) {
     let rows = chat.models.snapshot().choices.iter().filter(|choice| choice.key.source == ModelSource::Platform);

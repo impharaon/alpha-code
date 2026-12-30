@@ -15,6 +15,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, ContentDigest, HostCodeA
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_extensions::connection::ConnectorOf;
 use codepuppy_extensions::recovery::StoredQuarantine;
 use codepuppy_extensions::supervisor::{Trip, TripReason};
 use serde_json::{Value, json};
@@ -344,6 +345,140 @@ console.log(JSON.stringify({
     assert_eq!((&read["here"]["kind"], &read["elsewhere"]["kind"]), (&json!("admitted"), &json!("refused")), "{read}");
     // It names the package by that key again when it asks to run it.
     assert_eq!(read["here"]["scopeKey"], snapshot.packages[0].scope.engine_key().unwrap());
+}
+
+#[test]
+fn a_package_of_the_list_is_the_one_the_ledger_knows_for_the_same_place() {
+    let ledger = ledger("snapshot-keys");
+    let plugin_data = ledger.layout.path(LayoutKey::EngineGlobal).join("plugin-data");
+    let snapshot = ledger.db.runtime_snapshot(&inputs(&plugin_data, &HashSet::new())).unwrap();
+    let dev_kit = seed_manifest("package:dev-kit");
+    for (scope, project) in [(LedgerScope::Global, None), (project_scope(), Some(project().1))] {
+        let key = key(&dev_kit, &scope);
+        let package = snapshot.package(&key).unwrap();
+        assert_eq!((package.key(), package.project()), (Some(key), project));
+    }
+    let of = |id: &str| {
+        let scope = LedgerScope::Project { project: ProjectId::new(id).unwrap(), path: project().1 };
+        snapshot.package(&key(&dev_kit, &scope)).is_some()
+    };
+    assert_eq!([of("project-7f"), of("project-80")], [true, false], "it is installed for one project");
+    assert!(snapshot.package(&key(&seed_manifest("package:video"), &project_scope())).is_none());
+}
+
+#[test]
+fn a_connector_is_started_anew_once_anything_it_is_started_from_is_another() {
+    let ledger = ledger("snapshot-setup");
+    let plugin_data = ledger.layout.path(LayoutKey::EngineGlobal).join("plugin-data");
+    let snapshot = ledger.db.runtime_snapshot(&inputs(&plugin_data, &HashSet::new())).unwrap();
+    let video = snapshot.package(&key(&seed_manifest("package:video"), &LedgerScope::Global)).unwrap();
+    let [connector] = video.connectors().try_into().unwrap();
+    let turn = |package: &RuntimePackage| package.turned_on(&connector).unwrap();
+    let now = turn(video);
+    let entry = video.entry_of(&connector).unwrap();
+    assert_eq!((now.name.as_str(), &now.project, now.is_on), ("codepuppy-video", &None, true));
+    assert_eq!((now.setup, entry.id()), (video.setup_of(entry), Some("mcp:codepuppy-video")));
+    let changed = |change: &dyn Fn(&mut RuntimePackage)| {
+        let mut package = video.clone();
+        change(&mut package);
+        turn(&package).setup != now.setup
+    };
+    assert!(changed(&|package| package.package_root.push('2')));
+    assert!(changed(&|package| package.options.extend([(String::from("level"), json!(3))])));
+    assert!(changed(&|package| package.secret_refs.extend([(String::from("token"), String::from("{file:/other}"))])));
+    assert!(changed(&|package| package.mcp_versions = Some([(String::from("a"), String::from("2"))].into())));
+    assert!(changed(&|package| package.entries[0].entry["command"] = json!([["other"]])));
+    assert!(!changed(&|package| package.grants.push(String::from("network"))), "it is not started from that");
+    // One that is off, or whose code broke, is none the engine may run.
+    for stop in [|entry: &mut RuntimeEntry| entry.enabled = false, |entry: &mut RuntimeEntry| entry.tripped = true] {
+        let mut package = video.clone();
+        package.entries.iter_mut().for_each(stop);
+        assert!(package.connectors().is_empty());
+        assert_eq!(package.connectors_among(|_| true), std::slice::from_ref(&connector), "the user still has it");
+    }
+}
+
+/// The engine is asked for it by its own name and the place the package is for, and the user is told the name they know.
+#[test]
+fn an_account_is_with_a_connector_as_the_engine_has_it_and_one_without_a_service_has_none() {
+    let ledger = ledger("snapshot-account");
+    let plugin_data = ledger.layout.path(LayoutKey::EngineGlobal).join("plugin-data");
+    let snapshot = ledger.db.runtime_snapshot(&inputs(&plugin_data, &HashSet::new())).unwrap();
+    let mut package = snapshot.package(&key(&seed_manifest("package:video"), &LedgerScope::Global)).unwrap().clone();
+    let [process] = package.connectors().try_into().unwrap();
+    assert_eq!(package.account(&process), None, "it runs on this computer");
+
+    package.entries[0].entry = json!({
+        "kind": "mcp", "id": "mcp:notes", "sourceName": "Notes", "transport": "streamable-http",
+        "url": ["https://notes.example/mcp"],
+    });
+    let [notes] = package.connectors().try_into().unwrap();
+    let of_the_project = snapshot.package(&key(&seed_manifest("package:dev-kit"), &project_scope())).unwrap();
+    for (scope, project) in [(package.scope.clone(), None), (of_the_project.scope.clone(), Some(project().1))] {
+        package.scope = scope;
+        let account = package.account(&notes).unwrap();
+        assert_eq!(Some(account.of), ConnectorOf::in_package(&package.key().unwrap(), &notes));
+        assert_eq!((account.name.as_str(), account.project), ("codepuppy-video", project));
+        assert_eq!(account.connector, "Notes");
+    }
+    package.entries[0].host_name = None;
+    assert_eq!(package.account(&notes), None, "the engine does not have it");
+}
+
+#[test]
+fn a_language_service_is_for_the_files_it_names_where_its_package_counts() {
+    let ledger = ledger("snapshot-services");
+    let plugin_data = ledger.layout.path(LayoutKey::EngineGlobal).join("plugin-data");
+    let snapshot = ledger.db.runtime_snapshot(&inputs(&plugin_data, &HashSet::new())).unwrap();
+    let dev_kit = seed_manifest("package:dev-kit");
+    let service = RuntimeEntry {
+        entry: json!({ "kind": "lsp", "id": "lsp:py", "server": { "extensionToLanguage": { ".py": "python" } } }),
+        host_name: None,
+        enabled: true,
+        tripped: false,
+        host_code: None,
+    };
+    let of = |scope: &LedgerScope| {
+        let mut package = snapshot.package(&key(&dev_kit, scope)).unwrap().clone();
+        package.entries.push(service.clone());
+        package
+    };
+    let (here, elsewhere) = (project().1, CanonicalDirectory::new("/Users/a/other").unwrap());
+    let global = of(&LedgerScope::Global);
+    let files = ["src/a.py", "a.b.py", "a.pyi", "a.PY", "py", ".py"].map(|path| global.speaks(&elsewhere, path));
+    assert_eq!(files, [true, true, false, false, false, false]);
+    let own = of(&project_scope());
+    assert_eq!([own.speaks(&here, "a.py"), own.speaks(&elsewhere, "a.py")], [true, false]);
+    let mut off = global.clone();
+    off.entries.iter_mut().for_each(|entry| entry.enabled = false);
+    assert!(!off.speaks(&here, "a.py"));
+}
+
+#[test]
+fn the_code_of_a_part_is_told_from_another_and_a_part_without_any_has_none() {
+    let ledger = ledger("snapshot-code");
+    let plugin_data = ledger.layout.path(LayoutKey::EngineGlobal).join("plugin-data");
+    let snapshot = ledger.db.runtime_snapshot(&inputs(&plugin_data, &HashSet::new())).unwrap();
+    let package = snapshot.package(&key(&host_code_manifest(), &LedgerScope::Global)).unwrap();
+    let mut plugin = package.entries.iter().find(|entry| entry.id() == Some(HOST_PLUGIN_ENTRY)).unwrap().clone();
+    let now = plugin.code();
+    assert!(now.is_some() && package.entries[0].code().is_none());
+    let Some(HostCodeBinding::Copy { runtime_digest, .. }) = &mut plugin.host_code else { panic!("it is copied") };
+    *runtime_digest = sha256(b"another runtime");
+    assert!(plugin.code().is_some() && plugin.code() != now);
+}
+
+#[test]
+fn what_runs_in_the_cloud_is_told_from_what_runs_here() {
+    let ledger = ledger("snapshot-cloud");
+    let plugin_data = ledger.layout.path(LayoutKey::EngineGlobal).join("plugin-data");
+    let snapshot = ledger.db.runtime_snapshot(&inputs(&plugin_data, &HashSet::new())).unwrap();
+    let mut package = snapshot.packages[0].clone();
+    assert_eq!(package.in_cloud(), Vec::<Value>::new());
+    let task = json!({ "kind": "cloud", "id": "cloud:report" });
+    let entry = RuntimeEntry { entry: task.clone(), enabled: false, ..package.entries[0].clone() };
+    package.entries.push(entry);
+    assert_eq!(package.in_cloud(), [task], "also one that is off");
 }
 
 #[test]

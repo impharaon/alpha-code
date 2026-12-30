@@ -13,29 +13,30 @@ use codepuppy_session::outgoing::{
     OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
 };
 use codepuppy_session::{
-    HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord, TakenOut,
-    plan_outgoing_steps, probe_outgoing, send_prepared, send_what_did_not_arrive, take_out,
+    AttachmentRef, HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, Question, QueuedProbe, StartedChat,
+    SubmissionRecord, TakenOut, plan_outgoing_steps, probe_outgoing, send_prepared, send_what_did_not_arrive, take_out,
 };
 
 use super::*;
 use crate::application::begin::NotNow;
 use crate::application::engine_events::EngineEffect;
-use crate::application::models::DISCOVERY;
+use crate::application::models::{DISCOVERY, saved_default};
 use crate::application::receipts::nothing;
+use crate::application::workspace::FolderFound;
 use crate::composition::engine::{CONVERSATION_SEND, EngineAnswer, EnginePoll, HeldEngine, StartingEngine};
 use crate::composition::managed_engine::{MissingEngine, chats_were_not_copied, predecessor_may_run};
 use crate::runtime::AcquireError;
+use crate::windows::Opening;
 
 pub(super) struct HostSend {
-    epoch: AccountEpoch,
     asked: ChatChoice,
     starting: Option<StartingEngine>,
     is_answered: bool,
 }
 
 impl HostSend {
-    const fn new(epoch: AccountEpoch, asked: ChatChoice) -> Self {
-        Self { epoch, asked, starting: None, is_answered: false }
+    const fn new(asked: ChatChoice) -> Self {
+        Self { asked, starting: None, is_answered: false }
     }
 
     pub(super) const fn waits_for_engine(&self) -> bool {
@@ -117,14 +118,36 @@ fn probe_job(
 }
 
 impl ConversationScope {
-    fn ensure_host_send(&mut self, id: &MessageId, rec: &OutgoingRecord, epoch: AccountEpoch) -> AccountEpoch {
+    fn ensure_host_send(&mut self, id: &MessageId, rec: &OutgoingRecord) {
         let bound = rec.submission.model.as_ref().map(|m| (m, rec.submission.variant.as_ref()));
         let asked = ChatChoice::for_chat(None, bound, rec.key.session.is_some(), None);
-        self.host_sends.entry(id.clone()).or_insert_with(|| HostSend::new(epoch, asked)).epoch
+        self.host_sends.entry(id.clone()).or_insert_with(|| HostSend::new(asked));
     }
 
     pub(in crate::application) fn models_changed(&mut self) {
         self.host_sends.values_mut().for_each(|hs| hs.is_answered = false);
+    }
+}
+
+impl Own<'_, ConversationScope> {
+    /// The message of the chat `key` was refused. A window that is in it says so, or the chat keeps it.
+    pub(super) fn tell_of_send(&mut self, key: DraftKey, error: HostError, effects: &mut Effects) {
+        let win = (self.draft_key(key.window).as_ref() == Some(&key)).then_some(key.window).or_else(|| {
+            let s = key.session.as_ref()?;
+            self.windows().into_iter().find(|w| self.chat(*w).and_then(|chat| chat.session.as_ref()) == Some(s))
+        });
+        if let Some(window) = win {
+            effects.raise(HostEffect::Tell { window, error });
+        } else {
+            self.say_unsent(key, Some(Unsent::Refused(error)));
+        }
+    }
+
+    pub(in crate::application) fn move_new_chat(&mut self, window: WindowId, workspace: &WorkspaceId) {
+        if let Some(from) = self.draft_key(window).filter(|f| f.session.is_none() && &f.workspace != workspace) {
+            let to = DraftKey { workspace: workspace.clone(), ..from.clone() };
+            self.session.apply(codepuppy_session::Command::NewChatMoved { from, to }).ok();
+        }
     }
 }
 
@@ -150,25 +173,6 @@ impl HostCore {
         }
     }
 
-    pub(in crate::application) fn tell_of_send(&mut self, key: DraftKey, error: HostError) {
-        let win = (self.draft_key(key.window).as_ref() == Some(&key)).then_some(key.window).or_else(|| {
-            let s = key.session.as_ref()?;
-            self.windows.ids().into_iter().find(|w| self.chat_session(*w).as_ref() == Some(s))
-        });
-        if let Some(w) = win {
-            self.windows.tell(w, error);
-        } else {
-            self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Refused(error)));
-        }
-    }
-
-    pub(in crate::application) fn move_new_chat(&mut self, window: WindowId, workspace: &WorkspaceId) {
-        if let Some(from) = self.draft_key(window).filter(|f| f.session.is_none() && &f.workspace != workspace) {
-            let to = DraftKey { workspace: workspace.clone(), ..from.clone() };
-            self.conversation.session.apply(codepuppy_session::Command::NewChatMoved { from, to }).ok();
-        }
-    }
-
     /// Sends what is in the composer of `key`, or the message `aside` that is set aside there as it was sent.
     pub(in crate::application) fn submit_prompt(
         &mut self,
@@ -181,6 +185,7 @@ impl HostCore {
             Some(of) => session.lift(key, of, shown).ok_or(HostError::NoChatSession),
             None => Ok(()),
         })
+        .map(drop)
     }
 
     /// Has the last turn of the chat `key` go on, whatever is in the composer there.
@@ -194,24 +199,79 @@ impl HostCore {
             session.lift_to_go_on(key, &words, shown);
             Ok(())
         })
+        .map(drop)
     }
 
-    /// Sends what is in the composer of `key` after `lift`, which gets the model that is shown there.
+    /// The user presses for a question of the application now, which is asked once its folder was looked up.
+    pub(in crate::application) fn press_to_ask(&mut self, words: (String, Vec<AttachmentRef>)) -> Question {
+        self.follow_waiting_sends();
+        let asked = ChatChoice::for_chat(None, None, false, saved_default(&self.settings.shared_snapshot()));
+        let (model, verdict) = self.message_model(None, &asked, None);
+        self.conversation.session.press_to_ask(words, model, verdict.map(|said| said.is_ok()))
+    }
+
+    /// Has the assistant asked `words` for the user, who presses for it in `window`, about something in `folder`.
+    pub(in crate::application) fn ask_about(
+        &mut self,
+        window: WindowId,
+        folder: CanonicalDirectory,
+        words: (String, Vec<AttachmentRef>),
+    ) -> Result<(), HostError> {
+        let (question, session) = (self.press_to_ask(words), &self.conversation.session);
+        let is_it = |before: &Question| session.is_asked_already(before, &question);
+        let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        if !state.opening.iter().any(|next| matches!(next, Opening::Question { question, .. } if is_it(question))) {
+            state.opening.push_back(Opening::Question { folder, question });
+            self.open_waiting(window);
+        }
+        Ok(())
+    }
+
+    /// Asks the assistant `question` for the user, in a chat of its own that `window` shows from now on, in the folder
+    /// that was `found` for it. When it cannot go out the window is in the new chat there, which says why.
+    pub(in crate::application) fn ask_assistant(&mut self, window: WindowId, question: Question, found: FolderFound) {
+        let asked = found.and_then(|(workspace, dir)| {
+            self.leave_started_chat(window, workspace.clone());
+            self.enter_chat(window, workspace.clone(), dir.clone(), None);
+            self.enter_page(window, Surface::Conversation);
+            let slot = DraftKey { window, workspace, session: None };
+            let chat = self.kernel.ids.mint_session_id().map_err(SessionError::from)?;
+            self.send_beside(slot, dir, PromptDelivery::Queue, |session, slot, _| {
+                session.lift_to_ask(slot, question, chat);
+                Ok(())
+            })
+        });
+        match asked {
+            Ok(Some(session)) => {
+                let slot = self.draft_key(window).map(|slot| DraftKey { session: Some(session.clone()), ..slot });
+                // The engine gets it with the question and has nothing of it to read before.
+                let started = slot.map(|slot| StartedChat { slot, session: session.clone() });
+                self.conversation.became.extend(started);
+                self.chat_is_in(window, &session);
+                self.chat_becomes(window, Some(session));
+            }
+            Ok(None) => {}
+            Err(error) => self.windows.tell(window, error),
+        }
+    }
+
+    /// Sends what is in the composer of `key` after `lift`, which gets the model that is shown there. Returns the chat it
+    /// began beside that of the composer.
     fn send_beside(
         &mut self,
         key: DraftKey,
         dir: CanonicalDirectory,
         how: PromptDelivery,
         lift: impl FnOnce(&mut SessionService, &DraftKey, Option<ModelPick>) -> Result<(), HostError>,
-    ) -> Result<(), HostError> {
+    ) -> Result<Option<SessionId>, HostError> {
         self.follow_waiting_sends();
         let shown = self.models.resolved_for(&self.chat_choice(&key, &self.settings.shared_snapshot()));
         let shown = shown.executable_target.map(|model| ModelPick { model, variant: shown.variant });
         lift(&mut self.conversation.session, &key, shown)?;
         let sent = self.send_composed(key, dir, how);
-        self.conversation.session.lower();
+        let begun = self.conversation.session.lower();
         self.follow_waiting_sends();
-        sent
+        sent.map(|()| begun)
     }
 
     fn send_composed(&mut self, key: DraftKey, dir: CanonicalDirectory, how: PromptDelivery) -> Result<(), HostError> {
@@ -220,10 +280,11 @@ impl HostCore {
         if words.trim().is_empty() || self.may_begin() == Err(NotNow::Ending) {
             return Ok(());
         }
-        let ((model, variant), verdict) = self.message_model(&key, &asked, None);
+        let ((model, variant), verdict) = self.message_model(Some(&key), &asked, None);
+        let is_sent = self.conversation.session.is_sent_by_its_press(&key);
         let decided = match verdict {
             Some(Ok(())) => true,
-            Some(Err(r)) if !(an_engine_may_help(r) && self.server.engine().is_some()) => {
+            Some(Err(r)) if !is_sent && !(an_engine_may_help(r) && self.server.engine().is_some()) => {
                 self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Stopped(SendNotice::Blocked(r))));
                 return Ok(());
             }
@@ -241,19 +302,20 @@ impl HostCore {
         session.look_at_files(&key, &codepuppy_engine::version_now);
         let id = session.prepare_outgoing_submission(&key, (model, variant, decided), dir, how, ids, &outdated)?;
         self.note_files(&id);
-        self.conversation.host_sends.insert(id, HostSend::new(self.account.epoch(), asked));
+        self.conversation.host_sends.insert(id, HostSend::new(asked));
         Ok(())
     }
 
     fn message_model(
         &self,
-        key: &DraftKey,
+        key: Option<&DraftKey>,
         asked: &ChatChoice,
         decided: Option<(&EngineModelRef, Option<&ReasoningVariantId>)>,
     ) -> (MessageModel, Option<Result<(), SendBlockReason>>) {
         let mut asked = asked.clone();
         let mut history_due = false;
-        if let (None, Some(SessionBinding::Unknown), Some(session)) = (&asked.explicit, &asked.session, &key.session) {
+        let chat = key.and_then(|key| Some((key, key.session.as_ref()?)));
+        if let (None, Some(SessionBinding::Unknown), Some((key, session))) = (&asked.explicit, &asked.session, chat) {
             if let Some((model, variant)) = self.conversation.snapshot().bound_model(key) {
                 (asked.session, asked.variant) = (Some(SessionBinding::Model(model.clone())), variant.cloned());
             } else {
@@ -276,7 +338,7 @@ impl HostCore {
             return false;
         }
         let asked = self.conversation.host_sends.get(id).map(|h| h.asked.clone()).unwrap_or_default();
-        let (_, Some(Err(r))) = self.message_model(&rec.key, &asked, rec.decided_model()) else { return false };
+        let (_, Some(Err(r))) = self.message_model(Some(&rec.key), &asked, rec.decided_model()) else { return false };
         (!an_engine_may_help(r)).then(|| self.come_back_outgoing(id, Some(SendNotice::Blocked(r)))).is_some()
     }
 
@@ -311,7 +373,7 @@ impl HostCore {
     }
 
     pub(super) fn prompt_admitted(&mut self) {
-        self.mark(StartupMilestone::FirstMessageAdmitted);
+        self.kernel.mark(StartupMilestone::FirstMessageAdmitted);
         self.follow_started_chats();
     }
 
@@ -430,7 +492,7 @@ impl HostCore {
         if is_known {
             let seen = match self.account.is_sign_in_unreadable() {
                 true => codepuppy_session::Command::AccountUnread,
-                false => codepuppy_session::Command::AccountIs(self.account.signed_in()),
+                false => codepuppy_session::Command::AccountIs(self.account.here()),
             };
             self.conversation.session.apply(seen).ok();
         }
@@ -533,14 +595,17 @@ impl HostCore {
             OutgoingStep::PrepareEngine { id } => self.prepare_outgoing_engine(id),
             OutgoingStep::Save { id, for_engine } => {
                 let is_there = match self.commit_unsent_on_host(Some((id.clone(), *for_engine, now_ms))) {
-                    // The disk has it as it is. Else the write says itself how it ended.
-                    Ok((write, _)) => write.is_none(),
+                    // The disk has it as it is.
+                    Ok((None, _)) => true,
+                    Err(()) if self.conversation.kept.takes_nothing() => false,
+                    // The write says itself how it ended.
+                    Ok((Some(_), _)) => return false,
                     Err(()) => {
                         self.conversation.session.outgoing_step_not_begun(id, now_ms);
-                        false
+                        return false;
                     }
                 };
-                is_there.then(|| self.conversation.session.settle_outgoing_save(id, *for_engine, true, now_ms));
+                self.conversation.session.settle_outgoing_save(id, *for_engine, is_there, now_ms);
                 is_there
             }
             OutgoingStep::Send { id, engine } => self.execute_outgoing_send(id, *engine, now_ms),
@@ -548,7 +613,7 @@ impl HostCore {
                 let (g, ctl) = (*engine, EngineControl::CancelQueued { session: session.clone(), item: item.clone() });
                 let Some(l) = self.server.engine().cloned() else {
                     let res = self.server.control().map_or(Err(ControlFailure::EngineOffline), |c| c.control(&ctl));
-                    self.conversation.session.settle_outgoing_withdraw(id, g, res);
+                    self.conversation.session.settle_outgoing_withdraw(id, g, res, now_ms);
                     return true;
                 };
                 let (i1, i2) = (id.clone(), id.clone());
@@ -605,7 +670,7 @@ impl HostCore {
     fn verify_outgoing_model(&mut self, id: &MessageId, rec: &OutgoingRecord, ans: bool) -> Option<bool> {
         let asked = self.conversation.host_sends.get(id).map(|h| h.asked.clone()).unwrap_or_default();
         let nothing = submission_words(&rec.submission).trim().is_empty() || self.may_begin() == Err(NotNow::Ending);
-        let (model, verdict) = self.message_model(&rec.key, &asked, rec.decided_model());
+        let (model, verdict) = self.message_model(Some(&rec.key), &asked, rec.decided_model());
         let (runs, blocked) = verdict.filter(|_| !nothing).map_or((false, None), |said| (said.is_ok(), said.err()));
         let model = runs.then_some(model);
         match rec.evaluate_send_check(model, blocked, nothing, ans, self.server.engine().is_some()) {
@@ -624,11 +689,7 @@ impl HostCore {
 
     fn prepare_outgoing_engine(&mut self, id: &MessageId) -> bool {
         let Some(rec) = self.conversation.snapshot().outgoing.get(id).cloned() else { return false };
-        let epoch = self.conversation.ensure_host_send(id, &rec, self.account.epoch());
-        if !self.account.is_still(epoch) {
-            self.come_back_outgoing(id, Some(SendNotice::EngineOffline));
-            return false;
-        }
+        self.conversation.ensure_host_send(id, &rec);
         if rec.is_from_restart() {
             if self.server.engine().is_some() {
                 self.chat_waits_for_engine(rec.submission.session_id.clone());
@@ -660,7 +721,7 @@ impl HostCore {
     /// is another one by now.
     fn execute_outgoing_send(&mut self, id: &MessageId, target_gen: EngineGeneration, now_ms: u64) -> bool {
         let Some(rec) = self.conversation.snapshot().outgoing.get(id).cloned() else { return false };
-        self.conversation.ensure_host_send(id, &rec, self.account.epoch());
+        self.conversation.ensure_host_send(id, &rec);
         let asked_in = self.windows.contains_key(&rec.key.window).then_some(rec.key.window);
         if self.refuse_unsendable_here(id, &rec) {
             return false;
@@ -694,7 +755,7 @@ impl HostCore {
             return false;
         };
         let Some(mut sent) = self.conversation.snapshot().prepared(id) else { return false };
-        let check = self.file_check();
+        let check = FileCheck::of(self.approvals.protected());
         let job = send_job(lane, SendCtx(asked_in, Some(target_gen)), id.clone(), move || {
             turn.into_iter().for_each(|t| _ = t.recv());
             let (files, why) = sent.looks_last(codepuppy_engine::read_as_pressed, || check.holds_back(&rec));
@@ -718,7 +779,7 @@ impl HostCore {
             return false;
         };
         self.kernel.redraw();
-        self.drain_checkpoint_notices();
+        self.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
         self.note_send(id);
         false
     }

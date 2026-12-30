@@ -5,6 +5,16 @@ use codepuppy_ui::{IconName, Tone};
 
 use super::*;
 
+impl ConsentPrompt {
+    /// About the newer version of `item`, called `name`, that a command of a marketplace finds: whose command, and which.
+    /// Before it runs, nobody knows more of what it finds.
+    pub fn of_command(say: &I18nCatalog, item: ItemRef, name: String, [place, command]: [&str; 2]) -> Self {
+        let notes = [(Message::InstallSource, place), (Message::CustomizationUpdateRuns, command)];
+        let notes = notes.map(|(says, of)| say.filled(says, of)).into();
+        Self { item, name, description: String::new(), runs_code: false, fields: Vec::new(), notes }
+    }
+}
+
 /// One line that names a package and says what it does.
 fn named(name: &str, description: &str) -> String {
     let words = [name, description].map(str::trim).into_iter().filter(|words| !words.is_empty());
@@ -15,10 +25,13 @@ fn runs_code() -> ConsentItem {
     ConsentItem::new(Message::CustomizationRunsCode).icon(IconName::SquareTerminal)
 }
 
+fn noted(notes: &[String]) -> impl Iterator<Item = ConsentItem> {
+    notes.iter().map(|note| ConsentItem::new(note.clone()).icon(IconName::Info))
+}
+
 fn consent(props: &ViewProps, prompt: &ConsentPrompt) -> Node {
-    let notes = prompt.notes.iter().map(|note| ConsentItem::new(note.clone()).icon(IconName::Info));
     let fields = import::matched(props, &prompt.fields);
-    let items = prompt.runs_code.then(runs_code).into_iter().chain(fields).chain(notes).collect();
+    let items = prompt.runs_code.then(runs_code).into_iter().chain(fields).chain(noted(&prompt.notes)).collect();
     ConsentDialog::new(CONSENT_KEY, Message::CustomizationInstallConfirm, items)
         .description(named(&prompt.name, &prompt.description))
         .allow_label(Message::CustomizationConsentAllow)
@@ -34,7 +47,8 @@ fn requested(prompt: &InstallPrompt) -> Node {
         None => ConsentItem::new(Message::CustomizationForAll).icon(IconName::Globe),
     };
     let package = ConsentItem::new(prompt.package.as_str().to_owned()).icon(IconName::Package);
-    let items = [package, scope].into_iter().chain(prompt.runs_code.then(runs_code)).collect();
+    let code = prompt.runs_code.then(runs_code);
+    let items = [package, scope].into_iter().chain(code).chain(noted(&prompt.notes)).collect();
     ConsentDialog::new(REQUEST_KEY, Message::CustomizationInstallConfirm, items)
         .description(named(&prompt.name, &prompt.description))
         .allow_label(Message::CustomizationInstallConfirm)

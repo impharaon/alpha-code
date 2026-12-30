@@ -2,15 +2,18 @@
 //! accessibility tree, and the page actions real presses produce.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
+
 use codepuppy_ui::components::{
-    Button, CollapsibleGroup, ConsentDialog, DataTable, Dialog, DirectoryRow, KeyValueList, Segmented, SettingRow,
-    Status, Text, TextArea, TextField, clear_key, menu_item_key, open_key,
+    Button, CodeView, CollapsibleGroup, ConsentDialog, DataTable, Dialog, DirectoryRow, InlineNotice, KeyValueList,
+    Segmented, SettingRow, Status, Text, TextArea, TextField, clear_key, fold_key, menu_item_key, open_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
 use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, list_item_key, render_node};
 
 use super::*;
 
+mod outside;
 mod sources;
 mod tools;
 
@@ -44,6 +47,8 @@ fn part(kind: PartKind, name: &str) -> PartView {
             transport: ConnectorTransport::Stdio,
             status: RuntimeStatus::Enabled,
             needs: None,
+            is_signed_in: false,
+            is_unconfirmed: false,
             failed_at: None,
         }),
     }
@@ -73,6 +78,7 @@ fn installed(id: &str, name: &str, parts: Vec<PartView>) -> InstalledPackage {
         services: None,
         has_options: false,
         update: None,
+        is_checking: false,
         is_from_catalog: true,
         origin: Origin { kind: Message::NavCustomization, place: String::new() },
         not_running: Vec::new(),
@@ -141,6 +147,10 @@ fn own_entries() -> Vec<WrittenView> {
         description: description.to_owned(),
         status,
         failed_at: None,
+        start: None,
+        wants_sign_in: false,
+        is_signed_in: false,
+        is_unconfirmed: false,
     };
     vec![
         own(Written::Connector, "docs", "", RuntimeStatus::Ready),
@@ -152,6 +162,26 @@ fn own_entries() -> Vec<WrittenView> {
 
 fn with_own(props: ViewProps) -> ViewProps {
     ViewProps { written: own_entries(), ..props }
+}
+
+/// The start of the first of them, which is a connector.
+fn start_of() -> StartRef {
+    let [folder, connector, attempt] = ["/work", "docs", "one"].map(String::from);
+    StartRef { folder, connector, attempt }
+}
+
+/// What there is about a start that stopped and that `way_on` helps.
+fn told_of(way_on: Option<Message>) -> Option<StoppedView> {
+    Some(StoppedView { way_on, details: Arc::from("{\n  \"cwd\": \"/work\"\n}\n\nno such package") })
+}
+
+/// The first of them starts, and its row says `line` of that: more than there is to say of its status.
+fn starting(line: &str, status: RuntimeStatus, stopped: Option<StoppedView>) -> ViewProps {
+    let mut props = with_own(full());
+    props.written[0].status = status;
+    props.written[0].failed_at = Some(Message::CustomizationFailureStart);
+    props.written[0].start = Some(StartView { of: start_of(), line: line.to_owned(), stopped });
+    props
 }
 
 fn showing(shown: Shown) -> ViewProps {
@@ -199,6 +229,7 @@ fn asked() -> ViewProps {
             package: PackageId::new("pkg.guard").unwrap(),
             directory: Some(String::from("/work/repo")),
             runs_code: true,
+            notes: Vec::new(),
         }),
         skills: vec![skill("skill://a", "a"), skill("skill://b", "b")],
         ..full()
@@ -250,6 +281,8 @@ fn absent(rt: &Runtime<Window>, key: &str) -> bool {
 }
 
 /// What the screen reader says of `key`.
+const NOT_LOADED: &str = "引擎无法加载此配置（格式有误）";
+
 fn says(rt: &Runtime<Window>, key: &str) -> (A11yRole, String) {
     let node = a11y(rt, key);
     (node.role(), node.label().or(node.value()).unwrap_or_default().to_owned())
@@ -346,6 +379,13 @@ fn every_state_validates_and_resolves_in_both_locales() {
     }
     for name in ["reviewer", "writer", "gone"] {
         cases.push(with_own(showing(Shown::Written(name.to_owned()))));
+    }
+    for stopped in [None, told_of(None), told_of(Some(Message::CustomizationStartInvestigate))] {
+        cases.push(starting("正在连接", RuntimeStatus::PendingReload, stopped));
+    }
+    for is_unknown in [true, false] {
+        let written_unread = Some(UnreadView { why: String::from(NOT_LOADED), is_unknown });
+        cases.push(ViewProps { written_unread, ..with_own(full()) });
     }
     let long = PartText {
         instruction: String::from("# 做法\n\n先看，再改。"),
@@ -478,7 +518,7 @@ fn an_installed_package_is_managed_from_its_card() {
     let off = FeatureAction::ToggleEnabled { item: item("mcp:git"), enabled: false };
     assert_eq!(press(&mut rt, &menu_item_key(&menu, 0)), Some(off));
     for (at, action) in [
-        (1, FeatureAction::RefreshCatalog),
+        (1, FeatureAction::Check(item("mcp:git"))),
         (2, FeatureAction::Show(Shown::Package(item("mcp:git")))),
         (3, FeatureAction::TestConnection { item: item("mcp:git"), part: None }),
         (5, FeatureAction::Uninstall(item("mcp:git"))),
@@ -527,7 +567,7 @@ fn a_card_says_what_its_package_waits_for_and_how_to_go_on() {
         assert_eq!(says(&shown(of(status)), &format!("{key}:status")).1, word, "{status:?}");
     }
     let mut rt = shown(of(RuntimeStatus::NeedsAuth));
-    let sign_in = FeatureAction::AuthorizeConnector { item: item("mcp:git"), part: None };
+    let sign_in = FeatureAction::AuthorizeConnector(AccountOf::Package { item: item("mcp:git"), part: None });
     assert_eq!(press(&mut rt, &format!("{key}:authorize")), Some(sign_in));
     let mut rt = shown(of(RuntimeStatus::Quarantined));
     assert_eq!(press(&mut rt, &format!("{key}:reset")), Some(FeatureAction::ResetQuarantine(item("mcp:git"))));
@@ -546,12 +586,27 @@ fn a_newer_version_is_named_and_brought_and_a_withdrawn_package_is_told() {
     let props = ViewProps { installed: vec![git, gone], ..ViewProps::default() };
     let mut rt = runtime(props.clone());
     assert_eq!(says(&rt, &format!("{key}:update")), (A11yRole::Button, String::from("更新到 1.1.0")));
-    assert_eq!(press(&mut rt, &format!("{key}:update")), Some(FeatureAction::Install(item("mcp:git"))));
-    assert_eq!(press(&mut rt, "customization/update-all"), Some(FeatureAction::UpdateAll));
+    assert_eq!(press(&mut rt, &format!("{key}:update")), Some(FeatureAction::Update(item("mcp:git"))));
+    let all = |items: &[&str]| Some(FeatureAction::UpdateAll(items.iter().map(|id| item(id)).collect()));
+    assert_eq!(press(&mut rt, "customization/update-all"), all(&["mcp:git"]));
     let old = item("mcp:old");
     assert_eq!(says(&rt, &format!("{}:gone", installed_key(&old))).1, "已下架");
     let shown = runtime(ViewProps { shown: Shown::Package(old), ..props.clone() });
     assert_eq!(says(&shown, "customization/detail-gone").1, "目录里已没有这个包的说明");
+
+    // All of them is what the channel lists: a package by any of its parts, and once for all of these.
+    let mut both = props.clone();
+    both.installed.push(InstalledPackage { update: Some(String::from("2.0.0")), ..kit() });
+    for (channel, items) in [
+        (CustomizationChannel::Connectors, ["mcp:git", "package:kit"].as_slice()),
+        (CustomizationChannel::Skills, &["package:kit"]),
+        (CustomizationChannel::Packages, &["mcp:git", "package:kit"]),
+    ] {
+        let mut rt = runtime(ViewProps { channel, ..both.clone() });
+        assert_eq!(press(&mut rt, "customization/update-all"), all(items), "{channel:?}");
+    }
+    let rt = runtime(ViewProps { channel: CustomizationChannel::Skills, ..props.clone() });
+    assert!(absent(&rt, "customization/update-all"), "it lists none of them");
 
     let current = ViewProps { installed: vec![connector("mcp:git", "Git", RuntimeStatus::Enabled)], ..props };
     let rt = runtime(current.clone());
@@ -703,6 +758,91 @@ fn what_the_user_wrote_themselves_stands_with_what_is_installed_and_is_switched_
     assert_eq!(intent_action(&rt.state.props, gone), None);
 }
 
+/// A service the user added themselves is signed in to in its row, and its menu has the account they are signed in with.
+#[test]
+fn whoever_added_a_connector_themselves_signs_in_to_it_in_its_row_and_sees_to_the_account_in_its_menu() {
+    let key = written_key(&Written::Connector(String::from("docs")));
+    let (menu, authorize) = (format!("{key}:menu"), format!("{key}:authorize"));
+    let shown = |status, wants_sign_in, is_signed_in, is_unconfirmed| {
+        let mut props = with_own(full());
+        let docs = WrittenView { status, wants_sign_in, is_signed_in, is_unconfirmed, ..props.written[0].clone() };
+        props.written[0] = docs;
+        runtime(props)
+    };
+    let of = || AccountOf::Written(String::from("docs"));
+    let mut rt = shown(RuntimeStatus::NeedsAuth, true, false, false);
+    assert_eq!(says(&rt, &format!("{key}:status")).1, "需要登录");
+    assert_eq!(says(&rt, &authorize), (A11yRole::Button, String::from("登录")));
+    assert_eq!(press(&mut rt, &authorize), Some(FeatureAction::AuthorizeConnector(of())));
+    assert_eq!(opened_menu(&mut rt, &menu), ["开启", "移除"]);
+    // Which menu is open is remembered beyond the page that is drawn here.
+    tap(&mut rt, &menu);
+
+    let mut rt = shown(RuntimeStatus::Ready, false, true, false);
+    assert!(absent(&rt, &authorize), "nobody asks for it");
+    for (at, action) in [(1, FeatureAction::ChangeConnectorAccount(of())), (2, FeatureAction::SignOutConnector(of()))] {
+        assert_eq!(opened_menu(&mut rt, &menu), ["开启", "切换账户", "退出登录", "移除"]);
+        assert_eq!(press(&mut rt, &menu_item_key(&menu, at)), Some(action));
+    }
+
+    // They signed out, which its service did not confirm.
+    let line =
+        |rt: &Runtime<Window>| view(&rt.state.props).component::<DirectoryRow>(&key).unwrap().description.clone();
+    let left = || Some(ChoiceLabel::from(Message::ConnectorAccountUnconfirmed));
+    for (is_unconfirmed, told) in [(true, left()), (false, None)] {
+        let rt = shown(RuntimeStatus::NeedsAuth, true, false, is_unconfirmed);
+        assert_eq!(line(&rt), told);
+        assert!(!absent(&rt, &authorize), "they can sign in again");
+    }
+    // Or they changed the account. Its row says so however the connector is by then, after what it failed at.
+    for status in [RuntimeStatus::Ready, RuntimeStatus::Enabled, RuntimeStatus::PendingReload, RuntimeStatus::Failed] {
+        assert_eq!(line(&shown(status, false, true, true)), left(), "{status:?}");
+    }
+    let mut rt = shown(RuntimeStatus::Failed, false, true, true);
+    rt.state.props.written[0].failed_at = Some(Message::CustomizationFailureProgram);
+    let both = "缺少启动它需要的程序 · 原来的账户已在本机退出登录，但服务没有确认收回授权，可到该服务的账户里撤销";
+    assert_eq!(line(&rt), Some(both.to_owned().into()));
+}
+
+/// How the start of a connector goes is said in its row alone. One that stopped is marked as well, has the button that
+/// helps, and what is written down of it folded below.
+#[test]
+fn the_start_of_a_connector_is_told_in_its_row_with_what_helps_once_it_stopped() {
+    let key = written_key(&Written::Connector(String::from("docs")));
+    // Its line, and whether that says what is wrong.
+    let line = |rt: &Runtime<Window>| {
+        let page = view(&rt.state.props);
+        let row = page.component::<DirectoryRow>(&key).unwrap();
+        (row.description.clone(), row.is_in_trouble)
+    };
+    let [mark, help, details, menu] = ["status", "help", "details", "menu"].map(|part| format!("{key}:{part}"));
+    let text = format!("{details}-text");
+
+    let rt = runtime(starting("正在连接", RuntimeStatus::PendingReload, None));
+    assert_eq!(line(&rt), (Some(String::from("正在连接").into()), false));
+    assert!([&mark, &help, &details].iter().all(|key| absent(&rt, key)), "there is nothing to do but wait");
+
+    let stopped = "下载没有完成，检查网络后重试";
+    let mut rt = runtime(starting(stopped, RuntimeStatus::Failed, told_of(Some(Message::CommonRetry))));
+    assert_eq!(line(&rt), (Some(stopped.to_owned().into()), true));
+    assert!(absent(&rt, &mark), "its line says more than a mark beside its name");
+    assert_eq!(says(&rt, &help), (A11yRole::Button, String::from("重试")));
+    assert_eq!(press(&mut rt, &help), Some(FeatureAction::HelpStart(start_of())));
+    assert_eq!(opened_menu(&mut rt, &menu), ["开启", "移除"], "it is switched and removed as before");
+
+    let rt = runtime(starting("需要填写密钥 · TOKEN", RuntimeStatus::Failed, told_of(None)));
+    assert!(absent(&rt, &help), "nothing here helps");
+    let pressed = UiIntent::Choose { listbox: start::HELP, index: 0 };
+    assert_eq!(intent_action(&rt.state.props, pressed), None);
+    assert!(rt.find(&fold_key(&details)).is_some());
+    assert_eq!(rt.find(&format!("{text}:line1")), None, "it is folded");
+    let page = view(&rt.state.props);
+    assert_eq!(
+        page.component::<CodeView>(&text).map(|text| Arc::clone(&text.code)),
+        told_of(None).map(|at| at.details)
+    );
+}
+
 /// The page of an agent the user wrote themselves is that of any other agent, with whom it works for.
 #[test]
 fn the_page_of_an_agent_of_the_users_own_tells_what_it_says_of_itself() {
@@ -740,6 +880,41 @@ fn the_page_of_an_agent_of_the_users_own_tells_what_it_says_of_itself() {
     assert!(!absent(&runtime(shown("gone")), SEARCH_KEY));
 }
 
+/// The channels that list what the user wrote say why it does not count, with what lets them mend it. That there is
+/// nothing of it is said only where that is known.
+#[test]
+fn a_configuration_that_does_not_count_is_told_where_the_user_looks_for_what_is_in_it() {
+    let shown = |channel, is_unknown| {
+        let written_unread = Some(UnreadView { why: String::from(NOT_LOADED), is_unknown });
+        ViewProps { channel, ledger: Reading::Known, written_unread, ..ViewProps::default() }
+    };
+    let title = |props: &ViewProps| {
+        let page = view(props);
+        page.component::<InlineNotice>(UNREAD_KEY).map(|notice| (notice.title.clone(), notice.words.clone()))
+    };
+    let unknown = Some(ChoiceLabel::from(Message::CustomizationOwnUnread));
+    let why = || ChoiceLabel::from(String::from(NOT_LOADED));
+    for (channel, is_told) in [
+        (CustomizationChannel::Connectors, true),
+        (CustomizationChannel::Agents, true),
+        (CustomizationChannel::Skills, false),
+        (CustomizationChannel::Packages, false),
+    ] {
+        assert_eq!(title(&shown(channel, true)), is_told.then(|| (unknown.clone(), why())), "{channel:?}");
+        assert_eq!(title(&shown(channel, false)), is_told.then(|| (None, why())), "{channel:?}");
+        assert_eq!(title(&ViewProps { written_unread: None, ..shown(channel, true) }), None);
+    }
+    let says_none =
+        |is_unknown| !absent(&runtime(shown(CustomizationChannel::Connectors, is_unknown)), "customization/empty");
+    assert_eq!([true, false].map(says_none), [false, true]);
+
+    // A search for what cannot be read finds nothing: the page says so there too.
+    let mut rt = runtime(ViewProps { search: String::from("docs"), ..shown(CustomizationChannel::Connectors, true) });
+    assert_eq!(press(&mut rt, "customization/configuration-open"), Some(FeatureAction::OpenConfiguration));
+    let late = UiIntent::Command(written::CONFIGURATION_OPEN);
+    assert_eq!(intent_action(&full(), late), None, "it is mended by now");
+}
+
 #[test]
 fn the_catalog_is_asked_again_from_the_head_of_the_list() {
     let mut rt = runtime(full());
@@ -753,6 +928,30 @@ fn the_catalog_is_asked_again_from_the_head_of_the_list() {
     let nothing = || ViewProps { installed: Vec::new(), offers: Vec::new(), ..full() };
     assert!(!absent(&runtime(nothing()), "customization/empty"));
     assert!(absent(&runtime(with_own(nothing())), "customization/empty"), "what the user wrote is there");
+}
+
+#[test]
+fn one_package_is_checked_alone_from_its_menu_and_says_so_where_it_stands() {
+    let key = installed_key(&item("mcp:mine"));
+    let menu = format!("{key}:menu");
+    let of = |change: fn(&mut InstalledPackage), is_checking: bool| {
+        let mut props = ViewProps { is_checking, ..full() };
+        change(&mut props.installed[1]);
+        runtime(props)
+    };
+    let mut rt = of(|_| {}, false);
+    let at = opened_menu(&mut rt, &menu).iter().position(|label| label == "检查更新").unwrap();
+    let check = menu_item_key(&menu, at);
+    assert_eq!(press(&mut rt, &check), Some(FeatureAction::Check(item("mcp:mine"))));
+    let mut rt = of(|package| package.is_checking = true, true);
+    assert_eq!(says(&rt, &format!("{key}:status")).1, "正在检查更新");
+    opened_menu(&mut rt, &menu);
+    assert!(a11y(&rt, &check).is_disabled(), "it is being checked");
+    // Which menu is open is remembered beyond the page that is drawn here.
+    tap(&mut rt, &menu);
+    let mut rt = of(|package| package.is_busy = true, false);
+    opened_menu(&mut rt, &menu);
+    assert!(a11y(&rt, &check).is_disabled(), "it is being changed");
 }
 
 /// What cannot be read is not taken for nothing: it says so and is read again.
@@ -794,8 +993,13 @@ fn a_search_finds_names_and_descriptions_wherever_the_package_is_listed() {
     assert_eq!(of_mine(CustomizationChannel::Connectors, "doc"), [docs]);
     let reviewer = written_key(&Written::Agent(String::from("reviewer")));
     assert_eq!(of_mine(CustomizationChannel::Agents, "再看一遍"), [reviewer]);
+    // What another channel lists of the catalog is found from every one of them.
+    assert_eq!(found("构建"), ["customization/offer/skill:build"]);
+    let tasks = ViewProps { search: String::from("research"), ..on(CustomizationChannel::Skills) };
+    let page = view(&tasks);
+    let tasks = page.find("customization/found").unwrap().children();
+    assert_eq!(tasks.iter().map(Node::key).collect::<Vec<_>>(), ["customization/offer/package:cloud/cloud:research"]);
     let mut rt = runtime(search("没有的东西"));
-    assert_eq!(says(&rt, "customization/no-match").1, "没有找到匹配的扩展，请换个关键词试试。");
     assert_eq!(press(&mut rt, &clear_key(SEARCH_KEY)), Some(FeatureAction::ClearSearch));
 }
 
@@ -840,7 +1044,9 @@ fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
             _ => None,
         };
         let failed_at = (status == RuntimeStatus::Failed).then_some(Message::CustomizationFailureProgram);
-        let connector = ConnectorView { transport: ConnectorTransport::Http, status, needs, failed_at };
+        let transport = ConnectorTransport::Http;
+        let connector =
+            ConnectorView { transport, status, needs, is_signed_in: false, is_unconfirmed: false, failed_at };
         PartView { connector: Some(connector), ..part(PartKind::Connector, name) }
     };
     let parts = vec![
@@ -870,9 +1076,10 @@ fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
         assert_eq!(says(&rt, &format!("{}:status", key(name))).1, word, "{name}");
     }
     let (kit, of) = (item("package:kit"), |name: &str| Some(format!("mcp:{name}")));
+    let notes = AccountOf::Package { item: kit.clone(), part: of("笔记") };
     for (name, button, action) in [
         ("库", "test", FeatureAction::TestConnection { item: kit.clone(), part: of("库") }),
-        ("笔记", "authorize", FeatureAction::AuthorizeConnector { item: kit.clone(), part: of("笔记") }),
+        ("笔记", "authorize", FeatureAction::AuthorizeConnector(notes)),
         ("地图", "fill", FeatureAction::OpenOptions(kit.clone())),
         ("视频", "test", FeatureAction::TestConnection { item: kit.clone(), part: of("视频") }),
     ] {
@@ -889,6 +1096,62 @@ fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
         [(RuntimeStatus::Failed, "连接失败"), (RuntimeStatus::Ready, "已就绪"), (RuntimeStatus::Enabled, "已启用")]
     {
         assert_eq!(says(&shown(status, &parts), "customization/detail-status").1, word);
+    }
+}
+
+/// Before anybody is signed in to a connector, and once its service asks for that again, it is as any other.
+#[test]
+fn whoever_is_signed_in_to_a_connector_changes_the_account_there_or_leaves_it() {
+    let of = |needs, is_signed_in| {
+        let (transport, status) = (ConnectorTransport::Http, RuntimeStatus::Ready);
+        ConnectorView { transport, status, needs, is_signed_in, is_unconfirmed: false, failed_at: None }
+    };
+    let page = |connector| {
+        let connector = PartView { connector: Some(connector), ..part(PartKind::Connector, "库") };
+        let installed = vec![installed("package:kit", "工具箱", vec![connector])];
+        runtime(ViewProps { shown: Shown::Package(item("package:kit")), installed, ..ViewProps::default() })
+    };
+    let shown = |needs, is_signed_in| page(of(needs, is_signed_in));
+    let row = "customization/installed/all/package:kit/mcp:库";
+    let menu = format!("{row}:account");
+    let mut rt = shown(None, true);
+    assert_eq!(says(&rt, &menu), (A11yRole::Button, String::from("库账户操作")));
+    assert!(absent(&rt, &format!("{row}:test")), "the menu has that");
+    let (kit, part) = (item("package:kit"), Some(String::from("mcp:库")));
+    let account = AccountOf::Package { item: kit.clone(), part: part.clone() };
+    let does = [
+        FeatureAction::TestConnection { item: kit, part },
+        FeatureAction::ChangeConnectorAccount(account.clone()),
+        FeatureAction::SignOutConnector(account),
+    ];
+    for (at, action) in does.into_iter().enumerate() {
+        assert_eq!(opened_menu(&mut rt, &menu), ["连接测试", "切换账户", "退出登录"]);
+        assert_eq!(press(&mut rt, &menu_item_key(&menu, at)), Some(action));
+    }
+    for (needs, is_signed_in, button) in [(None, false, "test"), (Some(ConnectorNeed::SignIn), true, "authorize")] {
+        let rt = shown(needs, is_signed_in);
+        assert!(absent(&rt, &menu) && !absent(&rt, &format!("{row}:{button}")), "{needs:?}");
+    }
+
+    // What a test failed at comes first, which one that is off has not. That its service did not confirm that it took the
+    // account back stands there all the same.
+    let left = ConnectorView { is_unconfirmed: true, ..of(Some(ConnectorNeed::SignIn), false) };
+    let why = Some(Message::CustomizationFailureProgram);
+    let text = |words: &str| ChoiceLabel::from(words.to_owned());
+    for (connector, words) in [
+        (left, Message::ConnectorAccountUnconfirmed.into()),
+        (
+            ConnectorView { failed_at: why, ..left },
+            text(
+                "本次测试失败：缺少启动它需要的程序 · 原来的账户已在本机退出登录，但服务没有确认收回授权，可到该服务的账户里撤销",
+            ),
+        ),
+        (of(Some(ConnectorNeed::SignIn), false), text("库 的用途")),
+    ] {
+        let rt = page(connector);
+        let told = view(&rt.state.props).component::<SettingRow>(row).unwrap().description.clone();
+        assert_eq!(told, Some(words));
+        assert!(!absent(&rt, &format!("{row}:authorize")), "they can sign in again");
     }
 }
 
@@ -1101,6 +1364,39 @@ fn the_page_of_a_package_of_the_catalog_tells_what_it_is_before_it_is_installed(
     let task = view(&offer_shown("package:cloud", Some("cloud:research")));
     let list = task.component::<KeyValueList>("customization/detail-list").unwrap();
     assert!(list.items.values.contains(&Some("约 10 分钟".to_owned().into())), "{:?}", list.items.values);
+}
+
+/// Installed or not, a package that needs the document runtime of the app says whether that is there, and what helps
+/// where it is not. No other package speaks of it.
+#[test]
+fn a_package_that_needs_the_document_runtime_says_whether_it_is_there() {
+    let there = "Code Puppy 自带的文档运行环境 ✓";
+    let missing = "Code Puppy 自带的文档运行环境 ✗ 缺失";
+    for (has_documents, words) in [(None, None), (Some(true), Some(there)), (Some(false), Some(missing))] {
+        let mut installed = showing(Shown::Package(item("package:kit")));
+        installed.installed[2].about.has_documents = has_documents;
+        let mut offered = offer_shown("package:base", None);
+        offered.offers[6].about.has_documents = has_documents;
+
+        let page = runtime(installed.clone());
+        assert_eq!(absent(&page, "customization/detail-documents"), words.is_none(), "{has_documents:?}");
+        if let Some(words) = words {
+            assert_eq!(says(&page, "customization/detail-documents").1, words);
+        }
+        let page = view(&offered);
+        let list = page.component::<KeyValueList>("customization/detail-list").unwrap();
+        let values: Vec<_> = list.items.values.iter().flatten().collect();
+        let is_told = |words: &str| values.contains(&&ChoiceLabel::from(words.to_owned()));
+        assert_eq!([there, missing].map(is_told), [there, missing].map(|own| words == Some(own)), "{values:?}");
+
+        for props in [installed, offered] {
+            let page = view(&props);
+            let helps =
+                page.component::<InlineNotice>("customization/detail-no-documents").map(|own| own.words.clone());
+            let expected = (has_documents == Some(false)).then_some(Message::CustomizationDocumentsRepair.into());
+            assert_eq!(helps, expected, "{has_documents:?}");
+        }
+    }
 }
 
 #[test]
@@ -1332,8 +1628,9 @@ fn an_install_from_a_chat_names_what_goes_where_and_the_answer_is_for_that_one()
     let mut everywhere = asked();
     let prompt = everywhere.requested.as_mut().unwrap();
     (prompt.directory, prompt.runs_code) = (None, false);
+    prompt.notes = vec![String::from("notify · 当前没有对应触发时机")];
     let items = consent_items(view(&everywhere).find(REQUEST_KEY).unwrap());
-    assert_eq!(items[1..], ["pkg.guard", "生效范围：我的所有项目"]);
+    assert_eq!(items[1..], ["pkg.guard", "生效范围：我的所有项目", "notify · 当前没有对应触发时机"]);
 }
 
 #[test]

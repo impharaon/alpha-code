@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::ConfigDiagnostic;
 use codepuppy_engine::configuration::InEffect;
 use codepuppy_models::preferred_model_ref;
@@ -14,23 +15,27 @@ use codepuppy_platform::system::editors::EDITORS;
 use codepuppy_platform::system::sound_player::SOUNDS;
 use codepuppy_settings::storage::{StorageFound, StorageKind, StorageReview, StorageStep};
 use codepuppy_settings::{
-    CapabilityDocument, CapabilityDraft, CapabilityEditError, DocumentState, DomainError as SettingsError,
+    CapabilityDocument, CapabilityDraft, CapabilityEditError, DocumentState, DomainError as SettingsError, NoEffect,
     SettingsService, ShownTo, Snapshot as SettingsSnapshot,
 };
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{I18nCatalog, Locale, Message, ShortcutReport, ThemeChoice};
+use codepuppy_workspace::{
+    MemoryContextKey, MemoryFilter, MemoryItem, MemoryListing, MemoryPage, MemoryScope, MemoryState,
+};
 use feature_settings::allowed::{AllowedView, SitesView};
 use feature_settings::tool_rules::ToolsView;
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, ComponentView, DocumentHealth,
-    EditorChoice, FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView,
-    ProblemView, RowSave, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, StorageView,
-    VersionView, ViewProps as SettingsProps,
+    EditorChoice, FeatureAction as SettingsAction, MemoryCounts, MemoryDraftView, MemoryListView, MemoryRowView,
+    MemoryScopeView, MemoryView, ProblemView, RowSave, SettingsSectionTab, SettingsTextField, ShortcutRecording,
+    StartedView, StorageView, VersionView, ViewProps as SettingsProps,
 };
 
 use super::status;
+use super::wall_time::WallTime;
+use crate::application::HostError;
 use crate::application::system::diagnosis::{EngineRestart, LogsExport};
-use crate::application::{HostError, WindowMemory};
 use crate::composition::SettingsPortsBox;
 
 /// The notification sounds that ship with the desktop, in the order the page offers them. The
@@ -86,7 +91,7 @@ pub struct WindowSettings {
     pub editors: Vec<EditorChoice>,
     pub can_try_sounds: bool,
     pub recording: Option<ShortcutRecording>,
-    pub memory: MemoryProjectionView,
+    pub memory: MemoryView,
     pub capability: Option<CapabilityDocumentView>,
     pub tools: ToolsView,
     /// What the user allowed for good where the window works.
@@ -150,29 +155,29 @@ pub fn capability_view(
     CapabilityDocumentView { status, text, counts, problem, clashes: clashes.collect() }
 }
 
-/// What home says of the capability document as it is `stored`, when it has no effect or not all of it: `ignored` are the
-/// parts the engine is not given, each with what it reads instead.
-pub fn configuration_fault(
-    stored: &Result<CapabilityDocument, CapabilityEditError>,
-    ignored: &[ConfigDiagnostic],
-    catalog: &I18nCatalog,
-) -> Option<String> {
-    let why = match stored {
-        Err(CapabilityEditError::NotText { .. }) => Message::ConfigurationNoText,
-        Err(_) => Message::ConfigurationUnread,
-        Ok(stored) if !stored.is_usable => Message::ConfigurationMalformed,
-        Ok(_) => {
-            let parts = ignored.iter().map(|part| format!("{} → {}", part.legacy, part.replacement));
-            let parts: Vec<String> = parts.collect();
-            let and = match catalog.locale() {
-                Locale::ZhCn => "，",
-                Locale::EnUs => ", ",
-            };
-            let is_whole = parts.is_empty();
-            return (!is_whole).then(|| catalog.filled(Message::ConfigurationPartsIgnored, &parts.join(and)));
+/// Why the engine does not go by the capability document: one sentence, wherever that is told.
+pub fn not_loaded(why: &NoEffect, catalog: &I18nCatalog) -> String {
+    let why = match why {
+        NoEffect::Broken => Message::ConfigurationMalformed,
+        NoEffect::Unread(CapabilityEditError::NotText { .. }) => Message::ConfigurationNoText,
+        NoEffect::Unread(CapabilityEditError::ReadFailed(StorageFailure::PermissionDenied)) => {
+            Message::ConfigurationNoPermission
         }
+        NoEffect::Unread(_) => Message::ConfigurationUnread,
     };
-    Some(catalog.filled(Message::ConfigurationNotLoaded, catalog.text(why)))
+    catalog.filled(Message::ConfigurationNotLoaded, catalog.text(why))
+}
+
+/// What home says of a capability document that has an effect but for the parts that are `ignored`, each with what the
+/// engine reads instead.
+pub fn parts_ignored(ignored: &[ConfigDiagnostic], catalog: &I18nCatalog) -> Option<String> {
+    let parts: Vec<String> = ignored.iter().map(|part| format!("{} → {}", part.legacy, part.replacement)).collect();
+    let and = match catalog.locale() {
+        Locale::ZhCn => "，",
+        Locale::EnUs => ", ",
+    };
+    let is_whole = parts.is_empty();
+    (!is_whole).then(|| catalog.filled(Message::ConfigurationPartsIgnored, &parts.join(and)))
 }
 
 /// What the page says of the export of the logs; `downloads` is the folder the words have a name for.
@@ -314,8 +319,8 @@ const fn is_damaged(state: DocumentState) -> bool {
     matches!(state, DocumentState::UiInvalid | DocumentState::Corrupt)
 }
 
-/// Forwards a written settings action of the window to the serial queue, for the settings as `shown` there. Only a
-/// repair takes the place of a document nothing can be read from; the service decides under its lock against the
+/// Forwards a written settings action of the window to the serial queue, for the settings as `shown` there. What a
+/// change does where nothing can be read from the document is for the service to decide, under its lock against the
 /// file on disk.
 pub fn apply(
     service: &DesktopSettings,
@@ -352,31 +357,53 @@ fn committed(result: codepuppy_contracts::settings::SettingsWriteResult) -> Sett
     }
 }
 
-/// The memory section of the settings page, as one window shows it.
-pub fn memory_view(memory: &WindowMemory) -> MemoryProjectionView {
-    let Some(base) = &memory.base else {
-        let reason = memory.unread.as_ref().map_or(Message::SettingsMemoryUnavailable, status::window_error);
-        return MemoryProjectionView {
-            status: MemoryProjectionStatus::Unavailable(reason),
-            text: String::new(),
-            candidates: Vec::new(),
-        };
+/// Which chats use a memory, for a window that works in `project`.
+pub fn memory_scope(scope: &MemoryScope, project: Option<&MemoryContextKey>) -> MemoryScopeView {
+    match scope {
+        MemoryScope::Project(key) if Some(key) == project => MemoryScopeView::Here,
+        MemoryScope::Project(key) => MemoryScopeView::Project(key.name().to_owned()),
+        MemoryScope::UserPrivate => MemoryScopeView::Everywhere,
+        MemoryScope::Unassigned => MemoryScopeView::Nowhere,
+    }
+}
+
+/// The memories as a window shows them that works in `project`.
+pub fn memory_view(
+    listing: Option<&Result<MemoryListing, HostError>>,
+    page: &MemoryPage,
+    project: Option<&MemoryContextKey>,
+) -> MemoryView {
+    let row = |item: &MemoryItem| {
+        let offset = i16::try_from(item.utc_offset / 60).unwrap_or_default();
+        let WallTime { month, day, .. } = WallTime::at(item.updated_at, offset);
+        MemoryRowView {
+            file: item.file.clone(),
+            revision: item.revision.clone(),
+            title: item.title.clone(),
+            scope: memory_scope(&item.scope, project),
+            day: format!("{month:02}-{day:02}"),
+            waits: item.state == MemoryState::Candidate,
+        }
     };
-    let status = if memory.conflict {
-        MemoryProjectionStatus::Conflict
-    } else if memory.writing > 0 {
-        MemoryProjectionStatus::Pending
-    } else if let Some(refused) = memory.refused.error() {
-        MemoryProjectionStatus::NotSaved(status::window_error(refused))
-    } else {
-        MemoryProjectionStatus::Synced
+    let list = |listing: &MemoryListing| MemoryListView {
+        rows: listing.shown(page.filter, project).into_iter().map(row).collect(),
+        unread: listing.unread.iter().map(|(file, why)| (file.clone(), status::memory_unread(why))).collect(),
+        waiting: listing.waiting(),
+        counts: project.map(|project| MemoryCounts {
+            all: listing.items.len(),
+            of_project: listing.shown(MemoryFilter::Project, Some(project)).len(),
+        }),
+        is_of_project: page.filter == MemoryFilter::Project,
     };
-    let candidates = base
-        .candidates
-        .iter()
-        .map(|entry| MemoryCandidateView { id: entry.id.as_str().to_owned(), text: entry.text.clone() })
-        .collect();
-    MemoryProjectionView { status, text: memory.draft.clone().unwrap_or_else(|| base.text.clone()), candidates }
+    let draft = page.draft.as_ref().map(|draft| MemoryDraftView {
+        is_new: draft.of.is_none(),
+        title: draft.title.clone(),
+        body: draft.body.clone(),
+        scope: memory_scope(&draft.scope, project),
+        scopes: draft.scopes(project).iter().map(|scope| memory_scope(scope, project)).collect(),
+        is_saving: draft.is_saving(),
+    });
+    MemoryView { list: listing.map(|listing| listing.as_ref().map(list).map_err(status::window_error)), draft }
 }
 
 #[cfg(test)]
@@ -392,5 +419,19 @@ mod tests {
             assert_eq!(last_error(&damaged, state), Message::SettingsErrorNeedsRepair, "{state:?}");
         }
         assert_eq!(last_error(&damaged, DocumentState::Valid), Message::SettingsErrorRevisionConflict);
+    }
+
+    /// Home and the page of the extensions both say this.
+    #[test]
+    fn why_the_configuration_has_no_effect_is_told_with_what_helps() {
+        let catalog = I18nCatalog::new(Locale::ZhCn);
+        let unread = |failure| NoEffect::Unread(CapabilityEditError::ReadFailed(failure));
+        for (why, reason) in [
+            (NoEffect::Broken, "格式有误"),
+            (unread(StorageFailure::PermissionDenied), "没有读取权限"),
+            (unread(StorageFailure::Other), "文件读不出来"),
+        ] {
+            assert_eq!(not_loaded(&why, &catalog), format!("引擎无法加载此配置（{reason}）"));
+        }
     }
 }

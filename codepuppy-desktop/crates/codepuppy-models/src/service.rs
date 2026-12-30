@@ -394,9 +394,11 @@ impl ModelsService {
         })
     }
 
-    /// Why the platform's list never came, once nothing tries by itself any more and no kept list exists.
+    /// Why the platform's list never came, once nothing tries by itself any more and no kept list exists. Whoever is
+    /// signed in alone has models of the platform: nobody else misses them.
     pub fn without_catalog(&self) -> Option<ListFailure> {
-        self.platform_refresh.trouble().filter(|_| self.catalog.platform_list.is_none()).map(|(why, _)| why)
+        let is_missed = self.catalog.platform_list.is_none() && self.account.as_ref().is_some_and(|who| who.logged_in);
+        self.platform_refresh.trouble().filter(|_| is_missed).map(|(why, _)| why)
     }
 
     /// The committed custom endpoint list currently in force across both stores.

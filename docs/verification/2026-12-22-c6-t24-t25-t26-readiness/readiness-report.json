@@ -1,15 +1,23 @@
 {
  "schemaVersion": 1,
- "date": "2026-12-24",
+ "date": "2026-12-29",
  "specification": "alpha-work@ff38dc1",
  "productBaseline": "alpha-code@939bd1ecc0",
  "candidate": {
-  "sourceCommit": "821279b55533d52a64907972f0fa37097672556f",
+  "sourceCommit": "d50925792018cf75a2d7de13389661e208b31524",
   "productTrees": {
-   "codepuppy-desktop": "dc4e2ab2278b517f698617d202e1992bc1c1b0d2",
-   "packages": "9697c59d936bb510498ba6e6199a36082c22ee6e"
+   "codepuppy-desktop": "c0d3cb1f9eb7df5fc610afd64f1f9677aa5aa362",
+   "packages": "ce50da93c1579768a11270a3142ae0b32e3359bc",
+   "patches": "f4325199588b3f8154322ba91f9ea45298ebd25e",
+   "scripts/native-package": "e71847175c04f33eef7560da213960faf3bb3798",
+   "scripts/native-architecture/baseline": "383457731bb2a2612d67ca8de945008b5e9ed1b6",
+   "scripts/north-star-guard.sh": "e085be3d097f762970d8a657382d00efbae83d69",
+   "scripts/test-isolation": "c3c62109c45158aa96467fe192c74bb00167152e",
+   "bun.lock": "72f8fefb6e1457d7e9916954ee1651a8d5340148",
+   "package.json": "cb7a9c688166f8270df40856582edaf5373bc7fd"
   },
-  "bundleSha256": "80691f87fb677ea0b7e344e33f83702916927f90f13a5e614da494d56a355aeb",
+  "changedInputs": [],
+  "bundleSha256": "46198a41fb890d98c042f221f6f3b536fc876e36afa59d4ebff0f101d6074179",
   "platform": "macOS-arm64",
   "version": "0.4.0",
   "channel": "prod",
@@ -753,523 +761,8 @@
    ]
   }
  ],
- "authorityLevelsNote": "级别、原生证据与缺口取自 `scripts/native-architecture/t24-parity-manifest.json`，由 `verify-t24-parity.ts` 核对。没有 `nativeEvidence` 的②指只有 `proofs` 里引擎一侧的用例，有 `nativeEvidence` 的②指原生用例只核对内存里的规则。107 个证明文件上次全部核对是在引擎 2.2.5 的候选包上：`6692a3b5fa` 全部通过，`a0cf8108e1` 重跑了受影响的 21 个。本候选包没有重跑这一组",
+ "authorityLevelsNote": "级别、原生证据与缺口取自 `scripts/native-architecture/t24-parity-manifest.json`，由 `verify-t24-parity.ts` 核对。没有 `nativeEvidence` 的②指只有 `proofs` 里引擎一侧的用例，有 `nativeEvidence` 的②指原生用例只核对内存里的规则。证明文件都在本候选包的源码上跑过，逐条结果见 `t24-cases.json`",
  "authorities": [
-  {
-   "id": "engine-data-config-sovereignty",
-   "decision": "engine-config-projection",
-   "ownerCrate": "codepuppy-engine",
-   "binding": "desktop",
-   "mechanism": "packages/ui-mac/src/main/engine-paths.ts",
-   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-config-sovereignty.test.ts",
-     "packages/core/test/codepuppy-discovery-sovereignty.test.ts",
-     "packages/ui-mac/src/main/engine-data-migration.test.ts",
-     "packages/ui-mac/src/main/engine-global-config.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑦",
-   "nativeEvidence": [
-    "scripts/native-package/verify-candidate.ts::codepuppy-identity.md",
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_first_start_finds_its_instructions_and_a_valid_configuration_already_written",
-    "codepuppy-desktop/crates/codepuppy-engine/src/instructions.rs::every_engine_is_told_what_the_published_sources_say"
-   ],
-   "gaps": [
-    "没有核对模型请求里带着这些说明。"
-   ]
-  },
-  {
-   "id": "l1r-telemetry-credential",
-   "decision": "engine-subscription",
-   "ownerCrate": "codepuppy-engine",
-   "binding": "desktop",
-   "mechanism": "packages/ui-mac/src/main/sidecar-env.ts",
-   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
-   "proofs": {
-    "files": [
-     "packages/ui-mac/src/main/sidecar-env-otel.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "④",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/integration/wave1_account_routing.rs::l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_and_stops_with_them",
-    "codepuppy-desktop/crates/codepuppy-engine/src/managed/environment.rs::an_engine_inherits_the_named_variables_and_its_own_directories_only"
-   ],
-   "gaps": []
-  },
-  {
-   "id": "sidecar-stop-drains",
-   "decision": "engine-subscription",
-   "ownerCrate": "codepuppy-engine",
-   "binding": "desktop",
-   "mechanism": "packages/ui-mac/src/main/sidecar-stop.ts",
-   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
-   "proofs": {
-    "files": [
-     "packages/ui-mac/src/main/engine-cases.test.ts",
-     "packages/ui-mac/src/main/sidecar-stop.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs::a_run_measures_every_duration_and_counts_every_invariant_as_zero",
-    "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::quitting_stops_everything_of_ours_and_only_leaves_what_someone_else_runs",
-    "codepuppy-desktop/crates/codepuppy-engine/src/managed/tests.rs::an_engine_that_ignores_the_stop_is_ended_when_the_drain_time_is_over"
-   ],
-   "gaps": []
-  },
-  {
-   "id": "project-opencode-config-trust",
-   "decision": "project-trust",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "desktop",
-   "mechanism": "packages/core/src/config/codepuppy-project-gate.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-discovery-sovereignty.test.ts",
-     "packages/core/test/codepuppy-project-gate-upgrade.test.ts",
-     "packages/core/test/codepuppy-project-gate.test.ts",
-     "packages/ui-mac/src/main/codepuppy-config-injection-engine.scenario.test.ts",
-     "packages/ui-mac/src/main/engine-cases.test.ts",
-     "packages/ui-mac/src/main/project-config-commands.engine.scenario.test.ts",
-     "packages/ui-mac/src/main/project-config-view-message.test.ts",
-     "packages/ui-mac/src/main/project-config-view.engine.scenario.test.ts",
-     "packages/ui-mac/src/main/subprocess-cases.test.ts",
-     "packages/ui-mac/src/renderer/subprocess-cases.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "③",
-   "nativeEvidence": [
-    "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust",
-    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
-   ],
-   "gaps": []
-  },
-  {
-   "id": "composer-tier-matrix",
-   "decision": "tool-policy",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "desktop",
-   "mechanism": "packages/ui-mac/src/main/codepuppy-config-injection.ts",
-   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
-   "proofs": {
-    "files": [
-     "packages/ui-mac/src/main/composer-tier-matrix.engine.scenario.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
-    "codepuppy-desktop/crates/codepuppy-session/src/tests/tier.rs::a_new_chat_is_automatic_and_each_tier_is_the_agent_its_prompt_names"
-   ],
-   "gaps": []
-  },
-  {
-   "id": "tool-policy-tier-default",
-   "decision": "tool-policy",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "desktop",
-   "mechanism": "packages/ext/src/policy/catalog.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/policy/register-policy.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
-    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_ask_and_deny_rules_of_the_user_hold_in_the_automatic_tier"
-   ],
-   "gaps": []
-  },
-  {
-   "id": "tool-policy-execution-gate",
-   "decision": "tool-policy",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "desktop",
-   "mechanism": "packages/ext/src/policy/gate.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/policy/register-policy.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_ask_and_deny_rules_of_the_user_hold_in_the_automatic_tier"
-   ],
-   "gaps": [
-    "候选包上，只读档的 `write` 和 `shell` 都没有执行，也没有询问。「先于其他钩子」只有引擎侧用例。"
-   ]
-  },
-  {
-   "id": "tool-policy-settings-api",
-   "decision": "tool-policy",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "desktop",
-   "mechanism": "packages/ext/src/policy/rpc.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/policy/inventory.test.ts",
-     "packages/ext/src/policy/tool-policy-rpc.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "③",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::the_tool_settings_are_written_whole_and_a_write_that_fails_leaves_the_ones_there_were",
-    "codepuppy-desktop/crates/codepuppy-permissions/src/tool_policy.rs::a_record_the_extension_would_quarantine_the_document_for_is_never_written"
-   ],
-   "gaps": [
-    "没有按工具改策略的页面，用户只能在卡片上选「始终允许」、收回规则或改配置原文。"
-   ]
-  },
-  {
-   "id": "adr033-decision-receipt",
-   "decision": "approval-receipt",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "desktop",
-   "mechanism": "packages/ui-mac/src/renderer/services/engine-approvals.ts",
-   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
-   "proofs": {
-    "files": [
-     "packages/ui-mac/src/renderer/services/engine-sync.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
-    "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_card_decides_only_itself"
-   ],
-   "gaps": [
-    "结果未知时重放原决定只在测试引擎上走过。"
-   ]
-  },
-  {
-   "id": "permission-session-grant",
-   "decision": "approval-receipt",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "desktop",
-   "mechanism": "packages/core/src/permission.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/policy/permission-saved-upstream-reds.scenario.test.ts",
-     "packages/ext/src/policy/permission-upstream-reds.scenario.test.ts",
-     "packages/ext/src/policy/register-policy.test.ts",
-     "packages/ext/src/policy/session-grant-restart.test.ts",
-     "packages/ext/src/policy/session-grant.test.ts",
-     "packages/ext/src/policy/tool-shell-bash-approvals-upstream-reds.scenario.test.ts",
-     "packages/ext/src/policy/tool-shell-command-forms-upstream-reds.scenario.test.ts",
-     "packages/ext/src/policy/tool-shell-zsh-approvals-upstream-reds.scenario.test.ts",
-     "packages/ui-mac/src/main/capability-policy-store.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
-    "codepuppy-desktop/crates/codepuppy-permissions/src/rules/tests.rs::allowing_a_command_always_allows_that_command_and_nothing_else",
-    "codepuppy-desktop/crates/codepuppy-permissions/src/rules/tests.rs::a_pattern_allows_no_second_command_redirection_or_substitution"
-   ],
-   "gaps": []
-  },
-  {
-   "id": "stored-credentials-in-memory",
-   "decision": "credential-use",
-   "ownerCrate": "codepuppy-account",
-   "binding": "desktop",
-   "mechanism": "packages/util/src/codepuppy-credentials.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-stored-credentials.test.ts",
-     "packages/ui-mac/src/main/engine-cases.test.ts",
-     "packages/ui-mac/src/main/stored-credentials-fence.engine.scenario.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑤",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_account"
-   ],
-   "gaps": []
-  },
-  {
-   "id": "l1r-platform-credential-header",
-   "decision": "credential-use",
-   "ownerCrate": "codepuppy-account",
-   "binding": "desktop",
-   "mechanism": "packages/ext/src/platform-credential-header.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/plugin-host.test.ts",
-     "packages/ui-mac/src/main/engine-cases.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑤",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_account"
-   ],
-   "gaps": []
-  },
-  {
-   "id": "provider-allowlist",
-   "decision": "model-routing-policy",
-   "ownerCrate": "codepuppy-models",
-   "binding": "desktop",
-   "mechanism": "packages/ext/src/provider-allow.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/provider-allow.test.ts",
-     "packages/ui-mac/src/main/codepuppy-config-injection.test.ts",
-     "packages/ui-mac/src/main/custom-provider-derivation.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/apps/desktop/src/application/models.rs::rt01_a_cold_start_shows_the_stored_models_and_what_each_lacks_and_starts_no_engine",
-    "codepuppy-desktop/tests/integration/production_composition_g6.rs::an_engine_is_started_with_the_model_route_and_credentials_of_its_account"
-   ],
-   "gaps": [
-    "候选包上三类允许的来源都能选、能回答。不在名单里的供应商会被挡下，只有引擎侧用例。"
-   ]
-  },
-  {
-   "id": "upstream-model-sources-not-loaded",
-   "decision": "model-routing-policy",
-   "ownerCrate": "codepuppy-models",
-   "binding": "desktop",
-   "mechanism": "packages/ui-mac/src/main/codepuppy-config-injection.ts",
-   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-plugin-console-sovereignty.test.ts",
-     "packages/ui-mac/src/main/codepuppy-config-injection-engine.scenario.test.ts",
-     "packages/ui-mac/src/main/codepuppy-config-injection.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "runtime-plugin-admission",
-   "decision": "package-admission",
-   "ownerCrate": "codepuppy-extensions",
-   "binding": "desktop",
-   "mechanism": "packages/plugin/src/codepuppy-runtime-plugins.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-runtime-plugins.test.ts",
-     "packages/plugin/test/codepuppy-runtime-plugins.fast.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "③",
-   "nativeEvidence": [
-    "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_imported_plugin_waits_for_consent_and_one_that_keeps_crashing_stays_out_until_let_back_in",
-    "codepuppy-desktop/crates/codepuppy-extensions/src/admission/tests.rs::host_code_runs_only_with_the_users_grant_bound_to_its_source"
-   ],
-   "gaps": [
-    "用户授权绑定到来源，崩溃后隔离。求值前的检查点和保留身份保护只有引擎侧用例。"
-   ]
-  },
-  {
-   "id": "chat-install-main-owned",
-   "decision": "package-admission",
-   "ownerCrate": "codepuppy-extensions",
-   "binding": "desktop",
-   "mechanism": "packages/ext/src/hub-tools.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/hub-tools.test.ts",
-     "packages/ext/src/plugin-host.test.ts",
-     "packages/ui-mac/src/main/install-from-source.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_asked_for_in_a_chat_is_on_record_only_after_the_user_confirmed_it_here",
-    "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_nobody_answered_in_time_still_can_be_and_one_a_clear_overtakes_is_gone"
-   ],
-   "gaps": [
-    "候选包上由模型发起，用户在扩展页确认后才写入账本。桌面不应答 `codepuppy.hub.request.request`，所以模型只得到「已提交」。"
-   ]
-  },
-  {
-   "id": "plugin-local-mcp",
-   "decision": "package-admission",
-   "ownerCrate": "codepuppy-extensions",
-   "binding": "desktop",
-   "mechanism": "packages/util/src/codepuppy-plugin-mcp.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ui-mac/src/main/network-egress-proxy.test.ts",
-     "packages/ui-mac/src/main/package-hub-lifecycle.engine.cases.ts",
-     "packages/ui-mac/src/main/plugin-mcp-proxy.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::a_program_of_another_tool_is_imported_used_by_the_model_and_ended_when_it_is_switched_off"
-   ],
-   "gaps": []
-  },
-  {
-   "id": "package-disable-pending-mcp-requests",
-   "decision": "mcp-governance",
-   "ownerCrate": "codepuppy-extensions",
-   "binding": "desktop",
-   "mechanism": "packages/ui-mac/src/main/package-mcp-activation.ts",
-   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
-   "proofs": {
-    "files": [
-     "packages/ui-mac/src/main/engine-cases.test.ts",
-     "packages/ui-mac/src/renderer/codepuppy-ui/permission-mount-ratchet.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "③",
-   "nativeEvidence": [
-    "codepuppy-desktop/apps/desktop/src/application/customization.rs::what_waits_in_a_connector_is_denied_once_when_its_package_is_switched_off_or_removed",
-    "codepuppy-desktop/apps/desktop/src/application/customization.rs::what_waits_in_a_connector_is_denied_once_when_the_code_of_its_package_breaks"
-   ],
-   "gaps": [
-    "引擎由测试提供，没有在真实引擎上走过。"
-   ]
-  },
-  {
-   "id": "mcp-elicitation-reaches-user",
-   "decision": "mcp-governance",
-   "ownerCrate": "codepuppy-extensions",
-   "binding": "desktop",
-   "mechanism": "packages/ui-mac/src/renderer/services/engine-mcp-signin.ts",
-   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-mcp-runtime.test.ts",
-     "packages/ui-mac/src/renderer/services/engine-sync.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_of_the_engine_that_runs_is_answered_there_and_a_broken_stream_hides_none",
-    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_is_answered_once_and_one_that_is_over_leaves_the_page"
-   ],
-   "gaps": [
-    "候选包上由本机连接器提问，用户在对话里作答。远程连接器和插件钩子的提问没有走过。"
-   ]
-  },
-  {
-   "id": "adr041-history-display-conversion",
-   "decision": "message-projection",
-   "ownerCrate": "codepuppy-session",
-   "binding": "desktop",
-   "mechanism": "packages/ui-mac/engine/v1-migration-transform.ts",
-   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
-   "proofs": {
-    "files": [
-     "packages/ui-mac/src/main/engine-v1-history-display.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "nativeEvidence": [
-    "codepuppy-desktop/crates/codepuppy-session/src/tests/tool_display.rs::the_timeline_stores_only_host_checked_cards_and_keeps_the_first_provenance",
-    "codepuppy-desktop/crates/codepuppy-engine/src/sse/tests.rs::a_turn_reads_the_same_from_the_live_stream_and_from_the_history"
-   ],
-   "gaps": [
-    "原生没有这项转换。以后如果决定迁移旧版历史，要另行实现。"
-   ]
-  },
-  {
-   "id": "l1r-review-turn-supply",
-   "decision": "message-projection",
-   "ownerCrate": "codepuppy-session",
-   "binding": "desktop",
-   "mechanism": "packages/ui-mac/src/renderer/services/engine-events.ts",
-   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
-   "proofs": {
-    "files": [
-     "packages/ui-mac/src/renderer/services/engine-sync.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "③",
-   "nativeEvidence": [
-    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::each_review_turn_brings_its_own_files_and_the_tier_of_its_chat"
-   ],
-   "gaps": [
-    "引擎由测试提供，没有在真实引擎上审查过。"
-   ]
-  },
-  {
-   "id": "execution-fence-scope",
-   "decision": "execution-fence",
-   "ownerCrate": "codepuppy-platform",
-   "binding": "desktop",
-   "mechanism": "packages/ui-mac/src/main/execution-host.ts",
-   "carriedBy": "随包引擎（打进 `sidecar.js`）",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-execution.test.ts",
-     "packages/ext/src/policy/execution.test.ts",
-     "packages/ui-mac/src/main/execution-file-client.test.ts",
-     "packages/ui-mac/src/main/execution-spawn-floor.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_running_engine_learns_what_its_fence_makes_of_the_real_path",
-    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_call_leaves_the_fence_only_in_a_watched_chat_the_user_took_out_of_it",
-    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::no_engine_without_its_host_leaves_the_fence",
-    "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire/tests/execution.rs::a_new_fence_arrives_whole_and_is_confirmed_or_refused_by_its_revision",
-    "codepuppy-desktop/crates/codepuppy-platform/src/fence.rs::the_kernel_enforces_the_allow_block_carve_outs_data_root_and_credentials",
-    "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs::the_folders_of_one_request_go_to_the_engine_in_one_revision_or_not_at_all"
-   ],
-   "gaps": [
-    "候选包上走过批准单个项目外文件夹和 `FullUnsandboxed`。一次批准多个文件夹时全部放行或全部拒绝，只有模块用例。Windows 和 Linux 没有系统级围栏。"
-   ]
-  },
   {
    "id": "secrets-output-capture",
    "decision": "tool-policy",
@@ -1331,6 +824,28 @@
     "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_run_is_known_as_unattended_before_its_turn_starts_and_no_longer_once_it_ended"
    ],
    "gaps": []
+  },
+  {
+   "id": "tool-policy-execution-gate",
+   "decision": "tool-policy",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "desktop",
+   "mechanism": "packages/ext/src/policy/gate.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/policy/register-policy.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_ask_and_deny_rules_of_the_user_hold_in_the_automatic_tier"
+   ],
+   "gaps": [
+    "候选包上，只读档的 `write` 和 `shell` 都没有执行，也没有询问。「先于其他钩子」只有引擎侧用例。"
+   ]
   },
   {
    "id": "tool-policy-unknown-identity",
@@ -1478,13 +993,14 @@
     ],
     "result": "passed"
    },
-   "level": "③",
+   "level": "⑤",
    "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/tool_rules.rs::the_engine_goes_by_the_rule_of_a_tool_at_once_and_after_a_restart",
     "codepuppy-desktop/tests/integration/wave1_engine_security.rs::the_tool_settings_are_written_whole_and_a_write_that_fails_leaves_the_ones_there_were",
     "codepuppy-desktop/crates/codepuppy-permissions/src/tool_policy.rs::two_records_about_the_same_tools_make_no_document"
    ],
    "gaps": [
-    "桌面按同一格式写整份文档，拒绝重复和坏记录。没有让真实引擎读过桌面写的文档。"
+    "桌面按同一格式写整份文档，拒绝重复和坏记录；真实引擎读它，从下一次调用起照它执行，重启后也一样。候选包上没有走过。"
    ]
   },
   {
@@ -1506,6 +1022,72 @@
     "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_rule_of_a_project_is_kept_where_the_engine_looks_for_it"
    ],
    "gaps": []
+  },
+  {
+   "id": "tool-policy-tier-default",
+   "decision": "tool-policy",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "desktop",
+   "mechanism": "packages/ext/src/policy/catalog.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/policy/register-policy.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_ask_and_deny_rules_of_the_user_hold_in_the_automatic_tier"
+   ],
+   "gaps": []
+  },
+  {
+   "id": "composer-tier-matrix",
+   "decision": "tool-policy",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "desktop",
+   "mechanism": "packages/ext/host/main/codepuppy-config-injection.ts",
+   "carriedBy": "随包引擎（打进 `sidecar.js`）",
+   "proofs": {
+    "files": [
+     "packages/ui-mac/src/main/composer-tier-matrix.engine.scenario.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
+    "codepuppy-desktop/crates/codepuppy-session/src/tests/tier.rs::a_new_chat_is_automatic_and_each_tier_is_the_agent_its_prompt_names"
+   ],
+   "gaps": []
+  },
+  {
+   "id": "tool-policy-settings-api",
+   "decision": "tool-policy",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "desktop",
+   "mechanism": "packages/ext/src/policy/rpc.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/policy/inventory.test.ts",
+     "packages/ext/src/policy/tool-policy-rpc.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑤",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/tool_rules.rs::no_change_of_two_windows_is_lost_and_one_that_is_not_written_says_so",
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::the_tool_settings_are_written_whole_and_a_write_that_fails_leaves_the_ones_there_were",
+    "codepuppy-desktop/crates/codepuppy-permissions/src/tool_policy.rs::a_record_the_extension_would_quarantine_the_document_for_is_never_written"
+   ],
+   "gaps": [
+    "候选包上没有走过按工具改策略。"
+   ]
   },
   {
    "id": "tool-renames",
@@ -1644,211 +1226,6 @@
    ]
   },
   {
-   "id": "adr041-collision-rejection",
-   "decision": "tool-policy",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "engine-extension",
-   "mechanism": "packages/ext/src/plugin-fanout.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-browser-tool-names.test.ts",
-     "packages/core/test/codepuppy-mcp-runtime.test.ts",
-     "packages/core/test/codepuppy-mcp-tool-collision.test.ts",
-     "packages/ext/src/plugin-host.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "adr035-websearch",
-   "decision": "tool-policy",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "engine-extension",
-   "mechanism": "packages/ext/src/web-search-kill-switch.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/plugin-host.test.ts",
-     "packages/ext/src/web-search-kill-switch.test.ts",
-     "packages/ui-mac/src/main/engine-cases.test.ts",
-     "packages/ui-mac/src/main/websearch-copies.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "l1r-output-caps",
-   "decision": "tool-policy",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "engine-extension",
-   "mechanism": "packages/ext/src/output-budget.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/plugin-host.test.ts",
-     "packages/ui-mac/src/main/image-input-capability.engine.cases.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "tool-net-failure-metadata",
-   "decision": "tool-policy",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "engine-extension",
-   "mechanism": "packages/ext/src/policy/display.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/policy/register-policy.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "l1r-subtask-attachment-policy",
-   "decision": "tool-policy",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "engine-extension",
-   "mechanism": "packages/ext/src/policy/gate.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/policy/register-policy.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "project-agent-permissions",
-   "decision": "tool-policy",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "engine-extension",
-   "mechanism": "packages/ext/src/engine-transforms.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/engine-transforms.test.ts",
-     "packages/ext/src/plugin-host.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
-   ],
-   "gaps": [
-    "未信任项目的定义不会交给引擎。已信任项目的只读代理不能改文件，只有引擎侧用例。"
-   ]
-  },
-  {
-   "id": "tool-post-hook-settles-before-stop",
-   "decision": "tool-policy",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/tool.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/tool-registry.test.ts",
-     "packages/ui-mac/src/main/engine-cases.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "adr033-receipt-premises",
-   "decision": "approval-receipt",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/permission.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/policy/permission-reply-premises.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_card_decides_only_itself",
-    "codepuppy-desktop/crates/codepuppy-permissions/src/tests.rs::stale_fences_and_changed_fingerprints_are_refused_before_any_side_effect"
-   ],
-   "gaps": [
-    "候选包上核对过：换一条命令要重新询问，写进引擎库的批准不算数。指纹过期后拒绝执行只有领域用例。"
-   ]
-  },
-  {
-   "id": "adr038-ask-deadline",
-   "decision": "approval-receipt",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/permission.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/ext/src/policy/ask-deadline.test.ts",
-     "packages/ui-mac/src/main/engine-cases.test.ts",
-     "packages/util/src/codepuppy-bootstrap.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "engine-db-records-not-honoured",
-   "decision": "approval-receipt",
-   "ownerCrate": "codepuppy-permissions",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/permission.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-engine-db-records.test.ts",
-     "packages/ext/src/policy/session-grant.test.ts",
-     "packages/ext/src/policy/session-row-rules.test.ts",
-     "packages/ui-mac/src/main/engine-db-records.engine.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one"
-   ],
-   "gaps": [
-    "库里的其他记录只有引擎侧用例。"
-   ]
-  },
-  {
    "id": "mcp-workspace-argv",
    "decision": "mcp-governance",
    "ownerCrate": "codepuppy-extensions",
@@ -1893,7 +1270,7 @@
    "carriedBy": "随包引擎",
    "proofs": {
     "files": [
-     "packages/core/test/mcp.test.ts"
+     "packages/core/test/mcp/quirks.test.ts"
     ],
     "result": "passed"
    },
@@ -1912,6 +1289,404 @@
    "proofs": {
     "files": [
      "packages/core/test/oauth-page.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "adr043-owned-file-predicate",
+   "decision": "engine-subscription",
+   "ownerCrate": "codepuppy-engine",
+   "binding": "engine-extension",
+   "mechanism": "scripts/north-star-guard.sh",
+   "carriedBy": "构建与测试脚本",
+   "proofs": {
+    "files": [
+     "packages/ui-mac/src/main/north-star-guard.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有 TypeScript 用例证明。它是本仓库的检查脚本 `scripts/north-star-guard.sh`，在提交代码时运行，不随引擎或候选包运行，原生桌面没有对应的行为。"
+   ]
+  },
+  {
+   "id": "adr033-receipt-premises",
+   "decision": "approval-receipt",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/permission.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/policy/permission-reply-premises.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_card_decides_only_itself",
+    "codepuppy-desktop/crates/codepuppy-permissions/src/tests.rs::stale_fences_and_changed_fingerprints_are_refused_before_any_side_effect"
+   ],
+   "gaps": [
+    "候选包上核对过：换一条命令要重新询问，写进引擎库的批准不算数。指纹过期后拒绝执行只有领域用例。"
+   ]
+  },
+  {
+   "id": "adr033-decision-receipt",
+   "decision": "approval-receipt",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "desktop",
+   "mechanism": "packages/ui-mac/src/renderer/services/engine-approvals.ts",
+   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
+   "proofs": {
+    "files": [
+     "packages/ui-mac/src/renderer/services/engine-sync.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
+    "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_card_decides_only_itself"
+   ],
+   "gaps": [
+    "结果未知时重放原决定只在测试引擎上走过。"
+   ]
+  },
+  {
+   "id": "adr038-ask-deadline",
+   "decision": "approval-receipt",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/permission.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/policy/ask-deadline.test.ts",
+     "packages/ui-mac/src/main/engine-cases.test.ts",
+     "packages/util/src/codepuppy-bootstrap.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "permission-session-grant",
+   "decision": "approval-receipt",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "desktop",
+   "mechanism": "packages/core/src/permission.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/policy/permission-saved-upstream-reds.scenario.test.ts",
+     "packages/ext/src/policy/permission-upstream-reds.scenario.test.ts",
+     "packages/ext/src/policy/register-policy.test.ts",
+     "packages/ext/src/policy/session-grant-restart.test.ts",
+     "packages/ext/src/policy/session-grant.test.ts",
+     "packages/ext/src/policy/tool-shell-bash-approvals-upstream-reds.scenario.test.ts",
+     "packages/ext/src/policy/tool-shell-command-forms-upstream-reds.scenario.test.ts",
+     "packages/ext/src/policy/tool-shell-zsh-approvals-upstream-reds.scenario.test.ts",
+     "packages/ui-mac/src/main/capability-policy-store.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
+    "codepuppy-desktop/crates/codepuppy-permissions/src/rules/tests.rs::allowing_a_command_always_allows_that_command_and_nothing_else",
+    "codepuppy-desktop/crates/codepuppy-permissions/src/rules/tests.rs::a_pattern_allows_no_second_command_redirection_or_substitution",
+    "codepuppy-desktop/apps/desktop/src/application/approvals.rs::a_rule_that_is_taken_back_is_gone_under_every_name_of_the_project_at_once"
+   ],
+   "gaps": []
+  },
+  {
+   "id": "engine-db-records-not-honoured",
+   "decision": "approval-receipt",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/permission.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-engine-db-records.test.ts",
+     "packages/ext/src/policy/session-grant.test.ts",
+     "packages/ext/src/policy/session-row-rules.test.ts",
+     "packages/ui-mac/src/main/engine-db-records.engine.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one"
+   ],
+   "gaps": [
+    "库里的其他记录只有引擎侧用例。"
+   ]
+  },
+  {
+   "id": "plan-directory-in-engine-data",
+   "decision": "message-projection",
+   "ownerCrate": "codepuppy-session",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/plugin/plan.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/plugin/plan.test.ts",
+     "packages/ui-mac/src/main/engine-config-fence.engine.scenario.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one"
+   ],
+   "gaps": [
+    "计划由自动档的对话写出。桌面没有页面能选引擎自带的 plan 代理。"
+   ]
+  },
+  {
+   "id": "stored-credentials-in-memory",
+   "decision": "credential-use",
+   "ownerCrate": "codepuppy-account",
+   "binding": "desktop",
+   "mechanism": "packages/util/src/codepuppy-credentials.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-stored-credentials.test.ts",
+     "packages/ui-mac/src/main/engine-cases.test.ts",
+     "packages/ui-mac/src/main/stored-credentials-fence.engine.scenario.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑤",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_account"
+   ],
+   "gaps": []
+  },
+  {
+   "id": "adr041-collision-rejection",
+   "decision": "tool-policy",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "engine-extension",
+   "mechanism": "packages/ext/src/plugin-fanout.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-browser-tool-names.test.ts",
+     "packages/core/test/codepuppy-mcp-runtime.test.ts",
+     "packages/core/test/codepuppy-mcp-tool-collision.test.ts",
+     "packages/ext/src/plugin-host.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "adr041-history-display-conversion",
+   "decision": "message-projection",
+   "ownerCrate": "codepuppy-session",
+   "binding": "desktop",
+   "mechanism": "packages/ext/engine/v1-migration-transform.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ui-mac/src/main/engine-v1-history-display.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "nativeEvidence": [
+    "codepuppy-desktop/crates/codepuppy-session/src/tests/tool_display.rs::the_timeline_stores_only_host_checked_cards_and_keeps_the_first_provenance",
+    "codepuppy-desktop/crates/codepuppy-engine/src/sse/tests.rs::a_turn_reads_the_same_from_the_live_stream_and_from_the_history"
+   ],
+   "gaps": [
+    "原生没有这项转换。以后如果决定迁移旧版历史，要另行实现。"
+   ]
+  },
+  {
+   "id": "adr035-websearch",
+   "decision": "tool-policy",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "engine-extension",
+   "mechanism": "packages/ext/src/web-search-kill-switch.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/plugin-host.test.ts",
+     "packages/ext/src/web-search-kill-switch.test.ts",
+     "packages/ui-mac/src/main/engine-cases.test.ts",
+     "packages/ui-mac/src/main/websearch-copies.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "l1r-platform-credential-header",
+   "decision": "credential-use",
+   "ownerCrate": "codepuppy-account",
+   "binding": "desktop",
+   "mechanism": "packages/ext/src/platform-credential-header.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/plugin-host.test.ts",
+     "packages/ui-mac/src/main/engine-cases.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑤",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_account"
+   ],
+   "gaps": []
+  },
+  {
+   "id": "l1r-output-caps",
+   "decision": "tool-policy",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "engine-extension",
+   "mechanism": "packages/ext/src/output-budget.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/plugin-host.test.ts",
+     "packages/ui-mac/src/main/image-input-capability.engine.cases.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "l1r-net-failure-settle",
+   "decision": "message-projection",
+   "ownerCrate": "codepuppy-session",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/session/to-session-error.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-net-failure-settle.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "tool-net-failure-metadata",
+   "decision": "tool-policy",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "engine-extension",
+   "mechanism": "packages/ext/src/policy/display.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/policy/register-policy.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "l1r-telemetry-credential",
+   "decision": "engine-subscription",
+   "ownerCrate": "codepuppy-engine",
+   "binding": "desktop",
+   "mechanism": "packages/ext/host/main/sidecar-env.ts",
+   "carriedBy": "随包引擎（打进 `sidecar.js`）",
+   "proofs": {
+    "files": [
+     "packages/ui-mac/src/main/sidecar-env-otel.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "④",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/integration/wave1_account_routing.rs::l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_and_stops_with_them",
+    "codepuppy-desktop/crates/codepuppy-engine/src/managed/environment.rs::an_engine_inherits_the_named_variables_and_its_own_directories_only"
+   ],
+   "gaps": []
+  },
+  {
+   "id": "l1r-subtask-attachment-policy",
+   "decision": "tool-policy",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "engine-extension",
+   "mechanism": "packages/ext/src/policy/gate.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/policy/register-policy.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "l1r-review-turn-supply",
+   "decision": "message-projection",
+   "ownerCrate": "codepuppy-session",
+   "binding": "desktop",
+   "mechanism": "packages/ui-mac/src/renderer/services/engine-events.ts",
+   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
+   "proofs": {
+    "files": [
+     "packages/ui-mac/src/renderer/services/engine-sync.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::each_review_turn_brings_its_own_files_and_the_tier_of_its_chat"
+   ],
+   "gaps": [
+    "引擎由测试提供，没有在真实引擎上审查过。"
+   ]
+  },
+  {
+   "id": "l1r-command-model-priority",
+   "decision": "message-projection",
+   "ownerCrate": "codepuppy-session",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/config/plugin/command.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-command-model-priority.test.ts"
     ],
     "result": "passed"
    },
@@ -2007,7 +1782,7 @@
    },
    "level": "②",
    "gaps": [
-    "要先决定是否随包提供 Office 连接器，才能在原生上验证。"
+    "这条用例要有候选包才能运行，由 `verify-services.ts` 执行，本清单还没有引用它的记录。Office 连接器启动后列出的工具与清单不同时怎样处理，只有引擎侧用例。"
    ]
   },
   {
@@ -2066,6 +1841,278 @@
    ]
   },
   {
+   "id": "l2r-auth-fail-closed",
+   "decision": "credential-use",
+   "ownerCrate": "codepuppy-account",
+   "binding": "engine-extension",
+   "mechanism": "packages/ai/src/route/auth.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ai/test/codepuppy-auth-fail-closed.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "chat-install-main-owned",
+   "decision": "package-admission",
+   "ownerCrate": "codepuppy-extensions",
+   "binding": "desktop",
+   "mechanism": "packages/ext/src/hub-tools.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/hub-tools.test.ts",
+     "packages/ext/src/plugin-host.test.ts",
+     "packages/ui-mac/src/main/install-from-source.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::the_assistant_finds_a_package_and_installs_it_once_the_user_allowed_it_on_its_card",
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_no_card_was_allowed_for_is_on_record_only_after_the_user_confirmed_it_on_the_page",
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_nobody_decided_yet_is_asked_about_once_and_goes_with_a_clear_of_the_data"
+   ],
+   "gaps": [
+    "候选包上走过的是改动之前的做法（在扩展页再确认一次），这一版还没有在候选包上走过。"
+   ]
+  },
+  {
+   "id": "sidecar-stop-drains",
+   "decision": "engine-subscription",
+   "ownerCrate": "codepuppy-engine",
+   "binding": "desktop",
+   "mechanism": "packages/ext/host/main/sidecar-stop.ts",
+   "carriedBy": "随包引擎（打进 `sidecar.js`）",
+   "proofs": {
+    "files": [
+     "packages/ui-mac/src/main/engine-cases.test.ts",
+     "packages/ui-mac/src/main/sidecar-stop.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs::a_run_measures_every_duration_and_counts_every_invariant_as_zero",
+    "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::quitting_stops_everything_of_ours_and_only_leaves_what_someone_else_runs",
+    "codepuppy-desktop/crates/codepuppy-engine/src/managed/tests.rs::an_engine_that_ignores_the_stop_is_ended_when_the_drain_time_is_over"
+   ],
+   "gaps": []
+  },
+  {
+   "id": "review-diff-engine-started-turn",
+   "decision": "message-projection",
+   "ownerCrate": "codepuppy-session",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/session/diff.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-session-diff-synthetic.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "project-file-change-events",
+   "decision": "engine-subscription",
+   "ownerCrate": "codepuppy-engine",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/filesystem/codepuppy-project-watch.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-project-watch.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_folder_that_is_open_is_named_to_the_engine_and_what_changes_in_it_is_heard",
+    "codepuppy-desktop/crates/codepuppy-engine/src/sse/tests.rs::a_changed_file_is_reported_as_this_host_names_it"
+   ],
+   "gaps": [
+    "事件由测试引擎发出，没有在真实引擎上走过。"
+   ]
+  },
+  {
+   "id": "test-isolation-default",
+   "decision": "engine-subscription",
+   "ownerCrate": "codepuppy-engine",
+   "binding": "engine-extension",
+   "mechanism": "scripts/test-isolation/preload.ts",
+   "carriedBy": "构建与测试脚本",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-test-isolation.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有 TypeScript 用例证明。它是引擎用例的预加载脚本 `scripts/test-isolation/preload.ts`，只在跑测试时起作用，不随引擎或候选包运行，原生桌面没有对应的行为。"
+   ]
+  },
+  {
+   "id": "project-agent-permissions",
+   "decision": "tool-policy",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "engine-extension",
+   "mechanism": "packages/ext/src/engine-transforms.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/engine-transforms.test.ts",
+     "packages/ext/src/plugin-host.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "④",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/project_trust.rs::a_project_with_programs_of_its_own_is_asked_about_once_and_works_after_yes"
+   ],
+   "gaps": [
+    "项目里代理自定的权限、模型和模式会逐项列给用户，允许后才写进引擎读的信任记录，引擎按项目文件夹认得这条记录。已信任项目的只读代理不能改文件，只有引擎侧用例。"
+   ]
+  },
+  {
+   "id": "provider-allowlist",
+   "decision": "model-routing-policy",
+   "ownerCrate": "codepuppy-models",
+   "binding": "desktop",
+   "mechanism": "packages/ext/src/provider-allow.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ext/src/provider-allow.test.ts",
+     "packages/ui-mac/src/main/codepuppy-config-injection.test.ts",
+     "packages/ui-mac/src/main/custom-provider-derivation.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/apps/desktop/src/application/models.rs::rt01_a_cold_start_shows_the_stored_models_and_what_each_lacks_and_starts_no_engine",
+    "codepuppy-desktop/tests/integration/production_composition_g6.rs::an_engine_is_started_with_the_model_route_and_credentials_of_its_account"
+   ],
+   "gaps": [
+    "候选包上三类允许的来源都能选、能回答。不在名单里的供应商会被挡下，只有引擎侧用例。"
+   ]
+  },
+  {
+   "id": "upstream-model-sources-not-loaded",
+   "decision": "model-routing-policy",
+   "ownerCrate": "codepuppy-models",
+   "binding": "desktop",
+   "mechanism": "packages/ext/host/main/codepuppy-config-injection.ts",
+   "carriedBy": "随包引擎（打进 `sidecar.js`）",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-plugin-console-sovereignty.test.ts",
+     "packages/ui-mac/src/main/codepuppy-config-injection-engine.scenario.test.ts",
+     "packages/ui-mac/src/main/codepuppy-config-injection.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "project-opencode-config-trust",
+   "decision": "project-trust",
+   "ownerCrate": "codepuppy-permissions",
+   "binding": "desktop",
+   "mechanism": "packages/core/src/config/codepuppy-project-gate.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-discovery-sovereignty.test.ts",
+     "packages/core/test/codepuppy-project-gate-upgrade.test.ts",
+     "packages/core/test/codepuppy-project-gate.test.ts",
+     "packages/ui-mac/src/main/codepuppy-config-injection-engine.scenario.test.ts",
+     "packages/ui-mac/src/main/engine-cases.test.ts",
+     "packages/ui-mac/src/main/project-config-commands.engine.scenario.test.ts",
+     "packages/ui-mac/src/main/project-config-view-message.test.ts",
+     "packages/ui-mac/src/main/project-config-view.engine.scenario.test.ts",
+     "packages/ui-mac/src/main/subprocess-cases.test.ts",
+     "packages/ui-mac/src/renderer/subprocess-cases.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "④",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/project_trust.rs::no_is_kept_and_each_project_has_its_own_answer",
+    "codepuppy-desktop/tests/scenarios/project_trust.rs::a_project_that_cannot_be_read_is_asked_about_when_it_can",
+    "codepuppy-desktop/tests/scenarios/project_trust.rs::a_connector_of_a_project_runs_from_the_message_on_that_follows_the_answer",
+    "codepuppy-desktop/tests/scenarios/project_trust.rs::a_plugin_of_a_project_works_once_the_user_agreed_to_the_code_it_runs",
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust",
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_engine_that_runs_takes_up_a_project_once_the_user_allowed_it"
+   ],
+   "gaps": [
+    "项目的连接器在允许后运行、插件在单独确认后运行，已用真实引擎验证。拒绝、读不出配置和重启后不再问，引擎由测试提供。"
+   ]
+  },
+  {
+   "id": "package-disable-pending-mcp-requests",
+   "decision": "mcp-governance",
+   "ownerCrate": "codepuppy-extensions",
+   "binding": "desktop",
+   "mechanism": "packages/ui-mac/src/main/package-mcp-activation.ts",
+   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
+   "proofs": {
+    "files": [
+     "packages/ui-mac/src/main/engine-cases.test.ts",
+     "packages/ui-mac/src/renderer/codepuppy-ui/permission-mount-ratchet.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::what_waits_in_a_connector_is_denied_once_when_its_package_is_switched_off_or_removed",
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::what_waits_in_a_connector_is_denied_once_when_the_code_of_its_package_breaks"
+   ],
+   "gaps": [
+    "引擎由测试提供，没有在真实引擎上停用过包。"
+   ]
+  },
+  {
+   "id": "plugin-local-mcp",
+   "decision": "package-admission",
+   "ownerCrate": "codepuppy-extensions",
+   "binding": "desktop",
+   "mechanism": "packages/util/src/codepuppy-plugin-mcp.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/ui-mac/src/main/network-egress-proxy.test.ts",
+     "packages/ui-mac/src/main/package-hub-lifecycle.engine.cases.ts",
+     "packages/ui-mac/src/main/plugin-mcp-proxy.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::a_program_of_another_tool_is_imported_used_by_the_model_and_ended_when_it_is_switched_off"
+   ],
+   "gaps": []
+  },
+  {
    "id": "plugin-mcp-transport",
    "decision": "mcp-governance",
    "ownerCrate": "codepuppy-extensions",
@@ -2087,110 +2134,6 @@
    "gaps": [
     "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
    ]
-  },
-  {
-   "id": "plugin-hook-elicitation",
-   "decision": "mcp-governance",
-   "ownerCrate": "codepuppy-extensions",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/mcp/index.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-mcp-runtime.test.ts",
-     "packages/ext/src/plugin-host.test.ts",
-     "packages/plugin/test/codepuppy-package-runtime.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "③",
-   "nativeEvidence": [
-    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_of_the_engine_that_runs_is_answered_there_and_a_broken_stream_hides_none"
-   ],
-   "gaps": [
-    "没有由插件钩子发起提问的原生用例。"
-   ]
-  },
-  {
-   "id": "mcp-step-up-needs-auth",
-   "decision": "mcp-governance",
-   "ownerCrate": "codepuppy-extensions",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/mcp/codepuppy-step-up.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-mcp-runtime.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "mcp-oauth-client-and-revocation",
-   "decision": "mcp-governance",
-   "ownerCrate": "codepuppy-extensions",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/mcp/oauth.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-mcp-runtime.test.ts",
-     "packages/core/test/mcp-oauth.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "mcp-2026-skills-and-tasks",
-   "decision": "mcp-governance",
-   "ownerCrate": "codepuppy-extensions",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/mcp/tasks.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-mcp-skills.test.ts",
-     "packages/core/test/codepuppy-mcp-tasks.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "③",
-   "nativeEvidence": [
-    "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connectors_skill_is_used_only_as_the_user_agreed_to_it"
-   ],
-   "gaps": [
-    "MCP 任务没有原生界面，不能查看或取消。"
-   ]
-  },
-  {
-   "id": "mcp-local-first-use-start",
-   "decision": "mcp-governance",
-   "ownerCrate": "codepuppy-extensions",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/mcp/codepuppy-first-use.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-mcp-first-use.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "⑥",
-   "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs::a_run_measures_every_duration_and_counts_every_invariant_as_zero",
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-    "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing",
-    "codepuppy-desktop/tests/integration/engine_connectors.rs::a_connector_that_was_switched_on_to_be_used_is_switched_off_when_nobody_uses_it"
-   ],
-   "gaps": []
   },
   {
    "id": "plugin-invocation-semantics",
@@ -2337,6 +2280,29 @@
    ]
   },
   {
+   "id": "plugin-hook-elicitation",
+   "decision": "mcp-governance",
+   "ownerCrate": "codepuppy-extensions",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/mcp/index.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-mcp-runtime.test.ts",
+     "packages/ext/src/plugin-host.test.ts",
+     "packages/plugin/test/codepuppy-package-runtime.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_of_the_engine_that_runs_is_answered_there_and_a_broken_stream_hides_none"
+   ],
+   "gaps": [
+    "没有由插件钩子发起提问的原生用例。"
+   ]
+  },
+  {
    "id": "plugin-language-services",
    "decision": "packages-ledger",
    "ownerCrate": "codepuppy-extensions",
@@ -2396,15 +2362,16 @@
    ]
   },
   {
-   "id": "l2r-auth-fail-closed",
-   "decision": "credential-use",
-   "ownerCrate": "codepuppy-account",
+   "id": "tool-post-hook-settles-before-stop",
+   "decision": "tool-policy",
+   "ownerCrate": "codepuppy-permissions",
    "binding": "engine-extension",
-   "mechanism": "packages/ai/src/route/auth-options.ts",
+   "mechanism": "packages/core/src/tool.ts",
    "carriedBy": "随包引擎",
    "proofs": {
     "files": [
-     "packages/ai/test/codepuppy-auth-fail-closed.test.ts"
+     "packages/core/test/tool-registry.test.ts",
+     "packages/ui-mac/src/main/engine-cases.test.ts"
     ],
     "result": "passed"
    },
@@ -2414,102 +2381,197 @@
    ]
   },
   {
-   "id": "l1r-net-failure-settle",
-   "decision": "message-projection",
-   "ownerCrate": "codepuppy-session",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/session/to-session-error.ts",
-   "carriedBy": "随包引擎",
+   "id": "mcp-elicitation-reaches-user",
+   "decision": "mcp-governance",
+   "ownerCrate": "codepuppy-extensions",
+   "binding": "desktop",
+   "mechanism": "packages/ui-mac/src/renderer/services/engine-mcp-signin.ts",
+   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
    "proofs": {
     "files": [
-     "packages/core/test/codepuppy-net-failure-settle.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "l1r-command-model-priority",
-   "decision": "message-projection",
-   "ownerCrate": "codepuppy-session",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/config/plugin/command.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-command-model-priority.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "review-diff-engine-started-turn",
-   "decision": "message-projection",
-   "ownerCrate": "codepuppy-session",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/session/diff.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-session-diff-synthetic.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "plan-directory-in-engine-data",
-   "decision": "message-projection",
-   "ownerCrate": "codepuppy-session",
-   "binding": "engine-extension",
-   "mechanism": "packages/core/src/plugin/plan.ts",
-   "carriedBy": "随包引擎",
-   "proofs": {
-    "files": [
-     "packages/core/test/plugin/plan.test.ts",
-     "packages/ui-mac/src/main/engine-config-fence.engine.scenario.test.ts"
+     "packages/core/test/codepuppy-mcp-runtime.test.ts",
+     "packages/ui-mac/src/renderer/services/engine-sync.test.ts"
     ],
     "result": "passed"
    },
    "level": "⑥",
    "nativeEvidence": [
-    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one"
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_of_the_engine_that_runs_is_answered_there_and_a_broken_stream_hides_none",
+    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_is_answered_once_and_one_that_is_over_leaves_the_page"
    ],
    "gaps": [
-    "计划由自动档的对话写出。桌面没有页面能选引擎自带的 plan 代理。"
+    "候选包上由本机连接器提问，用户在对话里作答。远程连接器和插件钩子的提问没有走过。"
    ]
   },
   {
-   "id": "project-file-change-events",
-   "decision": "engine-subscription",
-   "ownerCrate": "codepuppy-engine",
+   "id": "mcp-step-up-needs-auth",
+   "decision": "mcp-governance",
+   "ownerCrate": "codepuppy-extensions",
    "binding": "engine-extension",
-   "mechanism": "packages/core/src/filesystem/codepuppy-project-watch.ts",
+   "mechanism": "packages/core/src/mcp/codepuppy-step-up.ts",
    "carriedBy": "随包引擎",
    "proofs": {
     "files": [
-     "packages/core/test/codepuppy-project-watch.test.ts"
+     "packages/core/test/codepuppy-mcp-runtime.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "②",
+   "gaps": [
+    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+   ]
+  },
+  {
+   "id": "mcp-oauth-client-and-revocation",
+   "decision": "mcp-governance",
+   "ownerCrate": "codepuppy-extensions",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/mcp/oauth.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-mcp-oauth.test.ts",
+     "packages/core/test/codepuppy-mcp-runtime.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑤",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/connector_accounts.rs::a_user_signs_in_to_a_connector_takes_another_account_there_and_leaves_it",
+    "codepuppy-desktop/tests/integration/engine_connectors.rs::a_sign_in_that_begins_anew_has_the_engine_register_there_again_and_takes_nothing_away_before",
+    "codepuppy-desktop/tests/integration/engine_connectors.rs::a_sign_out_ends_the_sign_in_in_the_engine_and_leaves_the_connector_as_it_was"
+   ],
+   "gaps": [
+    "登录、切换账户和退出都在真实引擎上对着测试服务走过：登记的名字是 Code Puppy，换账户另外登记一次，登好才收回原来的钥匙，退出时先删掉本机的钥匙再请服务收回，服务没有确认时连接器那一行会说明。取消过的登录页回到下一次登录，只有引擎侧用例。没有连过真实的 OAuth 服务，候选包上没有走过。"
+   ]
+  },
+  {
+   "id": "engine-data-config-sovereignty",
+   "decision": "engine-config-projection",
+   "ownerCrate": "codepuppy-engine",
+   "binding": "desktop",
+   "mechanism": "packages/ui-mac/src/main/engine-paths.ts",
+   "carriedBy": "旧端代码，不在候选包里，由属主 crate 承担",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-config-sovereignty.test.ts",
+     "packages/core/test/codepuppy-discovery-sovereignty.test.ts",
+     "packages/ui-mac/src/main/engine-data-migration.test.ts",
+     "packages/ui-mac/src/main/engine-global-config.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑦",
+   "nativeEvidence": [
+    "scripts/native-package/verify-candidate.ts::codepuppy-identity.md",
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_first_start_finds_its_instructions_and_a_valid_configuration_already_written",
+    "codepuppy-desktop/crates/codepuppy-engine/src/instructions.rs::every_engine_is_told_what_the_published_sources_say"
+   ],
+   "gaps": [
+    "没有核对模型请求里带着这些说明。"
+   ]
+  },
+  {
+   "id": "execution-fence-scope",
+   "decision": "execution-fence",
+   "ownerCrate": "codepuppy-platform",
+   "binding": "desktop",
+   "mechanism": "packages/ext/host/main/execution-host.ts",
+   "carriedBy": "随包引擎（打进 `sidecar.js`）",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-execution.test.ts",
+     "packages/ext/src/policy/execution.test.ts",
+     "packages/ui-mac/src/main/execution-file-client.test.ts",
+     "packages/ui-mac/src/main/execution-spawn-floor.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_running_engine_learns_what_its_fence_makes_of_the_real_path",
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_call_leaves_the_fence_only_in_a_watched_chat_the_user_took_out_of_it",
+    "codepuppy-desktop/tests/integration/wave1_engine_security.rs::no_engine_without_its_host_leaves_the_fence",
+    "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire/tests/execution.rs::a_new_fence_arrives_whole_and_is_confirmed_or_refused_by_its_revision",
+    "codepuppy-desktop/crates/codepuppy-platform/src/fence.rs::the_kernel_enforces_the_allow_block_carve_outs_data_root_and_credentials",
+    "codepuppy-desktop/tests/scenarios/candidate_permissions.rs::one_answer_opens_every_folder_a_command_was_refused_in_or_none",
+    "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs::the_folders_of_one_request_go_to_the_engine_in_one_revision_or_not_at_all"
+   ],
+   "gaps": [
+    "候选包上走过批准单个项目外文件夹和 `FullUnsandboxed`。一次批准多个文件夹时全部放行或全部拒绝，在候选包的引擎上走过；这一条不在候选验收里，要另外跑。Windows 和 Linux 没有系统级围栏。"
+   ]
+  },
+  {
+   "id": "runtime-plugin-admission",
+   "decision": "package-admission",
+   "ownerCrate": "codepuppy-extensions",
+   "binding": "desktop",
+   "mechanism": "packages/plugin/src/codepuppy-runtime-plugins.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-runtime-plugins.test.ts",
+     "packages/plugin/test/codepuppy-runtime-plugins.fast.test.ts"
     ],
     "result": "passed"
    },
    "level": "③",
    "nativeEvidence": [
-    "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_folder_that_is_open_is_named_to_the_engine_and_what_changes_in_it_is_heard",
-    "codepuppy-desktop/crates/codepuppy-engine/src/sse/tests.rs::a_changed_file_is_reported_as_this_host_names_it"
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_imported_plugin_waits_for_consent_and_one_that_keeps_crashing_stays_out_until_let_back_in",
+    "codepuppy-desktop/crates/codepuppy-extensions/src/admission/tests.rs::host_code_runs_only_with_the_users_grant_bound_to_its_source"
    ],
    "gaps": [
-    "事件由测试引擎发出，没有在真实引擎上走过。"
+    "用户授权绑定到来源，崩溃后隔离。求值前的检查点和保留身份保护只有引擎侧用例。"
    ]
+  },
+  {
+   "id": "mcp-2026-skills-and-tasks",
+   "decision": "mcp-governance",
+   "ownerCrate": "codepuppy-extensions",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/mcp/tasks.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-mcp-skills.test.ts",
+     "packages/core/test/codepuppy-mcp-tasks.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "③",
+   "nativeEvidence": [
+    "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connectors_skill_is_used_only_as_the_user_agreed_to_it",
+    "codepuppy-desktop/tests/scenarios/connector_protocol.rs::the_user_sees_how_far_a_task_is_and_ends_it",
+    "codepuppy-desktop/tests/scenarios/connector_protocol.rs::a_task_of_a_connector_goes_on_beside_the_chat_asks_there_and_ends_there"
+   ],
+   "gaps": [
+    "MCP 任务只连过测试用的连接器。"
+   ]
+  },
+  {
+   "id": "mcp-local-first-use-start",
+   "decision": "mcp-governance",
+   "ownerCrate": "codepuppy-extensions",
+   "binding": "engine-extension",
+   "mechanism": "packages/core/src/mcp/codepuppy-first-use.ts",
+   "carriedBy": "随包引擎",
+   "proofs": {
+    "files": [
+     "packages/core/test/codepuppy-mcp-first-use.test.ts"
+    ],
+    "result": "passed"
+   },
+   "level": "⑥",
+   "nativeEvidence": [
+    "codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs::a_run_measures_every_duration_and_counts_every_invariant_as_zero",
+    "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+    "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing",
+    "codepuppy-desktop/tests/integration/engine_connectors.rs::a_connector_that_was_switched_on_to_be_used_is_switched_off_when_nobody_uses_it"
+   ],
+   "gaps": []
   },
   {
    "id": "location-viewed-not-idle",
@@ -2531,42 +2593,6 @@
    ],
    "gaps": [
     "引擎由测试提供。没有核对真实引擎因此不回收该目录。"
-   ]
-  },
-  {
-   "id": "adr043-owned-file-predicate",
-   "decision": "engine-subscription",
-   "ownerCrate": "codepuppy-engine",
-   "binding": "engine-extension",
-   "mechanism": "scripts/north-star-guard.sh",
-   "carriedBy": "构建与测试脚本",
-   "proofs": {
-    "files": [
-     "packages/ui-mac/src/main/north-star-guard.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
-   ]
-  },
-  {
-   "id": "test-isolation-default",
-   "decision": "engine-subscription",
-   "ownerCrate": "codepuppy-engine",
-   "binding": "engine-extension",
-   "mechanism": "scripts/test-isolation/preload.ts",
-   "carriedBy": "构建与测试脚本",
-   "proofs": {
-    "files": [
-     "packages/core/test/codepuppy-test-isolation.test.ts"
-    ],
-    "result": "passed"
-   },
-   "level": "②",
-   "gaps": [
-    "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
    ]
   }
  ],
@@ -2815,8 +2841,8 @@
     "includes": "the desktop's request to its engine and the engine's durable answer, as in the product"
    },
    "permissionContext": {
-    "source": "contractMilestones",
-    "includes": "nothing else"
+    "source": "notOccurred",
+    "includes": "the desktop looks nothing up before a send; what the engine takes for it is enginePermission"
    },
    "localBeforeModel": {
     "source": "loopbackObserved",
@@ -2869,18 +2895,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 888.3,
+     "coldFrame": 1510.6,
      "warmFrame": "notApplicable",
-     "interactive": 893.5,
-     "admission": 37.5,
-     "permissionContext": 0
+     "interactive": 1516.9,
+     "admission": 70.4,
+     "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 71.1,
-     "firstModelRequestToToolProcessObservedMs": 65.2,
-     "firstToolProcessToNextModelObservedMs": 24,
-     "repeatModelRequestToToolProcessObservedMs": 37.5,
-     "repeatToolProcessToNextModelObservedMs": 17.7
+     "sendToModelServerObservedMs": 111.9,
+     "firstModelRequestToToolProcessObservedMs": 99.1,
+     "firstToolProcessToNextModelObservedMs": 35.3,
+     "repeatModelRequestToToolProcessObservedMs": 73.9,
+     "repeatToolProcessToNextModelObservedMs": 31.3
     },
     "invariantsAllZero": true
    },
@@ -2896,17 +2922,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 15.1,
-     "interactive": 17.3,
-     "admission": 33.7,
-     "permissionContext": 0
+     "warmFrame": 45.3,
+     "interactive": 48.6,
+     "admission": 73.6,
+     "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 64,
-     "firstModelRequestToToolProcessObservedMs": 59.6,
-     "firstToolProcessToNextModelObservedMs": 22.8,
-     "repeatModelRequestToToolProcessObservedMs": 36.8,
-     "repeatToolProcessToNextModelObservedMs": 18.7
+     "sendToModelServerObservedMs": 114.6,
+     "firstModelRequestToToolProcessObservedMs": 100.9,
+     "firstToolProcessToNextModelObservedMs": 36.9,
+     "repeatModelRequestToToolProcessObservedMs": 71.2,
+     "repeatToolProcessToNextModelObservedMs": 31.7
     },
     "invariantsAllZero": true
    },
@@ -2921,18 +2947,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 872.3,
+     "coldFrame": 1512.6,
      "warmFrame": "notApplicable",
-     "interactive": 876.2,
-     "admission": 34.7,
-     "permissionContext": 0
+     "interactive": 1518.7,
+     "admission": 77.6,
+     "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 71.1,
-     "firstModelRequestToToolProcessObservedMs": 56.1,
-     "firstToolProcessToNextModelObservedMs": 26.4,
-     "repeatModelRequestToToolProcessObservedMs": 36.3,
-     "repeatToolProcessToNextModelObservedMs": 19.4
+     "sendToModelServerObservedMs": 122,
+     "firstModelRequestToToolProcessObservedMs": 101.5,
+     "firstToolProcessToNextModelObservedMs": 38.7,
+     "repeatModelRequestToToolProcessObservedMs": 73.7,
+     "repeatToolProcessToNextModelObservedMs": 34.5
     },
     "invariantsAllZero": true
    },
@@ -2948,17 +2974,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 15,
-     "interactive": 17.2,
-     "admission": 34.4,
-     "permissionContext": 0
+     "warmFrame": 46.9,
+     "interactive": 50.4,
+     "admission": 73.9,
+     "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 63.3,
-     "firstModelRequestToToolProcessObservedMs": 54.3,
-     "firstToolProcessToNextModelObservedMs": 25.2,
-     "repeatModelRequestToToolProcessObservedMs": 35.6,
-     "repeatToolProcessToNextModelObservedMs": 18.9
+     "sendToModelServerObservedMs": 116.6,
+     "firstModelRequestToToolProcessObservedMs": 103.2,
+     "firstToolProcessToNextModelObservedMs": 38.9,
+     "repeatModelRequestToToolProcessObservedMs": 77.9,
+     "repeatToolProcessToNextModelObservedMs": 34.7
     },
     "invariantsAllZero": true
    },
@@ -2973,18 +2999,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 876.8,
+     "coldFrame": 1554.9,
      "warmFrame": "notApplicable",
-     "interactive": 882.2,
-     "admission": 49.8,
-     "permissionContext": 0
+     "interactive": 1561,
+     "admission": 97.7,
+     "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 86.6,
-     "firstModelRequestToToolProcessObservedMs": 53.7,
-     "firstToolProcessToNextModelObservedMs": 33.8,
-     "repeatModelRequestToToolProcessObservedMs": 36.2,
-     "repeatToolProcessToNextModelObservedMs": 26.4
+     "sendToModelServerObservedMs": 147.9,
+     "firstModelRequestToToolProcessObservedMs": 103,
+     "firstToolProcessToNextModelObservedMs": 51.3,
+     "repeatModelRequestToToolProcessObservedMs": 80.1,
+     "repeatToolProcessToNextModelObservedMs": 46.6
     },
     "invariantsAllZero": true
    },
@@ -3000,121 +3026,121 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 14.9,
-     "interactive": 16.9,
-     "admission": 47.8,
-     "permissionContext": 0
+     "warmFrame": 45.8,
+     "interactive": 49.2,
+     "admission": 93.7,
+     "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 83.7,
-     "firstModelRequestToToolProcessObservedMs": 53.1,
-     "firstToolProcessToNextModelObservedMs": 32.9,
-     "repeatModelRequestToToolProcessObservedMs": 36.5,
-     "repeatToolProcessToNextModelObservedMs": 26.6
-    },
-    "invariantsAllZero": true
-   },
-   {
-    "population": {
-     "plugins": 100,
-     "connectors": 0,
-     "providers": 0
-    },
-    "start": "cold",
-    "runs": 3,
-    "failures": 0,
-    "timeouts": 0,
-    "p50Ms": {
-     "coldFrame": 877.6,
-     "warmFrame": "notApplicable",
-     "interactive": 881.5,
-     "admission": 60.7,
-     "permissionContext": 0
-    },
-    "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 105.8,
-     "firstModelRequestToToolProcessObservedMs": 56.8,
-     "firstToolProcessToNextModelObservedMs": 46.9,
-     "repeatModelRequestToToolProcessObservedMs": 40.9,
-     "repeatToolProcessToNextModelObservedMs": 39.2
-    },
-    "invariantsAllZero": true
-   },
-   {
-    "population": {
-     "plugins": 100,
-     "connectors": 0,
-     "providers": 0
-    },
-    "start": "warm",
-    "runs": 3,
-    "failures": 0,
-    "timeouts": 0,
-    "p50Ms": {
-     "coldFrame": "notApplicable",
-     "warmFrame": 15.2,
-     "interactive": 17.4,
-     "admission": 60,
-     "permissionContext": 0
-    },
-    "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 102.1,
-     "firstModelRequestToToolProcessObservedMs": 58.9,
-     "firstToolProcessToNextModelObservedMs": 47.3,
-     "repeatModelRequestToToolProcessObservedMs": 41.4,
-     "repeatToolProcessToNextModelObservedMs": 39.4
-    },
-    "invariantsAllZero": true
-   },
-   {
-    "population": {
-     "plugins": 100,
-     "connectors": 30,
-     "providers": 20
-    },
-    "start": "cold",
-    "runs": 3,
-    "failures": 0,
-    "timeouts": 0,
-    "p50Ms": {
-     "coldFrame": 838.1,
-     "warmFrame": "notApplicable",
-     "interactive": 843.8,
-     "admission": 66.7,
-     "permissionContext": 0.1
-    },
-    "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 153.8,
-     "firstModelRequestToToolProcessObservedMs": 63.1,
-     "firstToolProcessToNextModelObservedMs": 54.1,
-     "repeatModelRequestToToolProcessObservedMs": 44.7,
-     "repeatToolProcessToNextModelObservedMs": 46.9
-    },
-    "invariantsAllZero": true
-   },
-   {
-    "population": {
-     "plugins": 100,
-     "connectors": 30,
-     "providers": 20
-    },
-    "start": "warm",
-    "runs": 3,
-    "failures": 0,
-    "timeouts": 0,
-    "p50Ms": {
-     "coldFrame": "notApplicable",
-     "warmFrame": 14.8,
-     "interactive": 17.1,
-     "admission": 66.2,
-     "permissionContext": 0.1
-    },
-    "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 148.6,
-     "firstModelRequestToToolProcessObservedMs": 61.5,
-     "firstToolProcessToNextModelObservedMs": 54.1,
-     "repeatModelRequestToToolProcessObservedMs": 44.5,
+     "sendToModelServerObservedMs": 143.6,
+     "firstModelRequestToToolProcessObservedMs": 102.6,
+     "firstToolProcessToNextModelObservedMs": 50.2,
+     "repeatModelRequestToToolProcessObservedMs": 76.3,
      "repeatToolProcessToNextModelObservedMs": 46.8
+    },
+    "invariantsAllZero": true
+   },
+   {
+    "population": {
+     "plugins": 100,
+     "connectors": 0,
+     "providers": 0
+    },
+    "start": "cold",
+    "runs": 3,
+    "failures": 0,
+    "timeouts": 0,
+    "p50Ms": {
+     "coldFrame": 1565.6,
+     "warmFrame": "notApplicable",
+     "interactive": 1571.2,
+     "admission": 119.4,
+     "permissionContext": "notOccurred"
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 182.5,
+     "firstModelRequestToToolProcessObservedMs": 108.4,
+     "firstToolProcessToNextModelObservedMs": 68.2,
+     "repeatModelRequestToToolProcessObservedMs": 81.5,
+     "repeatToolProcessToNextModelObservedMs": 63.9
+    },
+    "invariantsAllZero": true
+   },
+   {
+    "population": {
+     "plugins": 100,
+     "connectors": 0,
+     "providers": 0
+    },
+    "start": "warm",
+    "runs": 3,
+    "failures": 0,
+    "timeouts": 0,
+    "p50Ms": {
+     "coldFrame": "notApplicable",
+     "warmFrame": 46.8,
+     "interactive": 50.2,
+     "admission": 119.3,
+     "permissionContext": "notOccurred"
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 179.2,
+     "firstModelRequestToToolProcessObservedMs": 105.4,
+     "firstToolProcessToNextModelObservedMs": 68.4,
+     "repeatModelRequestToToolProcessObservedMs": 81,
+     "repeatToolProcessToNextModelObservedMs": 63.4
+    },
+    "invariantsAllZero": true
+   },
+   {
+    "population": {
+     "plugins": 100,
+     "connectors": 30,
+     "providers": 20
+    },
+    "start": "cold",
+    "runs": 3,
+    "failures": 0,
+    "timeouts": 0,
+    "p50Ms": {
+     "coldFrame": 2008.9,
+     "warmFrame": "notApplicable",
+     "interactive": 2032.1,
+     "admission": 152.8,
+     "permissionContext": "notOccurred"
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 225.8,
+     "firstModelRequestToToolProcessObservedMs": 130.7,
+     "firstToolProcessToNextModelObservedMs": 83.7,
+     "repeatModelRequestToToolProcessObservedMs": 100.4,
+     "repeatToolProcessToNextModelObservedMs": 81.8
+    },
+    "invariantsAllZero": true
+   },
+   {
+    "population": {
+     "plugins": 100,
+     "connectors": 30,
+     "providers": 20
+    },
+    "start": "warm",
+    "runs": 3,
+    "failures": 0,
+    "timeouts": 0,
+    "p50Ms": {
+     "coldFrame": "notApplicable",
+     "warmFrame": 47.5,
+     "interactive": 63.7,
+     "admission": 154,
+     "permissionContext": "notOccurred"
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 223.7,
+     "firstModelRequestToToolProcessObservedMs": 129.8,
+     "firstToolProcessToNextModelObservedMs": 84.2,
+     "repeatModelRequestToToolProcessObservedMs": 102.4,
+     "repeatToolProcessToNextModelObservedMs": 82.4
     },
     "invariantsAllZero": true
    }

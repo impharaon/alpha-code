@@ -2,6 +2,7 @@
 //! sees, with the lines above it, what is selected of them and the answers the program waits for. The
 //! screen itself is `vt100`'s; this adds what a user and a program ask of a terminal beside it.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,6 +15,7 @@ use codepuppy_contracts::terminal::{
 };
 use vt100::{Cell, Color, CursorStyle, MouseProtocolEncoding, MouseProtocolMode, Parser, Screen};
 
+use crate::terminal_links::{self as links, NamedLinks};
 use crate::terminal_rows::{Mark, Place, Rewrap, SPARE, write_look, write_place};
 use crate::{
     DomainError, FlushOutcome, MouseAct, MouseButton, MouseEncoding, MouseReports, OpenWorkspace, TerminalInput,
@@ -861,6 +863,7 @@ struct Asked {
     gone: u64,
     /// Letters stand for lines and corners (`ESC ( 0`).
     draws: bool,
+    links: NamedLinks,
 }
 
 impl vt100::Callbacks for Asked {
@@ -881,6 +884,9 @@ impl vt100::Callbacks for Asked {
     }
 
     fn unhandled_osc(&mut self, _: &mut Screen, given: &[&[u8]]) {
+        if let [b"8", params, address @ ..] = given {
+            return self.links.begin(params, address);
+        }
         let [text, background] = TERMINAL_COLORS;
         let (which, [red, green, blue]) = match given {
             [b"10", b"?"] => (10, text),
@@ -902,7 +908,8 @@ impl vt100::Callbacks for Asked {
     }
 }
 
-/// Where a program is in a sequence while its letters stand for lines.
+/// Where a program is in a sequence, as the reader of the screen has it, while its letters stand for lines or it writes
+/// in a link.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Within {
     #[default]
@@ -911,7 +918,9 @@ enum Within {
     /// After `ESC` and a byte one more belongs to.
     Pair,
     Control,
-    /// A title or another string nobody sees.
+    /// A title or an address, which a bell ends too.
+    Named,
+    /// Another string nobody sees.
     Hidden,
 }
 
@@ -921,26 +930,22 @@ const DRAWN: [char; 31] = [
     '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
 ];
 
+/// What ends a string: the screen knows of a link, or of its end, behind one of these.
+const ENDS: [u8; 4] = [0x07, 0x18, 0x1a, 0x1b];
+
 impl Within {
-    /// Puts `byte` in `out`, as the character it stands for when it is a letter to be seen.
-    fn draw(&mut self, byte: u8, out: &mut Vec<u8>) {
-        if *self == Self::Text
-            && let Some(drawn) = byte.checked_sub(b'`').and_then(|letter| DRAWN.get(usize::from(letter)))
-        {
-            out.extend_from_slice(drawn.encode_utf8(&mut [0; 4]).as_bytes());
-            return;
-        }
-        *self = match (*self, byte) {
-            (_, 0x1b) => Self::Escape,
-            (Self::Escape, b'[') => Self::Control,
-            (Self::Escape, b']' | b'P' | b'X' | b'^' | b'_') => Self::Hidden,
-            (Self::Escape, 0x20..=0x2f) => Self::Pair,
-            (Self::Control, 0x40..=0x7e) | (Self::Hidden, 0x07) | (Self::Text | Self::Escape | Self::Pair, _) => {
-                Self::Text
-            }
+    /// Where it is behind `character`.
+    const fn after(self, character: char) -> Self {
+        match (self, character) {
+            (_, '\x1b') => Self::Escape,
+            (_, '\x18' | '\x1a') => Self::Text,
+            (Self::Escape, '[') => Self::Control,
+            (Self::Escape, ']') => Self::Named,
+            (Self::Escape, 'P' | 'X' | '^' | '_') => Self::Hidden,
+            (Self::Escape, ' '..='/') => Self::Pair,
+            (Self::Escape | Self::Pair, '0'..='~') | (Self::Control, '@'..='~') | (Self::Named, '\x07') => Self::Text,
             (within, _) => within,
-        };
-        out.push(byte);
+        }
     }
 }
 
@@ -955,6 +960,8 @@ pub struct TerminalScreen {
     after_paren: bool,
     /// The first bytes of a character whose others did not arrive yet.
     cut: Vec<u8>,
+    /// The link of the last character, whose cell has no number yet: an accent may follow.
+    unnumbered: Option<u64>,
     from: Option<TerminalPoint>,
     /// First and last place selected, both of them included.
     selected: Option<(TerminalPoint, TerminalPoint)>,
@@ -980,6 +987,7 @@ impl TerminalScreen {
             within: Within::Text,
             after_paren: false,
             cut: Vec::new(),
+            unnumbered: None,
             from: None,
             selected: None,
             pointed: None,
@@ -1049,20 +1057,15 @@ impl TerminalScreen {
     /// to be told. What is new is in sight, whatever was before.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let was_alternate = self.parser.screen().alternate_screen();
-        // The screen says which set of characters is chosen only once it has read that, so it reads up
-        // to there first.
+        // The screen says which set of characters is chosen, and which link is open, only once it has read that, so it
+        // reads up to there first.
         let mut after_paren = std::mem::take(&mut self.after_paren);
-        for part in bytes.split_inclusive(|byte| std::mem::replace(&mut after_paren, *byte == b'(')) {
-            if self.parser.callbacks().draws {
-                let mut drawn = Vec::with_capacity(part.len());
-                part.iter().for_each(|byte| self.within.draw(*byte, &mut drawn));
-                self.show(&drawn);
-            } else {
-                self.within = Within::Text;
-                self.show(part);
-            }
-        }
+        let is_end = |byte: &u8| std::mem::replace(&mut after_paren, *byte == b'(') || ENDS.contains(byte);
+        bytes.split_inclusive(is_end).for_each(|part| self.show(part));
         self.after_paren = after_paren;
+        if self.parser.callbacks().links.is_full() {
+            self.forget_links();
+        }
         let screen = self.parser.screen_mut();
         screen.set_scrollback(0);
         if screen.alternate_screen() != was_alternate {
@@ -1074,19 +1077,35 @@ impl TerminalScreen {
     /// Has the screen read `bytes`. By itself it does not note that a line goes on in the next row when what goes there is
     /// a character of two columns that found one left: that column is filled first.
     fn show(&mut self, bytes: &[u8]) {
-        if self.cut.is_empty() && bytes.is_ascii() {
-            return self.parser.process(bytes);
+        let asked = self.parser.callbacks();
+        let is_followed = asked.draws || asked.links.open().is_some();
+        if !is_followed {
+            // When it is from here on, this is where the program is.
+            self.within = if bytes.ends_with(b"\x1b") { Within::Escape } else { Within::Text };
+            if self.cut.is_empty() && bytes.is_ascii() {
+                return self.parser.process(bytes);
+            }
         }
         let mut whole = std::mem::take(&mut self.cut);
         whole.extend_from_slice(bytes);
         self.cut = whole.split_off(whole.len() - unfinished(&whole));
         for part in whole.utf8_chunks() {
             let (text, mut shown) = (part.valid(), 0);
-            for (at, character) in text.char_indices().filter(|(_, character)| !character.is_ascii()) {
+            for (at, character) in text.char_indices().filter(|(_, character)| is_followed || !character.is_ascii()) {
                 self.parser.process(&text.as_bytes()[shown..at]);
                 shown = at;
+                if links::is_digit(character) {
+                    // Nobody would see it, and it is none of ours.
+                    shown += character.len_utf8();
+                    continue;
+                }
+                if is_followed && let Some(line) = self.follow(character) {
+                    self.parser.process(line.encode_utf8(&mut [0; 4]).as_bytes());
+                    shown += character.len_utf8();
+                    continue;
+                }
                 let screen = self.parser.screen();
-                if screen.cursor_position().1 + 1 == screen.size().1.get() && takes_two(character) {
+                if screen.cursor_position().1 + 1 == screen.size().1.get() && columns_of(character) == 2 {
                     self.parser.process(SPARE.encode_utf8(&mut [0; 4]).as_bytes());
                 }
             }
@@ -1095,9 +1114,59 @@ impl TerminalScreen {
         }
     }
 
+    /// Follows the program to `character`, which is the next one the screen reads. Returns the line it stands for, if it
+    /// does. In a link each cell gets the number of it, behind all that belongs to its character. What the screen repeats
+    /// by itself (`CSI b`) gets none.
+    fn follow(&mut self, character: char) -> Option<char> {
+        let was = self.within;
+        self.within = was.after(character);
+        let is_seen = was == Within::Text && !character.is_control();
+        let letter = u8::try_from(character).ok().and_then(|letter| letter.checked_sub(b'`'));
+        let line = letter.and_then(|letter| DRAWN.get(usize::from(letter)));
+        let line = line.filter(|_| is_seen && self.parser.callbacks().draws).copied();
+        let has_cell = is_seen && (character.is_ascii() || columns_of(character) > 0);
+        if has_cell || !is_seen {
+            self.number();
+        }
+        if (was, character) == (Within::Escape, 'c') {
+            // The program begins anew.
+            self.parser.callbacks_mut().links.end();
+        }
+        if has_cell {
+            self.unnumbered = self.parser.callbacks().links.open();
+        }
+        line
+    }
+
+    /// Gives the last cell the number of its link, if it is to have one.
+    fn number(&mut self) {
+        if let Some(link) = self.unnumbered.take() {
+            self.parser.process(links::digits(link).as_bytes());
+        }
+    }
+
+    /// Forgets the addresses of what is not there any more, on either screen or above.
+    fn forget_links(&mut self) {
+        // As for another width, the reader may be in the middle of a sequence.
+        let mut last = Parser::new(cells(1), cells(1), 0);
+        std::mem::swap(last.screen_mut(), self.parser.screen_mut());
+        let (other, back) = (b"\x1b[?47h", b"\x1b[?47l");
+        let turns = if last.screen().alternate_screen() { [back, other] } else { [other, back] };
+        let mut used = BTreeSet::new();
+        for turn in turns {
+            each_row(last.screen_mut(), 0, usize::MAX, numbered_line_of, |_, line| {
+                used.extend(line.runs.iter().filter_map(|run| links::number_in(&run.text)));
+            });
+            last.process(turn);
+        }
+        std::mem::swap(last.screen_mut(), self.parser.screen_mut());
+        self.parser.callbacks_mut().links.keep(&used);
+    }
+
     /// Gives the screen another size. In another width its lines are cut anew, and those above it; what was selected and
     /// what was in sight stay so. A second screen is only cut off or filled up: its program draws it again.
     pub fn resize(&mut self, columns: u16, rows: u16) {
+        self.number();
         let columns = columns.max(NARROWEST_TERMINAL);
         let screen = self.parser.screen();
         let (had, scrolled) = (screen.size().1, screen.scrollback());
@@ -1131,7 +1200,7 @@ impl TerminalScreen {
             [at, last.screen().cursor_position()]
         };
         let second = is_second.then(|| {
-            let lines: Vec<TerminalLine> = (0..rows).map(|row| line_of(last.screen(), row)).collect();
+            let lines: Vec<TerminalLine> = (0..rows).map(|row| numbered_line_of(last.screen(), row)).collect();
             let cursors = cursors(&mut last);
             last.process(b"\x1b[?47l");
             (lines, cursors)
@@ -1157,7 +1226,7 @@ impl TerminalScreen {
         let mut made = Rewrap::new(columns, marks);
         let is_written = |row: &u16| !line_of(last.screen(), *row).runs.is_empty();
         let used = (row..rows).rev().find(is_written).unwrap_or(row);
-        each_row(last.screen_mut(), 0, above + usize::from(used), |_, line| made.take(line));
+        each_row(last.screen_mut(), 0, above + usize::from(used), numbered_line_of, |_, line| made.take(line));
 
         // The cursor stays as far from the bottom as it was, but for the rows its lines take more than before.
         let [cursor, _, start, ..] = made.places();
@@ -1270,9 +1339,26 @@ impl TerminalScreen {
         self.link(point).map(|(link, _)| link)
     }
 
-    /// The address at `point`, which may go on from the row above or in the one below, and the cells it takes: a line, and
-    /// the first and last column there.
+    /// The address at `point`, and the cells of it: a line, and the first and last column there. Where a program named one,
+    /// it is that, whatever stands there.
     fn link(&mut self, point: TerminalPoint) -> Option<(String, Vec<InLine>)> {
+        let mut link = None;
+        self.each_numbered(point.line, 1, |(_, from, last), number, _| {
+            link = link.or((from..=last).contains(&point.column).then_some(number));
+        });
+        let named = link.and_then(|link| Some((link, self.parser.callbacks().links.address(link)?)));
+        let Some((link, address)) = named else { return self.written_link(point) };
+        let address = can_open(address).then(|| address.to_owned())?;
+        let (first, rows) = (self.first(), self.parser.screen().size().0.get());
+        let mut cells = Vec::new();
+        self.each_numbered(first, rows, |cell, number, links| {
+            cells.extend(links.is_same(link, number).then_some(cell));
+        });
+        Some((address, joined(cells)))
+    }
+
+    /// The address that is written at `point`, which may go on from the row above or in the one below, and its cells.
+    fn written_link(&mut self, point: TerminalPoint) -> Option<(String, Vec<InLine>)> {
         // A row with another character than those of an address: none goes through it.
         let ends = |row: &TerminalLine| pieces(row).any(|piece| !piece.text.chars().all(is_of_link));
         let (mut line, mut row) = (point.line, self.row(point.line));
@@ -1305,14 +1391,9 @@ impl TerminalScreen {
             row = self.row(line);
         }
         let found = link_in(&text, at?)?;
-        let mut ranges: Vec<InLine> = Vec::new();
-        for (_, line, from, last) in cells.into_iter().filter(|(at, ..)| found.contains(at)) {
-            match ranges.last_mut().filter(|range| range.0 == line) {
-                Some(range) => range.2 = last,
-                None => ranges.push((line, from, last)),
-            }
-        }
-        Some((text[found].to_owned(), ranges))
+        let cells = cells.into_iter().filter(|(at, ..)| found.contains(at));
+        let cells = joined(cells.map(|(_, line, from, last)| (line, from, last)));
+        Some((text[found].to_owned(), cells))
     }
 
     /// How the program wants keys, pastes and the pointer told.
@@ -1400,6 +1481,19 @@ impl TerminalScreen {
         ranges.filter_map(in_sight).collect()
     }
 
+    /// Has `each` hear of every cell with the number of a link in the `rows` lines from `first` on.
+    fn each_numbered(&mut self, first: u64, rows: u16, mut each: impl FnMut(InLine, u64, &NamedLinks)) {
+        let (screen, asked) = self.parser.screen_and_callbacks_mut();
+        let Some(row) = first.checked_sub(asked.gone).and_then(|row| usize::try_from(row).ok()) else { return };
+        each_row(screen, row, row.saturating_add(usize::from(rows) - 1), numbered_line_of, |row, line| {
+            for piece in pieces(line) {
+                if let Some(number) = links::number_in(piece.text) {
+                    each((asked.gone + row as u64, piece.column, piece.last()), number, &asked.links);
+                }
+            }
+        });
+    }
+
     /// The first line in sight.
     fn first(&self) -> u64 {
         let screen = self.parser.screen();
@@ -1418,13 +1512,21 @@ impl TerminalScreen {
         let gone = self.parser.callbacks().gone;
         let row_of = |line: u64| usize::try_from(line.saturating_sub(gone)).unwrap_or(usize::MAX);
         if last >= gone {
-            each_row(self.parser.screen_mut(), row_of(first), row_of(last), |row, line| each(gone + row as u64, line));
+            let each = |row: usize, line: &TerminalLine| each(gone + row as u64, line);
+            each_row(self.parser.screen_mut(), row_of(first), row_of(last), line_of, each);
         }
     }
 }
 
-/// Has `each` read the rows of `screen` from `first` to `last`, counted from the first one above it, as far as there are.
-fn each_row(screen: &mut Screen, first: usize, last: usize, mut each: impl FnMut(usize, &TerminalLine)) {
+/// Has `each` read the rows of `screen` from `first` to `last`, counted from the first one above it, as far as there are,
+/// each as `read` has it.
+fn each_row(
+    screen: &mut Screen,
+    first: usize,
+    last: usize,
+    read: fn(&Screen, u16) -> TerminalLine,
+    mut each: impl FnMut(usize, &TerminalLine),
+) {
     let in_sight = screen.scrollback();
     let (above, rows) = (screen.scrollback_len(), usize::from(screen.size().0.get()));
     let (mut next, end) = (first, last.saturating_add(1).min(above + rows));
@@ -1433,7 +1535,7 @@ fn each_row(screen: &mut Screen, first: usize, last: usize, mut each: impl FnMut
         screen.set_scrollback(above - top);
         let until = (top + rows).min(end);
         for row in next..until {
-            each(row, &line_of(screen, u16::try_from(row - top).unwrap_or(u16::MAX)));
+            each(row, &read(screen, u16::try_from(row - top).unwrap_or(u16::MAX)));
         }
         next = until;
     }
@@ -1453,11 +1555,12 @@ fn unfinished(bytes: &[u8]) -> usize {
     if takes > back { back } else { 0 }
 }
 
-/// Whether the screen gives `character` two columns.
-fn takes_two(character: char) -> bool {
+/// How many columns the screen gives `character`: none when it belongs to the one before it.
+fn columns_of(character: char) -> u16 {
     let mut screen = Parser::new(cells(1), cells(4), 0);
+    screen.process(b"x");
     screen.process(character.encode_utf8(&mut [0; 4]).as_bytes());
-    screen.screen().cursor_position().1 == 2
+    screen.screen().cursor_position().1 - 1
 }
 
 impl Default for TerminalScreen {
@@ -1579,7 +1682,17 @@ fn shows_blank(look: TerminalLook) -> bool {
     look.background != TerminalColor::Default || look.inverse || look.underline
 }
 
+/// The row as it is seen.
 fn line_of(screen: &Screen, row: u16) -> TerminalLine {
+    read_line(screen, row, false)
+}
+
+/// The row with the number of its link in the text of every cell that has one.
+fn numbered_line_of(screen: &Screen, row: u16) -> TerminalLine {
+    read_line(screen, row, true)
+}
+
+fn read_line(screen: &Screen, row: u16, has_numbers: bool) -> TerminalLine {
     let mut runs: Vec<TerminalRun> = Vec::new();
     // Between two words of a line that goes on, a blank at the end of the row counts.
     let wraps = screen.row_wrapped(row);
@@ -1589,23 +1702,29 @@ fn line_of(screen: &Screen, row: u16) -> TerminalLine {
         if cell.is_wide_continuation() || cell.contents().starts_with(SPARE) {
             continue;
         }
-        let text = if cell.has_contents() { cell.contents() } else { " " };
+        let text = match cell.contents() {
+            "" => Cow::Borrowed(" "),
+            contents if has_numbers => Cow::Borrowed(contents),
+            contents => links::seen(contents),
+        };
         let look = look_of(cell);
         let is_plain = text.len() == 1;
         match runs.last_mut() {
             Some(run) if is_plain && run.look == look && run.text.is_ascii() && run.column + run.columns == column => {
-                run.text.push_str(text);
+                run.text.push_str(&text);
                 run.columns += 1;
             }
             _ if text == " " && !shows_blank(look) && !(wraps && cell.has_contents()) => {}
             _ => runs.push(TerminalRun {
                 column,
                 columns: if cell.is_wide() { 2 } else { 1 },
-                text: text.to_owned(),
+                text: text.into_owned(),
                 look,
             }),
         }
     }
+    // Nor does a blank at the end count that is in a link.
+    while !wraps && runs.pop_if(|run| links::seen(&run.text) == " " && !shows_blank(run.look)).is_some() {}
     if let Some(run) = runs.last_mut().filter(|run| !wraps && !shows_blank(run.look) && run.text.is_ascii()) {
         run.text.truncate(run.text.trim_end().len());
         run.columns = u16::try_from(run.text.len()).unwrap_or(run.columns);
@@ -1644,6 +1763,29 @@ pub(crate) fn pieces(row: &TerminalLine) -> impl Iterator<Item = Piece<'_>> {
 /// What an address begins with that the user can open: a page or a letter.
 const SCHEMES: [&str; 3] = ["https://", "http://", "mailto:"];
 
+/// Which of [`SCHEMES`] `text` begins with.
+fn scheme_of(text: &str) -> Option<&'static str> {
+    let begins = |scheme: &&&str| text.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme));
+    SCHEMES.iter().find(begins).copied()
+}
+
+/// Whether the user can open an address a program gave.
+fn can_open(address: &str) -> bool {
+    scheme_of(address).is_some_and(|scheme| address.len() > scheme.len())
+}
+
+/// Cells next to each other as one.
+fn joined(cells: impl IntoIterator<Item = InLine>) -> Vec<InLine> {
+    let mut joined: Vec<InLine> = Vec::new();
+    for (line, from, last) in cells {
+        match joined.last_mut().filter(|before| before.0 == line && before.2 + 1 == from) {
+            Some(before) => before.2 = last,
+            None => joined.push((line, from, last)),
+        }
+    }
+    joined
+}
+
 const fn is_of_link(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
@@ -1657,8 +1799,7 @@ const fn is_of_link(c: char) -> bool {
 fn link_in(text: &str, at: usize) -> Option<Range<usize>> {
     let mut from = 0;
     while let Some(rest) = text.get(from..) {
-        let begins = |scheme: &&&str| rest.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme));
-        let Some(scheme) = SCHEMES.iter().find(begins) else {
+        let Some(scheme) = scheme_of(rest) else {
             from += rest.chars().next()?.len_utf8();
             continue;
         };
@@ -1685,6 +1826,7 @@ mod tests {
         let mut cut = TerminalScreen::new(20, 5);
         written.as_bytes().iter().for_each(|byte| drop(cut.feed(&[*byte])));
         assert_eq!(whole.look(), cut.look());
+        assert_eq!(addresses(&mut whole), addresses(&mut cut));
         whole
     }
 
@@ -2099,6 +2241,204 @@ mod tests {
         screen.resize(40, 5);
         screen.scroll(5);
         assert_eq!(screen.look().link, [TerminalRange { row: 0, from: 3, until: 28 }]);
+    }
+
+    /// What a program writes to have `text` stand for `address`.
+    fn linked(params: &str, address: &str, text: &str) -> String {
+        format!("\x1b]8;{params};{address}\x1b\\{text}\x1b]8;;\x1b\\")
+    }
+
+    const PAGE: &str = "https://example.com/pull/12";
+    const OTHER: &str = "http://example.com/";
+
+    /// The address every cell of the rows in sight has: `p`, `o` or another letter, a blank for none.
+    fn addresses(screen: &mut TerminalScreen) -> Vec<String> {
+        let view = screen.look();
+        let mut of = |line, column| match screen.link_at(at(line, column)).as_deref() {
+            Some(PAGE) => 'p',
+            Some(OTHER) => 'o',
+            Some(_) => '?',
+            None => ' ',
+        };
+        let mut row = |line| (0..view.columns).map(|column| of(line, column)).collect::<String>();
+        (view.first..).take(usize::from(view.rows)).map(|line| row(line).trim_end().to_owned()).collect()
+    }
+
+    #[test]
+    fn a_text_a_program_gives_an_address_opens_that() {
+        // As `gh` and `ls --hyperlink` write them, the second ended by a bell. A `;` is part of an address.
+        let many = "https://example.com/a;b=1;c";
+        let said = format!("see {} ok\r\n\x1b]8;;{many}\x07m\x1b[1mn\x1b]8;;\x07x", linked("", PAGE, "#12 中é"));
+        let mut screen = screen(&said);
+        assert_eq!(rows(&mut screen), ["see #12 中é ok", "mnx", "", "", ""], "of the address nothing is seen");
+        assert_eq!(addresses(&mut screen), ["    ppppppp", "??", "", "", ""]);
+        // Wherever what the program writes is cut.
+        for cut in 0..said.len() {
+            let mut in_two = TerminalScreen::new(20, 5);
+            drop([&said.as_bytes()[..cut], &said.as_bytes()[cut..]].map(|part| in_two.feed(part)));
+            assert_eq!(in_two.look(), screen.look(), "cut at {cut}");
+            assert_eq!(addresses(&mut in_two), addresses(&mut screen), "cut at {cut}");
+        }
+        assert_eq!(screen.link_at(at(1, 1)).as_deref(), Some(many));
+        // It has the line and the pointer of a written address, and is selected as any other text.
+        screen.apply_act(TerminalScreenAct::Point(Some((9, 0))));
+        assert_eq!(screen.look().link, [TerminalRange { row: 0, from: 4, until: 11 }]);
+        screen.select(TerminalSelect::Row(at(0, 5)));
+        assert_eq!(screen.selected_text(), "see #12 中é ok");
+        let window = WindowId::new(1);
+        let asked = screen.apply_act(TerminalScreenAct::OpenLink(window, at(0, 4)));
+        assert_eq!(asked, Some((window, TerminalScreenAsk::OpenLink(PAGE.to_owned()))));
+    }
+
+    #[test]
+    fn only_what_the_user_can_open_is_a_link_whatever_stands_there() {
+        let shown = "https://a.com/b";
+        for (address, opens) in [
+            ("HTTPS://example.com", true),
+            ("mailto:a@example.com", true),
+            ("file:///etc/hosts", false),
+            ("ssh://example.com", false),
+            ("https://", false),
+            ("codepuppy://chat", false),
+        ] {
+            let mut screen = screen(&linked("", address, shown));
+            screen.apply_act(TerminalScreenAct::Point(Some((3, 0))));
+            let line = [TerminalRange { row: 0, from: 0, until: 15 }];
+            assert_eq!(screen.link_at(at(0, 3)).as_deref(), opens.then_some(address));
+            assert_eq!(screen.look().link, if opens { &line[..] } else { &[] }, "{address}");
+        }
+        // One too long is none, and then what is written counts.
+        let mut screen = screen(&linked("", &format!("https://{}", "a".repeat(2_100)), shown));
+        assert_eq!(screen.link_at(at(0, 3)).as_deref(), Some(shown));
+    }
+
+    #[test]
+    fn a_link_goes_where_its_line_goes_and_is_gone_with_its_text() {
+        let two = format!("{} {}\r\n", linked("", PAGE, "abcdef"), linked("", OTHER, "gh"));
+        for (then, left) in [
+            ("", "pppppp oo"),
+            ("\x1b[HXY", "  pppp oo"),
+            ("\x1b[1;4H\x1b[K", "ppp"),
+            ("\x1b[1;2H\x1b[2X", "p  ppp oo"),
+            ("\x1b[1;2H\x1b[2P", "pppp oo"),
+            ("\x1b[1;2H\x1b[2@", "p  ppppp oo"),
+            ("\x1b[1;7H中", "pppppp  o"),
+            ("\x1b[2J", ""),
+            ("\x1b[Habcdef", "       oo"),
+            ("\x1b[?1049h", ""),
+            ("\x1b[?1049hx\x1b[?1049l", "pppppp oo"),
+            ("\x1b[H\x1b[L", ""),
+            ("\x1b[H\x1b[L\x1b[M", "pppppp oo"),
+        ] {
+            assert_eq!(addresses(&mut screen(&format!("{two}{then}")))[0], left, "{then:?}");
+        }
+        // On its own screen a program has links too, and up with the lines go those of the shell.
+        let mut screen = screen(&format!("\x1b[?1049h\x1b[2;3H{}", linked("", OTHER, "x")));
+        assert_eq!(addresses(&mut screen), ["", "  o", "", "", ""]);
+        screen.feed(format!("\x1b[?1049l{two}").as_bytes());
+        (0..9).for_each(|_| drop(screen.feed(b"more\r\n")));
+        assert_eq!(addresses(&mut screen), [""; 5]);
+        screen.scroll(100);
+        assert_eq!(addresses(&mut screen), ["pppppp oo", "", "", "", ""]);
+    }
+
+    #[test]
+    fn in_another_width_a_link_is_on_the_same_text() {
+        let said = format!("go to {} now\r\n{}  \r\n", linked("", PAGE, "the 中文 page"), linked("", OTHER, "end "));
+        let wide = ["      ppppppppppppp", "ooo"];
+        let mut screen = TerminalScreen::new(28, 5);
+        screen.feed(said.as_bytes());
+        assert_eq!(addresses(&mut screen)[..2], wide);
+        // `中` finds one column left and goes to the next row.
+        screen.resize(11, 8);
+        assert_eq!(rows(&mut screen)[..4], ["go to the", "中文 page n", "ow", "end"]);
+        assert_eq!(addresses(&mut screen)[..4], ["      pppp", "ppppppppp", "", "ooo"]);
+        screen.apply_act(TerminalScreenAct::Point(Some((8, 1))));
+        let line = [TerminalRange { row: 0, from: 6, until: 10 }, TerminalRange { row: 1, from: 0, until: 9 }];
+        assert_eq!(screen.look().link, line, "all of it, wherever it goes on");
+        for (columns, rows) in [(3, 5), (2, 9), (13, 5), (28, 5)] {
+            screen.resize(columns, rows);
+        }
+        screen.scroll(100);
+        assert_eq!(addresses(&mut screen)[..2], wide);
+    }
+
+    #[test]
+    fn a_program_goes_on_in_its_link_after_another_width() {
+        let mut screen = TerminalScreen::new(10, 4);
+        screen.feed(format!("\x1b]8;;{PAGE}\x1b\\abcdefghij").as_bytes());
+        screen.resize(6, 4);
+        screen.feed(b"kl\x1b]8;;\x1b\\mn");
+        assert_eq!(rows(&mut screen), ["abcdef", "ghijkl", "mn", ""]);
+        assert_eq!(addresses(&mut screen), ["pppppp", "pppppp", "", ""]);
+        // A second screen is cut off with what is on it, and the first is cut anew.
+        screen.feed(format!("\x1b[?1049h\x1b[2;1H{}", linked("", OTHER, "abcd")).as_bytes());
+        screen.resize(3, 4);
+        assert_eq!(addresses(&mut screen), ["", "ooo", "", ""]);
+        screen.feed(b"\x1b[?1049l");
+        assert_eq!(rows(&mut screen), ["def", "ghi", "jkl", "mn"]);
+        assert_eq!(addresses(&mut screen), ["ppp", "ppp", "ppp", ""]);
+    }
+
+    #[test]
+    fn a_line_goes_under_all_parts_the_program_joined_and_under_no_other() {
+        let part = |params, text| linked(params, PAGE, text);
+        let (one, two) = (part("id=a", "one"), part("", "two"));
+        let (on, elsewhere) = (part("x=y:id=a", "on"), linked("id=a", OTHER, "one"));
+        let mut screen = screen(&format!("{one} | {two}\r\n{on} | {two}\r\n{elsewhere}"));
+        let mut point = |column, row| {
+            screen.apply_act(TerminalScreenAct::Point(Some((column, row))));
+            screen.look().link.clone()
+        };
+        let range = |row, from, until| TerminalRange { row, from, until };
+        assert_eq!(point(1, 0), [range(0, 0, 3), range(1, 0, 2)]);
+        assert_eq!(point(0, 1), [range(0, 0, 3), range(1, 0, 2)]);
+        assert_eq!(point(7, 0), [range(0, 6, 9)], "the same address alone joins nothing");
+        assert_eq!(point(0, 2), [range(2, 0, 3)]);
+        assert_eq!(point(4, 0), []);
+    }
+
+    #[test]
+    fn a_link_changes_nothing_of_what_is_seen() {
+        // Accents, a heart that takes two columns only with the mark behind it, lines drawn with letters, a title, a
+        // character of two columns that finds one left, and one only programs have, which nobody would see.
+        let said =
+            "e\u{301}\u{323}x \u{2764}\u{fe0f}y \x1b(0lqk\x1b(B \x1b]0;中\x07\x1b[1mbold\x1b[m abc中d\u{e0abc}ef";
+        let mut plain = screen(said);
+        let mut in_link = screen(&linked("", PAGE, said));
+        assert_eq!(in_link.look(), plain.look());
+        let seen = ["e\u{301}\u{323}x \u{2764}\u{fe0f}y ┌─┐ bold abc", "中def"];
+        assert_eq!(rows(&mut plain)[..2], seen);
+        assert_eq!(addresses(&mut in_link)[..2], ["p".repeat(19), "p".repeat(5)]);
+        in_link.resize(33, 5);
+        plain.resize(33, 5);
+        assert_eq!(in_link.look(), plain.look());
+        assert_eq!(addresses(&mut in_link)[0], "p".repeat(24));
+        // A program that was cut off leaves its link open. The one that begins the terminal anew ends it.
+        in_link.feed(format!("\x1b]8;;{PAGE}\x1b\\open\x1bcanew").as_bytes());
+        assert_eq!((rows(&mut in_link)[0].as_str(), in_link.link_at(at(0, 1))), ("anew", None));
+    }
+
+    /// What a program gives does not add up: the addresses of texts that are gone go, and no other, on either screen.
+    #[test]
+    fn a_program_that_goes_on_giving_addresses_leaves_the_others_as_they_are() {
+        let mut screen = TerminalScreen::new(20, 5);
+        screen.feed(format!("{}\r\n", linked("", PAGE, "first")).as_bytes());
+        (0..5).for_each(|_| drop(screen.feed(b"more\r\n")));
+        screen.feed(format!("\x1b[?1049h{}", linked("", OTHER, "second")).as_bytes());
+        let long = format!("https://example.com/{}", "a".repeat(2_000));
+        let again = format!("\x1b[3;1H{}", linked("", &long, "again")).repeat(100);
+        let mut most = 0;
+        for _ in 0..85 {
+            screen.feed(again.as_bytes());
+            most = most.max(screen.parser.callbacks().links.count());
+        }
+        assert!((8_000..8_100).contains(&most), "{most} of 8,500 at a time");
+        assert_eq!(addresses(&mut screen), ["oooooo", "", "?????", "", ""]);
+        assert_eq!(screen.link_at(at(2, 4)), Some(long));
+        screen.feed(b"\x1b[?1049l");
+        screen.scroll(100);
+        assert_eq!(addresses(&mut screen)[0], "ppppp");
     }
 
     fn lease(id: u64, generation: u64) -> ResourceLease {

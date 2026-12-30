@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_cloud::chosen_files::{FilePreview, FilesRefusal, Finding, NO_PERMIT, UploadPreview};
+use codepuppy_cloud::chosen_files::{FilePreview, FilesRefusal, Finding, UploadPreview};
 use codepuppy_cloud::delivery::{DiskFailure, LocalIoFailure};
 use codepuppy_cloud::{
-    AccountNow, Admission, AdmissionCache, AdmissionSaid, CloudFailure, Delivery, DispatchOutcome,
-    DomainError as CloudError, EnvelopeRefusal, FirstPartyCloudTool, JobPhase, Lacks, PreparedTask, RunActivity,
-    RunPhase, Stopping, TaskAdmission, TaskControl, TaskField, TaskForm, Verdict,
+    AccountNow, Admission, AdmissionCache, AdmissionSaid, CloudFailure, DispatchOutcome, DomainError as CloudError,
+    EnvelopeRefusal, FirstPartyCloudTool, FormSent, FormStep, Lacks, Refusal, RunActivity, Stage, Stopping,
+    TaskAdmission, TaskControl, TaskField, TaskForm, Trouble, Verdict,
 };
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
 use codepuppy_platform::filesystem::ReviewOf;
@@ -19,7 +19,7 @@ use feature_customization::cloud_task::{
     CloudTaskStep, CloudTaskVerdict, CloudTaskView, CloudTaskWay,
 };
 
-use crate::application::cloud::tasks::{ShownTask, TaskKey, TaskPage, TaskStep};
+use crate::application::cloud::tasks::{ShownTask, TaskKey, TaskPage};
 
 /// Lines of a text that takes several.
 const ROWS: u8 = 6;
@@ -59,19 +59,23 @@ pub(crate) fn no_files(refusal: FilesRefusal) -> CloudTaskFailure {
     trouble(words, None)
 }
 
-/// What a code of the platform means for whoever wants a task (`cloud-failure-copy.ts`).
-pub(crate) fn trouble_of(code: &str) -> Option<CloudTaskFailure> {
-    let (words, way) = match code {
-        "not-authenticated" | "unauthorized" => (Message::CloudTaskSignInFirst, Some(CloudTaskWay::SignIn)),
-        "account_allowance_exhausted" => (Message::CloudTaskAllowance, Some(CloudTaskWay::PayOver)),
-        "account_wallet_insufficient" => (Message::CloudTaskWallet, Some(CloudTaskWay::TopUp)),
-        "account_suspended" => (Message::CloudTaskSuspended, None),
-        NO_PERMIT => (Message::CloudFilesNoPermit, None),
-        "pipeline_kind_retired" => (Message::CloudTaskRetired, None),
-        "pipeline_input_invalid" | "unknown_pipeline_kind" => (Message::CloudTaskChanged, None),
-        _ => return None,
+/// What `refusal` says to whoever wants a task (`cloud-failure-copy.ts`), if it says something of its own there.
+fn refusal_words(refusal: Refusal) -> Option<CloudTaskFailure> {
+    let (words, way) = match refusal {
+        Refusal::SignIn => (Message::CloudTaskSignInFirst, Some(CloudTaskWay::SignIn)),
+        Refusal::Allowance => (Message::CloudTaskAllowance, Some(CloudTaskWay::PayOver)),
+        Refusal::Wallet => (Message::CloudTaskWallet, Some(CloudTaskWay::TopUp)),
+        Refusal::Suspended => (Message::CloudTaskSuspended, None),
+        Refusal::NoPermit => (Message::CloudFilesNoPermit, None),
+        Refusal::Retired => (Message::CloudTaskRetired, None),
+        Refusal::Changed => (Message::CloudTaskChanged, None),
+        Refusal::NeverBegan => return None,
     };
     Some(trouble(words, way))
+}
+
+fn trouble_of(code: &str) -> Option<CloudTaskFailure> {
+    Refusal::of(code).and_then(refusal_words)
 }
 
 /// Why the platform did not take a request.
@@ -103,26 +107,16 @@ pub(crate) enum Went {
     Files,
 }
 
-/// What came of a task that was to be sent.
-pub(crate) enum Sent {
-    Taken {
-        request: RequestId,
-        went: Option<Went>,
-    },
-    /// The user is asked about its files first.
-    Asks(Box<PreparedTask>, UploadPreview),
-    Failed(CloudTaskFailure),
-    /// Its account has left: nobody is there to be told.
-    Left,
-    Error(CloudError),
-}
+/// What came of a task that was to be sent, or what the host cannot say of it in the form.
+pub(crate) type Sent = Result<FormSent<CloudTaskFailure, Went>, CloudError>;
 
 pub(crate) fn sent(outcome: Result<DispatchOutcome, CloudError>, went: Option<Went>, catalog: &I18nCatalog) -> Sent {
-    Sent::Failed(match outcome {
-        Ok(DispatchOutcome::Accepted { request_id, .. }) => return Sent::Taken { request: request_id, went },
+    Ok(FormSent::Failed(match outcome {
+        Ok(DispatchOutcome::Accepted { request_id, .. }) => return Ok(FormSent::Taken { request: request_id, went }),
         Ok(DispatchOutcome::Refused { failure, .. }) => refused(&failure),
         Ok(DispatchOutcome::NotReceived { .. }) => trouble(Message::CloudTaskUnreachable, None),
-        Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) | Err(CloudError::StaleEpoch) => return Sent::Left,
+        // Its account has left: nobody is there to be told.
+        Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) | Err(CloudError::StaleEpoch) => return Ok(FormSent::Nothing),
         Ok(_) => unknown_send(),
         Err(CloudError::Refused(failure)) => refused(&failure),
         Err(CloudError::Envelope(EnvelopeRefusal::TooLarge { .. }) | CloudError::Payload(_)) => {
@@ -132,8 +126,8 @@ pub(crate) fn sent(outcome: Result<DispatchOutcome, CloudError>, went: Option<We
             let words = catalog.filled(Message::CloudTaskSecrets, &first.field);
             CloudTaskFailure { words: ChoiceLabel::Text(words), way: None }
         }
-        Err(error) => return Sent::Error(error),
-    })
+        Err(error) => return Err(error),
+    }))
 }
 
 /// What a form is drawn from.
@@ -278,67 +272,48 @@ pub(crate) const fn disk_words(failure: LocalIoFailure) -> Message {
     }
 }
 
-fn step_of_ended(run: &RunActivity, is_copied: bool) -> CloudTaskStep {
-    let has_arrived = run.delivery == Some(Delivery::Saved) || run.answer.is_some() || !run.saved_files.is_empty();
-    if !has_arrived {
-        return CloudTaskStep::Open;
-    }
-    let folder = if run.phase == RunPhase::Answered {
-        match (&run.order, run.saved_files.first()) {
-            (Some(order), Some(first)) => format!("{}/{first}", order.folder.as_str()),
-            _ => String::new(),
+fn in_the_way(came: Trouble) -> CloudTaskFailure {
+    let words = match came {
+        Trouble::Disk(failure) => disk_words(failure),
+        Trouble::NotFetched | Trouble::FetchAgain => Message::CloudTaskSaveFailed,
+        Trouble::Gone => Message::CloudTaskGone,
+        Trouble::NotReceived => Message::CloudTaskUnreachable,
+        Trouble::Unheard => Message::CloudTaskUnknownSend,
+        Trouble::Failed(refusal) => {
+            let own = refusal.and_then(refusal_words);
+            return own.unwrap_or_else(|| trouble(Message::CloudTaskRunFailed, None));
         }
-    } else {
-        let Some(order) = run.order.as_ref() else { return CloudTaskStep::Open };
-        let job = run.job.as_ref().map_or("", |job| job.as_str());
-        format!("{}/.codepuppy/runs/{job}", order.folder.as_str())
     };
-    CloudTaskStep::Done { folder, answer: run.answer.clone(), files: run.saved_files.clone(), is_copied }
+    trouble(words, came.may_be_tried_again().then_some(CloudTaskWay::Retry))
 }
 
 fn step_of_run(run: &RunActivity, is_copied: bool, is_stop_asked: bool) -> (CloudTaskStep, Option<CloudTaskFailure>) {
-    let failed = |words: Message| Some(CloudTaskFailure { words: words.into(), way: None });
-    let retry = |words: Message| Some(CloudTaskFailure { words: words.into(), way: Some(CloudTaskWay::Retry) });
     let cancel = match (run.is_stopping, is_stop_asked) {
         (true, _) => CloudTaskCancel::Stopping,
         (_, true) => CloudTaskCancel::Asked,
         _ => CloudTaskCancel::No,
     };
-    let running = |said: Message, cancel| (CloudTaskStep::Running { said, cancel }, None);
-    let ended = || step_of_ended(run, is_copied);
-    match (run.phase, run.delivery) {
-        (RunPhase::Job(JobPhase::Completed) | RunPhase::Answered, Some(Delivery::Saved)) => (ended(), None),
-        (RunPhase::Job(JobPhase::Completed) | RunPhase::Answered, Some(Delivery::LocalBlocked(failure))) => {
-            (ended(), retry(disk_words(failure)))
+    let (stage, came) = run.stage();
+    let step = match stage {
+        Stage::Open => CloudTaskStep::Open,
+        Stage::Queued => CloudTaskStep::Running { said: Message::CloudTaskQueued, cancel },
+        Stage::Working => CloudTaskStep::Running { said: Message::CloudTaskProgress, cancel },
+        Stage::Fetching => CloudTaskStep::Running { said: Message::CloudTaskCompleted, cancel: CloudTaskCancel::Over },
+        Stage::Done { place } => {
+            CloudTaskStep::Done { folder: place, answer: run.answer.clone(), files: run.saved_files.clone(), is_copied }
         }
-        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Failed))
-        | (RunPhase::Answered, Some(Delivery::Failed | Delivery::Fetching | Delivery::Retrying)) => {
-            (ended(), retry(Message::CloudTaskSaveFailed))
-        }
-        (RunPhase::Answered, None) => (ended(), None),
-        (RunPhase::Job(JobPhase::Completed), _) => running(Message::CloudTaskCompleted, CloudTaskCancel::Over),
-        (_, Some(Delivery::Gone)) => (CloudTaskStep::Open, failed(Message::CloudTaskGone)),
-        (RunPhase::Job(JobPhase::Failed | JobPhase::Cancelled), _) => (
-            CloudTaskStep::Open,
-            run.failure.as_deref().and_then(trouble_of).or_else(|| failed(Message::CloudTaskRunFailed)),
-        ),
-        (RunPhase::NotReceived, _) => (CloudTaskStep::Open, failed(Message::CloudTaskUnreachable)),
-        (RunPhase::Unconfirmed, _) => (CloudTaskStep::Open, retry(Message::CloudTaskUnknownSend)),
-        (RunPhase::Job(JobPhase::Running | JobPhase::Blocked | JobPhase::Cancelling), _) => {
-            running(Message::CloudTaskProgress, cancel)
-        }
-        (RunPhase::Accepted | RunPhase::Job(JobPhase::Queued), _) => running(Message::CloudTaskQueued, cancel),
-    }
+    };
+    (step, came.map(in_the_way))
 }
 
 /// How far the task is, and why it came to nothing.
 fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
     match (&shown.page.step, shown.run) {
-        (TaskStep::Choosing { .. } | TaskStep::Sending, _) => (CloudTaskStep::Sending, None),
-        (TaskStep::Open | TaskStep::Asking { .. } | TaskStep::Sent { .. }, Some(run)) => {
+        (FormStep::Choosing { .. } | FormStep::Sending, _) => (CloudTaskStep::Sending, None),
+        (FormStep::Open | FormStep::Asking { .. } | FormStep::Sent { .. }, Some(run)) => {
             step_of_run(run, shown.page.is_copied, shown.is_stop_asked)
         }
-        (TaskStep::Open | TaskStep::Asking { .. } | TaskStep::Sent { .. }, None) => (CloudTaskStep::Open, None),
+        (FormStep::Open | FormStep::Asking { .. } | FormStep::Sent { .. }, None) => (CloudTaskStep::Open, None),
     }
 }
 
@@ -403,7 +378,7 @@ pub(crate) fn page_views(
         .iter()
         .map(|ShownTask { key, form }| {
             let page = input.pages.get(key).unwrap_or(&blank);
-            let run = page.run_for_form(form, input.account, input.runs);
+            let run = page.run(form, input.account, input.runs);
             if let Some(r) = run {
                 claimed.insert(r.request_id.clone());
             }
@@ -497,16 +472,135 @@ pub(crate) fn view(shown: &Shown<'_>, catalog: &I18nCatalog) -> CloudTaskView {
             catalog.filled(Message::CloudReviewScope, catalog.text(of))
         }),
         takes_files: form.takes_changes(),
-        asks: match &page.step {
-            TaskStep::Asking { prepared, preview } if prepared.check_current(shown.current).is_ok() => {
-                Some(asks(preview, catalog))
-            }
-            _ => None,
-        },
+        asks: page.asks(shown.current).map(|preview| asks(preview, catalog)),
         waits_for,
         step,
         failure: page.failure.clone().or(came),
         can_dismiss: shown.run.is_some_and(RunActivity::may_put_aside),
         is_entry_only: false,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use codepuppy_cloud::{Delivery, JobPhase, RunPhase, TaskOrder};
+    use codepuppy_contracts::entities::CanonicalDirectory;
+    use codepuppy_contracts::primitives::UtcTimestamp;
+
+    use super::*;
+
+    fn run(phase: RunPhase, delivery: Option<Delivery>) -> RunActivity {
+        let folder = CanonicalDirectory::new("/work/alpha").unwrap();
+        RunActivity {
+            request_id: RequestId::new("req_1").unwrap(),
+            account: AccountId::new("a").unwrap(),
+            tool: FirstPartyCloudTool::Dispatch,
+            job: Some(CloudJobId::new("job_1").unwrap()),
+            phase,
+            kind: Some(String::from("research")),
+            created_at: UtcTimestamp::from_epoch_millis(0),
+            order: Some(TaskOrder { kind: None, folder, session: None, run: None }),
+            request_body: None,
+            failure: None,
+            ended_at: None,
+            delivery,
+            answer: None,
+            saved_files: Vec::new(),
+            is_stopping: false,
+        }
+    }
+
+    /// What it says while it runs, or where what it made is.
+    type Step = Result<Message, Option<String>>;
+    type InTheWay = Option<(ChoiceLabel, Option<CloudTaskWay>)>;
+
+    /// How far the form of `run` is, in short.
+    fn says(run: &RunActivity) -> (Step, InTheWay) {
+        let (step, failure) = step_of_run(run, false, false);
+        let step = match step {
+            CloudTaskStep::Running { said, .. } => Ok(said),
+            CloudTaskStep::Done { folder, .. } => Err(Some(folder)),
+            CloudTaskStep::Open | CloudTaskStep::Sending => Err(None),
+        };
+        (step, failure.map(|failure| (failure.words, failure.way)))
+    }
+
+    #[test]
+    fn a_form_says_how_far_its_task_is_and_what_came_in_its_way() {
+        use JobPhase::{Blocked, Cancelled, Cancelling, Completed, Failed, Queued, Running};
+        let (retry, over) = (Some(CloudTaskWay::Retry), Err(None));
+        let of_job = Err(Some(String::from("/work/alpha/.codepuppy/runs/job_1")));
+        let no_space = Delivery::LocalBlocked(LocalIoFailure::Write(DiskFailure::NoSpace));
+        let queued = (Ok(Message::CloudTaskQueued), None);
+        let works = (Ok(Message::CloudTaskProgress), None);
+        let fetched = (Ok(Message::CloudTaskCompleted), None);
+        let ended = |words: Message, way| (over.clone(), Some((ChoiceLabel::from(words), way)));
+        for (phase, delivery, expected) in [
+            (RunPhase::Accepted, None, queued.clone()),
+            (RunPhase::Job(Queued), None, queued),
+            (RunPhase::Job(Running), None, works.clone()),
+            (RunPhase::Job(Blocked), None, works.clone()),
+            (RunPhase::Job(Cancelling), None, works),
+            (RunPhase::Job(Completed), None, fetched.clone()),
+            (RunPhase::Job(Completed), Some(Delivery::Fetching), fetched.clone()),
+            (RunPhase::Job(Completed), Some(Delivery::Retrying), fetched.clone()),
+            (RunPhase::Job(Completed), Some(Delivery::Gone), fetched),
+            (RunPhase::Job(Completed), Some(Delivery::Saved), (of_job, None)),
+            (RunPhase::Job(Completed), Some(no_space), ended(Message::WorkspaceDiskFull, retry)),
+            (RunPhase::Job(Completed), Some(Delivery::Failed), ended(Message::CloudTaskSaveFailed, retry)),
+            (RunPhase::Job(Failed), None, ended(Message::CloudTaskRunFailed, None)),
+            (RunPhase::Job(Cancelled), None, ended(Message::CloudTaskRunFailed, None)),
+            (RunPhase::Job(Failed), Some(Delivery::Gone), ended(Message::CloudTaskGone, None)),
+            (RunPhase::NotReceived, None, ended(Message::CloudTaskUnreachable, None)),
+            (RunPhase::Unconfirmed, None, ended(Message::CloudTaskUnknownSend, retry)),
+            (RunPhase::Answered, Some(Delivery::Fetching), ended(Message::CloudTaskSaveFailed, retry)),
+            (RunPhase::Answered, Some(Delivery::Gone), ended(Message::CloudTaskGone, None)),
+            (RunPhase::Answered, None, (over.clone(), None)),
+        ] {
+            assert_eq!(says(&run(phase, delivery)), expected, "{phase:?} {delivery:?}");
+        }
+        for (code, words, way) in [
+            ("unauthorized", Message::CloudTaskSignInFirst, Some(CloudTaskWay::SignIn)),
+            ("account_allowance_exhausted", Message::CloudTaskAllowance, Some(CloudTaskWay::PayOver)),
+            ("account_wallet_insufficient", Message::CloudTaskWallet, Some(CloudTaskWay::TopUp)),
+            ("account_suspended", Message::CloudTaskSuspended, None),
+            ("pipeline_kind_retired", Message::CloudTaskRetired, None),
+            ("pipeline_input_invalid", Message::CloudTaskChanged, None),
+            ("dispatch_dead", Message::CloudTaskRunFailed, None),
+        ] {
+            let failed = RunActivity { failure: Some(code.to_owned()), ..run(RunPhase::Job(Failed), None) };
+            assert_eq!(says(&failed), ended(words, way), "{code}");
+        }
+    }
+
+    /// Where the results are: the first file of what was answered at once, and the folder of the task of any other.
+    #[test]
+    fn a_form_names_where_the_results_are_as_far_as_they_are_here() {
+        let files = vec![String::from("a.png"), String::from("b.png")];
+        let has = |phase, delivery| RunActivity { saved_files: files.clone(), ..run(phase, delivery) };
+        let failed = Some(Delivery::Failed);
+        let completed = RunPhase::Job(JobPhase::Completed);
+        let place = |run: &RunActivity| says(run).0.unwrap_err();
+        assert_eq!(place(&has(RunPhase::Answered, failed)).as_deref(), Some("/work/alpha/a.png"));
+        assert_eq!(place(&has(completed, failed)).as_deref(), Some("/work/alpha/.codepuppy/runs/job_1"));
+        let told = |order| RunActivity { answer: Some(String::from("so")), order, ..run(RunPhase::Answered, None) };
+        assert_eq!(place(&told(None)).as_deref(), Some(""), "a text is nowhere");
+        assert_eq!(place(&RunActivity { order: None, ..has(completed, failed) }), None);
+    }
+
+    #[test]
+    fn a_task_that_is_to_end_says_so_while_the_cloud_works_on_it() {
+        let cancel = |run: &RunActivity, is_asked| match step_of_run(run, false, is_asked).0 {
+            CloudTaskStep::Running { cancel, .. } => cancel,
+            other => panic!("{other:?}"),
+        };
+        let works = run(RunPhase::Job(JobPhase::Running), None);
+        let stops = RunActivity { is_stopping: true, ..works.clone() };
+        let seen = [cancel(&works, false), cancel(&works, true), cancel(&stops, true), cancel(&stops, false)];
+        let (asked, stopping) = (CloudTaskCancel::Asked, CloudTaskCancel::Stopping);
+        assert_eq!(seen, [CloudTaskCancel::No, asked, stopping, stopping]);
+        let fetched = run(RunPhase::Job(JobPhase::Completed), Some(Delivery::Fetching));
+        assert_eq!(cancel(&fetched, true), CloudTaskCancel::Over);
     }
 }

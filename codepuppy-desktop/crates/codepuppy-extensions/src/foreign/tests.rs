@@ -217,8 +217,8 @@ fn admit_plugin(plugin: &ConvertedPlugin, scope: InstallScope) {
 fn places_table_covers_all_user_and_project_locations_for_claude_and_codex() {
     let user_only = places(false);
     let with_project = places(true);
-    assert_eq!(user_only.len(), 6);
-    assert_eq!(with_project.len(), 12);
+    assert_eq!(user_only.len(), 11);
+    assert_eq!(with_project.len(), 19);
     assert!(user_only.iter().all(|p| p.root == PlaceRoot::Home && p.scope == ForeignScope::User));
 
     let paths: BTreeSet<(ForeignTool, ForeignScope, &str)> =
@@ -236,6 +236,12 @@ fn places_table_covers_all_user_and_project_locations_for_claude_and_codex() {
         (ForeignTool::Codex, ForeignScope::Project, ".codex/prompts"),
         (ForeignTool::Codex, ForeignScope::User, ".codex/agents"),
         (ForeignTool::Codex, ForeignScope::Project, ".codex/agents"),
+        (ForeignTool::ClaudeCode, ForeignScope::User, ".claude/skills"),
+        (ForeignTool::ClaudeCode, ForeignScope::Project, ".claude/skills"),
+        (ForeignTool::ClaudeCode, ForeignScope::User, ".claude/plugins/installed_plugins.json"),
+        (ForeignTool::Codex, ForeignScope::User, ".agents/skills"),
+        (ForeignTool::Codex, ForeignScope::User, ".codex/skills"),
+        (ForeignTool::Codex, ForeignScope::Project, ".agents/skills"),
     ] {
         assert!(paths.contains(&required), "missing required place {required:?}");
     }
@@ -423,6 +429,7 @@ fn stdio_mcp_package_starts_with_extracted_secrets_and_reports_unset_env_ref() {
         credentials: &credentials,
         variable: &|_| None,
         app: &AppPlaces::default(),
+        mirrors: None,
     };
     assert_eq!(local_process(entry, package, &unset), Err(ProcessRefusal::NotHere(String::from("CLAUDE_ORG_SLUG"))));
 
@@ -434,6 +441,7 @@ fn stdio_mcp_package_starts_with_extracted_secrets_and_reports_unset_env_ref() {
         credentials: &credentials,
         variable: &|name| (name == "CLAUDE_ORG_SLUG").then(|| String::from("acme-org")),
         app: &AppPlaces::default(),
+        mirrors: None,
     };
     let process = local_process(entry, package, &set).unwrap();
     assert_eq!(process.command, ["npx", "-y", "@example/github-mcp@2.0.0"]);
@@ -1638,6 +1646,7 @@ fn audit_9_two_fallbacks_of_one_variable_with_different_values_are_both_kept() {
         credentials: &credentials,
         variable: &|_| None,
         app: &AppPlaces::default(),
+        mirrors: None,
     };
     let process = local_process(&converted.plugin.definition["entries"][0], package, &around).unwrap();
     assert_eq!(process.environment.get("READ_TOKEN").map(String::as_str), Some("CANARY_9_AAA"));

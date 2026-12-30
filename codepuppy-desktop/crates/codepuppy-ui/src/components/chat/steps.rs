@@ -7,6 +7,7 @@ use std::sync::Arc;
 use codepuppy_contracts::session::{AnsweredQuestion, ChangedRow, Excerpt, FoundLine, FoundPage, StepFile};
 use rune::{ColorSpan, El, Icon, TxHandler, col, el, row};
 
+use super::super::button::Button;
 use super::super::changes::counts;
 use super::super::clock::running_time;
 use super::super::code::copy_button;
@@ -159,6 +160,8 @@ pub enum StepDetail {
     Because { why: ChoiceLabel, said: Excerpt<str>, is_enough: bool },
     /// A sentence about the step.
     Note(ChoiceLabel),
+    /// A button for what gets it going: these words, which send the intent.
+    Act { words: ChoiceLabel, press: UiIntent },
     /// The way to what the step made or began: these words, which send the intent.
     Open { words: ChoiceLabel, press: UiIntent },
     /// Where it comes from and where it ran, at the foot.
@@ -420,6 +423,10 @@ impl TurnStep {
                     let ink = palette.text_secondary;
                     draw.words(draw.say(words), TextSize::Caption, Weight::Regular, ink).px(12.0).py(9.0)
                 }
+                StepDetail::Act { words, press } => {
+                    let act = Button::new(format!("{place}:act"), words.clone()).xs().press(*press);
+                    row().px(12.0).py(8.0).child(act.draw(draw))
+                }
                 StepDetail::Open { words, press } => {
                     let words = draw.say(words);
                     let sign = rune::icon(&OPENS, 12.0).color(palette.accent.color()).shrink_by(0.0).a11y_hidden();
@@ -475,10 +482,14 @@ impl Part for TurnStep {
         tell(Fact::Words(self.verb.as_ref()));
         self.end.iter().for_each(|words| tell(Fact::Words(Some(words))));
         for detail in &self.detail {
-            if let StepDetail::Note(words) | StepDetail::Origin(words) | StepDetail::Open { words, .. } = detail {
+            if let StepDetail::Note(words)
+            | StepDetail::Origin(words)
+            | StepDetail::Act { words, .. }
+            | StepDetail::Open { words, .. } = detail
+            {
                 tell(Fact::Words(Some(words)));
             }
-            if let StepDetail::Open { press, .. } = detail {
+            if let StepDetail::Act { press, .. } | StepDetail::Open { press, .. } = detail {
                 tell(Fact::Sends(Some(*press)));
             }
         }

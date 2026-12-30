@@ -10,6 +10,7 @@ use codepuppy_ui::components::{Stack, Status, Toast, ToastLook, Toasts};
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, Locale, Message, Node, UiIntent, nodes};
 
+mod account;
 mod builtin;
 mod calls;
 mod card;
@@ -19,13 +20,19 @@ mod field;
 mod foreign;
 mod import;
 mod list;
+mod look;
 mod options;
+mod outside;
 mod own_connector;
 mod prompt;
+mod said;
+pub mod sign_in;
 mod sources;
+mod start;
 mod tools;
 mod written;
 
+pub use account::AccountOf;
 pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
 pub use calls::{CALLS_AGAIN, CALLS_MORE, CallView, CallsPress, CallsView};
 pub use card::{installed_key, offer_key, part_key};
@@ -33,17 +40,21 @@ pub use detail::{effort_words, memory_words};
 pub use field::NumberedField;
 pub use foreign::{
     FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY, FOREIGN_TOGGLE, ForeignImportView, ForeignPhase, ForeignRowStatus,
-    ForeignRowView, foreign_check_key, foreign_row_key,
+    ForeignRowView, foreign_add_key, foreign_check_key, foreign_row_key,
 };
 pub use import::{FieldLine, IMPORT_CHOOSE_KEY};
+pub use look::{Opened, PageLook, ToolsLook};
 pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
 };
+pub use outside::{OutsideHit, OutsideView, SourceFailure, hit_key, source_failure_key};
 pub use own_connector::{OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, OwnConnectorField, OwnConnectorView};
+pub use said::{Said, Told};
 pub use sources::{NotRunning, Origin, SOURCE_ADD_KEY, SOURCE_ADDRESS_KEY, SourceOffer, SourcesView, source_offer_key};
+pub use start::{StartRef, StartView, StoppedView};
 pub use tools::{ConnectorTools, RulesHeld, TOOL_SEARCH, ToolList, ToolRuleView, ToolView, ToolsPress, ToolsView};
 use written::{REMOVE as WRITTEN_REMOVE, SWITCH as WRITTEN_SWITCH};
-pub use written::{Written, WrittenView, written_key};
+pub use written::{UNREAD_KEY, UnreadView, Written, WrittenView, written_key};
 
 /// The search of the list. What is typed closes the page of a package.
 pub const SEARCH_KEY: &str = "customization/search";
@@ -63,6 +74,7 @@ const CLOSE_DIALOG: &str = "customization.dialog.close";
 /// The lists a press on a card, or in its menu, is a choice of: which package it is about is the index.
 const INSTALLED_OPEN: &str = "customization/installed-open";
 const INSTALLED_SWITCH: &str = "customization/installed-switch";
+const INSTALLED_CHECK: &str = "customization/installed-check";
 const INSTALLED_UPDATE: &str = "customization/installed-update";
 const INSTALLED_REMOVE: &str = "customization/installed-remove";
 const INSTALLED_AUTHORIZE: &str = "customization/installed-authorize";
@@ -257,6 +269,10 @@ pub struct ConnectorView {
     pub status: RuntimeStatus,
     /// What gets it going.
     pub needs: Option<ConnectorNeed>,
+    /// The user is signed in with its service.
+    pub is_signed_in: bool,
+    /// They signed out last or changed the account, and its service did not confirm that it took the old one back.
+    pub is_unconfirmed: bool,
     /// What it failed at, where that is known.
     pub failed_at: Option<Message>,
 }
@@ -301,6 +317,8 @@ pub struct AboutPackage {
     pub licence: String,
     /// The programs it needs on this computer.
     pub programs: Vec<String>,
+    /// Whether the document runtime this app comes with is there, for a package that needs it and where that is known.
+    pub has_documents: Option<bool>,
     pub tools: Vec<String>,
     /// The keys it needs, by what they are called.
     pub keys: Vec<String>,
@@ -330,8 +348,10 @@ pub struct InstalledPackage {
     pub services: Option<String>,
     /// Whether it lets the user set something.
     pub has_options: bool,
-    /// The newer version the catalog has.
+    /// The newer version there is where it came from.
     pub update: Option<String>,
+    /// The user wants to know whether there is one, of it alone.
+    pub is_checking: bool,
     /// It was installed from the catalog.
     pub is_from_catalog: bool,
     pub origin: Origin,
@@ -503,6 +523,8 @@ pub struct InstallPrompt {
     pub directory: Option<String>,
     /// It runs its own code (ADR-040#host-code), which confirming covers.
     pub runs_code: bool,
+    /// What of an extension from outside is not here, or not as it was, one line each.
+    pub notes: Vec<String>,
 }
 
 /// Which content of a connector's skill the user is asked about.
@@ -553,6 +575,8 @@ pub struct ViewProps {
     pub ledger: Reading,
     /// What the user wrote into the configuration themselves, by name.
     pub written: Vec<WrittenView>,
+    /// Set while the configuration as it is now does not count.
+    pub written_unread: Option<UnreadView>,
     /// The abilities the engine brings itself, once it is known what the user changed about them.
     pub builtin: Vec<BuiltinView>,
     /// What stands in the field of [`PageDialog::Rewrite`].
@@ -579,6 +603,8 @@ pub struct ViewProps {
     pub own_connector: OwnConnectorView,
     /// What is added from outside the catalog.
     pub sources: SourcesView,
+    /// What the search finds there.
+    pub outside: OutsideView,
     /// Discovered Claude Code and Codex setups shown on the import page.
     pub foreign: ForeignImportView,
     /// The options of the package that is shown.
@@ -638,9 +664,14 @@ pub enum FeatureAction {
     Open(PageDialog),
     OpenOptions(ItemRef),
     CloseDialog,
-    /// Installs the package, or the newer version of an installed one.
+    /// Installs the package.
     Install(ItemRef),
-    UpdateAll,
+    /// Looks for something newer than the installed package.
+    Check(ItemRef),
+    /// Installs what was found that is newer.
+    Update(ItemRef),
+    /// The same for all of these, one after the other.
+    UpdateAll(Vec<ItemRef>),
     ToggleEnabled {
         item: ItemRef,
         enabled: bool,
@@ -658,18 +689,23 @@ pub enum FeatureAction {
         enabled: bool,
     },
     RemoveWritten(Written),
+    /// Does what helps this start of a connector on, which stopped.
+    HelpStart(StartRef),
+    /// Opens the configuration with the user's editor.
+    OpenConfiguration,
     GrantProjectTrust(ProjectId),
-    /// Signs in with the service of this connector, or without one of the first that waits for it.
-    AuthorizeConnector {
-        item: ItemRef,
-        part: Option<String>,
-    },
+    /// Signs in with the service of this connector.
+    AuthorizeConnector(AccountOf),
+    /// Signs in to this connector with another account, which takes the place of the one there is.
+    ChangeConnectorAccount(AccountOf),
+    SignOutConnector(AccountOf),
     /// Tests this connector, or without one all of them.
     TestConnection {
         item: ItemRef,
         part: Option<String>,
     },
     ResetQuarantine(ItemRef),
+    /// Looks for something newer than what is installed, and reads the catalog again.
     RefreshCatalog,
     /// Reads the installed packages again that could not be read.
     ReadAgain,
@@ -690,8 +726,20 @@ pub enum FeatureAction {
     AddFromAddress,
     /// Adds the one at this index of the list a marketplace has.
     AddFromMarket(usize),
+    /// Adds the hit with this id.
+    AddFound(String),
+    /// Asks the sources that did not answer once more.
+    SearchAgain,
+    /// Shows why the source at this place did not answer, or no longer.
+    Diagnose(usize),
+    CopyDiagnosis {
+        source: usize,
+        text: String,
+    },
     /// Toggles selection of the discovered Claude Code / Codex entry at this index.
     ToggleForeign(usize),
+    /// Asks whether this one of the list, which runs code of its own, may be installed.
+    AddForeign(usize),
     /// Takes over all chosen entries from the discovered Claude Code / Codex list in one press.
     ImportForeign,
     /// Rescans Claude Code and Codex locations.
@@ -725,12 +773,17 @@ impl FeatureAction {
         match self {
             Self::GrantProjectTrust(_) => &[DrawnFor::Project],
             Self::Install(_)
+            | Self::Update(_)
             | Self::AllowConsent(_)
             | Self::ConfirmInstall(_)
             | Self::AddFromAddress
-            | Self::AddFromMarket(_) => &[DrawnFor::Account],
+            | Self::AddFromMarket(_)
+            | Self::AddFound(_)
+            | Self::AddForeign(_)
+            // The assistant that looks into it works for whoever is signed in.
+            | Self::HelpStart(_) => &[DrawnFor::Account],
             // The rules of the tools are those of an account, for every folder or for one.
-            Self::UpdateAll | Self::Tools { .. } => &[DrawnFor::Account, DrawnFor::Folder],
+            Self::UpdateAll(_) | Self::Tools { .. } => &[DrawnFor::Account, DrawnFor::Folder],
             Self::TestConnection { .. } | Self::Import | Self::ImportForeign => &[DrawnFor::Folder],
             Self::Task(action) => action.depends_on(),
             Self::SelectChannel(_)
@@ -738,6 +791,9 @@ impl FeatureAction {
             | Self::ShowTab(_)
             | Self::Calls(_)
             | Self::ClearSearch
+            | Self::SearchAgain
+            | Self::Diagnose(_)
+            | Self::CopyDiagnosis { .. }
             | Self::Open(_)
             | Self::OpenOptions(_)
             | Self::CloseDialog
@@ -746,8 +802,12 @@ impl FeatureAction {
             | Self::Uninstall(_)
             | Self::ToggleWritten { .. }
             | Self::RemoveWritten(_)
-            | Self::AuthorizeConnector { .. }
+            | Self::OpenConfiguration
+            | Self::AuthorizeConnector(_)
+            | Self::ChangeConnectorAccount(_)
+            | Self::SignOutConnector(_)
             | Self::ResetQuarantine(_)
+            | Self::Check(_)
             | Self::RefreshCatalog
             | Self::ReadAgain
             | Self::SignIn
@@ -798,10 +858,13 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     })
     .or_else(|| tools::intent_action(props, intent))
     .or_else(|| options::intent_action(props, intent))
+    .or_else(|| account::intent_action(props, intent))
     .or_else(|| own_connector::intent_action(props, intent))
     .or_else(|| sources::intent_action(props, intent))
+    .or_else(|| outside::intent_action(props, intent))
     .or_else(|| foreign::intent_action(props, intent))
     .or_else(|| written::intent_action(props, intent))
+    .or_else(|| start::intent_action(props, intent))
     .or_else(|| builtin::intent_action(props, intent))
     .or_else(|| cloud_task::action(&props.cloud_tasks, intent).map(FeatureAction::Task))
 }
@@ -819,13 +882,12 @@ fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureActio
             let package = installed().filter(|package| package.status != RuntimeStatus::Quarantined)?;
             FeatureAction::ToggleEnabled { item: package.item.clone(), enabled: !package.status.switched_on() }
         }
-        INSTALLED_UPDATE => {
-            FeatureAction::Install(installed().filter(|package| package.update.is_some())?.item.clone())
-        }
+        INSTALLED_CHECK => FeatureAction::Check(item()?),
+        INSTALLED_UPDATE => FeatureAction::Update(installed().filter(|package| package.update.is_some())?.item.clone()),
         INSTALLED_REMOVE => FeatureAction::Uninstall(item()?),
         INSTALLED_AUTHORIZE => {
             let package = installed().filter(is(RuntimeStatus::NeedsAuth))?;
-            FeatureAction::AuthorizeConnector { item: package.item.clone(), part: None }
+            FeatureAction::AuthorizeConnector(AccountOf::Package { item: package.item.clone(), part: None })
         }
         INSTALLED_RESET => {
             FeatureAction::ResetQuarantine(installed().filter(is(RuntimeStatus::Quarantined))?.item.clone())
@@ -861,7 +923,8 @@ fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureActio
         }
         PART_AUTHORIZE => {
             let (package, part) = props.part_at(index)?;
-            FeatureAction::AuthorizeConnector { item: package.item.clone(), part: Some(part.id.clone()) }
+            let (item, part) = (package.item.clone(), Some(part.id.clone()));
+            FeatureAction::AuthorizeConnector(AccountOf::Package { item, part })
         }
         PART_TEST => {
             let (package, part) = props.part_at(index)?;
@@ -877,12 +940,13 @@ fn pressed(props: &ViewProps, id: &str) -> Option<FeatureAction> {
     let requested = || props.requested.as_ref().map(|prompt| prompt.request.clone());
     Some(match id {
         SEARCH_CLEAR => FeatureAction::ClearSearch,
-        UPDATE_ALL => FeatureAction::UpdateAll,
+        UPDATE_ALL => FeatureAction::UpdateAll(list::outdated(props)),
         READ_AGAIN => FeatureAction::ReadAgain,
         BACK => FeatureAction::Show(Shown::List),
         BACK_TO_PACKAGE => FeatureAction::Show(Shown::Package(props.package()?.1.item.clone())),
         CLOSE_DIALOG => FeatureAction::CloseDialog,
         IMPORT_OPEN => FeatureAction::Open(PageDialog::Import),
+        written::CONFIGURATION_OPEN => props.written_unread.as_ref().map(|_| FeatureAction::OpenConfiguration)?,
         own_connector::OPEN => FeatureAction::Open(PageDialog::OwnConnector),
         sources::FOLDER => FeatureAction::ChooseFolder,
         sources::ADDRESS => FeatureAction::Open(PageDialog::Source),

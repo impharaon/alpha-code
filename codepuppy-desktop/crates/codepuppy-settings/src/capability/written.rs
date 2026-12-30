@@ -4,14 +4,17 @@
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use serde_json::{Map, Value};
 
-use super::CapabilityKey;
+use super::{CapabilityDocument, CapabilityEditError, CapabilityKey};
 use crate::jsonc::{EditError, JsoncError, parse_object, write_at};
 
 /// What is `true` in an entry that is switched off (`packages/schema/src/{mcp,config/agent}.ts`).
 const DISABLED: &str = "disabled";
+/// Where a connector works that runs on this computer, and what stands there for the folder that is open.
+const WORKS_IN: &str = "cwd";
+const OPEN_FOLDER: &str = "{workspace}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WrittenKind {
@@ -50,6 +53,31 @@ pub enum WrittenChange {
     Remove,
 }
 
+/// Where a connector works that was to work in another folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// There: the document says so by now.
+    Now,
+    /// There, as the document said before.
+    Before,
+    /// Wherever it is started: the document says nothing of it.
+    Anywhere,
+    /// Where somebody wrote since it was to be moved. That stands.
+    Elsewhere,
+}
+
+impl Moved {
+    /// The folder it has to be started in for that, of the one it was started in `before` and the one the user `chose`.
+    /// What the document says anew the engine starts by itself.
+    pub fn starts_in<F>(self, before: F, chose: F) -> Option<F> {
+        match self {
+            Self::Now | Self::Elsewhere => None,
+            Self::Before => Some(before),
+            Self::Anywhere => Some(chose),
+        }
+    }
+}
+
 /// A connector. What it is set to stays in the document: a key may be among it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrittenConnector {
@@ -57,6 +85,35 @@ pub struct WrittenConnector {
     pub is_on: bool,
     /// Of all that is written of it. What was heard of it before it was written anew says nothing of it now.
     pub revision: Sha256Digest,
+    /// The folder it says it works in; `None` for the one that is open.
+    works_in: Option<String>,
+}
+
+/// Where a connector is reached that is no program the engine starts. There may be a key in the address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrittenAddress {
+    pub url: Redacted<String>,
+    /// It speaks in an event stream, and is written to at another path than that of the address.
+    pub is_event_stream: bool,
+    /// As in [`WrittenConnector`].
+    pub revision: Sha256Digest,
+}
+
+/// Where the connectors are reached that are on in the document `text`, by name.
+pub fn connector_addresses(text: &str) -> Result<BTreeMap<String, WrittenAddress>, JsoncError> {
+    let members = parse_object(text)?;
+    let on = entries(&members, WrittenKind::Connector).filter(|(_, fields, _)| is_on(fields));
+    let reached = on.filter_map(|(name, fields, value)| {
+        let said = |member: &str| fields.get(member).and_then(Value::as_str);
+        let url = said("url").filter(|_| said("type") == Some("remote"))?;
+        let address = WrittenAddress {
+            url: Redacted::new(url.to_owned()),
+            is_event_stream: said("transport") == Some("sse"),
+            revision: revision(value),
+        };
+        Some((name.clone(), address))
+    });
+    Ok(reached.collect())
 }
 
 /// How an agent is reached.
@@ -111,7 +168,8 @@ impl Written {
         let connector = |(name, fields, value): (&String, &Map<String, Value>, &Value)| WrittenConnector {
             name: name.clone(),
             is_on: is_on(fields),
-            revision: Sha256Digest::hash_bytes(value.to_string().as_bytes()),
+            revision: revision(value),
+            works_in: works_in(fields).map(str::to_owned),
         };
         Written {
             connectors: entries(members, WrittenKind::Connector).map(connector).collect(),
@@ -124,12 +182,66 @@ impl Written {
         self.connectors.iter().filter(|own| own.is_on).map(|own| (own.name.clone(), own.revision)).collect()
     }
 
+    /// The folder the connector `name` says it works in, which is what it is moved from.
+    pub fn works_in(&self, name: &str) -> Option<&str> {
+        self.connectors.iter().find(|own| own.name == name)?.works_in.as_deref()
+    }
+
     /// Whether the entry `of` is on; `None` for one that is not there.
     pub fn is_on(&self, of: &WrittenRef) -> Option<bool> {
         match of.kind {
             WrittenKind::Connector => self.connectors.iter().find(|own| own.name == of.name).map(|own| own.is_on),
             WrittenKind::Agent => self.agents.iter().find(|own| own.name == of.name).map(|own| own.is_on),
         }
+    }
+}
+
+/// Why the document that is stored has no effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoEffect {
+    /// Its text is no capability document.
+    Broken,
+    /// Nobody could read a text of it.
+    Unread(CapabilityEditError),
+}
+
+/// What is known of the entries of the document that is stored. While that has no effect the engines go on with the
+/// last one that had one, and so does every page. Before there was one nobody knows what the user has, which is
+/// another answer than that they have nothing.
+#[derive(Debug, Default)]
+pub struct KnownEntries {
+    last: Written,
+    is_known: bool,
+    why_not: Option<NoEffect>,
+}
+
+impl KnownEntries {
+    /// The document was read again.
+    pub fn read(&mut self, found: &Result<CapabilityDocument, CapabilityEditError>) {
+        self.why_not = match found {
+            Ok(document) if document.is_usable => {
+                self.last.clone_from(&document.written);
+                self.is_known = true;
+                None
+            }
+            Ok(_) => Some(NoEffect::Broken),
+            Err(error) => Some(NoEffect::Unread(error.clone())),
+        };
+    }
+
+    /// Those of the last document that had an effect.
+    pub const fn entries(&self) -> &Written {
+        &self.last
+    }
+
+    /// Whether there was one: without it [`Self::entries`] has none because nobody knows them.
+    pub const fn is_known(&self) -> bool {
+        self.is_known
+    }
+
+    /// Why what is stored now has no effect, as far as it was read.
+    pub const fn why_not(&self) -> Option<&NoEffect> {
+        self.why_not.as_ref()
     }
 }
 
@@ -144,8 +256,20 @@ fn entries(
     entries.filter_map(|(name, value)| Some((name, value.as_object()?, value)))
 }
 
+fn revision(value: &Value) -> Sha256Digest {
+    Sha256Digest::hash_bytes(value.to_string().as_bytes())
+}
+
 fn is_on(fields: &Map<String, Value>) -> bool {
     fields.get(DISABLED).and_then(Value::as_bool) != Some(true)
+}
+
+/// Where the connector with these `fields` says it works. `None` where it says nothing of that, or that it is the folder
+/// that is open: it does wherever it is started then.
+fn works_in(fields: &Map<String, Value>) -> Option<&str> {
+    let runs_here = fields.get("type").and_then(Value::as_str) != Some("remote");
+    let place = fields.get(WORKS_IN)?.as_str()?;
+    (runs_here && !place.contains(OPEN_FOLDER)).then_some(place)
 }
 
 fn agent(name: &str, fields: &Map<String, Value>) -> WrittenAgent {
@@ -209,6 +333,31 @@ pub(super) fn changed(text: &str, of: &WrittenRef, change: WrittenChange) -> Res
     let next = write_at(text, &path, value)?;
     // Whatever the layout is, the text says what was asked for, or it is not stored.
     if is_on_in(&next)? == wanted { Ok(next) } else { Err(JsoncError::Malformed.into()) }
+}
+
+/// What becomes of the connector `name` in `text`, which worked in `from` as it was asked to work in `to`, and the text
+/// that says so where that is another one, every other byte as it was. Where it works in no folder of its own, or not in
+/// `from` any more, the text stays.
+pub(super) fn moved(
+    text: &str,
+    name: &str,
+    (from, to): (Option<&str>, &str),
+) -> Result<(Moved, Option<String>), EditError> {
+    let place = |text: &str| {
+        let members = parse_object(text)?;
+        let own = entries(&members, WrittenKind::Connector).find(|(own, ..)| *own == name);
+        Ok::<_, EditError>(own.and_then(|(_, fields, _)| works_in(fields)).map(str::to_owned))
+    };
+    match place(text)?.as_deref() {
+        now if now != from => return Ok((Moved::Elsewhere, None)),
+        None => return Ok((Moved::Anywhere, None)),
+        Some(now) if now == to => return Ok((Moved::Before, None)),
+        Some(_) => {}
+    }
+    let names = WrittenKind::Connector.place().iter().copied().chain([name, WORKS_IN]);
+    let path: Vec<String> = names.map(str::to_owned).collect();
+    let next = write_at(text, &path, Some(&Value::from(to).to_string()))?;
+    if place(&next)?.as_deref() == Some(to) { Ok((Moved::Now, Some(next))) } else { Err(JsoncError::Malformed.into()) }
 }
 
 #[cfg(test)]
@@ -290,6 +439,33 @@ mod tests {
     }
 
     #[test]
+    fn a_connector_that_is_on_is_reached_where_the_document_says() {
+        let text = DOCUMENT.replace(
+            r#""broken": "#,
+            r#""design": { "type": "remote", "url": "http://localhost:3845/mcp?key=mine" },
+      "off": { "type": "remote", "url": "http://localhost:3846/mcp", "disabled": true },
+      "old": { "type": "remote", "transport": "sse", "url": "http://localhost:3848/sse" },
+      "program": { "type": "local", "command": ["serves"], "url": "http://localhost:3847/mcp" },
+      "broken": "#,
+        );
+        let found = connector_addresses(&text).unwrap();
+        let reached: Vec<_> = found
+            .iter()
+            .map(|(name, address)| (name.as_str(), address.url.expose_secret().as_str(), address.is_event_stream))
+            .collect();
+        let expected = [
+            ("design", "http://localhost:3845/mcp?key=mine", false),
+            ("docs", "https://docs.example/mcp", false),
+            ("old", "http://localhost:3848/sse", true),
+        ];
+        assert_eq!(reached, expected);
+        assert_eq!(found["design"].revision, written(&text).connectors_on()["design"]);
+        assert!(!format!("{found:?}").contains("key=mine"), "a key in an address stays out of what is printed");
+        assert_eq!(connector_addresses("{}"), Ok(BTreeMap::new()));
+        assert!(connector_addresses("{ \"mcp\": ").is_err());
+    }
+
+    #[test]
     fn a_connector_written_anew_is_another_and_one_only_laid_out_anew_is_not() {
         let revision = |text: &str| written(text).connectors[0].revision;
         let docs = revision(DOCUMENT);
@@ -323,6 +499,40 @@ mod tests {
         ] {
             assert_eq!(changed(DOCUMENT, entry, change).unwrap(), DOCUMENT, "{entry:?}");
         }
+    }
+
+    #[test]
+    fn a_connector_that_says_where_it_works_is_moved_there_and_no_other() {
+        let of = |fields: &str| {
+            format!("{{\n  // mine\n  \"mcp\": {{ \"servers\": {{ \"notes\": {{ {fields} }} }} }}\n}}\n")
+        };
+        let own = |place: &str| of(&format!("\"command\": [\"notes\"], \"cwd\": \"{place}\", // there\n"));
+        let folder = "/work/\u{56fe} \"1\"";
+        let there = own("/work/\u{56fe} \\\"1\\\"");
+        let there_now = (Moved::Now, Some(there.clone()));
+        assert_eq!(moved(&own("/gone"), "notes", (Some("/gone"), folder)).unwrap(), there_now);
+        let before = moved(&there, "notes", (Some(folder), folder)).unwrap();
+        assert_eq!(before, (Moved::Before, None), "it works there already");
+        for anywhere in [
+            own("{workspace}/tools"),
+            of("\"command\": [\"notes\"]"),
+            of("\"type\": \"remote\", \"url\": \"https://notes.example\", \"cwd\": \"/gone\""),
+            String::from("{}"),
+        ] {
+            assert_eq!(moved(&anywhere, "notes", (None, folder)).unwrap(), (Moved::Anywhere, None), "{anywhere}");
+            assert_eq!(written(&anywhere).works_in("notes"), None, "{anywhere}");
+            // It said where it works as it was to be moved, and somebody took that away since.
+            let since = moved(&anywhere, "notes", (Some("/gone"), folder)).unwrap();
+            assert_eq!(since, (Moved::Elsewhere, None), "{anywhere}");
+        }
+        assert_eq!(written(&own("/gone")).works_in("notes"), Some("/gone"));
+        assert_eq!(moved(&own("/gone"), "other", (None, folder)).unwrap(), (Moved::Anywhere, None));
+        let twice = of("\"cwd\": \"/a\", \"cwd\": \"/b\"");
+        assert!(matches!(moved(&twice, "notes", (Some("/b"), folder)), Err(EditError::Duplicate(_))));
+
+        let starts_in = [Moved::Now, Moved::Before, Moved::Anywhere, Moved::Elsewhere];
+        let starts_in = starts_in.map(|moved| moved.starts_in("/open", folder));
+        assert_eq!(starts_in, [None, Some("/open"), Some(folder), None]);
     }
 
     #[test]

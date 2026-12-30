@@ -1,5 +1,6 @@
 //! The line icons, as `icon-paths.ts` of the released client has them (`ICON_PATHS`, lucide). The last three are
-//! those its customize centre draws itself (`HUB_IC`).
+//! those its customize centre draws itself (`HUB_IC`). The licence of lucide lies in `assets/lucide-LICENSE.txt`,
+//! from where it comes into the notice of a package (`scripts/native-package/notices.ts`).
 
 use super::icons;
 

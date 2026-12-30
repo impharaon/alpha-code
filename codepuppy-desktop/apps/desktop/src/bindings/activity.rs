@@ -3,7 +3,7 @@
 //! bar says how many there are and has them one press away, with the way back to the chat that began one.
 
 use codepuppy_cloud::activity::Standing;
-use codepuppy_cloud::{Delivery, RunActivity, RunPhase};
+use codepuppy_cloud::{Refusal, RunActivity, Trouble};
 use codepuppy_contracts::entities::{CanonicalDirectory, CloudJobId, SessionId};
 use codepuppy_settings::runtimes::{RuntimeId, RuntimeState, RuntimeStatus};
 use codepuppy_ui::components::{
@@ -65,42 +65,39 @@ pub fn press(intent: UiIntent) -> Option<ActivityPress> {
 }
 
 /// Why the run came to nothing, or what is in its way (`cloudRunError`).
-fn trouble(run: &RunActivity, standing: Standing) -> Option<Message> {
-    match (run.delivery, run.phase) {
-        (Some(Delivery::LocalBlocked(failure)), _) => return Some(disk_words(failure)),
-        (Some(Delivery::Failed), _) => return Some(Message::ActivityNotFetched),
-        (Some(Delivery::Retrying), _) => return Some(Message::ActivityFetchAgain),
-        (Some(Delivery::Gone), _) => return Some(Message::CloudTaskGone),
-        (_, RunPhase::NotReceived) => return Some(Message::ActivityNotBegun),
-        _ => {}
+const fn in_the_way(trouble: Trouble) -> Message {
+    match trouble {
+        Trouble::Disk(failure) => disk_words(failure),
+        Trouble::NotFetched => Message::ActivityNotFetched,
+        Trouble::FetchAgain => Message::ActivityFetchAgain,
+        Trouble::Gone => Message::CloudTaskGone,
+        Trouble::NotReceived | Trouble::Failed(Some(Refusal::NeverBegan)) => Message::ActivityNotBegun,
+        Trouble::Failed(Some(Refusal::SignIn)) => Message::ActivitySignIn,
+        Trouble::Failed(Some(Refusal::Allowance)) => Message::ActivityAllowance,
+        Trouble::Failed(Some(Refusal::Wallet)) => Message::ActivityWallet,
+        Trouble::Failed(Some(Refusal::Suspended)) => Message::ActivitySuspended,
+        Trouble::Failed(Some(Refusal::Retired)) => Message::ActivityRetired,
+        Trouble::Failed(Some(Refusal::NoPermit | Refusal::Changed) | None) | Trouble::Unheard => {
+            Message::ActivityNotDone
+        }
     }
-    (standing == Standing::Failed).then_some(match run.failure.as_deref() {
-        Some("not-authenticated" | "unauthorized") => Message::ActivitySignIn,
-        Some("account_allowance_exhausted") => Message::ActivityAllowance,
-        Some("account_wallet_insufficient") => Message::ActivityWallet,
-        Some("account_suspended") => Message::ActivitySuspended,
-        Some("pipeline_kind_retired") => Message::ActivityRetired,
-        Some("dispatch_dead") => Message::ActivityNotBegun,
-        _ => Message::ActivityNotDone,
-    })
 }
 
 impl Activity {
-    /// The task `run`; `is_asked`: the cloud was told to stop it.
-    pub fn task(run: &RunActivity, standing: Standing, is_asked: bool) -> Activity {
+    /// The task `run`, where it stands as `standing` says.
+    pub fn task(run: &RunActivity, standing: Standing) -> Activity {
         let order = run.order.as_ref();
         let name =
             if run.order.is_some() { kind_name(run.kind.as_deref()) } else { tool_name(run.tool, run.kind.as_deref()) };
         let status = match standing {
             Standing::Waiting => Status::Pending,
-            Standing::Running | Standing::Blocked if is_asked => Status::Pending,
             Standing::Running => Status::Running,
             Standing::Blocked => Status::Warning,
             Standing::Done => Status::Success,
             Standing::Failed => Status::Error,
             Standing::Cancelled => Status::Cancelled,
         };
-        let job = run.job.clone().filter(|_| run.may_be_stopped() && !is_asked);
+        let job = run.job.clone().filter(|_| run.may_be_stopped());
         Activity {
             key: run.request_id.as_str().to_owned(),
             name,
@@ -109,15 +106,11 @@ impl Activity {
             is_over: standing.is_over(),
             since: (!standing.is_over()).then(|| run.created_at.epoch_millis()),
             fetched: None,
-            trouble: trouble(run, standing),
+            trouble: run.trouble(standing).map(in_the_way),
             chat: order.and_then(|order| Some((order.folder.clone(), order.session.clone()?))),
             folder: order.map(|order| order.folder.clone()),
             stop: job.map(ActivityStop::Task),
         }
-    }
-
-    pub const fn is_over(&self) -> bool {
-        self.is_over
     }
 
     /// The part `status` of the application, while it is fetched.
@@ -205,7 +198,7 @@ fn listed(index: usize, one: &Activity, folder: Option<String>, catalog: &I18nCa
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_cloud::{FirstPartyCloudTool, JobPhase, TaskOrder};
+    use codepuppy_cloud::{Delivery, FirstPartyCloudTool, JobPhase, RunPhase, TaskOrder};
     use codepuppy_contracts::entities::{AccountId, RequestId};
     use codepuppy_contracts::primitives::UtcTimestamp;
     use codepuppy_ui::Locale;
@@ -224,7 +217,7 @@ mod tests {
             phase: RunPhase::Job(phase),
             kind: Some(String::from("research")),
             created_at: UtcTimestamp::from_epoch_millis(0),
-            order: Some(TaskOrder { kind: None, folder, session }),
+            order: Some(TaskOrder { kind: None, folder, session, run: None }),
             request_body: None,
             failure: None,
             ended_at: None,
@@ -236,7 +229,7 @@ mod tests {
     }
 
     fn of(run: &RunActivity) -> Activity {
-        Activity::task(run, run.standing(), false)
+        Activity::task(run, run.standing())
     }
 
     /// The words of `CLOUD_JOB_ERROR` and `cloudRunError`.

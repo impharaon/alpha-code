@@ -1,12 +1,12 @@
 {
   "source": "impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets",
   "planSource": "docs/specs/codepuppy-native-upgrade/plan.md",
-  "planSha256": "77594ef5dddddf32d38be7f170a3b1102e3356a0ff75a9a57809f64d19a5992a",
+  "planSha256": "3ba4391eb327e9c1331a5248135c9a369c87fd83ddd768dce24425532a36f9a5",
   "designSource": "docs/specs/codepuppy-native-upgrade/design.md",
-  "designSha256": "86e7caa122df4068128903c2339b030d7566d73a8cf677dbbcf1ca78af22e773",
-  "commit": "486a1cd6235fa54c9a1051659ce83e36ba0819ec",
+  "designSha256": "4bdead727199bdee4d708d6547a57dc4db3ae62450be241a13a929a8ef4ed785",
+  "commit": "6e6716ce9b8494ba50273c295e1b15b4f5081f11",
   "files": {
-    "architecture.json": "9fa8ba45a0e51b0859f42a6b2c10530270293ec6b0e9f2c2230cfab03eca417c",
+    "architecture.json": "5f3bad16666a9a1eb5949408556b31dbe40940b22ec8095490c2eee61a436da9",
     "contracts.json": "773d732c7e323e8caec7f95ff99b380f6ac84e41475a4415f6bf6f73d331b2a0",
     "recovery.json": "b12109f03206005ce008146181907ebef55eef89d29b1b68896d78f68e5abc7d",
     "settings.example.json": "a0ede942e3616e94045f37a0e8686d9b74616ee346e2e0e919712be7458de053",
@@ -20,6 +20,6 @@
     "rust-workspaces.json": "51050a62781e51a8fa98df0e06eba83066ef37b942f057d5803130064c6d01cb",
     "permission-acceptance.json": "4c9c3824b76dd808a4b4fb3d6bcb723b104defc6fbe6e30aa13b30765c3ebe64",
     "permission-evidence.schema.json": "a1d089ecc56d3433cc3e3870d14084d14eaa0ff3227ddc3381912966981b6e1c",
-    "plan-tables.json": "d35c7b9d11db82fdc05fa3fc46922ead494604d94bee3cc113ab01f2f29e3dfd"
+    "plan-tables.json": "64df7453ed0d24a99a841d69cb1f39fd9b633037bc7963ec69d47e09bc40e676"
   }
 }

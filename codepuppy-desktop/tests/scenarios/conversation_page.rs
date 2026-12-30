@@ -21,6 +21,7 @@ mod support;
 mod wave2;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{MessageId, SessionId};
 use codepuppy_contracts::layout::LayoutKey;
@@ -915,6 +916,57 @@ fn a_command_whose_answer_is_lost_runs_once() {
     quit(host, vec![rt]);
 }
 
+/// A command nobody knows the outcome of is in the composer again, and the page says so. Nothing goes to the engine for
+/// as long as nobody presses, and at the press that is asked first what came of it: what ran is not run once more, and
+/// what left nothing runs then.
+#[test]
+fn a_command_that_is_pressed_again_is_looked_for_before_it_runs() {
+    let world = World::new("chat-commands-again");
+    furnish(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "hello");
+    let given = || world.engine.asked(&format!("POST /api/session/{session}/command"));
+    for (said, has_run) in [("to production", true), ("nowhere", false)] {
+        {
+            let mut state = world.engine.state();
+            (state.falls_silent, state.lose_next_command) = (has_run, !has_run);
+        }
+        let (before, text) = (given(), format!("/deploy {said}"));
+        let runs = || world.engine.state().commanded.iter().filter(|run| run["text"] == said).count();
+        fill(&mut rt, COMPOSER, &text);
+        press(&mut rt, "conversation/send");
+        until(&mut rt, "nobody knows", |rt| element(rt, "conversation/reconcile").is_some());
+        world.engine.state().mute = true;
+        for _ in 0..60 {
+            world.clock.advance_millis(1_000);
+            refresh(&mut rt);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let is_unknown = element(&rt, "conversation/reconciling").is_some();
+        let seen = (is_unknown, value(&rt, COMPOSER), given() - before, runs());
+        assert_eq!(seen, (true, text.clone(), 1, usize::from(has_run)));
+
+        world.engine.state().mute = false;
+        press(&mut rt, "conversation/send");
+        until(&mut rt, "what became of it", |rt| {
+            value(rt, COMPOSER).is_empty() && element(rt, "conversation/reconciling").is_none()
+        });
+        // The chat could not be read while the engine was silent: it is as whoever listens again reads it.
+        world.engine.cut_streams();
+        until(&mut rt, "the message of the command", |rt| {
+            world.clock.advance_millis(1_000);
+            let is_said = |(at, text): &(String, String)| at.starts_with("conversation/item-") && text.contains(said);
+            runs() > 0 && drawn(rt).iter().any(is_said)
+        });
+        assert_eq!((given() - before, runs()), (if has_run { 1 } else { 2 }, 1), "{said}");
+        world.engine.end_turn(&session);
+        until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    }
+    quit(host, vec![rt]);
+}
+
 /// The engine answers a command once all it does before its message is done. One that waits for the user there is
 /// at work: the card is in the window it was written in, although its chat has no message yet, it can be stopped,
 /// and it holds up no other chat. Stopped it did nothing, and its text is in the composer.
@@ -1138,8 +1190,8 @@ fn a_command_that_ran_as_the_application_ended_is_not_there_to_run_again() {
     quit(host, vec![rt]);
 }
 
-/// A turn that the user stopped says so, and a press has it go on beside what is in the composer. Nobody is made to have
-/// said anything, then and in the next run.
+/// A turn that the user stopped says so, then and in the next run, and is not taken for one that was cut off. A press has it
+/// go on beside what is in the composer. Nobody is made to have said anything.
 #[test]
 fn a_turn_that_was_stopped_goes_on_with_a_press() {
     let world = World::new("chat-goes-on");
@@ -1177,8 +1229,9 @@ fn a_turn_that_was_stopped_goes_on_with_a_press() {
     let mut rt = window(&host);
     go_back_to(&host, &mut rt, &session);
     until(&mut rt, "the chat", |rt| shows(rt, "there was a mountain"));
-    // By whom is only known as it happens.
-    assert!(reads(&rt, "This turn was interrupted") && !reads(&rt, "Continue"), "{:?}", drawn(&rt));
+    // The engine stores only that it was stopped. That it was by the user is kept here, from the press on.
+    assert!(reads(&rt, "Stopped by you") && !reads(&rt, "This turn was interrupted"), "{:?}", drawn(&rt));
+    assert!(!reads(&rt, "Continue"), "{:?}", drawn(&rt));
     assert_eq!((go_on(&rt), world.engine.prompts()), (None, 2));
     quit(host, vec![rt]);
 }
@@ -1574,11 +1627,12 @@ fn every_message_and_every_draft_is_there_once_from_the_first_word_to_the_last_r
         !reads(rt, QUEUE).is_none_or(|says| says.contains("Not sent"))
     });
     let drafts = [("", 0, ASK), ("after all of this", 0, ASK)];
-    let chat = ["hello", "go on", "and at last, tell me"];
+    // It goes on with what waited there first, and the message that woke it waits its turn.
+    let (over, chat) = (["then this", "and at last, tell me"], ["hello", "go on", "go on"]);
     is_there("the late receipt", [&mut a, &mut b], drafts, &over, &chat, 5);
 
     // The user has those that wait go on, and sends what is left.
-    for left in [&["then this"][..], &[]] {
+    for left in [&["and at last, tell me"][..], &[]] {
         world.engine.end_turn(&session);
         until(&mut a, "the end of the turn", |rt| node(rt, STOP).is_none());
         let menu = queued_menu_key(QUEUE, 0);
@@ -1590,7 +1644,7 @@ fn every_message_and_every_draft_is_there_once_from_the_first_word_to_the_last_r
     until(&mut b, "the end of the turn", |rt| node(rt, STOP).is_none());
     press(&mut b, "conversation/send");
     until(&mut b, "the message", |_| world.engine.prompts_of("after all of this") == 1);
-    let chat = ["hello", "go on", "and at last, tell me", "go on", "then this", "after all of this"];
+    let chat = ["hello", "go on", "go on", "then this", "and at last, tell me", "after all of this"];
     is_there("the end", [&mut a, &mut b], [("", 0, ASK), ("", 0, ASK)], &[], &chat, 6);
     assert_eq!(host.session_snapshot().unsettled().count(), 0);
     quit(host, vec![a, b]);

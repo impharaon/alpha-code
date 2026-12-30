@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::entities::{EngineGeneration, McpAppViewId};
+use codepuppy_contracts::entities::{EngineGeneration, McpAppViewId, SessionId};
 
-use crate::{ConnectorView, NativeBounds, ViewContents, ViewFailure, ViewStage};
+use crate::{ConnectorView, NativeBounds, ViewContents, ViewFailure, ViewStage, call_of_view};
 
 /// A view a window is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +15,24 @@ pub struct ShownView {
     pub is_dark: bool,
     /// The room there is for it, once it was drawn.
     pub room: Option<NativeBounds>,
+}
+
+impl ShownView {
+    /// Whether it is of a call of `chat`, which its window is on. One that left the chat has the view no more.
+    pub fn is_of(&self, chat: Option<&SessionId>) -> bool {
+        call_of_view(&self.view).is_some_and(|(of, _)| Some(&of) == chat)
+    }
+}
+
+/// Whether the call that `view` is of has it open in one of the windows, which are on `shown`: only then somebody can
+/// answer what it asks. `state` says how far a view is.
+pub fn is_open_in(
+    shown: &[ShownView],
+    view: &McpAppViewId,
+    state: impl FnOnce(&McpAppViewId) -> Option<ConnectorView>,
+) -> bool {
+    let is_it = |shown: &&ShownView| call_of_view(&shown.view) == call_of_view(view);
+    shown.iter().find(is_it).and_then(|shown| state(&shown.view)).is_some_and(|state| state.stage() == ViewStage::Open)
 }
 
 /// Where a view is from.
@@ -253,7 +271,10 @@ impl<P, A> ViewBook<P, A> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::entities::WindowId;
+
     use super::*;
+    use crate::{connector_view_of, view_in};
 
     type Book = ViewBook<&'static str, u8>;
 
@@ -367,5 +388,25 @@ mod tests {
         assert!(book.view(&view("a")).unwrap().was_blocked(), "this one nobody was told of");
         assert!(book.is_drawn(&view("a"), Some(ViewFailure::NotDrawn), false));
         assert_eq!(book.place(&view("a"), room), None);
+    }
+
+    #[test]
+    fn a_view_ends_with_the_chat_of_its_window_and_asks_only_while_it_is_open() {
+        let [first, other] = ["ses_1", "ses_2"].map(|chat| SessionId::new(chat).unwrap());
+        let view = connector_view_of(&first, "a").unwrap();
+        let shown = ShownView { view: view_in(WindowId::new(1), &view).unwrap(), is_dark: false, room: None };
+        assert_eq!([Some(&first), Some(&other), None].map(|chat| shown.is_of(chat)), [true, false, false]);
+
+        let open = || {
+            let mut view = ConnectorView::default();
+            view.opens(ViewContents::default());
+            view
+        };
+        let shown = [shown];
+        assert!(is_open_in(&shown, &view, |_| Some(open())), "by whichever window it is asked");
+        assert!(!is_open_in(&shown, &view, |_| Some(ConnectorView::default())), "its page is not there yet");
+        assert!(!is_open_in(&shown, &view, |_| None));
+        let closed = connector_view_of(&first, "b").unwrap();
+        assert!(!is_open_in(&shown, &closed, |_| Some(open())) && !is_open_in(&[], &view, |_| Some(open())));
     }
 }

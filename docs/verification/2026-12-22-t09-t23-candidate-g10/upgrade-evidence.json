@@ -8,22 +8,22 @@
     "buildId": "native267",
     "sdkMode": "ts",
     "bundleId": "com.tide.codepuppy",
-    "sourceCommit": "821279b55533d52a64907972f0fa37097672556f",
+    "sourceCommit": "d50925792018cf75a2d7de13389661e208b31524",
     "modified": [],
     "node": "24.24.0",
     "engine": "2.6.7",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "bun": "1.4.4",
-    "desktopBytes": 49350528,
-    "bundleBytes": 240937712,
-    "files": 56,
-    "bundleSha256": "80691f87fb677ea0b7e344e33f83702916927f90f13a5e614da494d56a355aeb",
+    "desktopBytes": 83859792,
+    "bundleBytes": 647683642,
+    "files": 7281,
+    "bundleSha256": "46198a41fb890d98c042f221f6f3b536fc876e36afa59d4ebff0f101d6074179",
     "sbom": {
-      "components": 179,
-      "sha256": "085423b73f601f4cd59e8767323a066f06ff26796e58855efd97a02a0eb94bfe"
+      "components": 7720,
+      "sha256": "90bb7609f463e6a6a9755cded378c01c2e8382a2bb8d4b74e9dc7a0ae4ce73a5"
     },
     "manifest": {
-      "keyId": "0e13d0ff794b050dc3df1d688036ef1e8ad4f078a7a161fb06047618b62f272e",
+      "keyId": "a647f6be0ce3421513c04e8b4df9bee3629409b6e9db7eafcfe46cf7be1d8289",
       "testKey": true
     },
     "macSigning": {
@@ -34,9 +34,17 @@
       "stapled": false
     },
     "productTrees": {
-      "codepuppy-desktop": "dc4e2ab2278b517f698617d202e1992bc1c1b0d2",
-      "packages": "9697c59d936bb510498ba6e6199a36082c22ee6e"
-    }
+      "codepuppy-desktop": "c0d3cb1f9eb7df5fc610afd64f1f9677aa5aa362",
+      "packages": "ce50da93c1579768a11270a3142ae0b32e3359bc",
+      "patches": "f4325199588b3f8154322ba91f9ea45298ebd25e",
+      "scripts/native-package": "e71847175c04f33eef7560da213960faf3bb3798",
+      "scripts/native-architecture/baseline": "383457731bb2a2612d67ca8de945008b5e9ed1b6",
+      "scripts/north-star-guard.sh": "e085be3d097f762970d8a657382d00efbae83d69",
+      "scripts/test-isolation": "c3c62109c45158aa96467fe192c74bb00167152e",
+      "bun.lock": "72f8fefb6e1457d7e9916954ee1651a8d5340148",
+      "package.json": "cb7a9c688166f8270df40856582edaf5373bc7fd"
+    },
+    "changedInputs": []
   },
   "released": {
     "version": "0.3.10",
@@ -58,7 +66,7 @@
     "requirement": "identifier \"com.tide.codepuppy.upgrade-check\""
   },
   "anotherIdentifier": {
-    "refused": "Could not locate update bundle for com.tide.codepuppy.upgrade-check within file:///var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-D1q7tZ/home/Library/Caches/com.tide.codepuppy.upgrade-check.ShipIt/update.GiGguFM/",
+    "refused": "Could not locate update bundle for com.tide.codepuppy.upgrade-check within file:///var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-hEwths/home/Library/Caches/com.tide.codepuppy.upgrade-check.ShipIt/update.fvxZfjD/",
     "installedUnchanged": true
   },
   "rehearsal": {
@@ -75,15 +83,15 @@
     ],
     "offered": "0.4.0",
     "samePath": "Code Puppy.app",
-    "filesNow": 56,
+    "filesNow": 7268,
     "installerStartsClient": false,
     "startableApplications": 1,
     "times": 2
   },
   "start": {
-    "said": "headless-smoke surface=Models section=General refused-links=0 version=0.4.0 elements=94",
+    "said": "headless-smoke surface=Conversation section=General refused-links=0 version=0.4.0 elements=123",
     "again": true,
-    "engine": "engine-smoke version=2.6.7 build=native267 sdk=ts node=24.24.0 pid=63897 stopped=true program=/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-D1q7tZ/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/node/bin/node entry=/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-D1q7tZ/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/sidecar.js"
+    "engine": "engine-smoke version=2.6.7 build=native267 sdk=ts node=24.24.0 pid=58487 stopped=true program=/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-hEwths/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/node/bin/node entry=/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-hEwths/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/sidecar.js"
   },
   "data": {
     "released": "com.tide.codepuppy",
@@ -115,7 +123,7 @@
   },
   "tracesRemoved": [
     "~/Library/Preferences/com.tide.codepuppy.upgrade-check.plist",
-    "$TMPDIR/com.tide.codepuppy.upgrade-check.ShipIt.0NVUSflv",
-    "$TMPDIR/com.tide.codepuppy.upgrade-check.ShipIt.puASdB7H"
+    "$TMPDIR/com.tide.codepuppy.upgrade-check.ShipIt.U7cawcCx",
+    "$TMPDIR/com.tide.codepuppy.upgrade-check.ShipIt.xUO68yBC"
   ]
 }

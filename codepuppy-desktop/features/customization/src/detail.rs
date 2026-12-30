@@ -31,6 +31,19 @@ fn summary(description: &ChoiceLabel, facts: Vec<Node>) -> Vec<Node> {
     nodes![Stack::column("customization/detail-summary").gap(4).max_width(600).children(lines)]
 }
 
+/// How it is with the document runtime of the app, which the package `about` needs.
+fn documents(about: &AboutPackage) -> Option<Message> {
+    let is_there = about.has_documents?;
+    Some(if is_there { Message::CustomizationDocuments } else { Message::CustomizationDocumentsMissing })
+}
+
+/// What helps where that is not there.
+fn no_documents(about: &AboutPackage) -> Option<Node> {
+    let helps = Message::CustomizationDocumentsRepair;
+    let is_missing = about.has_documents == Some(false);
+    is_missing.then(|| InlineNotice::new("customization/detail-no-documents", Tone::Warning, helps).into())
+}
+
 const fn applies(package: &InstalledPackage) -> Message {
     if package.is_of_project() { Message::CustomizationForThis } else { Message::CustomizationForAll }
 }
@@ -64,11 +77,21 @@ pub(crate) fn standing(package: &InstalledPackage, part: &PartView) -> (Message,
     }
 }
 
-/// What gets the connector `part` going, or tests it: the `index`th part of the package, which is the `at`th. One that
-/// is off has its switch.
-pub(crate) fn way_on(package: &InstalledPackage, at: usize, index: usize, part: &PartView) -> Option<Node> {
+/// What gets the connector `part` going, or tests it: the `index`th part of the package, which is the `at`th. Whoever is
+/// signed in to it has the menu of their account there. One that is off has its switch.
+pub(crate) fn way_on(
+    say: &I18nCatalog,
+    package: &InstalledPackage,
+    at: usize,
+    index: usize,
+    part: &PartView,
+) -> Option<Node> {
     let connector = part.connector.filter(|_| part.is_on && package.status.switched_on())?;
     let part_at = part_index(at, index);
+    let row = part_key(&package.item, &part.id);
+    if connector.is_signed_in && connector.needs.is_none() {
+        return Some(account::menu(say, &row, &list::said(say, &part.title), part_at, package.is_busy));
+    }
     let (name, words, press) = match connector.needs {
         Some(ConnectorNeed::Key) if package.has_options => {
             ("fill", Message::CustomizationFillKey, (INSTALLED_OPTIONS, at))
@@ -78,8 +101,7 @@ pub(crate) fn way_on(package: &InstalledPackage, at: usize, index: usize, part: 
         }
         None => ("test", Message::CustomizationTestConnection, (PART_TEST, part_at)),
     };
-    let key = format!("{}:{name}", part_key(&package.item, &part.id));
-    Some(Button::ghost(key, words).sm().busy(package.is_busy).press(press).into())
+    Some(Button::ghost(format!("{row}:{name}"), words).sm().busy(package.is_busy).press(press).into())
 }
 
 /// The connectors of a package: how each is reached and is, what gets it going or tests it, and its switch.
@@ -92,22 +114,22 @@ fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> V
         let switch = Switch::bare(format!("{key}:switch"), name, is_on);
         let switch = switch.busy(package.is_busy).press((PART_SWITCH, part_index(at, index)));
         let mut control = nodes![switch];
-        if let Some(way_on) = way_on(package, at, index, part) {
+        if let Some(way_on) = way_on(&say, package, at, index, part) {
             control.insert(0, way_on);
         }
         let mut badge = Vec::new();
-        let mut failed_at = None;
-        if let Some(ConnectorView { transport, failed_at: reason, .. }) = part.connector {
+        let mut told_first: Option<ChoiceLabel> = None;
+        if let Some(ConnectorView { transport, failed_at, is_unconfirmed, .. }) = part.connector {
             badge.push(Badge::new(format!("{key}:transport"), transport.identifier().to_owned()).into());
-            failed_at = reason.filter(|_| is_on);
+            // What a test failed at is what the user goes by now.
+            let failed_at = failed_at.filter(|_| is_on);
+            let because = |at| say.filled(Message::CustomizationTestFailedBecause, say.text(at)).into();
+            told_first = account::trouble(&say, failed_at.map(because), is_unconfirmed);
         }
         let (word, status) = standing(package, part);
         badge.push(StatusMark::new(format!("{key}:status"), status).label(word).into());
         let logo = Glyph::new(format!("{key}:logo"), card::page_icon(part.kind)).framed(LogoSize::Medium).quiet();
-        // What a test failed at is what the user goes by now.
-        let failed_at =
-            failed_at.map(|reason| say.filled(Message::CustomizationTestFailedBecause, say.text(reason)).into());
-        let row = SettingRow::new(key, part.title.clone()).description(failed_at.or_else(|| told(&part.description)));
+        let row = SettingRow::new(key, part.title.clone()).description(told_first.or_else(|| told(&part.description)));
         row.lead(nodes![logo]).badge(badge).control(control).into()
     };
     let parts = package.about.parts.iter().enumerate();
@@ -180,6 +202,7 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     facts.extend((!about.version.is_empty()).then(|| meta("version", version).into()));
     facts.extend((!about.licence.is_empty()).then(|| meta("licence", about.licence.clone()).into()));
     facts.push(meta("scope", applies(package)).into());
+    facts.extend(documents(about).map(|words| meta("documents", words).into()));
     let options = package.has_options.then(|| {
         let options = Button::ghost("customization/detail-options", Message::CustomizationOptionsOpen).sm();
         options.press((INSTALLED_OPTIONS, at)).into()
@@ -198,6 +221,7 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     if package.is_withdrawn {
         children.push(InlineNotice::new("customization/detail-gone", Tone::Warning, Message::CustomizationGone).into());
     }
+    children.extend(no_documents(about));
     children.extend(sources::not_running(props, package));
     if package.status == RuntimeStatus::NotLoaded {
         children.push(prompt::not_loaded());
@@ -574,7 +598,9 @@ pub(crate) fn offer(props: &ViewProps, package: &PackageId, task: Option<&str>) 
     let mut lines = nodes![words];
     lines.extend(offer_list(&say, about, task));
     let line = |of: &str| Divider::new(format!("customization/detail-line-{of}"));
-    let mut children = nodes![crumbs, head, line("about"), about_it.children(lines)];
+    let mut children = nodes![crumbs, head];
+    children.extend(no_documents(about));
+    children.extend(nodes![line("about"), about_it.children(lines)]);
     let parts = match task {
         Some(task) => std::slice::from_ref(task),
         None => about.parts.as_slice(),
@@ -617,7 +643,8 @@ fn offer_list(say: &I18nCatalog, about: &AboutPackage, task: Option<&PartView>) 
         tell(Message::CustomizationTransport, say.text(transport).to_owned());
         tell(label, of.clone());
     }
-    tell(Message::CustomizationPrograms, list(&about.programs));
+    let documents = documents(about).map(|words| say.text(words).to_owned());
+    tell(Message::CustomizationPrograms, documents.unwrap_or_else(|| list(&about.programs)));
     tell(Message::CustomizationKeys, list(&about.keys));
     tell(Message::CustomizationTools, list(&about.tools));
     match reach {

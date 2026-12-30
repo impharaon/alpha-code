@@ -10,7 +10,7 @@
 // another. Nothing is published here, and the manifest is signed with a key that is made for this one build and kept nowhere.
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
@@ -37,6 +37,7 @@ import {
   forbiddenContents,
   identityProblems,
   missingContents,
+  noticeProblems,
   processorProblems,
   releaseFile,
   tellingProblems,
@@ -44,6 +45,7 @@ import {
   type Channel,
 } from "./candidate"
 import { buildEngineRuntime, repository } from "./engine-runtime"
+import { desktopNotices } from "./notices"
 import { exchange, holding, strangers } from "./place"
 import { MANIFEST_FILE, TRUST_FILE, artifact, releaseProblems, testTrust, writeRelease } from "./release"
 import { billedLocks, buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
@@ -194,11 +196,11 @@ export const archiveApplication = (bundle: string, zip: string) => Bun.$`ditto -
  */
 export const cargoTarget = (buildId: BuildId, channel: Channel, otherwise: string) => join(resolve(process.env.CARGO_TARGET_DIR ?? otherwise), buildId, channel)
 
-/** Builds the test program `name` over the same release build of the desktop a candidate of `channel` carries. */
-export async function buildReleaseTest(name: string, channel: Channel, buildId: BuildId = "native267") {
+/** Builds the test program `name` over the same release build of the desktop a candidate of `channel` carries. `crate` has it, if not the desktop. */
+export async function buildReleaseTest(name: string, channel: Channel, buildId: BuildId = "native267", crate?: string) {
   const target = cargoTarget(buildId, channel, join(workspace, "target"))
   if (!relative(repository, target).startsWith("..")) throw new Error("CARGO_TARGET_DIR lies in the repository")
-  const printed = await cargoRelease(["test", "--no-run", "--test", name, "--message-format=json"], channel, target)
+  const printed = await cargoRelease(["test", "--no-run", ...(crate ? ["-p", crate] : []), "--test", name, "--message-format=json"], channel, target)
   const built = printed.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
   const program = built.find((made) => made.reason === "compiler-artifact" && made.target.name === name && made.executable)
   if (!program) throw new Error(`cargo built no ${name}`)
@@ -238,6 +240,8 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
   // The bill and the manifest of one commit say one time, whenever they are made.
   const timestamp = new Date(git("show", "-s", "--format=%cI", "HEAD")).toISOString()
   const modified = changedFiles(run("git", ["status", "--porcelain", "--untracked-files=all"], repository))
+  // First of all: a crate that may not be carried like this ends the build before it takes its time.
+  const notices = desktopNotices()
 
   const staging = join(dirname(out), `.staging-${process.pid}`)
   /** Becomes the folder of the candidate as it is. */
@@ -256,7 +260,9 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
       }),
     ])
     assembleApplication(bundle, desktop, channel, version)
-    renameSync(join(engineDirectory(bundle), NOTICE_FILE), join(bundle, "Contents/Resources", NOTICE_FILE))
+    const notice = join(bundle, "Contents/Resources", NOTICE_FILE)
+    renameSync(join(engineDirectory(bundle), NOTICE_FILE), notice)
+    appendFileSync(notice, notices)
 
     const source = (path: string) => readFileSync(join(repository, path), "utf8")
     const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion, repaired: facts.repaired }, source)
@@ -275,7 +281,7 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
     const program = run(executable(bundle), ["--headless-smoke", "--data-root", join(staging, "asked")])
     const plist = readFileSync(join(bundle, "Contents/Info.plist"), "utf8")
     const versions = versionProblems(version, { program, plist, runtimeManifest: runtime.version, bill: JSON.parse(sbom).metadata.component.version })
-    const problems = [...missingContents(paths, channel), ...forbiddenContents(files, folders), ...processorProblems(files), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...manifestProblems(runtime), ...versions]
+    const problems = [...missingContents(paths, channel), ...forbiddenContents(files, folders), ...processorProblems(files), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...noticeProblems(readFileSync(notice, "utf8")), ...manifestProblems(runtime), ...versions]
     if (problems.length > 0) throw new Error(`this is no candidate:\n${problems.join("\n")}`)
 
     const release = join(made, "release")

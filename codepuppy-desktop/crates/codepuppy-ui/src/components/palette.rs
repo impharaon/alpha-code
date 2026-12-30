@@ -124,7 +124,7 @@ impl CommandPalette {
             .px(16.0)
             .border_sides([0.0, 0.0, 1.0, 0.0], palette.border_faint.color())
             .child(icon(IconName::Search, 18.0, palette.text_muted))
-            .child(text.focus_within_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color()))
+            .child(text.focus_within_ring(focus::WIDTH, focus::GAP, draw.theme.of_keyboard(palette.focus_ring)))
             .child(cap(draw, "esc"))
     }
 

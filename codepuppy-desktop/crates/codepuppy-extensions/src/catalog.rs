@@ -164,10 +164,35 @@ pub enum CatalogReadingState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CatalogFreshness {
     last: Option<(MonotonicInstant, bool)>,
+    /// It is being asked without anybody having pressed for it.
+    is_asked: bool,
+    /// A window shows the page.
+    is_open: bool,
 }
 
 impl CatalogFreshness {
-    pub fn record(&mut self, at: MonotonicInstant, is_good: bool) {
+    /// Whether a window shows the page now. Returns whether the user has just come to it.
+    pub const fn opens(&mut self, is_open: bool) -> bool {
+        !std::mem::replace(&mut self.is_open, is_open) && is_open
+    }
+
+    /// It is asked now, and nobody pressed for that.
+    pub const fn begin(&mut self) {
+        self.is_asked = true;
+    }
+
+    /// Whether it is being asked without anybody having pressed for it.
+    pub const fn is_asked(&self) -> bool {
+        self.is_asked
+    }
+
+    /// What was asked without a press came to an answer that holds, or to none.
+    pub const fn read(&mut self, at: MonotonicInstant, is_good: bool) {
+        self.is_asked = false;
+        self.record(at, is_good);
+    }
+
+    pub const fn record(&mut self, at: MonotonicInstant, is_good: bool) {
         self.last = Some((at, is_good));
     }
 
@@ -191,25 +216,6 @@ impl CatalogFreshness {
             (true, _) => CatalogReadingState::Known,
             (false, None | Some((_, true))) => CatalogReadingState::Loading,
             (false, Some((_, false))) => CatalogReadingState::Failed,
-        }
-    }
-}
-
-/// Summary verdict after a manual catalog refresh for the active scope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CatalogSummary {
-    UpToDate,
-    NotListed(usize),
-    UpdatesFound(usize),
-}
-
-impl CatalogSummary {
-    /// Prefers reporting available updates over withdrawn listings; up-to-date when neither applies.
-    pub const fn of(updates: usize, withdrawn: usize) -> Self {
-        match (updates, withdrawn) {
-            (0, 0) => Self::UpToDate,
-            (0, gone) => Self::NotListed(gone),
-            (newer, _) => Self::UpdatesFound(newer),
         }
     }
 }

@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -207,6 +208,8 @@ pub struct Extras {
     pub web_surfaces: Option<Arc<ManagedWebSurfaceCarrier<NullWebViews>>>,
     pub egress: Option<Arc<EgressProxyHost>>,
     pub clock: Arc<ManualClock>,
+    /// Where the user works without a project; their memories are in it.
+    pub user_folder: Option<PathBuf>,
 }
 
 impl Extras {
@@ -216,7 +219,13 @@ impl Extras {
             web_surfaces: None,
             egress: None,
             clock: crate::support::clock(),
+            user_folder: None,
         }
+    }
+
+    /// A user whose own folder is `folder`.
+    pub fn of_user(folder: &TempRoot) -> Self {
+        Self { user_folder: Some(folder.path.clone()), ..Self::none() }
     }
 }
 
@@ -230,6 +239,7 @@ pub fn start(composition: &Composition, gateway: &Arc<ScriptedGateway>, extras: 
     environment.web_surfaces = extras.web_surfaces.map(|carrier| carrier as Arc<dyn AccountEpochSink>);
     environment.egress = extras.egress.map(|proxy| Arc::new(EngineEgress::new(proxy, None)));
     environment.clock = extras.clock;
+    environment.user_files.default_folder = extras.user_folder;
     composition.desktop_host(signed_out_config(), environment)
 }
 

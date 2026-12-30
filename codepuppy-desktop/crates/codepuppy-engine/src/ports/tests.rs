@@ -13,7 +13,8 @@ use codepuppy_contracts::models::ReasoningVariantId;
 use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, UNSANDBOXED_AGENT};
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use codepuppy_models::RegisteredFor;
-use codepuppy_session::{HeldBack, MediaKind, PrefetchKey};
+use codepuppy_session::timeline::{AttachmentPart, StoredFile};
+use codepuppy_session::{HeldBack, MediaKind, PrefetchKey, QueuedPrompt};
 use codepuppy_storage::{WriteHardening, resolve_data_layout};
 
 use super::*;
@@ -423,6 +424,44 @@ fn probe_queued_distinguishes_inbox_item_from_delivered_message_and_absent() {
     assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_delivered").unwrap()), QueuedProbe::Delivered);
     assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_queued").unwrap()), QueuedProbe::StillQueued);
     assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_absent").unwrap()), QueuedProbe::Absent);
+}
+
+/// What waits is named with what it says and its files, whoever sent it and by whatever name, and nothing the engine put
+/// there for itself. A chat it does not know has nothing waiting, and an engine that does not say so does not say that.
+#[test]
+fn an_engine_says_what_of_the_user_waits_in_a_queue() {
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "GET /api/session/ses_1/inbox" => ok(json!([
+            { "id": "msg_1", "type": "user", "delivery": "queue", "payload": { "text": "waiting" } },
+            { "id": "msg_2", "type": "synthetic", "delivery": "steer", "payload": { "text": "a notice" } },
+            { "id": "msg_3", "type": "compaction", "delivery": "queue", "payload": {} },
+            { "id": "msg_4", "type": "user", "delivery": "queue", "payload": { "text": "", "files": [
+                { "data": "IyBhCg==", "mime": "text/plain", "name": "a.md",
+                    "source": { "type": "uri", "uri": "file:///a.md" } },
+                { "data": "iVBORw==", "mime": "image/png", "name": "shot.png", "source": { "type": "inline" } },
+            ] } },
+        ])),
+        "GET /api/session/ses_2/inbox" => error(404, "SessionNotFoundError"),
+        _ => error(500, "UnknownError"),
+    });
+    let (engine, item) = (external(&server), |id: &str| InboxItemId::new(id).unwrap());
+    let said = |id: &str, text: &str, files| {
+        WaitsThere::Said(QueuedPrompt { id: item(id), text: text.to_owned(), files, delivery: PromptDelivery::Queue })
+    };
+    // A file is where it was, and one that no path has is in its address.
+    let file = |mime: &str, url: &str, name: &str| AttachmentPart {
+        mime: mime.to_owned(),
+        url: url.to_owned(),
+        filename: Some(name.to_owned()),
+        size: Some(4),
+        reader: None,
+    };
+    let picture = file("image/png", "data:image/png;base64,iVBORw==", "shot.png");
+    let files = vec![file("text/plain", "file:///a.md", "a.md"), picture];
+    let waits =
+        vec![said("msg_1", "waiting", Vec::new()), WaitsThere::Summary(item("msg_3")), said("msg_4", "", files)];
+    let in_queue = |chat: &str| engine.in_queue(&SessionId::new(chat).unwrap());
+    assert_eq!([in_queue("ses_1"), in_queue("ses_2"), in_queue("ses_3")], [Some(waits), Some(Vec::new()), None]);
 }
 
 #[test]
@@ -2458,8 +2497,8 @@ fn a_file_that_went_out_is_given_back_as_it_was_sent() {
     });
     let engine = external(&server);
     let sent = |session: &str, message: &str, part: &str, limit| {
-        let part = PartId::new(part).unwrap();
-        engine.sent_file(&SessionId::new(session).unwrap(), &MessageId::new(message).unwrap(), &part, limit)
+        let file = StoredFile::Sent(PartId::new(part).unwrap());
+        engine.stored_file(&SessionId::new(session).unwrap(), &MessageId::new(message).unwrap(), &file, limit)
     };
     assert_eq!(sent("ses_1", "msg_1", "msg_1:file:1", 7), Ok(Some(b"picture".to_vec())));
     assert_eq!(sent("ses_1", "msg_1", "msg_1:file:1", 6), Ok(None), "it is larger");
@@ -2487,7 +2526,8 @@ fn a_file_a_call_gave_is_there_as_the_call_gave_it() {
     let engine = external(&server);
     let given = |session: &str, call: &str, index, limit| {
         let (session, message) = (SessionId::new(session).unwrap(), MessageId::new("msg_1").unwrap());
-        engine.given_file(&session, &message, (&PartId::new(call).unwrap(), index), limit)
+        let file = StoredFile::Given { call: PartId::new(call).unwrap(), index };
+        engine.stored_file(&session, &message, &file, limit)
     };
     assert_eq!(given("ses_1", "tool:call_1", 1, 7), Ok(Some(b"picture".to_vec())));
     assert_eq!(given("ses_1", "tool:call_1", 1, 6), Ok(None), "it is larger");

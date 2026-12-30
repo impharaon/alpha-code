@@ -1254,17 +1254,55 @@ fn a_message_nobody_knows_the_outcome_of_keeps_nobody_from_sending() {
     }
 }
 
+/// The message waits in the queue as the engine ends, which nobody heard, and the user goes on writing in it where it came
+/// back. That is another message. It goes out once an engine let go of the one it was, and not before one says so: only
+/// what was sent last is carried out.
+#[test]
+fn a_message_that_was_edited_where_it_came_back_goes_out_after_the_one_it_was_left_the_queue() {
+    const SENT: &str = "and the plan?";
+    const EDITED: &str = "and the plan? please";
+    let mut talk = Talk::begun("lost-edited-in-place");
+    {
+        let mut state = talk.world.engine.state();
+        (state.lose_next_answer, state.tells_nothing) = (true, true);
+    }
+    fill(&mut talk.rt, COMPOSER, SENT);
+    key(&mut talk.rt, Key::Enter, Mods::NONE);
+    until(&mut talk.rt, "the message", |_| talk.world.engine.prompts_of(SENT) == 1);
+    talk.world.engine.crash();
+    until(&mut talk.rt, "that nobody knows of it", |rt| node(rt, RECONCILING).is_some());
+    fill(&mut talk.rt, COMPOSER, " please");
+    assert_eq!(value(&talk.rt, COMPOSER), EDITED);
+    press(&mut talk.rt, SEND);
+    talk.waits(60);
+    let waits = |talk: &Talk| {
+        let state = talk.world.engine.state();
+        let texts = state.chats[&talk.session].inbox.iter().filter_map(|item| item["payload"]["text"].as_str());
+        texts.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!((waits(&talk), talk.world.engine.prompts_of(EDITED)), (vec![SENT.to_owned()], 0));
+
+    talk.world.engine.state().tells_nothing = false;
+    talk.waits(60);
+    until(&mut talk.rt, "the message", |_| talk.world.engine.prompts_of(EDITED) == 1);
+    talk.waits(60);
+    let served = talk.world.engine.state().served.clone();
+    let last = |what: &str| served.iter().rposition(|line| line.contains(what)).unwrap();
+    assert!(!waits(&talk).contains(&SENT.to_owned()) && last("/inbox/") < last("/prompt"), "{served:?}");
+    assert_eq!([SENT, EDITED].map(|text| talk.world.engine.prompts_of(text)), [1, 1]);
+    talk.quits();
+}
+
 /// `and the plan?` waits in the queue of the engine behind the answer to the first account as another one signs in, who
 /// writes something else in its place. The next engine is asked for what waits before that goes to the chat, and has it
-/// no more by then: also where it says nothing for a while, where the application is quit meanwhile, and where the same
-/// person signs in once more. No turn begins with it, and nobody has to do anything for that. The renewal of a sign-in is
-/// none of this: the message stays where it is and goes out in its turn.
+/// no more by then: also where it says nothing for a while, and where the application is quit meanwhile. No turn begins
+/// with it, and nobody has to do anything for that. The renewal of a sign-in is none of this: the message stays where it
+/// is and goes out in its turn.
 #[test]
 fn what_waits_in_the_queue_as_the_account_changes_is_out_of_it_before_the_next_message() {
     const LEFT: &str = "and the plan?";
     for (name, next, is_silent, quits) in [
         ("lost-account", "acct_b", false, false),
-        ("lost-account-again", "acct_a", false, false),
         ("lost-account-silent", "acct_b", true, false),
         ("lost-account-quits", "acct_b", true, true),
     ] {
@@ -1343,6 +1381,61 @@ fn what_waits_in_the_queue_as_the_account_changes_is_out_of_it_before_the_next_m
     let is_left = |line: &String| line.starts_with("DELETE") && line.contains("/inbox/");
     assert!(!talk.world.engine.state().served.iter().any(is_left));
     talk.quits();
+}
+
+/// `and the plan?` waits in the queue of the engine behind the answer, and the next message is being written, as the
+/// sign-in is over, or as the user signs in once more while it is good. The same person is there again: what waits is
+/// where it was and nothing goes out by itself. The next message has both go out, in this order and each once.
+#[test]
+fn what_waits_goes_out_with_the_next_message_as_the_same_person_signs_in_again() {
+    const LEFT: &str = "and the plan?";
+    for (name, is_over) in [("same-account", false), ("same-account-over", true)] {
+        let Talk { world, host, mut rt, session } = Talk::begun(name);
+        fill(&mut rt, COMPOSER, LEFT);
+        key(&mut rt, Key::Enter, Mods::NONE);
+        until(&mut rt, "the queue", |rt| waiting(rt) == [LEFT]);
+        fill(&mut rt, COMPOSER, "mine");
+        let kept = |rt: &Runtime<WindowShell>| (waiting(rt), value(rt, COMPOSER));
+        let written = (vec![LEFT.to_owned()], String::from("mine"));
+        if is_over {
+            world.platform.state().account_errors.insert(String::from("POST /auth/token"), 401);
+            world.clock.advance_millis((TOKEN_LIFE - 60_000).try_into().unwrap());
+            world.platform.state().clock = Some(world.clock.now_utc().epoch_millis());
+            until(&mut rt, "that the turn is cut off", |rt| node(rt, CUT_OFF).is_some());
+            goes_on_for(&world, &mut rt, 60);
+            assert_eq!(kept(&rt), written, "{name}: {:?}", drawn(&rt));
+            world.platform.state().account_errors.clear();
+        }
+        go(&mut rt, Surface::Account);
+        sign_in(&world, &mut rt, if is_over { "account/reauth" } else { OTHER_ACCOUNT }, "acct_a");
+        go(&mut rt, Surface::Conversation);
+        goes_on_for(&world, &mut rt, 60);
+        assert_eq!(kept(&rt), written, "{name}: {:?}", drawn(&rt));
+        assert_eq!([LEFT, "mine"].map(|text| world.engine.prompts_of(text)), [1, 0], "{name}: nothing goes by itself");
+
+        press(&mut rt, SEND);
+        until(&mut rt, "the message", |_| world.engine.prompts_of("mine") == 1);
+        goes_on_for(&world, &mut rt, 60);
+        // The engine is at the first of them, and goes on with the other once that has its answer.
+        assert_eq!(kept(&rt), (vec![String::from("mine")], String::new()), "{name}: {:?}", drawn(&rt));
+        world.engine.end_turn(&session);
+        {
+            let mut engine = world.engine.state();
+            let next = engine.goes_next(&session);
+            assert_eq!(next.iter().map(|item| &item["payload"]["text"]).collect::<Vec<_>>(), ["mine"], "{name}");
+            engine.deliver(&session, &next[0]);
+        }
+        until(&mut rt, "that nothing waits", |rt| waiting(rt).is_empty());
+        assert_eq!(kept(&rt), (Vec::new(), String::new()), "{name}: {:?}", drawn(&rt));
+        let said = |row: &String| [ASKED, LEFT, "mine"].contains(&row.as_str());
+        assert_eq!(rows(&rt).into_iter().filter(said).collect::<Vec<_>>(), [ASKED, LEFT, "mine"], "{name}");
+        assert_eq!([LEFT, "mine"].map(|text| world.engine.prompts_of(text)), [1, 1], "{name}: each once");
+        assert_eq!(world.engine.state().chats.keys().collect::<Vec<_>>(), [&session], "{name}");
+        assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+        world.nothing_left_this_computer();
+    }
 }
 
 /// `and the plan?` waits in the queue of the engine as the application ends. In the next run it waits there still, for the

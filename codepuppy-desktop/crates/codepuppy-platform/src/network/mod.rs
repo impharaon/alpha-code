@@ -17,6 +17,7 @@ mod proxy_script;
 #[cfg(test)]
 pub(crate) mod test_server;
 pub mod upload;
+pub mod upload_shelf;
 pub mod user_proxy;
 
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -38,6 +39,7 @@ pub use http::{
 pub use pictures::{PictureFilePort, WebPictures, picture_name};
 pub use probe::{ModelApi, ProbeFailure, ProbeTarget, ServiceProbe};
 pub use upload::UploadSourcePort;
+pub use upload_shelf::{HeldUploads, UnderWay, UploadShelf};
 pub use user_proxy::{ProxyUnread, UserProxy, user_proxy};
 
 /// Why the outcome of a request that may have reached the server is not known.

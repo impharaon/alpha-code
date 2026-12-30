@@ -3041,7 +3041,7 @@
     },
     {
       "id": "mcp-oauth-client-and-revocation",
-      "decision": "DCR identifies the client as Code Puppy; explicit MCP disconnect revokes advertised RFC 7009 tokens and clears the selected credential, and a completed replacement login revokes its old tokens (INT-mcp-and-plugin-platform I-01).",
+      "decision": "DCR identifies the client as Code Puppy; explicit MCP disconnect clears the selected credential, revokes its advertised RFC 7009 tokens and hands on whether the service confirmed that, and a completed replacement login revokes its old tokens (INT-mcp-and-plugin-platform I-01). A sign-in for another account registers a fresh client and keeps the stored one until it succeeds, and a redirect that names another sign-in ends nothing.",
       "adr": [
         "ADR-047"
       ],
@@ -3052,7 +3052,7 @@
       ],
       "mechanism": {
         "file": "packages/core/src/mcp/oauth.ts",
-        "ladder": "L3: the existing OAuth owner shares discovery and instance-private fetch with revocation; MCP.disconnect invokes it before removing the selected credential."
+        "ladder": "L3: the existing OAuth owner shares discovery and instance-private fetch with revocation; MCP.disconnect removes the selected credential and then invokes it."
       },
       "tests": [
         {
@@ -3064,8 +3064,16 @@
           "name": "successful reauthorization revokes the previous tokens after the exchange"
         },
         {
+          "file": "packages/core/test/codepuppy-mcp-oauth.test.ts",
+          "name": "a change of account registers a fresh client: given up it leaves the sign-in there is in use, complete it takes its place"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-oauth.test.ts",
+          "name": "ends nothing of the next one, whose own page counts once"
+        },
+        {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
-          "name": "disconnect revokes OAuth tokens and removes the local credential"
+          "name": "disconnect revokes OAuth tokens, removes the local credential and passes on what the service said"
         }
       ]
     },

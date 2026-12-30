@@ -12,6 +12,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::connector_failure::ConnectorFailure;
 use crate::connector_verdict::Verdict;
+use crate::definition::ConnectorNeeds;
 use crate::governance::{McpSkillConsentState, ProjectTrustState};
 use crate::supervisor::{QuarantineState, TripReason};
 
@@ -80,7 +81,7 @@ pub enum Works {
 impl Works {
     /// The order the user has to know of them in: what they have to do something about, then what is worst off. One
     /// nobody saw keeps the others from being called working.
-    const fn rank(&self) -> u8 {
+    pub(crate) const fn rank(&self) -> u8 {
         match self {
             Self::NeedsSignIn => 0,
             Self::NotLoaded => 1,
@@ -89,6 +90,11 @@ impl Works {
             Self::Unseen => 4,
             Self::Yes => 5,
         }
+    }
+
+    /// What it failed at, where anybody knows that.
+    pub const fn failure(self) -> Option<ConnectorFailure> {
+        if let Self::Failed(failure) = self { failure } else { None }
     }
 
     /// A connector of which one engine `said` this in the folders it runs it in: the worst of it, where it says
@@ -142,6 +148,13 @@ impl Seen {
     /// takes nothing from what that one said.
     pub fn takes_over(&self, before: Option<&Self>, present: Option<EngineGeneration>) -> bool {
         self.works != Works::Unseen && (self.by == present || before.is_none_or(|before| before.by != present))
+    }
+}
+
+impl From<&ConnectorNeeds> for ConnectorWait {
+    /// What a connector that has to be given `needs` waits for first: a key, unless a sign-in is all it takes.
+    fn from(needs: &ConnectorNeeds) -> Self {
+        if needs.login.is_some() && needs.secrets.is_empty() { Self::SignIn } else { Self::Key }
     }
 }
 
@@ -259,6 +272,7 @@ mod tests {
     use codepuppy_contracts::primitives::UtcTimestamp;
 
     use super::*;
+    use crate::definition::LoginNeed;
 
     const TRIPPED: QuarantineState = QuarantineState::Tripped {
         reason: TripReason::RepeatedCrashThreshold,
@@ -284,6 +298,26 @@ mod tests {
         ] {
             assert_eq!(allowed(trust, code, quarantine), wanted, "{trust:?} {code:?} {quarantine:?}");
         }
+    }
+
+    #[test]
+    fn only_what_failed_has_failed_at_something() {
+        let failed = Works::Failed(Some(ConnectorFailure::NothingServes));
+        assert_eq!(failed.failure(), Some(ConnectorFailure::NothingServes));
+        for works in [Works::Failed(None), Works::Yes, Works::NeedsSignIn, Works::NotLoaded, Works::Unseen] {
+            assert_eq!(works.failure(), None, "{works:?}");
+        }
+    }
+
+    #[test]
+    fn a_connector_waits_for_its_keys_before_it_waits_for_a_sign_in() {
+        let login =
+            || Some(LoginNeed { service_id: String::from("notes"), server_url: String::from("https://notes.example") });
+        let needs =
+            |keys: &[&str], login| ConnectorNeeds { secrets: keys.iter().map(ToString::to_string).collect(), login };
+        assert_eq!(ConnectorWait::from(&needs(&[], login())), ConnectorWait::SignIn);
+        assert_eq!(ConnectorWait::from(&needs(&["token"], None)), ConnectorWait::Key);
+        assert_eq!(ConnectorWait::from(&needs(&["token"], login())), ConnectorWait::Key);
     }
 
     #[test]

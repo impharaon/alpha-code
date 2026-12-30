@@ -30,6 +30,7 @@ mod drawing;
 mod image;
 mod integrity;
 mod office;
+mod page_render;
 mod path;
 mod placement;
 mod read;
@@ -40,7 +41,7 @@ mod shown;
 mod slides;
 mod view_book;
 
-pub use answer::{answer_block, answer_language, picture_ending};
+pub use answer::{AnswerBlocks, answer_block, answer_language, picture_ending};
 pub use connector_icon::{ConnectorIcon, GivenIcons, IconBook};
 pub use connector_view::{
     ConnectorView, NewViews, VIEW_FAREWELL, ViewContents, ViewFailure, ViewStage, call_of_view, connector_view_of,
@@ -52,11 +53,11 @@ pub use content::{
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
 pub use drawing::{
-    Drawing, DrawingFailure, DrawingKind, DrawingShelf, DrawingState, Drawn, PageStep, PictureFile, PictureWork,
-    SeenPicture, Sight,
+    Drawing, DrawingFailure, DrawingKind, DrawingShelf, DrawingState, Drawn, Film, PageStep, PictureFile, PictureFound,
+    PictureWork, SeenPicture, Sight,
 };
 pub use image::{
-    DrawSvg, ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
+    DrawMedia, ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
     decode_small,
 };
 pub use integrity::{
@@ -66,18 +67,23 @@ pub use office::{
     CancellationToken, OFFICE_CACHE_CAPACITY, OfficeAdvisory, OfficeConversionJob, OfficeLimits, OfficeRendition,
     OfficeRenditionCache, RenderedPage,
 };
+pub use page_render::{
+    BesidePage, DrawnPage, NotDrawn, PAGE_RENDER_WITHIN, PageArtifact, PageFault, PageFiles, PageMeasure,
+    PageNeighbours, PageOrder, PagePort, PageReceipt, PageSize, PageTrouble, PageUse, PagesUnderWay, RENDERED_PAGE,
+    SealedPage, UnseenPage, is_design_target,
+};
 pub use path::{WorkspaceRelativePath, lies_within};
 pub use placement::{
     ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, OcclusionChange,
     OverlayKind, PageZoom,
 };
 pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
-pub use service::{PreviewDocuments, PreviewService};
+pub use service::{PanePicture, PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
 pub use shelf::{MAX_SHELF_BYTES, OnShelf, PictureShelf, ShelfPicture};
-pub use shown::{FileLook, LargePicture, ShownFile, ShownFiles};
+pub use shown::{DueLook, FileLook, LargePicture, ShownFile, ShownFiles};
 pub use slides::{DrawnSlides, SlidesJob, SlidesPort, is_slides_folder};
-pub use view_book::{EndedView, Opening, ShownView, Speaker, ViewBook, ViewSource};
+pub use view_book::{EndedView, Opening, ShownView, Speaker, ViewBook, ViewSource, is_open_in};
 
 use std::sync::Arc;
 

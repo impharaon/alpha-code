@@ -14,7 +14,7 @@ use crate::catalog::PluginCatalog;
 use crate::catalog_trust::version_less;
 use crate::decoder::KernelErrorCode;
 use crate::encoding::decode_base64;
-use crate::host_code::{HostCodeRefusal, prepare_runtime, source_key};
+use crate::host_code::{prepare_runtime, source_key};
 use crate::package_validator::{AdmissionDiagnosticCode, package_content_digest};
 
 fn goldens() -> Value {
@@ -47,7 +47,7 @@ fn samples() -> Vec<Sample> {
         .collect()
 }
 
-fn sample(name: &str) -> ConvertedPlugin {
+pub(crate) fn sample(name: &str) -> ConvertedPlugin {
     samples().into_iter().find(|sample| sample.name == name).unwrap().plugin
 }
 
@@ -164,7 +164,7 @@ fn every_converted_plugin_is_admitted_globally_and_for_a_project() {
         let runtime = plugin.definition["risk"]["hostCode"]
             .as_bool()
             .unwrap()
-            .then(|| prepare_runtime(&plugin.definition, &plugin.files).unwrap().digest);
+            .then(|| prepare_runtime(&plugin.definition, &plugin.files, (None, None)).unwrap().digest);
         for scope in [InstallScope::Global, project.clone()] {
             assert_eq!(install(&plugin.definition, runtime, scope), Ok(()), "{name}");
         }
@@ -250,7 +250,7 @@ fn host_code_is_bound_to_its_source_and_a_runtime_tree() {
     // What is in a folder is asked about once for that folder, whatever it is called.
     let folder = json!({ "name": "kit", "source": { "kind": "folder", "locator": "/me/kit" } });
     assert_eq!(source_key(&folder).as_deref(), Some("/me/kit"));
-    let runtime = prepare_runtime(&plugin.definition, &plugin.files).unwrap();
+    let runtime = prepare_runtime(&plugin.definition, &plugin.files, (None, None)).unwrap();
     let entry =
         plugin.definition["entries"].as_array().unwrap().iter().find(|entry| entry["kind"] == "opencode-plugin");
     let entry = entry.unwrap();
@@ -259,23 +259,10 @@ fn host_code_is_bound_to_its_source_and_a_runtime_tree() {
     let target = format!("\"../../{}\"", entry["target"]["entry"].as_str().unwrap());
     assert_eq!(shim, format!("export * from {target}\nexport {{ default }} from {target}\n"));
 
-    let refusal = |change: &dyn Fn(&mut ConvertedPlugin)| {
-        let mut plugin = plugin.clone();
-        change(&mut plugin);
-        prepare_runtime(&plugin.definition, &plugin.files)
-    };
     let mut changed = plugin.clone();
     changed.files.insert(String::from("other.js"), b"1".to_vec());
-    assert_ne!(prepare_runtime(&changed.definition, &changed.files).unwrap().digest, runtime.digest);
-    assert_eq!(
-        refusal(&|plugin| drop(plugin.files.insert(String::from("a.ts"), b"enum A {}".to_vec()))),
-        Err(HostCodeRefusal::Unsupported { path: String::from("a.ts") })
-    );
-    let manifest = br#"{"dependencies":{"left-pad":"1.3.0"}}"#.to_vec();
-    assert_eq!(
-        refusal(&|plugin| drop(plugin.files.insert(String::from("package.json"), manifest.clone()))),
-        Err(HostCodeRefusal::NeedsNpm { package: String::from("left-pad") })
-    );
+    let changed = prepare_runtime(&changed.definition, &changed.files, (None, None)).unwrap();
+    assert_ne!(changed.digest, runtime.digest);
 }
 
 /// The whole published catalog passes the same admission, also what runs in the cloud.
@@ -364,6 +351,23 @@ fn shared_corpus_staging_that_differs_from_the_definition_is_refused() {
         };
         assert_eq!(plugin.accept(), Err(expected), "{}", staging["name"]);
     }
+}
+
+#[test]
+fn what_is_there_already_is_only_taken_when_all_of_it_is_as_it_is_listed() {
+    let ConvertedPlugin { definition, files } = sample("claude:feature-dev");
+    let definition = PackageDefinition::read(&definition).unwrap();
+    let there = |changed: Option<&[u8]>| {
+        let mut there = files.clone();
+        if let Some(changed) = changed {
+            let first = there.values_mut().next().unwrap();
+            *first = changed.to_vec();
+        }
+        files_there(&definition, |path| there.get(path).filter(|content| !content.is_empty()).cloned())
+    };
+    assert_eq!(there(None).as_ref(), Some(&files));
+    assert_eq!(there(Some(b"")), None, "one is missing");
+    assert_eq!(there(Some(b"another")), None, "one was changed");
 }
 
 #[test]

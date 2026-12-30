@@ -1,8 +1,8 @@
-//! The one rule for committing a user file change (plain save, explicit overwrite, and Git restore)
+//! The one rule for committing a user file change (plain save, explicit overwrite, Git restore, and removal)
 //! and recovering one interrupted by a process kill (I-45, ADR-060).
 //!
 //! Pure domain logic (zero I/O): `codepuppy-storage` alone implements [`CommitOps`] and runs
-//! [`commit_target`] / [`recover_commit`], persisting [`CommitRecord`] in `<data root>/state/`
+//! [`commit_target`] / [`remove_target`] / [`recover_commit`], persisting [`CommitRecord`] in `<data root>/state/`
 //! before any temporary file appears in the user's folder.
 
 use codepuppy_contracts::entities::CanonicalDirectory;
@@ -243,15 +243,24 @@ pub struct CommitRecord {
     pub staged_name: String,
     pub aside_name: String,
     pub expected: ExpectedTarget,
-    /// `None` while a streaming writer (Git index filter) is still filling `staged_name`.
+    /// `None` while a streaming writer (Git index filter) is still filling `staged_name`, and when the file is to go.
     pub desired: Option<RevisionToken>,
     /// True when `root` was itself a separate filesystem mountpoint at commit time, so an empty
     /// unmounted mountpoint stub is recognized as unreachable rather than an empty folder.
     #[serde(default, skip_serializing_if = "is_false")]
     pub was_mountpoint: bool,
-    /// The commit is over ([`RecoveryVerdict::ConflictKept`]): the record says only what the copy beside the file is.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub is_over: bool,
+    /// The commit is over, and the record says only what the copy beside the file is and why it stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<KeptAs>,
+}
+
+/// Why a version stays beside its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeptAs {
+    /// Somebody else was first or came in between: what was to be written is not in the file.
+    Conflict,
+    /// What was written is in the file. A program could still write into the one it took the place of.
+    StillOpen,
 }
 
 impl CommitRecord {
@@ -291,8 +300,9 @@ pub enum UnprovenWindow {
     /// Volume lacks atomic exchange: brief absence between move-aside and placeholder rename, and the
     /// instant between verifying our empty placeholder and renaming over it.
     NonExchangePlaceholderGap,
-    /// A third writer replaced or deleted the target before rollback could restore an earlier displaced version.
-    DisplacedVersionSuperseded,
+    /// A version this program did not write came out of the place of the file and could not go back, or a program still
+    /// has the one that was replaced open to write into it: it stays beside the target.
+    DisplacedVersionKept,
 }
 
 impl UnprovenWindow {
@@ -301,8 +311,8 @@ impl UnprovenWindow {
             Self::NonExchangePlaceholderGap => {
                 "filesystem lacks atomic exchange: brief absence after move-aside and instant between empty-placeholder check and rename"
             }
-            Self::DisplacedVersionSuperseded => {
-                "a third writer replaced or deleted the target before rollback could restore an earlier displaced version"
+            Self::DisplacedVersionKept => {
+                "a displaced version could not go back, or another program can still write into it: it stays beside the target"
             }
         }
     }
@@ -345,9 +355,12 @@ pub enum RecoveryVerdict {
     AppliedCleaned,
     ConflictRecovered,
     NotAppliedCleaned,
-    /// The file stays as it was found. What somebody else wrote there meanwhile stays beside it, and so does the
-    /// record. Neither is waited for.
+    /// The file stays as it was found. What came out of its place and may hold what somebody else writes stays beside
+    /// it, and so does the record. Neither is waited for.
     ConflictKept,
+    /// The new version is in the file. The one before it stays beside it, as a program can still write into that or did,
+    /// and so does the record.
+    AppliedKept,
     LeftUncertain,
 }
 
@@ -388,9 +401,18 @@ pub trait CommitOps {
     fn exchange(&self) -> ExchangeResult;
     fn move_target_to_aside(&self) -> MoveAsideResult;
     fn hard_link_staged(&self) -> HardLinkResult;
+    /// Gives what was moved aside its name back beside the one it has, only while nothing else has that name.
+    fn hard_link_aside(&self) -> HardLinkResult {
+        HardLinkResult::Unsupported
+    }
     fn create_empty_placeholder(&self) -> PlaceholderResult;
     fn rename_to_target(&self, from: CommitSlot) -> Result<(), FileFailure>;
     fn remove(&self, slot: CommitSlot);
+    /// Whether a program has the file in `slot` open and can write into it, whatever its name is by now. `false` also
+    /// where nobody can say.
+    fn is_open_to_write(&self, _slot: CommitSlot) -> bool {
+        false
+    }
     fn sync_directory(&self) -> Result<(), FileFailure>;
 }
 
@@ -438,6 +460,17 @@ fn inspect_for_match(
     let state = ops.inspect(slot, true)?;
     let m = compare_target(expected, &state);
     Ok((state, m))
+}
+
+/// What came out of the place of the file against what was `expected` there, and whether a program can still write into
+/// it. Asked in this order: what nobody has open any more stays as it is read.
+fn inspect_displaced(
+    ops: &dyn CommitOps,
+    slot: CommitSlot,
+    expected: &ExpectedTarget,
+) -> Result<(TargetState, TargetMatch, bool), FileFailure> {
+    let is_open = ops.is_open_to_write(slot);
+    inspect_for_match(ops, slot, expected).map(|(state, m)| (state, m, is_open))
 }
 
 fn inspect_is_own(
@@ -591,33 +624,22 @@ pub fn commit_target(
 
     match ops.exchange() {
         ExchangeResult::Swapped => {
-            let Ok((displaced, m)) = inspect_for_match(ops, CommitSlot::Staged, expected) else {
+            let Ok((displaced, m, is_open)) = inspect_displaced(ops, CommitSlot::Staged, expected) else {
                 return CommitOutcome::Unknown(UnknownCommit::ExchangeUncertain { original_slot: CommitSlot::Staged });
             };
             if !m.is_conflict() {
-                ops.remove(CommitSlot::Staged);
+                unproven.extend(let_go(ops, CommitSlot::Staged, is_open));
                 return finish_synced(ops, CommitOutcome::Saved { new_identity: staged_id, unproven });
             }
-            match rollback_swap(
-                ops,
-                Some(desired.clone()),
-                staged_id,
-                displaced.digest().cloned(),
-                displaced.identity(),
-            ) {
-                RollbackResult::Restored => {
-                    ops.remove(CommitSlot::Staged);
-                    finish_synced(ops, CommitOutcome::Changed { match_kind: m, unproven })
-                }
-                RollbackResult::Superseded => {
-                    unproven.push(UnprovenWindow::DisplacedVersionSuperseded);
-                    ops.remove(CommitSlot::Staged);
-                    CommitOutcome::Changed { match_kind: m, unproven }
-                }
-                RollbackResult::Uncertain(original_slot) => {
-                    CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed { original_slot })
-                }
+            let end =
+                rollback_swap(ops, Some(desired.clone()), staged_id, displaced.digest().cloned(), displaced.identity());
+            if let RollbackResult::Uncertain(original_slot) = end {
+                return CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed { original_slot });
             }
+            // What came out is ours only when nobody else wrote in between.
+            unproven.extend(leave_foreign(ops, Some(desired), staged_id, &[CommitSlot::Staged]));
+            let changed = CommitOutcome::Changed { match_kind: m, unproven };
+            if matches!(end, RollbackResult::Restored) { finish_synced(ops, changed) } else { changed }
         }
         ExchangeResult::TargetMissing => {
             ops.remove(CommitSlot::Staged);
@@ -632,7 +654,7 @@ pub fn commit_target(
         }
         ExchangeResult::Unsupported => {
             unproven.push(UnprovenWindow::NonExchangePlaceholderGap);
-            commit_without_exchange(ops, expected, staged_id, unproven)
+            commit_without_exchange(ops, expected, desired, staged_id, unproven)
         }
     }
 }
@@ -640,6 +662,7 @@ pub fn commit_target(
 fn commit_without_exchange(
     ops: &dyn CommitOps,
     expected: &ExpectedTarget,
+    desired: &RevisionToken,
     staged_id: Option<ObjectIdentity>,
     mut unproven: Vec<UnprovenWindow>,
 ) -> CommitOutcome {
@@ -664,10 +687,7 @@ fn commit_without_exchange(
         match place_over_placeholder(ops, CommitSlot::Aside, existing) {
             PlaceholderOutcome::Placed => finish_synced(ops, on_placed),
             PlaceholderOutcome::Occupied => {
-                if conflict_kind.is_some() {
-                    unproven.push(UnprovenWindow::DisplacedVersionSuperseded);
-                }
-                ops.remove(CommitSlot::Aside);
+                unproven.extend(leave_foreign(ops, Some(desired), staged_id, &[CommitSlot::Aside]));
                 CommitOutcome::Changed {
                     match_kind: conflict_kind.unwrap_or(TargetMatch::CreatedMeanwhile),
                     unproven: unproven.clone(),
@@ -679,20 +699,20 @@ fn commit_without_exchange(
         }
     };
 
-    match inspect_for_match(ops, CommitSlot::Aside, expected) {
-        Ok((_, m)) if m.is_conflict() => {
+    match inspect_displaced(ops, CommitSlot::Aside, expected) {
+        Ok((_, m, _)) if m.is_conflict() => {
             let out = CommitOutcome::Changed { match_kind: m, unproven: unproven.clone() };
             restore(ops, None, out, Some(m), &mut unproven)
         }
         Err(err) => restore(ops, None, CommitOutcome::Failed(err), None, &mut unproven),
-        Ok(_) => match place_over_placeholder(ops, CommitSlot::Staged, None) {
+        Ok((.., is_open)) => match place_over_placeholder(ops, CommitSlot::Staged, None) {
             PlaceholderOutcome::Placed => {
-                ops.remove(CommitSlot::Aside);
+                unproven.extend(let_go(ops, CommitSlot::Aside, is_open));
                 finish_synced(ops, CommitOutcome::Saved { new_identity: staged_id, unproven })
             }
             PlaceholderOutcome::Occupied => {
-                ops.remove(CommitSlot::Staged);
-                ops.remove(CommitSlot::Aside);
+                let slots = [CommitSlot::Staged, CommitSlot::Aside];
+                unproven.extend(leave_foreign(ops, Some(desired), staged_id, &slots));
                 CommitOutcome::Changed { match_kind: TargetMatch::CreatedMeanwhile, unproven }
             }
             PlaceholderOutcome::Failed { err, existing_placeholder } => {
@@ -702,24 +722,128 @@ fn commit_without_exchange(
     }
 }
 
-/// Ends `record` as `verdict` says without touching its target, and removes the copies nobody misses. Of one that holds
-/// neither what the commit replaced nor what it wrote, nor what the target holds, it is not known to be anywhere else:
-/// somebody else wrote it, and it stays.
-fn end_with(ops: &dyn CommitOps, record: &CommitRecord, verdict: RecoveryVerdict) -> RecoveryVerdict {
+/// Puts what was moved aside back where it was, unless something else is there by now.
+fn put_back(ops: &dyn CommitOps) -> PlaceholderOutcome {
+    match ops.hard_link_aside() {
+        HardLinkResult::Linked => {
+            ops.remove(CommitSlot::Aside);
+            PlaceholderOutcome::Placed
+        }
+        HardLinkResult::AlreadyExists => PlaceholderOutcome::Occupied,
+        HardLinkResult::Unsupported | HardLinkResult::Failed(_) => place_over_placeholder(ops, CommitSlot::Aside, None),
+    }
+}
+
+/// THE single rule for removing a user file: it is moved aside, and goes only when what was moved is what the user
+/// saw. Anything else goes back. [`recover_commit`] puts one back whose removal was cut short.
+pub fn remove_target(ops: &dyn CommitOps, expected: &ExpectedTarget) -> CommitOutcome {
+    let changed = |match_kind| CommitOutcome::Changed { match_kind, unproven: Vec::new() };
+    match inspect_for_match(ops, CommitSlot::Target, expected) {
+        Ok((_, m)) if m.is_conflict() => return changed(m),
+        Err(err) => return CommitOutcome::Failed(err),
+        Ok(_) => {}
+    }
+    match ops.move_target_to_aside() {
+        MoveAsideResult::Moved => {}
+        MoveAsideResult::TargetMissing => return changed(TargetMatch::Absent),
+        MoveAsideResult::Failed(err) => return CommitOutcome::Failed(err),
+    }
+    let kept = match inspect_for_match(ops, CommitSlot::Aside, expected) {
+        Ok((_, m)) if m.is_conflict() => changed(m),
+        Err(err) => CommitOutcome::Failed(err),
+        Ok(_) => {
+            ops.remove(CommitSlot::Aside);
+            return finish_synced(ops, CommitOutcome::Saved { new_identity: None, unproven: Vec::new() });
+        }
+    };
+    match (put_back(ops), kept) {
+        (PlaceholderOutcome::Placed, kept) => finish_synced(ops, kept),
+        (PlaceholderOutcome::Occupied, CommitOutcome::Changed { match_kind, .. }) => {
+            let kept = leave_foreign(ops, None, None, &[CommitSlot::Aside]);
+            CommitOutcome::Changed { match_kind, unproven: kept.into_iter().collect() }
+        }
+        // Nobody knows what was moved aside, or it cannot go back for now: the record stays, and so does the copy.
+        _ => CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed { original_slot: CommitSlot::Aside }),
+    }
+}
+
+/// Removes the version a change took the place of, which is the one the user saw. While a program has it open it stays,
+/// which this says: what that writes into it later would be nowhere.
+fn let_go(ops: &dyn CommitOps, slot: CommitSlot, is_open: bool) -> Option<UnprovenWindow> {
+    if is_open {
+        return Some(UnprovenWindow::DisplacedVersionKept);
+    }
+    ops.remove(slot);
+    None
+}
+
+/// Removes of `slots` only what a change that did not go through made for itself: the copy it staged. Anything else
+/// there came from the place of the file. Whoever opened it there may write into it later, however it reads now, so it
+/// stays, which this says. So does the own copy when somebody opened it in the moment it was at that place.
+fn leave_foreign(
+    ops: &dyn CommitOps,
+    desired: Option<&RevisionToken>,
+    staged_id: Option<ObjectIdentity>,
+    slots: &[CommitSlot],
+) -> Option<UnprovenWindow> {
     let target = ops.inspect(CommitSlot::Target, true).ok();
-    let mut is_kept = false;
+    let mut kept = None;
+    for slot in slots {
+        let is_own = |copy: &TargetState| {
+            *slot == CommitSlot::Staged
+                && check_own_slot(copy, desired, staged_id) == OwnCheck::Yes
+                && !ops.is_open_to_write(*slot)
+        };
+        // The file at its place under a second name: it was cut off right after it was linked there.
+        let is_linked = |copy: &TargetState| copy.identity().is_some() && target.as_ref() == Some(copy);
+        match ops.inspect(*slot, true) {
+            Ok(TargetState::Absent) => {}
+            Ok(copy) if is_own(&copy) || is_linked(&copy) => ops.remove(*slot),
+            _ => kept = Some(UnprovenWindow::DisplacedVersionKept),
+        }
+    }
+    kept
+}
+
+/// Ends `record` as `verdict` says without touching its target. What this program did not write stays beside it.
+fn end_with(ops: &dyn CommitOps, record: &CommitRecord, verdict: RecoveryVerdict) -> RecoveryVerdict {
+    let kept = leave_foreign(ops, record.desired.as_ref(), None, &[CommitSlot::Staged, CommitSlot::Aside]);
+    match verdict {
+        _ if kept.is_none() => verdict,
+        RecoveryVerdict::AppliedCleaned => RecoveryVerdict::AppliedKept,
+        _ => RecoveryVerdict::ConflictKept,
+    }
+}
+
+/// Looks again at what a change that is over left beside the file, which is there `as_what`. It goes once nobody can
+/// write into it any more and nothing is lost with it: the file holds the same, as when the user took it over, or it is
+/// still what the user saw before they saved.
+fn look_again(ops: &dyn CommitOps, expected: &ExpectedTarget, as_what: KeptAs) -> RecoveryVerdict {
+    let (gone, kept) = match as_what {
+        KeptAs::Conflict => (RecoveryVerdict::ConflictRecovered, RecoveryVerdict::ConflictKept),
+        KeptAs::StillOpen => (RecoveryVerdict::AppliedCleaned, RecoveryVerdict::AppliedKept),
+    };
+    let mut verdict = gone;
     for slot in [CommitSlot::Staged, CommitSlot::Aside] {
-        let is_missed = ops.inspect(slot, true).map_or(true, |copy| {
-            let is_in = |other: Option<&RevisionToken>| copy.digest().is_some() && copy.digest() == other;
-            let is_known = is_in(record.desired.as_ref()) || is_in(target.as_ref().and_then(TargetState::digest));
-            copy != TargetState::Absent && !is_known && compare_target(&record.expected, &copy).is_conflict()
-        });
-        if !is_missed {
+        let is_missed = || {
+            let [file, copy] = [CommitSlot::Target, slot].map(|slot| ops.inspect(slot, true).ok());
+            let Some(copy) = copy else { return true };
+            let is_in_the_file =
+                copy.digest().is_some() && copy.digest() == file.as_ref().and_then(TargetState::digest);
+            let is_as_seen = as_what == KeptAs::StillOpen && !compare_target(expected, &copy).is_conflict();
+            !is_in_the_file && !is_as_seen
+        };
+        if matches!(ops.inspect(slot, false), Ok(TargetState::Absent)) {
+            continue;
+        }
+        // Read once more after nobody has it open: only then it stays as it is.
+        if is_missed() || ops.is_open_to_write(slot) || is_missed() {
+            verdict = kept;
+        } else {
             ops.remove(slot);
         }
-        is_kept |= is_missed;
     }
-    if is_kept { RecoveryVerdict::ConflictKept } else { verdict }
+    verdict
 }
 
 /// THE single crash-recovery rule for one persisted [`CommitRecord`] from the data root.
@@ -727,13 +851,16 @@ pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<Reco
     if !record.is_well_formed() {
         return None;
     }
-    if record.is_over {
-        return Some(end_with(ops, record, RecoveryVerdict::ConflictRecovered));
+    if let Some(as_what) = record.over {
+        return Some(look_again(ops, &record.expected, as_what));
     }
-    let Some(desired) = record.desired.as_ref() else {
+    // Nothing is to be written: the copy was not whole yet, or the file was to go. Then it may be aside, and goes back.
+    if record.desired.is_none() && matches!(ops.inspect(CommitSlot::Aside, false), Ok(TargetState::Absent)) {
         ops.remove(CommitSlot::Staged);
         return Some(RecoveryVerdict::NotAppliedCleaned);
-    };
+    }
+    let desired = record.desired.as_ref();
+    let is_desired = |state: &TargetState| state.digest().is_some() && state.digest() == desired;
     let Ok(mut target) = ops.inspect(CommitSlot::Target, false) else {
         return Some(RecoveryVerdict::LeftUncertain);
     };
@@ -780,7 +907,15 @@ pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<Reco
                 PlaceholderOutcome::Failed { .. } => RecoveryVerdict::LeftUncertain,
             });
         }
-        let verdict = if target.digest() == Some(desired) {
+        // The new one was in place already, or the file was to go: what the user saw goes, as without the cut.
+        if is_desired(&target) || desired.is_none() {
+            match inspect_displaced(ops, CommitSlot::Aside, &record.expected) {
+                Ok((_, m, false)) if !m.is_conflict() => ops.remove(CommitSlot::Aside),
+                Ok(_) => {}
+                Err(_) => return Some(RecoveryVerdict::LeftUncertain),
+            }
+        }
+        let verdict = if is_desired(&target) {
             RecoveryVerdict::AppliedCleaned
         } else if target.digest().is_some() && target.digest() == aside.digest() {
             restore_verdict
@@ -791,41 +926,34 @@ pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<Reco
     }
 
     if matches!(staged, TargetState::Absent) {
-        let verdict = if target.digest() == Some(desired) {
-            RecoveryVerdict::AppliedCleaned
-        } else {
-            RecoveryVerdict::NotAppliedCleaned
-        };
+        let verdict =
+            if is_desired(&target) { RecoveryVerdict::AppliedCleaned } else { RecoveryVerdict::NotAppliedCleaned };
         return Some(verdict);
     }
 
-    if target.digest() == Some(desired) {
-        let Ok((displaced, m)) = inspect_for_match(ops, CommitSlot::Staged, &record.expected) else {
+    if is_desired(&target) {
+        let Ok((displaced, m, is_open)) = inspect_displaced(ops, CommitSlot::Staged, &record.expected) else {
             return Some(RecoveryVerdict::LeftUncertain);
         };
         if !m.is_conflict() {
-            ops.remove(CommitSlot::Staged);
-            return Some(if ops.sync_directory().is_ok() {
-                RecoveryVerdict::AppliedCleaned
-            } else {
-                RecoveryVerdict::LeftUncertain
+            let kept = let_go(ops, CommitSlot::Staged, is_open);
+            return Some(match ops.sync_directory() {
+                Err(_) => RecoveryVerdict::LeftUncertain,
+                Ok(()) if kept.is_some() => RecoveryVerdict::AppliedKept,
+                Ok(()) => RecoveryVerdict::AppliedCleaned,
             });
         }
         return Some(
             match rollback_swap(
                 ops,
-                Some(desired.clone()),
+                desired.cloned(),
                 target.identity(),
                 displaced.digest().cloned(),
                 displaced.identity(),
             ) {
                 RollbackResult::Restored => {
-                    ops.remove(CommitSlot::Staged);
-                    if ops.sync_directory().is_ok() {
-                        RecoveryVerdict::ConflictRecovered
-                    } else {
-                        RecoveryVerdict::LeftUncertain
-                    }
+                    let verdict = end_with(ops, record, RecoveryVerdict::ConflictRecovered);
+                    if ops.sync_directory().is_ok() { verdict } else { RecoveryVerdict::LeftUncertain }
                 }
                 RollbackResult::Superseded => end_with(ops, record, RecoveryVerdict::ConflictRecovered),
                 RollbackResult::Uncertain(_) => RecoveryVerdict::LeftUncertain,
@@ -838,7 +966,7 @@ pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<Reco
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
 
@@ -863,8 +991,12 @@ mod tests {
         unsupported_exchange: bool,
         fail_placeholder: bool,
         on_exchange: RefCell<Vec<ExchangeHook>>,
+        /// What another program does right before and right after the file is moved aside.
+        around_the_move: RefCell<[Option<ExchangeHook>; 2]>,
         next_id: RefCell<u64>,
         removed_log: RefCell<Vec<CommitSlot>>,
+        /// Another program has what came out of the place of the file open.
+        is_open: Cell<bool>,
     }
 
     impl MemOps {
@@ -876,8 +1008,10 @@ mod tests {
                 unsupported_exchange: false,
                 fail_placeholder: false,
                 on_exchange: RefCell::new(Vec::new()),
+                around_the_move: RefCell::default(),
                 next_id: RefCell::new(90),
                 removed_log: RefCell::new(Vec::new()),
+                is_open: Cell::new(false),
             }
         }
 
@@ -887,6 +1021,22 @@ mod tests {
                 CommitSlot::Staged => &self.staged,
                 CommitSlot::Aside => &self.aside,
             }
+        }
+
+        fn another(&self, moment: usize) {
+            let hook = self.around_the_move.borrow_mut()[moment].take();
+            hook.into_iter().for_each(|hook| hook(self));
+        }
+
+        fn link(&self, slot: CommitSlot) -> HardLinkResult {
+            if !matches!(*self.target.borrow(), TargetState::Absent) {
+                return HardLinkResult::AlreadyExists;
+            }
+            if self.unsupported_exchange {
+                return HardLinkResult::Unsupported;
+            }
+            *self.target.borrow_mut() = self.slot(slot).borrow().clone();
+            HardLinkResult::Linked
         }
     }
 
@@ -913,22 +1063,20 @@ mod tests {
             ExchangeResult::Swapped
         }
         fn move_target_to_aside(&self) -> MoveAsideResult {
+            self.another(0);
             if matches!(*self.target.borrow(), TargetState::Absent) {
                 return MoveAsideResult::TargetMissing;
             }
             let old = std::mem::replace(&mut *self.target.borrow_mut(), TargetState::Absent);
             *self.aside.borrow_mut() = old;
+            self.another(1);
             MoveAsideResult::Moved
         }
         fn hard_link_staged(&self) -> HardLinkResult {
-            if !matches!(*self.target.borrow(), TargetState::Absent) {
-                return HardLinkResult::AlreadyExists;
-            }
-            if self.unsupported_exchange {
-                return HardLinkResult::Unsupported;
-            }
-            *self.target.borrow_mut() = self.staged.borrow().clone();
-            HardLinkResult::Linked
+            self.link(CommitSlot::Staged)
+        }
+        fn hard_link_aside(&self) -> HardLinkResult {
+            self.link(CommitSlot::Aside)
         }
         fn create_empty_placeholder(&self) -> PlaceholderResult {
             if self.fail_placeholder {
@@ -951,6 +1099,9 @@ mod tests {
         fn remove(&self, slot: CommitSlot) {
             self.removed_log.borrow_mut().push(slot);
             *self.slot(slot).borrow_mut() = TargetState::Absent;
+        }
+        fn is_open_to_write(&self, _: CommitSlot) -> bool {
+            self.is_open.get()
         }
         fn sync_directory(&self) -> Result<(), FileFailure> {
             Ok(())
@@ -1033,6 +1184,112 @@ mod tests {
         assert_eq!(*ops.staged.borrow(), TargetState::Absent);
     }
 
+    /// However many write while a save is on its way, and however it is taken back: what came out of the place of the file
+    /// is there again or beside it, also what the user saw, which a program may have open. Only the own copy goes.
+    #[test]
+    fn a_version_of_somebody_else_is_never_removed_by_a_save() {
+        let writes = |number, text: &'static str| -> ExchangeHook {
+            Box::new(move |ops: &MemOps| *ops.target.borrow_mut() = reg(number, text))
+        };
+        let seen = ExpectedTarget::present_digest(rev("one"), None);
+        let ends = |ops: &MemOps| {
+            let CommitOutcome::Changed { unproven, .. } = commit_target(ops, &seen, &rev("mine"), id(10)) else {
+                panic!("somebody else came first");
+            };
+            let says = |state: &RefCell<TargetState>| state.borrow().digest().cloned();
+            (unproven, [says(&ops.target), says(&ops.staged), says(&ops.aside)])
+        };
+        let (there, kept) = (|text: &str| Some(rev(text)), UnprovenWindow::DisplacedVersionKept);
+
+        // Before each of the three exchanges.
+        let ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+        ops.on_exchange.borrow_mut().extend([writes(2, "theirs"), writes(3, "later"), writes(4, "last")]);
+        assert_eq!(ends(&ops), (vec![kept], [there("last"), there("later"), None]));
+        // The second one says the same as the first, or removes the file.
+        let ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+        ops.on_exchange.borrow_mut().extend([writes(2, "theirs"), writes(3, "theirs")]);
+        assert_eq!(ends(&ops), (vec![kept], [there("theirs"), there("theirs"), None]));
+        let ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+        let removes: ExchangeHook = Box::new(|ops| *ops.target.borrow_mut() = TargetState::Absent);
+        ops.on_exchange.borrow_mut().extend([writes(2, "theirs"), removes]);
+        assert_eq!(ends(&ops), (vec![kept], [None, there("theirs"), None]));
+        // The own copy goes when it came back, unless somebody opened it while it was at the place of the file.
+        for is_open in [false, true] {
+            let ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+            ops.is_open.set(is_open);
+            ops.on_exchange.borrow_mut().push(writes(2, "theirs"));
+            let (unproven, own) = if is_open { (vec![kept], there("mine")) } else { (Vec::new(), None) };
+            assert_eq!(ends(&ops), (unproven, [there("theirs"), own, None]));
+        }
+
+        // Where nothing can be exchanged: before the file is moved aside, and right after it.
+        let gap = UnprovenWindow::NonExchangePlaceholderGap;
+        for (hooks, unproven, left) in [
+            ([Some(writes(2, "theirs")), Some(writes(3, "later"))], vec![gap, kept], ["later", "theirs"]),
+            ([Some(writes(2, "theirs")), Some(writes(3, "theirs"))], vec![gap, kept], ["theirs", "theirs"]),
+            ([None, Some(writes(3, "later"))], vec![gap, kept], ["later", "one"]),
+        ] {
+            let mut ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+            (ops.unsupported_exchange, ops.around_the_move) = (true, RefCell::new(hooks));
+            let [target, aside] = left.map(there);
+            assert_eq!(ends(&ops), (unproven, [target, None, aside]));
+        }
+    }
+
+    /// Another program has the file open while it is saved. What it writes from then on goes into the version that came
+    /// out, which stays: with either way to put the new one in place, and when the save was cut off right after that.
+    #[test]
+    fn a_version_a_program_can_still_write_into_stays_when_another_took_its_place() {
+        let seen = ExpectedTarget::present_digest(rev("one"), None);
+        let says = |ops: &MemOps| [&ops.target, &ops.staged, &ops.aside].map(|state| state.borrow().digest().cloned());
+        let there = |text: &str| (!text.is_empty()).then(|| rev(text));
+        for is_plain in [false, true] {
+            for is_open in [false, true] {
+                let mut ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+                (ops.unsupported_exchange, ops.is_open) = (is_plain, Cell::new(is_open));
+                let gap = is_plain.then_some(UnprovenWindow::NonExchangePlaceholderGap);
+                let kept = is_open.then_some(UnprovenWindow::DisplacedVersionKept);
+                let unproven = gap.into_iter().chain(kept).collect();
+                let saved = CommitOutcome::Saved { new_identity: id(10), unproven };
+                assert_eq!(commit_target(&ops, &seen, &rev("mine"), id(10)), saved, "{is_plain} {is_open}");
+                let one = if is_open { "one" } else { "" };
+                let left = if is_plain { ["mine", "", one] } else { ["mine", one, ""] };
+                assert_eq!(says(&ops), left.map(there), "{is_plain} {is_open}");
+
+                let [staged, aside] =
+                    if is_plain { [TargetState::Absent, reg(1, "one")] } else { [reg(1, "one"), TargetState::Absent] };
+                let ops = MemOps::new(reg(10, "mine"), staged, aside);
+                ops.is_open.set(is_open);
+                let verdict = if is_open { RecoveryVerdict::AppliedKept } else { RecoveryVerdict::AppliedCleaned };
+                assert_eq!(recover_commit(&ops, &of_a_save()), Some(verdict), "{is_plain} {is_open}");
+                assert_eq!(says(&ops), left.map(there), "{is_plain} {is_open}");
+
+                // It goes by itself when that program lets go of it and wrote nothing.
+                let over = CommitRecord { over: Some(KeptAs::StillOpen), ..of_a_save() };
+                assert_eq!(recover_commit(&ops, &over), Some(verdict), "{is_plain} {is_open}");
+                ops.is_open.set(false);
+                assert_eq!(recover_commit(&ops, &over), Some(RecoveryVerdict::AppliedCleaned));
+                assert_eq!(says(&ops), ["mine", "", ""].map(there), "{is_plain} {is_open}");
+            }
+        }
+    }
+
+    /// What is recorded of a save of "mine" over "one".
+    fn of_a_save() -> CommitRecord {
+        CommitRecord {
+            id: String::from("1"),
+            root: CanonicalDirectory::new("/repo").unwrap(),
+            path: String::from("a.txt"),
+            kind: CommitKind::Save,
+            staged_name: String::from(".codepuppy-stage-1"),
+            aside_name: String::from(".codepuppy-aside-1"),
+            expected: ExpectedTarget::present_digest(rev("one"), None),
+            desired: Some(rev("mine")),
+            was_mountpoint: false,
+            over: None,
+        }
+    }
+
     #[test]
     fn non_exchange_placeholder_protocol_records_single_window_and_frees_staged_before_restore() {
         let mut ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
@@ -1087,7 +1344,7 @@ mod tests {
             expected: ExpectedTarget::present_digest(rev("one"), None),
             desired: Some(rev("mine")),
             was_mountpoint: false,
-            is_over: false,
+            over: None,
         };
         let journal = CommitJournal::new(vec![rec.clone()]);
         assert_eq!(CommitJournal::decode(&journal.encode()), Some(journal));
@@ -1102,36 +1359,95 @@ mod tests {
         assert_eq!(*ops.aside.borrow(), TargetState::Absent);
     }
 
-    /// Whatever became of the file: only the copy that is known to be somewhere else goes.
+    /// Another program writes at every moment of a removal: only what the user saw goes.
     #[test]
-    fn a_copy_goes_only_when_what_it_holds_is_somewhere_else() {
-        use RecoveryVerdict::{AppliedCleaned, ConflictKept, ConflictRecovered, NotAppliedCleaned};
+    fn a_removal_takes_only_what_was_seen_and_leaves_what_another_program_wrote() {
+        let seen = ExpectedTarget::present_digest(rev("one"), None);
+        let writes = |text: &'static str| -> Option<ExchangeHook> {
+            Some(Box::new(move |ops: &MemOps| *ops.target.borrow_mut() = reg(7, text)))
+        };
+        for is_plain in [false, true] {
+            let removed = |hooks| {
+                let mut ops = MemOps::new(reg(1, "one"), TargetState::Absent, TargetState::Absent);
+                (ops.unsupported_exchange, ops.around_the_move) = (is_plain, RefCell::new(hooks));
+                let out = remove_target(&ops, &seen);
+                (out, [&ops.target, &ops.aside].map(|state| state.borrow().digest().cloned()))
+            };
+            let left = |target: &str| [(!target.is_empty()).then(|| rev(target)), None];
+            let gone = CommitOutcome::Saved { new_identity: None, unproven: Vec::new() };
+            let changed = |unproven| CommitOutcome::Changed { match_kind: TargetMatch::OtherContent, unproven };
+            assert_eq!(removed([None, None]), (gone.clone(), left("")));
+            assert_eq!(removed([writes("theirs"), None]), (changed(Vec::new()), left("theirs")));
+            assert_eq!(removed([None, writes("new")]), (gone, left("new")), "one that is made anew stays");
+            let kept = changed(vec![UnprovenWindow::DisplacedVersionKept]);
+            let both = ["later", "theirs"].map(|text| Some(rev(text)));
+            assert_eq!(removed([writes("theirs"), writes("later")]), (kept, both), "and so does one before it");
+        }
+        let ops = MemOps::new(reg(2, "two"), TargetState::Absent, TargetState::Absent);
+        assert!(matches!(remove_target(&ops, &seen), CommitOutcome::Changed { .. }));
+        assert_eq!(*ops.target.borrow(), reg(2, "two"), "it was another one before the press arrived");
+    }
+
+    /// The program ended while a file was being removed: it is there again, and what was written since stays.
+    #[test]
+    fn a_removal_that_was_cut_short_puts_the_file_back() {
+        use RecoveryVerdict::{ConflictKept, ConflictRecovered, NotAppliedCleaned};
         let record = CommitRecord {
             id: String::from("1"),
             root: CanonicalDirectory::new("/repo").unwrap(),
             path: String::from("a.txt"),
-            kind: CommitKind::Save,
+            kind: CommitKind::GitRestore,
             staged_name: String::from(".codepuppy-stage-1"),
             aside_name: String::from(".codepuppy-aside-1"),
             expected: ExpectedTarget::present_digest(rev("one"), None),
-            desired: Some(rev("mine")),
+            desired: None,
             was_mountpoint: false,
-            is_over: false,
+            over: None,
         };
+        let state = |number, text: &str| if text.is_empty() { TargetState::Absent } else { reg(number, text) };
+        // The file and what was moved aside; then the verdict and what is left.
+        for (before, verdict, after) in [
+            (["", "one"], NotAppliedCleaned, ["one", ""]),
+            (["", "theirs"], ConflictRecovered, ["theirs", ""]),
+            (["one", "one"], NotAppliedCleaned, ["one", ""]),
+            (["new", "one"], ConflictRecovered, ["new", ""]),
+            (["new", "theirs"], ConflictKept, ["new", "theirs"]),
+            (["theirs", "theirs"], ConflictKept, ["theirs", "theirs"]),
+            (["", ""], NotAppliedCleaned, ["", ""]),
+            (["one", ""], NotAppliedCleaned, ["one", ""]),
+        ] {
+            let ops = MemOps::new(state(1, before[0]), TargetState::Absent, state(3, before[1]));
+            assert_eq!(recover_commit(&ops, &record), Some(verdict), "{before:?}");
+            let left = [&ops.target, &ops.aside].map(|state| state.borrow().digest().cloned());
+            assert_eq!(left, after.map(|text| (!text.is_empty()).then(|| rev(text))), "{before:?}");
+        }
+        // It was linked back to its place and is still aside too: one file, which keeps the name it had.
+        let ops = MemOps::new(reg(1, "theirs"), TargetState::Absent, reg(1, "theirs"));
+        assert_eq!(recover_commit(&ops, &record), Some(ConflictRecovered));
+        assert_eq!((&*ops.target.borrow(), &*ops.aside.borrow()), (&reg(1, "theirs"), &TargetState::Absent));
+    }
+
+    /// Whatever became of the file: only the own copy goes, and what a save that was through took the place of. The rest
+    /// stays until the file holds it and nobody can write into it any more.
+    #[test]
+    fn a_copy_that_came_from_the_place_of_the_file_goes_only_when_nothing_can_be_lost_with_it() {
+        use RecoveryVerdict::{AppliedCleaned, AppliedKept, ConflictKept, ConflictRecovered, NotAppliedCleaned};
+        let record = of_a_save();
         // The file, the copy that was staged and the one that was moved aside; then the verdict and what is left.
         let cases = [
             (["mine2", "theirs", ""], ConflictKept, ["mine2", "theirs", ""]),
             (["one", "theirs", ""], ConflictKept, ["one", "theirs", ""]),
             (["", "theirs", ""], ConflictKept, ["", "theirs", ""]),
             (["mine2", "mine", "theirs"], ConflictKept, ["mine2", "", "theirs"]),
-            (["mine", "", "theirs"], ConflictKept, ["mine", "", "theirs"]),
+            (["mine", "", "theirs"], AppliedKept, ["mine", "", "theirs"]),
             (["mine", "theirs", ""], ConflictRecovered, ["theirs", "", ""]),
             (["", "mine", "theirs"], ConflictRecovered, ["theirs", "", ""]),
-            (["theirs", "theirs", ""], NotAppliedCleaned, ["theirs", "", ""]),
+            (["theirs", "theirs", ""], ConflictKept, ["theirs", "theirs", ""]),
             (["theirs", "mine", ""], NotAppliedCleaned, ["theirs", "", ""]),
-            (["mine2", "one", ""], NotAppliedCleaned, ["mine2", "", ""]),
-            (["mine2", "mine", "one"], ConflictRecovered, ["mine2", "", ""]),
+            (["mine2", "one", ""], ConflictKept, ["mine2", "one", ""]),
+            (["mine2", "mine", "one"], ConflictKept, ["mine2", "", "one"]),
             (["mine", "one", ""], AppliedCleaned, ["mine", "", ""]),
+            (["mine", "", "one"], AppliedCleaned, ["mine", "", ""]),
         ];
         let state = |number, text: &str| if text.is_empty() { TargetState::Absent } else { reg(number, text) };
         let says = |state: &RefCell<TargetState>| state.borrow().digest().cloned();
@@ -1140,11 +1456,23 @@ mod tests {
             let after = after.map(|text| (!text.is_empty()).then(|| rev(text)));
             assert_eq!(recover_commit(&ops, &record), Some(verdict), "{before:?}");
             assert_eq!([says(&ops.target), says(&ops.staged), says(&ops.aside)], after, "{before:?}");
-            if verdict == ConflictKept {
-                let over = CommitRecord { is_over: true, ..record.clone() };
-                assert_eq!(recover_commit(&ops, &over), Some(ConflictKept), "{before:?}");
-                *ops.target.borrow_mut() = reg(4, "theirs");
-                assert_eq!(recover_commit(&ops, &over), Some(ConflictRecovered), "{before:?}: taken over");
+            let as_what = match verdict {
+                ConflictKept => Some(KeptAs::Conflict),
+                AppliedKept => Some(KeptAs::StillOpen),
+                _ => None,
+            };
+            if as_what.is_some() {
+                let over = CommitRecord { over: as_what, ..record.clone() };
+                let copy = after[1].clone().or(after[2].clone());
+                *ops.target.borrow_mut() = reg(4, "something else");
+                assert_eq!(recover_commit(&ops, &over), Some(verdict), "{before:?}");
+                *ops.target.borrow_mut() = TargetState::regular(id(4), 1, copy.clone().unwrap());
+                ops.is_open.set(true);
+                assert_eq!(recover_commit(&ops, &over), Some(verdict), "{before:?}: taken over, and still open");
+                assert_eq!(says(&ops.staged).or(says(&ops.aside)), copy);
+                ops.is_open.set(false);
+                let gone = if verdict == AppliedKept { AppliedCleaned } else { ConflictRecovered };
+                assert_eq!(recover_commit(&ops, &over), Some(gone), "{before:?}: taken over");
                 assert_eq!((says(&ops.staged), says(&ops.aside)), (None, None));
             }
         }

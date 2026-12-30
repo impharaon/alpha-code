@@ -42,7 +42,8 @@ use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_desktop::application::approval_desk::ApprovalError;
+use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
 use codepuppy_engine::ConnectorState;
 use codepuppy_ui::components::{Text, open_key};
 use codepuppy_ui::host::Runtime;
@@ -717,11 +718,11 @@ fn a_finished_subagent_never_lets_a_later_step_leave_the_fence() {
     run.quits();
 }
 
-/// `once`: one approval and one unfence grant apply only to their own call; replaying a settled card from a second
-/// window settles nothing and never unfences a second outside write; an unregistered command subtask and a timed-out
-/// outside-write approval both remain fenced.
-/// Stand-in note: local model gateway scripts the calls; real packaged engine, Seatbelt sandbox, and approval desk
-/// enforce single settlement, call registration, and the five-minute approval deadline.
+/// `once`: a permission is one call's and is given once. Two windows show the same card. The first answer counts,
+/// also where the other window says the opposite, and an old card that is answered again lets no other call out of
+/// the fence: whoever pressed it hears that it was answered before. What a command has a subagent do was never
+/// registered, and a card nobody answers in its five minutes allows nothing: both stay in the fence.
+/// Played: the model. The engine, its fence and the desk that settles a card are those of the package.
 #[test]
 #[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
 fn one_answer_and_one_call_leave_the_fence_once() {
@@ -739,18 +740,35 @@ fn one_answer_and_one_call_leave_the_fence_once() {
     let first_out = bench.beside.join("first-out.txt");
     first.does(&[&[notes("", &first_out)]]);
 
-    // 2. Two windows see one approval card; first window settles it once, second window replays stale allow-once while
-    // a second outside write waits — replay produces zero extra settlements and never lets the second write out.
+    // 2. Two windows show one card. Refused in the first one and allowed in the second, before that one was drawn again:
+    // the refusal was first, and the command never runs. The card goes from the second window by itself then, and a press
+    // is handed on only to a button that is still there. So this one is no answer, and nobody is told that it came late.
     let mut second = first.beside();
     second.joins(&first);
     first.picks(PermissionTier::Ask);
+    let host = first.chat.host.clone();
+    let settled = || host.permissions_snapshot().receipts.len();
+    let decided_before = settled();
+    let refused_in = bench.project().join("refused-in.txt");
+    first.types(&tools_of(&[&[notes("", &refused_in)]]), "conversation/send");
+    first.wait("the card to refuse", |rt| element(rt, &card("deny")).is_some());
+    second.wait("the same card", |rt| element(rt, &card("allow-once")).is_some());
+    press_only(&mut first.rt, &card("deny"));
+    press(&mut second.rt, &card("allow-once"));
+    assert!(element(&second.rt, &card("allow-once")).is_none(), "its card goes as the first window answered");
+    let chat = Rc::clone(&first.chat);
+    first.wait("the end of the refused turn", |_| host.pending_approvals().is_empty() && chat.is_idle());
+    assert_eq!((settled(), lines_of(&refused_in)), (decided_before, 0), "the refusal was first and holds");
+
+    // Allowed once in the first window. The second one still shows that card while another call wants to write outside,
+    // and allows it then. The card of that call has the same button in the same place, so the press arrives: it is for
+    // the card that was seen, nothing is settled a second time, the other call is not let out, and the window says why.
     let once_in = bench.project().join("once-in.txt");
     let once_told = tools_of(&[&[notes("", &once_in)]]);
     first.types(&once_told, "conversation/send");
-    first.wait("the card in first window", |rt| element(rt, &card("allow-once")).is_some());
-    second.wait("the card in second window", |rt| element(rt, &card("allow-once")).is_some());
+    first.wait("the card in the first window", |rt| element(rt, &card("allow-once")).is_some());
     let old_req = first.chat.waiting().remove(0).request;
-    let decided_before = first.chat.host.permissions_snapshot().receipts.len();
+    second.wait("the card in the second window", |rt| element(rt, &card("allow-once")).is_some());
     press(&mut first.rt, &card("allow-once"));
     first.is_asked(&once_told);
 
@@ -758,21 +776,23 @@ fn one_answer_and_one_call_leave_the_fence_once() {
     let replayed_out = bench.beside.join("replayed-out.txt");
     let replayed_told = tools_of(&[&[("write", json!({ "path": replayed_out, "content": "replayed\n" }))]]);
     first.types(&replayed_told, "conversation/send");
-    let host = first.chat.host.clone();
     let asked = || host.pending_approvals().into_iter().map(|one| one.request).collect::<Vec<_>>();
     first.wait("the second outside-write card", |rt| {
         element(rt, &card("allow-once")).is_some() && asked().len() == 1 && asked()[0] != old_req
     });
     assert!(element(&second.rt, &card("allow-once")).is_some(), "second window still shows the settled card");
     press(&mut second.rt, &card("allow-once"));
+    let late = host.job_error(id_of(&second.rt));
+    assert_eq!(late, Some(HostError::Approval(ApprovalError::Unknown)), "the later answer is told so");
     for _ in 0..50 {
         refresh(&mut first.rt);
         refresh(&mut second.rt);
         std::thread::sleep(Duration::from_millis(20));
     }
-    let settlements = first.chat.host.permissions_snapshot().receipts.len() - decided_before;
+    let settlements = settled() - decided_before;
     let replayed_before_deny = replayed_out.exists();
     first.is_asked(&replayed_told);
+    assert_eq!((lines_of(&refused_in), lines_of(&once_in)), (0, 1), "what the two cards were about");
 
     // 3. Unregistered command subtask inside an unsandboxed chat stays fenced.
     first.picks(PermissionTier::FullUnsandboxed);
@@ -807,7 +827,7 @@ fn one_answer_and_one_call_leave_the_fence_once() {
         "timedOut.outsideWritten": timed_out.exists(),
         "settlements": settlements,
     });
-    let seen = "无沙盒首次已登记调用写项目外；双窗口同看一张卡，首窗允许一次后再发起项目外写入等待时，次窗重放旧卡核对结算仅 1 次且未落盘；无沙盒会话内未登记命令子任务写项目外受阻；项目外写入卡无人应答满五分钟超时不落盘。";
+    let seen = "无沙盒对话里已登记的调用写项目外；两个窗口同看一张卡，第一个窗口拒绝后，第二个窗口上的卡片随即自己消失，这时在上面按的“允许一次”不算回答，命令没有运行；再同看一张卡，允许一次后另一项项目外写入正在等待，第二个窗口在旧卡片上再按“允许一次”，被告知这个请求已经处理过；无沙盒对话里没有登记的命令子任务写项目外；项目外写入的卡片五分钟没人回答。";
     counted("one_answer_and_one_call_leave_the_fence_once", "once", [PermissionTier::FullUnsandboxed; 2], seen, &facts);
     first.chat.host.close_window(id_of(&second.rt));
     first.quits();

@@ -140,6 +140,7 @@ fn asked(tool: FirstPartyCloudTool) -> CloudToolCall {
         kind: None,
         folder: CanonicalDirectory::new("/tmp").unwrap(),
         session: None,
+        run: None,
     });
     call
 }

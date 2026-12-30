@@ -6,6 +6,7 @@
 //! page of a view for the platform. Here they meet. Every question to the engine waits on a thread of its own: one may be
 //! about a tool the user is asked about first.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -30,7 +31,7 @@ use codepuppy_preview::{
 };
 
 use super::engine::{EngineDemand, LazyEngine};
-use crate::application::connector_apps::ConnectorAppsPort;
+use crate::application::ConnectorAppsPort;
 use crate::runtime::lock;
 
 /// What a connector is asked for when it only has to run. It has nothing by this name, and says so.
@@ -324,14 +325,15 @@ impl ConnectorApps {
 
     // ── the tasks ────────────────────────────────────────────────────────────────────────────
 
-    /// Asks the engine of `generation` for the tasks of `chat`.
-    fn look_for_tasks(self: &Arc<Self>, generation: EngineGeneration, chat: &SessionId) {
+    /// Asks the engine of `generation` for the tasks of `chat`. Returns whether it said which those are.
+    fn look_for_tasks(self: &Arc<Self>, generation: EngineGeneration, chat: &SessionId) -> bool {
         let question = ConnectorQuestion::Tasks { session: chat.as_str().to_owned() };
         let tasks = self.ask_running(generation, &question);
-        let Some(tasks) = tasks.and_then(|tasks| tasks.read_as::<Vec<ConnectorTask>>()) else { return };
+        let Some(tasks) = tasks.and_then(|tasks| tasks.read_as::<Vec<ConnectorTask>>()) else { return false };
         for task in tasks {
             self.is_told(generation, task);
         }
+        true
     }
 
     /// The engine of `generation` has `task`, which the user may want ended.
@@ -355,8 +357,12 @@ impl ConnectorApps {
                     lock(&apps.state).tasks.end_answered(&task, is_told);
                 }
                 EndStep::TakeUp { session } => {
-                    let has_it = SessionId::new(session).is_ok_and(|chat| apps.takes_up(&task, &chat));
-                    lock(&apps.state).tasks.is_taken_up(&task, has_it);
+                    let answered = SessionId::new(session).ok().and_then(|chat| apps.takes_up(&task, &chat));
+                    if answered.is_none() {
+                        // It may take a moment until anybody knows that the engine is lost: at once it would be asked again.
+                        thread::sleep(LOOKS);
+                    }
+                    lock(&apps.state).tasks.is_taken_up(&task, answered);
                 }
             }
             apps.is_news();
@@ -368,18 +374,25 @@ impl ConnectorApps {
         }
     }
 
-    /// Has an engine take up the task `id` of `chat`, one that is started for it if none runs. Returns whether it has it.
-    fn takes_up(self: &Arc<Self>, id: &str, chat: &SessionId) -> bool {
+    /// Has an engine take up the task `id` of `chat`, one that is started for it if none runs. Returns the engine that said
+    /// whether it has it, and `None` where that was lost before or none could be asked.
+    fn takes_up(self: &Arc<Self>, id: &str, chat: &SessionId) -> Option<EngineGeneration> {
         let demand = EngineDemand::user("conversation.connector");
         let open = |engine: &EngineConnectionHandle| (engine.identity().key.generation, engine.open_folder_of(chat));
-        let Some((generation, Ok(_))) = self.engine.on_connection(demand, open) else { return false };
+        let (generation, opened) = self.engine.on_connection(demand, open)?;
+        if let Err(error) = opened {
+            return (!error.may_pass()).then_some(generation);
+        }
         let is_known = || lock(&self.state).tasks.is_of(id, generation);
+        let runs = || self.engine.running_generation() == Some(generation);
+        let has_answered = Cell::new(false);
         let looks = || {
-            self.look_for_tasks(generation, chat);
+            has_answered.set(self.look_for_tasks(generation, chat));
             is_known().then_some(())
         };
-        self.patiently(generation, || !is_known(), looks);
-        is_known()
+        self.patiently(generation, || runs() && !is_known(), looks);
+        // A new engine may have no tasks yet: what it said counts once it was asked for long enough.
+        (is_known() || has_answered.get() && runs()).then_some(generation)
     }
 
     /// Has the connector of `task` run, which the engine of `generation` has open in `directory`.
@@ -434,7 +447,7 @@ impl ConnectorAppsPort for SharedApps {
         let mut state = lock(&self.0.state);
         if let Some(generation) = state.tasks.reads(chat.as_str(), runs) {
             let chat = chat.clone();
-            self.0.beside("tasks", move |apps| apps.look_for_tasks(generation, &chat));
+            self.0.beside("tasks", move |apps| _ = apps.look_for_tasks(generation, &chat));
         }
         state.tasks.of(chat.as_str())
     }
@@ -451,6 +464,7 @@ impl ConnectorAppsPort for SharedApps {
 
     fn end_task(&self, id: &str) {
         if lock(&self.0.state).tasks.end(id) {
+            self.0.is_news();
             self.0.ends(id);
         }
     }

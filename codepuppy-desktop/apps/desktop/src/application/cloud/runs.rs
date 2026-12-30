@@ -4,14 +4,13 @@
 
 use std::path::Path;
 
-use codepuppy_automation::JobWaiter;
-use codepuppy_cloud::delivery::{DeliveryOrder, RunDelivery, RunReturn, deliver_answer, deliver_run_files};
-use codepuppy_cloud::{Attempt, DueRun, Errand, Heard, MadeFile};
+use codepuppy_cloud::delivery::{DeliveryOrder, RunDelivery, deliver_answer, deliver_run_files};
+use codepuppy_cloud::{Attempt, DueRun, Errand, Heard, MadeFile, TakingEngine};
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::runs::RunFolder;
 
 use super::*;
-use crate::application::receipts::nothing;
+use crate::runtime::lock_at_once;
 
 /// The files of a run that were saved, and what became of the others.
 #[derive(Default)]
@@ -95,43 +94,37 @@ impl HostCore {
             | self.ask_admissions()
             | self.fetch_files(&jobs, account.as_ref())
             | self.look_at_tasks(&jobs, account.as_ref())
-            | self.tell_of_returns(&jobs, account.as_ref())
+            | self.give_back(&jobs, account.as_ref())
     }
 
-    /// Has the engine that runs take the tasks that are back to the chats that ordered them, as far as those go on.
-    fn tell_of_returns(&mut self, jobs: &CloudJobService, account: Option<&AccountId>) -> bool {
-        let running = self.server.engine().cloned().zip(self.server.live());
-        // Whether a chat is that of a run shows once those are read.
-        let Some(((engine, live), account)) = running.zip(account).filter(|_| self.automations().is_read()) else {
-            return false;
-        };
-        let generation = live.generation;
-        let back = self.cloud.follower.back(jobs, account, generation);
-        let runs = self.automations().service();
-        let waiter = |back: &RunReturn| runs.map_or(JobWaiter::Chat, |runs| runs.waiter_of(&back.job));
-        let (over, back): (Vec<_>, Vec<_>) = back.into_iter().partition(|back| waiter(back) == JobWaiter::Nobody);
-        let of_runs = back.iter().filter(|back| waiter(back) == JobWaiter::Run).map(|back| back.session.clone());
-        let of_runs: BTreeSet<_> = of_runs.collect();
-        if !over.is_empty() {
-            let cloud = Arc::clone(&self.cloud.host);
-            let forget = move || {
-                over.iter().for_each(|back| cloud.returned(&back.job));
-                nothing::<CloudScope>()
+    /// Has the engine that runs given the tasks that are back ([`CloudJobService::back_due`]).
+    fn give_back(&mut self, jobs: &CloudJobService, account: Option<&AccountId>) -> bool {
+        let running = self.server.live().map(|live| live.generation);
+        let live = running.zip(self.server.engine()).and_then(|(generation, engine)| engine.live_of(generation));
+        let Some((generation, live)) = running.zip(live) else { return false };
+        let now = self.cloud.host.clock.monotonic();
+        let due = {
+            let engine = TakingEngine {
+                generation,
+                openings: &|folder| live.openings(folder),
+                is_unattended: &|session| live.is_told_unattended(session),
             };
-            self.submit(Job::on(LaneName::Host, forget).within(&[])).ok();
-        }
-        if back.is_empty() {
-            return false;
-        }
-        let tell = Job::on(LaneName::Engine, move || {
-            engine.tasks_came_back(generation, &back, &of_runs);
-            nothing::<CloudScope>()
+            // Not their copy for the pages: a run that just began is not in that yet, and would be taken for one that is
+            // over.
+            let automations = lock_at_once(self.automation.shared());
+            let goes_on = |run: &AutomationRunId| automations.as_ref()?.goes_on(run);
+            account.and_then(|account| self.cloud.follower.back_due(jobs, account, &engine, &goes_on, now))
+        };
+        let Some(due) = due else { return false };
+        let (jobs, storage) = (jobs.clone(), Arc::clone(&self.cloud.host.storage));
+        let give = Job::on(LaneName::Engine, move || {
+            jobs.give_back(&due, |back| live.gives_task(back), now, storage.as_ref());
+            Box::new(|own: &mut Own<'_, CloudScope>, _, _: &mut Effects| {
+                own.follower.ended(Errand::Back);
+                None
+            })
         });
-        let is_told = self.submit(tell.within(&[Scope::Account])).is_ok();
-        if !is_told {
-            self.cloud.follower.not_told();
-        }
-        is_told
+        self.begin(Errand::Back, give)
     }
 
     /// Has the cloud lane do `work` for the tasks of the account, unless that one leaves. Returns whether it takes it.
@@ -147,6 +140,11 @@ impl HostCore {
             settle(own, effects, found);
             None
         });
+        self.begin(errand, job)
+    }
+
+    /// Puts `job` on its way as that `errand` of the account, unless that one leaves. Returns whether its lane takes it.
+    fn begin(&mut self, errand: Errand, job: Job<CloudScope>) -> bool {
         let job = job.within(&[Scope::Account]).lost_untold();
         let is_begun = self.submit(job.if_lost(move |own, _, _| own.follower.ended(errand))).is_ok();
         if is_begun {
@@ -197,47 +195,43 @@ impl HostCore {
         })
     }
 
-    /// `job` is to end. That is on record before the cloud is told, and it is told until it has answered.
-    pub(in crate::application) fn stop_job(
-        &mut self,
-        window: Option<WindowId>,
-        job: CloudJobId,
-    ) -> Result<(), HostError> {
-        self.record_stop(window, job, false)
+    /// `job` is to end. That counts from now on, whatever comes of it meanwhile. It is on record before the cloud is
+    /// told, and that is told until it has answered.
+    pub(in crate::application) fn stop_job(&mut self, job: CloudJobId) -> Result<(), HostError> {
+        self.record_stop(job, false)
     }
 
     /// [`Self::stop_job`]; one that makes a transcript ends when nobody has its video attached any more.
-    pub(super) fn record_stop(
-        &mut self,
-        window: Option<WindowId>,
-        job: CloudJobId,
-        is_transcript: bool,
-    ) -> Result<(), HostError> {
+    pub(super) fn record_stop(&mut self, job: CloudJobId, is_transcript: bool) -> Result<(), HostError> {
         let jobs = self.cloud.host.readable()?;
         let Some(account) = self.cloud_account() else { return Ok(()) };
         if self.cloud.follower.is_stop_asked(&job) {
             return Ok(());
         }
-        let cloud = Arc::clone(&self.cloud.host);
+        let wished = match is_transcript {
+            false => jobs.want_stop(&job, &account),
+            true if self.cloud.host.held().transcripts.let_go(&job) => jobs.leave(&job, &account),
+            // It was attached again since.
+            true => return Ok(()),
+        };
+        wished.map_err(HostError::Cloud)?;
+        let storage = Arc::clone(&self.cloud.host.storage);
         let (asked, lost) = (job.clone(), job.clone());
-        let store = move || -> Settle<CloudScope> {
-            let storage = cloud.storage.as_ref();
-            let stored = match is_transcript {
-                false => jobs.want_stop(&asked, &account, storage),
-                true if cloud.held().transcripts.let_go(&asked) => jobs.leave(&asked, &account, storage),
-                // It was attached again since.
-                true => Ok(()),
-            };
+        let write = move || -> Settle<CloudScope> {
+            // What cannot be written now counts all the same, and is written with the next change.
+            jobs.flush(storage.as_ref()).ok();
             Box::new(move |own, _, effects| {
                 own.follower.stop_recorded(&asked);
                 effects.look_again(CloudEffect::FollowTasks);
-                stored.err().map(HostError::Cloud)
+                None
             })
         };
         // It is on record for that account whoever is signed in by then.
-        let store = Job::on(LaneName::Host, store).asked_in(window).within(&[]);
-        self.submit(store.if_lost(move |own, _, _| own.follower.stop_lost(&lost)))?;
-        self.cloud.follower.stop_asked(job);
+        let write = Job::on(LaneName::Host, write).within(&[]).lost_untold();
+        // A lane that takes no more leaves it to the next look, which writes it before it tells the cloud.
+        if self.submit(write.if_lost(move |own, _, _| own.follower.stop_lost(&lost))).is_ok() {
+            self.cloud.follower.stop_asked(job);
+        }
         Ok(())
     }
 
@@ -246,7 +240,7 @@ impl HostCore {
         let given_up = self.automations().unwanted_cloud_jobs();
         let runs = self.cloud.host.read().zip(self.cloud_account()).filter(|_| !given_up.is_empty());
         for job in runs.map(|(jobs, account)| jobs.given_up(&account, &given_up)).unwrap_or_default() {
-            self.stop_job(None, job).ok();
+            self.stop_job(job).ok();
         }
     }
 }
@@ -351,55 +345,113 @@ mod tests {
         }
     }
 
+    /// The task `job_1` that somebody signed in ordered in the cloud, in the application of `core`.
+    struct Task {
+        jobs: CloudJobService,
+        account: Arc<AccountService>,
+        storage: Arc<MemCloudStorage>,
+        clock: ManualClock,
+    }
+
+    impl Task {
+        /// Ordered in the project `dir`, by the chat `session` where one did.
+        fn ordered(core: &mut HostCore, dir: &TempDir, session: Option<SessionId>) -> Self {
+            let now = UtcTimestamp::from_epoch_millis(1_765_000_000_000);
+            let account = Arc::clone(core.account.service().expect("composed host has account service"));
+            account.complete_sign_in(account.current_epoch(), grant(now)).unwrap();
+            core.credentials_used(None);
+            let (jobs, storage) = (CloudJobService::default(), Arc::new(MemCloudStorage(Mutex::default())));
+            let task = Self { jobs, account, storage, clock: ManualClock::starting_at(now) };
+            let order = codepuppy_cloud::TaskOrder {
+                kind: Some(String::from("research")),
+                folder: CanonicalDirectory::new(dir.0.to_str().unwrap()).unwrap(),
+                session,
+                run: None,
+            };
+            let call = CloudToolCall {
+                order: Some(order),
+                ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"research"}"#.to_vec())
+            };
+            let (limits, consents) = (codepuppy_cloud::CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+            task.hears(|ctx| task.jobs.dispatch(&call, &CloudRequestPlanner::new(&limits, &consents), ctx).unwrap());
+
+            core.cloud.set_storage(Arc::clone(&task.storage) as Arc<dyn codepuppy_cloud::CloudStoragePorts>);
+            Arc::get_mut(&mut core.cloud.host).unwrap().transport = Some(Arc::new(StaticTransport));
+            core.cloud.host.restored((Ok(task.jobs.clone()), None));
+            core.start.account_restored();
+            task
+        }
+
+        fn hears<T>(&self, of: impl FnOnce(&CloudContext<'_>) -> T) -> T {
+            let live = LiveEpoch::Account(Arc::clone(&self.account));
+            of(&CloudContext {
+                transport: &StaticTransport,
+                storage: self.storage.as_ref(),
+                ids: &SequentialIdMint::default(),
+                clock: &self.clock,
+                account: &live,
+            })
+        }
+
+        /// The cloud says that it is done.
+        fn is_done(&self) {
+            let status = json!({
+                "schema_version": 1, "job_id": "job_1", "status": "completed",
+                "result": { "finalAnswer": "ok" }, "error": null
+            });
+            self.hears(|ctx| self.jobs.record_status(status.to_string().as_bytes(), ctx)).unwrap();
+        }
+    }
+
+    /// The user presses its stop while the disk is slow, and what it made is here before that wish is written. The chat
+    /// does not go on with it, which would cost them another answer of the model.
+    #[test]
+    fn a_task_the_user_stops_does_not_come_back_to_its_chat_while_that_wish_waits_to_be_written() {
+        let dir = TempDir::new("stop-waits");
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(dir.0.clone()).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        for is_stopped in [false, true] {
+            let host = crate::desktop_host(&composition, None).unwrap();
+            let mut core = host.core.borrow_mut();
+            let task = Task::ordered(&mut core, &dir, Some(SessionId::new("ses_1").unwrap()));
+            let (disk, is_slow) = std::sync::mpsc::channel::<()>();
+            let slow = move || -> Settle<CloudScope> {
+                is_slow.recv().ok();
+                Box::new(|_, _, _| None)
+            };
+            core.submit(Job::on(LaneName::Host, slow)).unwrap();
+            let job = CloudJobId::new("job_1").unwrap();
+            if is_stopped {
+                core.stop_job(job.clone()).unwrap();
+            }
+            task.is_done();
+            let (epoch, now) = (task.account.current_epoch(), task.clock.monotonic());
+            let saved = task.hears(|ctx| {
+                task.jobs.attempted(&job, epoch, codepuppy_cloud::Attempt::Saved, now, ctx.account, ctx.storage)
+            });
+            assert_eq!(saved, Ok(()));
+            let engine = TakingEngine {
+                generation: codepuppy_contracts::entities::EngineGeneration::new(1),
+                openings: &|_| 1,
+                is_unattended: &|_| false,
+            };
+            let account = core.cloud_account().unwrap();
+            let due = core.cloud.follower.back_due(&task.jobs, &account, &engine, &|_| None, now);
+            assert_eq!(due.map_or(0, |due| due.go.len()), usize::from(!is_stopped));
+            drop(disk);
+        }
+    }
+
     #[test]
     fn follow_cloud_tasks_asks_may_begin_and_stops_when_ending() {
         let dir = TempDir::new("may-begin");
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(dir.0.clone()).unwrap() };
         let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
         let host = crate::desktop_host(&composition, None).unwrap();
-        let now = UtcTimestamp::from_epoch_millis(1_765_000_000_000);
         {
             let mut core = host.core.borrow_mut();
-            let account = Arc::clone(core.account.service().expect("composed host has account service"));
-            let epoch = account.current_epoch();
-            account.complete_sign_in(epoch, grant(now)).unwrap();
-            core.credentials_used(None);
-            let storage = Arc::new(MemCloudStorage(Mutex::default()));
-            let service = CloudJobService::default();
-            let clock = ManualClock::starting_at(now);
-            let ids = SequentialIdMint::default();
-            let live = LiveEpoch::Account(Arc::clone(&account));
-            let ctx = CloudContext {
-                transport: &StaticTransport,
-                storage: storage.as_ref(),
-                ids: &ids,
-                clock: &clock,
-                account: &live,
-            };
-            let limits = codepuppy_cloud::CheckedLimits::locked().unwrap();
-            let consents = UploadConsentLedger::new();
-            let planner = CloudRequestPlanner::new(&limits, &consents);
-            let order = codepuppy_cloud::TaskOrder {
-                kind: Some(String::from("research")),
-                folder: CanonicalDirectory::new(dir.0.to_str().unwrap()).unwrap(),
-                session: None,
-            };
-            let call = CloudToolCall {
-                order: Some(order),
-                ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"research"}"#.to_vec())
-            };
-            service.dispatch(&call, &planner, &ctx).unwrap();
-            let status = serde_json::to_vec(&json!({
-                "schema_version": 1, "job_id": "job_1", "status": "completed",
-                "result": { "finalAnswer": "ok" }, "error": null
-            }))
-            .unwrap();
-            service.record_status(&status, &ctx).unwrap();
-
-            core.cloud.set_storage(storage);
-            Arc::get_mut(&mut core.cloud.host).unwrap().transport = Some(Arc::new(StaticTransport));
-            core.cloud.host.restored((Ok(service), None));
-            core.start.account_restored();
+            let task = Task::ordered(&mut core, &dir, None);
+            task.is_done();
             core.kernel.is_ending = true;
             assert_eq!(core.may_begin(), Err(crate::application::begin::NotNow::Ending));
             assert!(
@@ -443,6 +495,7 @@ mod tests {
             kind: Some(String::from("research")),
             folder: CanonicalDirectory::new(dir.0.to_str().unwrap()).unwrap(),
             session: None,
+            run: None,
         };
         let call = CloudToolCall {
             order: Some(order),
@@ -576,6 +629,7 @@ mod tests {
             kind: Some(String::from("research")),
             folder: CanonicalDirectory::new(dir.0.to_str().unwrap()).unwrap(),
             session: None,
+            run: None,
         };
         let call = CloudToolCall {
             order: Some(order),

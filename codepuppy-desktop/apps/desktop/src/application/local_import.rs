@@ -49,10 +49,6 @@ impl DesktopHost {
             }),
             Err(_) => Err(refused()),
         };
-        let mut core = self.core.borrow_mut();
-        if let Err(error) = done {
-            core.windows.tell(window, error);
-        }
-        core.kernel.redraw();
+        self.core.borrow_mut().end_with(window, done);
     }
 }

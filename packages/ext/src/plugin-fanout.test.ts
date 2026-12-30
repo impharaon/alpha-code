@@ -170,6 +170,88 @@ describe("projectPluginContext:有效名已存在 ⇒ 拒绝;新名照常注册;
   })
 })
 
+// alpha-work#366:回调的抛错一出 transform,引擎就撤掉整个登记组(真 State 与真权限的用例在 plugin-host.test.ts)。守卫的每一条在这里各红各的。
+describe("projectPluginContext:每个 domain 的 transform 接住回调的抛错", () => {
+  /** 一个 domain:记住登记的回调,`rebuild` 像引擎的重建那样依次调用它们。 */
+  const domain = () => {
+    const callbacks: Array<(editor: unknown) => void> = []
+    const made = {
+      reloads: 0,
+      rebuild: () => callbacks.forEach((callback) => callback({})),
+      transform: async (callback: (editor: unknown) => void) => (callbacks.push(callback), { dispose: async () => {} }),
+      reload: async () => void (made.reloads += 1),
+    }
+    return made
+  }
+  const guardedOver = <C extends object>(base: C) => {
+    const errors: string[] = []
+    return {
+      errors,
+      context: projectPluginContext(
+        base as never,
+        (m) => void errors.push(m),
+        () => false,
+        "project.x",
+      ) as C,
+    }
+  }
+
+  test("抛错留在里面:记一行(插件名、domain),重建从头来一次,这个回调不再调用;同一插件别的回调照常", async () => {
+    const [agent, artifact] = [domain(), domain()]
+    const { context, errors } = guardedOver({
+      tool: domain(),
+      agent,
+      experimental: { artifact, push: { marker: true } },
+    })
+    const calls = { bad: 0, good: 0, nested: 0 }
+    await context.agent.transform(() => {
+      calls.bad += 1
+      throw new Error("boom")
+    })
+    await context.agent.transform(() => void (calls.good += 1))
+    await context.experimental.artifact.transform(() => {
+      calls.nested += 1
+      throw new Error("nested")
+    })
+    for (let i = 0; i < 2; i += 1) {
+      agent.rebuild()
+      artifact.rebuild()
+    }
+    expect(calls).toEqual({ bad: 1, good: 2, nested: 1 })
+    expect([agent.reloads, artifact.reloads]).toEqual([1, 1])
+    expect(errors).toEqual([
+      "[@codepuppy/ext] project plugin project.x: its agent.transform failed and is not called again: boom",
+      "[@codepuppy/ext] project plugin project.x: its experimental.artifact.transform failed and is not called again: nested",
+    ])
+  })
+
+  test("写成 async 的回调、抛出来的东西读不了、工具的回调:同样接住", async () => {
+    const [agent, tool] = [domain(), domain()]
+    const { context, errors } = guardedOver({ tool, agent })
+    await context.agent.transform((async () => {
+      throw new Error("later")
+    }) as never)
+    await context.tool.transform(() => {
+      throw Object.create(null)
+    })
+    agent.rebuild()
+    tool.rebuild()
+    await Promise.resolve()
+    expect(errors.toSorted()).toEqual([
+      "[@codepuppy/ext] project plugin project.x: its agent.transform failed and is not called again: later",
+      "[@codepuppy/ext] project plugin project.x: its tool.transform failed and is not called again: unknown",
+    ])
+  })
+
+  test("没有 transform 的 domain 是同一个对象;带的,别的成员照旧", async () => {
+    const base = { tool: domain(), session: { marker: 1 }, skill: { ...domain(), list: async () => ["a"] } }
+    const { context } = guardedOver(base)
+    expect(context.session).toBe(base.session)
+    expect(context.skill).toBe(context.skill)
+    expect(await context.skill.list()).toEqual(["a"])
+  })
+})
+
 describe("projectPluginContext:permission 不给回复待批请求、不给改 / 删已存的批准(#1666 第 3 条);assert / hook / list 原样", () => {
   test("reply / saved.update / saved.remove 被拒并按 ADR-041 同一格式记一行,一个都不到下面;别的成员是同一个对象", async () => {
     const reached: string[] = []

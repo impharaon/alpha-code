@@ -11,10 +11,11 @@
 //! - [`chosen_files`]: the files a user chooses for a task, and what of them they are asked about.
 //! - [`native_call`]: a model's tool call as the request document the cloud takes.
 //! - [`schedules`]: what the cloud starts by itself, and the jobs that ran since.
-//! - [`tasks`]: the form of a cloud ability and the task it becomes, and [`preflight`], whether the account
-//!   may send it now.
-//! - [`delivery`]: how what a task made gets to this computer.
-//! - [`activity`]: what the cloud reports about a job, and how a run is shown.
+//! - [`tasks`]: the form of a cloud ability and the task it becomes, [`form`], what a window has in it, and
+//!   [`preflight`], whether the account may send it now.
+//! - [`delivery`]: how what a task made gets to this computer, and [`returns`], how whoever ordered it goes on with it.
+//! - [`activity`]: what the cloud reports about a job, and how a run is shown; [`progress`]: how far it is, and what came
+//!   in its way.
 //! - [`video_archive`]: video job recovery and the video questions of engines, the chat archive
 //!   cursor, moderation keywords and the wallet session ticket.
 //!
@@ -30,11 +31,14 @@ pub mod chosen_files;
 pub mod delivery;
 pub mod envelope;
 pub mod follow;
+pub mod form;
 pub mod jobs;
 pub mod limits;
 pub mod native_call;
 pub mod outcome;
 pub mod preflight;
+pub mod progress;
+pub mod returns;
 pub mod schedules;
 pub mod tasks;
 pub mod tools;
@@ -43,9 +47,10 @@ pub mod video_archive;
 pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase, Standing, Stopping};
 pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage, ImageSaveFailure, SavedImage};
 pub use calls::{CallAnswer, CallUnderWay, CallsUnderWay, EngineCall, Hearer, JobNews, OwedAnswer, caller_of};
-pub use delivery::{Attempt, Delivery, DueRun, MadeFile, RunReturn, STATUS_FILE};
+pub use delivery::{Attempt, Delivery, DueRun, MadeFile, STATUS_FILE};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use follow::{Errand, Heard, TaskFollower};
+pub use form::{FormPage, FormSent, FormStep};
 pub use jobs::{
     CloudAnswer, CloudContext, CloudFailure, CloudJobService, DISPATCH_MAX_ATTEMPTS, DeliveryClaim, DispatchOutcome,
     LedgerExit, LostResult, PendingRun, PendingRunsDocument, PendingState, ReconcileFinding, RecoveryReport,
@@ -53,8 +58,10 @@ pub use jobs::{
 };
 pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};
 pub use native_call::InputRefusal;
-pub use outcome::{CallCertainty, CloudCallFailure, CloudCallNext};
+pub use outcome::{CallCertainty, CloudCallFailure, CloudCallNext, UnsavedImage};
 pub use preflight::{Admission, AdmissionCache, AdmissionSaid, TaskAdmission, Verdict};
+pub use progress::{Refusal, Stage, Trouble};
+pub use returns::{BackDue, RunReturn, TakingEngine};
 pub use schedules::{
     FiredJob, KeptSchedule, OrphanProgress, OrphanSchedule, PassedOver, ScheduleCreation, ScheduleForm,
 };

@@ -8,7 +8,8 @@
 // end by itself, and somebody else sign in after the first one (`packaged_account.rs`). `trust` opens projects that
 // bring programs of their own (`packaged_trust.rs`). `installs` has the real package managers of this computer, copied into a home of
 // the run, install from a registry of the run (`real_installs.rs`).
-// Nothing of the user is touched, and no notice comes on the screen.
+// Nothing of the user is touched, and no notice comes on the screen. One scene of `models` asks real providers: it is played only for
+// `scripts/native-sdk-probe/live/packaged.ts`, which counts and pays for what it asks.
 //
 // The process exit code says only whether the diagnosis itself ran; a scene result makes no candidate acceptance claim.
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -53,6 +54,11 @@ const PROGRAMS = {
   installs: { program: "real_installs", arguments: [] },
 } as const
 export type SuiteName = keyof typeof PROGRAMS
+
+/** The scenes that ask somebody outside of this computer, each with the variable that says whom. Without it they are not played. */
+export const OUTSIDE: Record<string, string> = {
+  a_real_provider_answers_takes_a_tool_and_is_stopped_over_every_way: "CODEPUPPY_SCENE_LIVE",
+}
 
 export interface CaseVerdict {
   status: SceneStatus
@@ -227,6 +233,8 @@ export interface DiagnoseOptions {
   buildProgram: (suite: SuiteName, program: string) => Promise<string>
   watchSuite?: boolean
   say?: (line: string) => void
+  /** Where the variables of `OUTSIDE` are looked for. */
+  given?: Record<string, string | undefined>
 }
 
 export async function diagnoseScenes(options: DiagnoseOptions): Promise<RunSummary> {
@@ -236,11 +244,13 @@ export async function diagnoseScenes(options: DiagnoseOptions): Promise<RunSumma
   const say = options.say ?? ((line: string) => console.log(line))
   const listTests = options.testsOfProgram ?? testsOf
   const requested = (options.only ? [options.only] : (Object.keys(PROGRAMS) as SuiteName[]))
+  const given = options.given ?? process.env
+  const isTold = (name: string) => !OUTSIDE[name] || !!given[OUTSIDE[name]]
 
   const plans = requested.map((suite) => {
     const { program, arguments: more } = PROGRAMS[suite]
     const registered = listTests(program)
-    const tests = registered.filter((name) => !options.test || name === options.test)
+    const tests = registered.filter((name) => (!options.test || name === options.test) && isTold(name))
     return { suite, program, more, registered, tests }
   })
 
@@ -267,7 +277,9 @@ export async function diagnoseScenes(options: DiagnoseOptions): Promise<RunSumma
       problems: [
         plan.registered.length === 0
           ? `${plan.program}.rs registers no #[test] cases`
-          : `no registered test matched ${JSON.stringify(options.test)}`,
+          : options.test && !isTold(options.test)
+            ? `${options.test} asks somebody outside of this computer, and ${OUTSIDE[options.test]} does not say whom`
+            : `no registered test matched ${JSON.stringify(options.test)}`,
       ],
     }))
     const summary = writeReceiptsAndSummary(evidence, runId, checkedAt, invalidReceipts)
@@ -288,10 +300,11 @@ export async function diagnoseScenes(options: DiagnoseOptions): Promise<RunSumma
         const asked = [...plan.more, "--test-threads=1", "--exact", ...plan.tests]
         const watchThis = plan.suite !== "installs" && options.watchSuite !== false
         const executablePath = watchThis ? place(built, join(folder, "runner", plan.program)).path : built
+        const outside = Object.fromEntries(plan.tests.flatMap((name) => (OUTSIDE[name] ? [[OUTSIDE[name], given[OUTSIDE[name]]!]] : [])))
         const env =
           plan.suite === "installs"
             ? { ...process.env, CODEPUPPY_CANDIDATE_APP: app }
-            : { ...detachedEnvironment(folder), CODEPUPPY_CANDIDATE_APP: app, ...home }
+            : { ...detachedEnvironment(folder), CODEPUPPY_CANDIDATE_APP: app, ...home, ...outside }
         const cwd = plan.suite === "installs" ? folder : work
         const watched = watchThis ? watch(folder) : undefined
         const child = Bun.spawn([executablePath, ...asked, "--nocapture"], {

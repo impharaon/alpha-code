@@ -120,11 +120,8 @@ pub(super) fn crc32(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(!0, |sum, byte| sum >> 8 ^ TABLE[usize::from(sum as u8 ^ byte)])
 }
 
-/// `picture` as a file whose pixels stand there as they are: this is for the few whose own file is gone, and packs
-/// nothing.
+/// `picture` as a file. Each line is what changed since the one above it, which is little on a page or in a drawing.
 pub(super) fn encode(picture: &Picture) -> Option<Vec<u8>> {
-    /// What one part of the pixels has at most (RFC 1951, 3.2.4).
-    const MOST: usize = 0xffff;
     let [width, height] = [picture.width, picture.height].map(|side| side as usize);
     if picture.rgba.is_empty() || held([width, height, 4])? != picture.rgba.len() {
         return None;
@@ -132,22 +129,17 @@ pub(super) fn encode(picture: &Picture) -> Option<Vec<u8>> {
     let is_clear = picture.rgba.iter().skip(3).step_by(4).any(|alpha| *alpha != OPAQUE);
     let (kind, taken) = if is_clear { (6, 4) } else { (2, 3) };
     let mut lines = Vec::with_capacity(held([height, width * taken + 1])?);
+    let mut above = vec![0_u8; width * 4];
     for row in picture.rgba.chunks_exact(width * 4) {
-        // No filter.
-        lines.push(0);
-        lines.extend(row.as_chunks::<4>().0.iter().flat_map(|pixel| &pixel[..taken]));
+        const UP: u8 = 2;
+        lines.push(UP);
+        let pixels = row.as_chunks::<4>().0.iter().zip(above.as_chunks::<4>().0);
+        lines.extend(pixels.flat_map(|(now, above)| (0..taken).map(move |part| now[part].wrapping_sub(above[part]))));
+        above.copy_from_slice(row);
     }
 
-    let mut packed = Vec::with_capacity(lines.len() + lines.len() / 1024 + 16);
-    packed.extend([0x78, 0x01]);
-    let mut parts = lines.chunks(MOST).peekable();
-    while let Some(part) = parts.next() {
-        let length = part.len() as u16;
-        packed.push(u8::from(parts.peek().is_none()));
-        packed.extend(length.to_le_bytes());
-        packed.extend((!length).to_le_bytes());
-        packed.extend_from_slice(part);
-    }
+    let mut packed = vec![0x78, 0x01];
+    packed.extend(deflate(&lines));
     packed.extend(adler32(&lines).to_be_bytes());
 
     let mut head = [picture.width.to_be_bytes(), picture.height.to_be_bytes()].concat();
@@ -161,6 +153,135 @@ pub(super) fn encode(picture: &Picture) -> Option<Vec<u8>> {
         file.extend(crc32(&file[from..]).to_be_bytes());
     }
     Some(file)
+}
+
+/// The bits of a packed stream, the lowest of a byte first (RFC 1951, 3.1.1).
+#[derive(Default)]
+struct Bits {
+    done: Vec<u8>,
+    open: u64,
+    count: u32,
+}
+
+impl Bits {
+    fn put(&mut self, value: u32, count: u32) {
+        self.open |= u64::from(value) << self.count;
+        self.count += count;
+        while self.count >= 8 {
+            self.done.push(self.open as u8);
+            self.open >>= 8;
+            self.count -= 8;
+        }
+    }
+
+    /// A code, which stands there from its highest bit.
+    fn code(&mut self, code: u32, count: u32) {
+        self.put(code.reverse_bits() >> (32 - count), count);
+    }
+
+    /// A byte or a length in the fixed codes (RFC 1951, 3.2.6).
+    fn symbol(&mut self, symbol: u32) {
+        match symbol {
+            0..=143 => self.code(0x30 + symbol, 8),
+            144..=255 => self.code(0x190 + symbol - 144, 9),
+            256..=279 => self.code(symbol - 256, 7),
+            _ => self.code(0xc0 + symbol - 280, 8),
+        }
+    }
+}
+
+/// How far back a packed stream names what was there before, and the shortest and the longest it says of it at once.
+const REACH: usize = 32 * 1024;
+const SHORTEST: usize = 4;
+const LONGEST: usize = 258;
+
+/// Where in `bytes` something begins that begins again later.
+struct Beginnings<'a> {
+    bytes: &'a [u8],
+    /// The last place of each beginning, by a number made of it.
+    last: Vec<u32>,
+    /// The place before each one that is still within reach.
+    before: Vec<u32>,
+}
+
+impl<'a> Beginnings<'a> {
+    const NUMBERS: u32 = 15;
+    const NOWHERE: u32 = u32::MAX;
+
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, last: vec![Self::NOWHERE; 1 << Self::NUMBERS], before: vec![Self::NOWHERE; REACH] }
+    }
+
+    /// Notes what begins at `at` and returns the last place where that did, as far as its number tells.
+    fn note(&mut self, at: usize) -> Option<usize> {
+        let start = self.bytes.get(at..at + SHORTEST)?.try_into().ok()?;
+        let number = u32::from_le_bytes(start).wrapping_mul(0x9e37_79b1) >> (32 - Self::NUMBERS);
+        let earlier = std::mem::replace(&mut self.last[number as usize], at as u32);
+        self.before[at % REACH] = earlier;
+        (earlier != Self::NOWHERE).then_some(earlier as usize)
+    }
+
+    fn before(&self, at: usize) -> Option<usize> {
+        let earlier = self.before[at % REACH];
+        (earlier != Self::NOWHERE).then_some(earlier as usize)
+    }
+
+    /// How much of what begins at `at` was there before, and how far back.
+    fn seen(&mut self, at: usize) -> Option<(usize, usize)> {
+        /// How many places are looked at.
+        const LOOKS: usize = 8;
+        let ahead = &self.bytes[at..self.bytes.len().min(at + LONGEST)];
+        let (mut longest, mut earlier) = ((0, 0), self.note(at));
+        for _ in 0..LOOKS {
+            let Some(from) = earlier.filter(|from| at - from < REACH) else { break };
+            let length = ahead.iter().zip(&self.bytes[from..]).take_while(|(now, then)| now == then).count();
+            if length > longest.0 {
+                longest = (length, at - from);
+            }
+            if length == ahead.len() {
+                break;
+            }
+            earlier = self.before(from);
+        }
+        (longest.0 >= SHORTEST).then_some(longest)
+    }
+}
+
+/// `bytes` packed (RFC 1951): what was there before is named and not said again.
+fn deflate(bytes: &[u8]) -> Vec<u8> {
+    let (mut bits, mut beginnings) = (Bits::default(), Beginnings::new(bytes));
+    // One part, which is the last, in the fixed codes.
+    bits.put(0b011, 3);
+    let mut at = 0;
+    while let Some(byte) = bytes.get(at) {
+        let Some((length, distance)) = beginnings.seen(at) else {
+            bits.symbol(u32::from(*byte));
+            at += 1;
+            continue;
+        };
+        // Both have a code for a range, and say where in it in as many bits as that has (RFC 1951, 3.2.5).
+        let (over, back) = (length as u32 - 3, distance as u32 - 1);
+        let width = over.checked_ilog2().unwrap_or(0).saturating_sub(2);
+        match length {
+            LONGEST => bits.symbol(285),
+            _ => bits.symbol(257 + 4 * width + (over >> width)),
+        }
+        if length < LONGEST {
+            bits.put(over & ((1 << width) - 1), width);
+        }
+        let width = back.checked_ilog2().unwrap_or(0).saturating_sub(1);
+        bits.code(2 * width + (back >> width), 5);
+        bits.put(back & ((1 << width) - 1), width);
+        for passed in at + 1..at + length {
+            beginnings.note(passed);
+        }
+        at += length;
+    }
+    const END: u32 = 256;
+    bits.symbol(END);
+    // The last byte is filled up.
+    bits.put(0, 7);
+    bits.done
 }
 
 /// The sum at the end of what is packed (RFC 1950, 8.2).
@@ -178,6 +299,30 @@ pub(super) fn adler32(bytes: &[u8]) -> u32 {
     high << 16 | low
 }
 
+/// Takes the next part of `rest`, with its name, and the sum of both.
+fn chunk<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8], u32)> {
+    let (length, named) = rest.split_first_chunk::<4>()?;
+    let end = usize::try_from(u32::from_be_bytes(*length)).ok()?.checked_add(4)?;
+    let (sum, next) = named.get(end..)?.split_first_chunk::<4>()?;
+    *rest = next;
+    Some((named.get(..end)?, u32::from_be_bytes(*sum)))
+}
+
+/// How many pictures there are in `bytes`, which are played one after the other (PNG, third edition, 4.9). One that does
+/// not move is one.
+pub(super) fn count(bytes: &[u8]) -> usize {
+    let mut rest = bytes.strip_prefix(SIGNATURE).unwrap_or_default();
+    let names = std::iter::from_fn(|| chunk(&mut rest)?.0.first_chunk::<4>());
+    let mut names = names.take_while(|name| *name != b"IEND");
+    // That it moves is said before the picture that stands still, which is only sometimes the first of those that move.
+    let (mut moves, mut count) = (false, 0);
+    for name in names.by_ref().take_while(|name| *name != b"IDAT") {
+        moves |= name == b"acTL";
+        count += usize::from(name == b"fcTL");
+    }
+    if moves { count + names.filter(|name| *name == b"fcTL").count() } else { 1 }
+}
+
 /// Decodes a whole picture; one that is cut or altered decodes to nothing.
 pub(super) fn decode(bytes: &[u8], cancel: &CancellationToken) -> Option<Picture> {
     let mut rest = bytes.strip_prefix(SIGNATURE)?;
@@ -185,15 +330,11 @@ pub(super) fn decode(bytes: &[u8], cancel: &CancellationToken) -> Option<Picture
     let mut colours = Colours::default();
     let mut packed = Vec::new();
     loop {
-        let (length, named) = rest.split_first_chunk::<4>()?;
-        let end = usize::try_from(u32::from_be_bytes(*length)).ok()?.checked_add(4)?;
-        let (sum, next) = named.get(end..)?.split_first_chunk::<4>()?;
-        let named = named.get(..end)?;
+        let (named, sum) = chunk(&mut rest)?;
         let (name, data) = named.split_first_chunk::<4>()?;
-        rest = next;
         // A name in lower case says that the pixels are right without the chunk.
         let is_needed = name[0].is_ascii_uppercase() || name == b"tRNS";
-        if is_needed && crc32(named) != u32::from_be_bytes(*sum) {
+        if is_needed && crc32(named) != sum {
             return None;
         }
         match (name, &header) {

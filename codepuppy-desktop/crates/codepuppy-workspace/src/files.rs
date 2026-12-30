@@ -14,8 +14,8 @@ use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::StorageFailure;
 
 use crate::commit::{
-    CommitKind, CommitOutcome, ExpectedTarget, ObjectFacts, ObjectIdentity, RecoveryVerdict, TargetMatch, TargetState,
-    UnknownCommit, UnprovenWindow, compare_target,
+    CommitKind, CommitOutcome, ExpectedTarget, KeptAs, ObjectFacts, ObjectIdentity, RecoveryVerdict, TargetMatch,
+    TargetState, UnknownCommit, UnprovenWindow, compare_target,
 };
 use crate::{DomainError, DraftKey, FileDraft, ReviewFile, SavedRun, TurnPatches, TurnReview};
 
@@ -227,6 +227,11 @@ pub trait FolderFilesPort: Send + Sync {
     fn identity_moves_with_object(&self) -> bool {
         false
     }
+    /// Whether a program of this user has the file at `path` open and can write into it, whatever its name was when it
+    /// was opened. `false` also where the system does not say.
+    fn is_open_to_write(&self, _path: &Path) -> bool {
+        false
+    }
     /// Copies platform extended attributes and resource forks from `from` to `to` when supported.
     fn copy_attributes(&self, _from: &Path, _to: &Path) {}
     /// Creates an empty regular file exclusively at `path` (`O_CREAT | O_EXCL`) and returns its identity.
@@ -256,6 +261,19 @@ pub struct FileCommitRequest<'a> {
     pub kind: CommitKind,
     pub expected: ExpectedTarget,
     pub source: CommitSource<'a>,
+}
+
+/// What came out of the place of a file while it was saved and may hold what another program wrote, by the path of the
+/// file. Each lies beside it under its own path until it is gone, which the next look sees to once nobody can write into
+/// it any more and nothing is lost with it.
+pub type KeptBeside = BTreeMap<String, Vec<KeptVersion>>;
+
+/// One version that lies beside its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptVersion {
+    /// Its path below the folder.
+    pub place: String,
+    pub as_what: KeptAs,
 }
 
 /// Puts a file of an open folder in place as one step. One that is there already keeps its permissions,
@@ -290,6 +308,11 @@ pub trait FileReplacePort: Send + Sync {
             Err(MutationFailure::Definite { error }) => CommitOutcome::Failed(error),
             Err(MutationFailure::Ambiguous { .. }) => CommitOutcome::Unknown(UnknownCommit::DurabilityUnconfirmed),
         }
+    }
+
+    /// What stays beside the files of `root` since they were saved: what somebody else wrote, or can still write into.
+    fn beside(&self, _root: &CanonicalDirectory) -> KeptBeside {
+        KeptBeside::new()
     }
 
     /// Recovers pending commit records from the data root only (never scans user folders).
@@ -550,6 +573,11 @@ impl FolderDisk {
     /// Recovers any pending commits recorded in the data root. Called once at application startup.
     pub fn recover_startup(&self, closes: Closes<'_>) -> Vec<RecoveryVerdict> {
         self.store.recover_pending(self.files.as_ref(), closes)
+    }
+
+    /// What lies beside the files of `root` since they were saved: what somebody else wrote, or can still write into.
+    pub fn beside(&self, root: &CanonicalDirectory) -> KeptBeside {
+        self.store.beside(root)
     }
 
     /// The tree of `root` with the folders in `expanded` open.

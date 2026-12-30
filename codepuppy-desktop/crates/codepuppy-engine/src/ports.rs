@@ -24,7 +24,7 @@ use codepuppy_session::composer::{ENGINE_AGENT, is_prompt_of};
 use codepuppy_session::prompt::{agent_of_tier, agent_to_select};
 use codepuppy_session::{
     CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, MadeKind,
-    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
+    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall, WaitsThere,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ use crate::connection::history::{
 };
 use crate::connection::left_work::next_of_user;
 use crate::connection::{ConnectionPhase, EngineConnectionHandle};
-use crate::session_shapes::{GOES_ON, delivery_name, text};
+use crate::session_shapes::{GOES_ON, delivery_name, text, waits_there};
 
 mod automation;
 
@@ -661,21 +661,12 @@ impl PromptReconcilePort for EngineConnectionHandle {
         }
     }
 
-    fn made_in_queue(&self, session: &SessionId) -> Option<Vec<(MessageId, bool)>> {
+    fn in_queue(&self, session: &SessionId) -> Option<Vec<WaitsThere>> {
         let waits = match read_inbox(self, session) {
             Err(EngineReadError::SessionNotFound) => Vec::new(),
             waits => waits.ok()?,
         };
-        let made = waits.iter().filter_map(|item| {
-            let is_of_command = match text(item, "type")? {
-                "user" => true,
-                "compaction" => false,
-                _ => return None,
-            };
-            let id = text(item, "id").filter(|id| !TimestampedIdMint::is_formed_here(id))?;
-            Some((MessageId::new(id).ok()?, is_of_command))
-        });
-        Some(made.collect())
+        Some(waits.iter().filter_map(waits_there).collect())
     }
 
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {

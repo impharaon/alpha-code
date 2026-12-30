@@ -9,6 +9,7 @@ use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_engine::{EngineConnectionHandle, SlidesMade, SlidesToDraw};
 use codepuppy_platform::own_files;
+use codepuppy_platform::programs::locate_program;
 use codepuppy_preview::{DrawnSlides, PreviewRequestId, SlidesJob, SlidesPort, is_slides_folder};
 use codepuppy_storage::relative_path;
 
@@ -16,7 +17,7 @@ use super::super::engine::{EngineDemand, LazyEngine};
 use super::super::pinned_files::PinnedFiles;
 use super::super::services::platform_of;
 use super::office::{JOBS, made_pdf};
-use super::{OFFICE_PYTHON, office_file, own_folder, put, unpacked_office};
+use super::{OFFICE_PYTHON, OFFICE_SERVER, office_file, own_folder, put, unpacked_office};
 use crate::runtime::lock;
 
 /// What an installation draws slides with, and where in the data root.
@@ -44,6 +45,16 @@ impl SlideKit {
         let root = own_files::real(&self.data).ok()?;
         let parts = Path::new(relative_path(key)).iter().map(|part| part.to_str());
         parts.into_iter().try_fold(root, |folder, part| own_folder(&folder, part?).ok())
+    }
+
+    /// Whether the installation has what the connectors for documents run on: its Python, which can be run, and the
+    /// program they all are, in the installation itself (`officeRuntimeReadiness` of
+    /// `packages/ui-mac/src/main/ext-mcp-policy.ts`).
+    pub(in super::super) fn has_runtime(&self) -> bool {
+        let Ok(own) = own_files::real(&self.resources) else { return false };
+        let python = own.join(OFFICE_PYTHON);
+        let can_run = python.to_str().is_some_and(|python| locate_program(python, &own).is_some());
+        can_run && own_files::real(&own.join(OFFICE_SERVER)).is_ok_and(|server| server.starts_with(&own))
     }
 
     /// The office program, if it lies unpacked in `documents` and was tried out, with the Python that runs it.

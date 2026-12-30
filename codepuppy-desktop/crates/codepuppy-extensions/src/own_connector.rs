@@ -55,6 +55,70 @@ pub enum OwnConnectorRefusal<E> {
     Secrets,
 }
 
+/// The form for one, as far as the user has filled it in. It stays so when it is closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnConnectorForm<E> {
+    typed: OwnConnector,
+    /// What of it kept it from being added, until the form changes.
+    refused: Option<OwnConnectorRefusal<E>>,
+}
+
+impl<E> Default for OwnConnectorForm<E> {
+    fn default() -> Self {
+        Self { typed: OwnConnector::default(), refused: None }
+    }
+}
+
+impl<E: Copy> OwnConnectorForm<E> {
+    pub const fn typed(&self) -> &OwnConnector {
+        &self.typed
+    }
+
+    pub const fn refused(&self) -> Option<OwnConnectorRefusal<E>> {
+        self.refused
+    }
+
+    /// The user comes to the form.
+    pub const fn open(&mut self) {
+        self.refused = None;
+    }
+
+    /// The user changes what stands in it.
+    pub const fn change(&mut self) -> &mut OwnConnector {
+        self.refused = None;
+        &mut self.typed
+    }
+
+    /// What stands in it and the package that becomes of it ([`OwnConnector::package`]), or nothing: the form says what
+    /// keeps it from becoming one.
+    pub fn ask(&mut self, check: impl FnOnce(&str) -> Result<(), E>) -> Option<(OwnConnector, OwnPackage)> {
+        match self.typed.package(check) {
+            Ok(package) => Some((self.typed.clone(), package)),
+            Err(refused) => {
+                self.refused = Some(refused);
+                None
+            }
+        }
+    }
+
+    /// What was `typed` is added: the form is ready for the next of its kind. Returns whether it is, which it is not when
+    /// something else stands in it by now.
+    pub fn added(&mut self, typed: &OwnConnector) -> bool {
+        let is_the_same = self.typed == *typed;
+        if is_the_same {
+            self.typed = OwnConnector { is_remote: typed.is_remote, ..OwnConnector::default() };
+        }
+        is_the_same
+    }
+
+    /// `left` stood in it before. One form as a whole: a key was typed for what stands beside it.
+    pub fn take_back(&mut self, left: Self) {
+        if self.typed == OwnConnector::default() {
+            self.typed = left.typed;
+        }
+    }
+}
+
 /// The package a typed connector became, with the files it lists and the credentials it asks for.
 #[derive(Clone, Debug)]
 pub struct OwnPackage {
@@ -251,6 +315,50 @@ mod tests {
         }
         // The variables of a program say nothing to a service, and nobody asks whether it can be reached before.
         assert!(service("https://mcp.example.com", "NODE_OPTIONS=1", "").package(|_| Ok::<(), ()>(())).is_ok());
+    }
+
+    #[test]
+    fn the_form_says_what_is_wrong_until_it_changes_and_is_empty_once_it_was_added() {
+        let refuse = |_: &str| Err("refused");
+        let mut form = OwnConnectorForm::default();
+        *form.change() = service("https://mcp.example.com", "", "X-Key=1");
+        let refused = Some(OwnConnectorRefusal::Address("refused"));
+        assert!(form.ask(refuse).is_none());
+        assert_eq!(form.refused(), refused);
+        form.open();
+        assert_eq!(form.refused(), None, "it was opened again");
+        assert!(form.ask(refuse).is_none());
+        form.change().name = String::from("other");
+        assert_eq!(form.refused(), None);
+        let (typed, package) = form.ask(|_| Ok(())).unwrap();
+        assert_eq!((&typed, package.definition.text("zh").name.as_str()), (form.typed(), "other"));
+        // The user went on typing meanwhile.
+        form.change().name = String::from("third");
+        assert!(!form.added(&typed));
+        assert_eq!(form.typed().name, "third");
+        typed.name.clone_into(&mut form.change().name);
+        assert!(form.added(&typed));
+        assert_eq!(
+            *form.typed(),
+            OwnConnector { is_remote: true, ..OwnConnector::default() },
+            "the next is one as well"
+        );
+    }
+
+    #[test]
+    fn a_form_comes_back_as_a_whole_or_not_at_all() {
+        let left = || {
+            let mut left = OwnConnectorForm::<()>::default();
+            *left.change() = service("https://mcp.example.com", "", "X-Key=1");
+            left
+        };
+        let mut form = OwnConnectorForm::default();
+        form.take_back(left());
+        assert_eq!(form, left());
+        let mut form = OwnConnectorForm::default();
+        form.change().address = String::from("https://other.example.com");
+        form.take_back(left());
+        assert_eq!(form.typed().secrets.expose_secret(), "", "the key was typed for another service");
     }
 
     #[test]

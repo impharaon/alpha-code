@@ -120,7 +120,9 @@ pub use approval::{ApprovalDecision, ApprovalDockCard, ApprovalProvenance, Appro
 pub use avatar::Avatar;
 pub use badge::{Badge, BadgeLook, Risk, RiskTag};
 pub use button::{Button, ButtonLook, IconButton, Pressable, Size};
-pub use catalog::{CatalogCard, DirectoryRow, EntityDetailHeader, KeyValueCard, KeyValueList, KeyValues, open_key};
+pub use catalog::{
+    CatalogCard, DirectoryRow, EntityDetailHeader, KeyValueCard, KeyValueList, KeyValues, Rows, open_key,
+};
 pub use changes::{ChangesHead, all_files_key};
 pub use chart::{BarChart, BarSeries, Sparkline};
 use chat::ChatScroll;

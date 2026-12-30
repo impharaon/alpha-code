@@ -665,7 +665,7 @@ const foundation: FoundationInputs = {
 test("§6.8: all 15 architecture, runtime, permission and plan-table inputs are locked to one merged documentation commit", () => {
   expect(snapshotNames.length).toBe(15)
   expect(Object.keys(lock.files).sort()).toEqual([...snapshotNames].sort())
-  expect(lock.commit).toBe("486a1cd6235fa54c9a1051659ce83e36ba0819ec")
+  expect(lock.commit).toBe("6e6716ce9b8494ba50273c295e1b15b4f5081f11")
   expect(verifySnapshot()).toBe(lock.commit)
   for (const name of ["module-standards.json", "capability-wiring.json", "rust-workspaces.json", "runtime-resources.json", "permission-acceptance.json", "permission-evidence.schema.json", "plan-tables.json"]) {
     const copy = mkdtempSync(join(tmpdir(), "native-baseline-"))
@@ -718,7 +718,21 @@ test("§6.8: module standards, capability wiring, Rust workspace classes and run
   }
 })
 
-test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("§6.8: eight nativeOnly paths match layout.rs and each has one storage writer; drift or non-storage literal fails", () => {
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("§6.8: what has an owner has one writer, also inside the storage crate; whoever only reads or removes it is none", () => {
+  const real = readWorkspaceSources(realWorkspaceRoot)
+  const again = (does: string) => new Map(real).set("crates/codepuppy-storage/src/again.rs", `use codepuppy_contracts::layout::LayoutKey;\npub fn again(layout: &ResolvedDataLayout) { let p = layout.path(LayoutKey::Settings); ${does}; }\n`)
+  const second = "G1 settings (settings.json, writer settings-merge) expected 1 storage writer, found 2: crates/codepuppy-storage/src/again.rs, crates/codepuppy-storage/src/settings_store.rs"
+  for (const writes of ["write_durable(p)", "DocumentFile::new(p, hardening)", "WholeDocument::new(p, hardening)", "fs::write(p, text)", "fs::rename(temp, p)", "fs::copy(other, p)", "File::create(p)", "OpenOptions::new().write(true).open(p)", "Connection::open(p)"])
+    expect(() => checkNativeLayoutOwners(again(writes), architecture), writes).toThrow(second)
+  for (const does of ["fs::read(p)", "fs::remove_file(p)"]) expect(() => checkNativeLayoutOwners(again(does), architecture), does).not.toThrow()
+
+  // The folder of the copies is nobody's alone: each store puts its own files there.
+  const owned = structuredClone(architecture)
+  Object.assign(owned.configuration.layoutOwners.backups, { kind: "state", writer: "release-distribution" })
+  expect(() => checkNativeLayoutOwners(real, owned)).toThrow(/^G1 backups \(state\/backups, writer release-distribution\) expected 1 storage writer, found 3: /)
+})
+
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("§6.8: the nativeOnly paths match layout.rs and each has one storage writer; drift or non-storage literal fails", () => {
   const real = readWorkspaceSources(realWorkspaceRoot)
   expect(() => checkNativeLayoutOwners(real, architecture)).not.toThrow()
   const missingDir = new Map(real).set("crates/codepuppy-storage/src/layout.rs", real.get("crates/codepuppy-storage/src/layout.rs")!.replace('"state/cloud"', '"state/other"'))

@@ -10,13 +10,13 @@ use codepuppy_contracts::primitives::{
 use codepuppy_contracts::session::{ChangeSide, CommentId};
 use codepuppy_contracts::terminal::{TerminalLine, TerminalLook, TerminalRun};
 use codepuppy_ui::components::{
-    CodeView, JsonRow, JsonWords, PreviewCard, PreviewFrame, PreviewPicture, RailEmpty, Status, all_files_key,
-    close_key, json_row_key, overlay_layer, popup_key, tree_row_key,
+    CodeView, InlineNotice, JsonRow, JsonWords, PreviewCard, PreviewFrame, PreviewPicture, RailEmpty, Status,
+    all_files_key, close_key, json_row_key, overlay_layer, popup_key, tree_row_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use codepuppy_ui::{
     Choice, ChoiceLabel, DesktopTheme, DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, I18nCatalog, Locale,
-    RenderContext, ThemeChoice, UiIntent, action_list_key, diff_part_key, list_item_key, option_key, render_node,
+    RenderContext, ThemeChoice, Tone, UiIntent, action_list_key, diff_part_key, list_item_key, option_key, render_node,
 };
 
 use super::*;
@@ -911,8 +911,20 @@ fn a_picture_that_is_drawn_can_be_copied_wherever_it_is_from() {
         ..on(WorkspaceTab::Preview)
     };
     let drawn = || PictureView::Drawn { width: 1, height: 1, rgba: [1, 2, 3, 255].into() };
+    // One that moves, a drawing and AVIF are in the native view.
+    let in_view = |format, laying_out| {
+        let mut props = shown(PictureView::None, Some("a.gif"));
+        let body = PreviewBodyView::NativeSurface;
+        props.preview.laying_out = laying_out;
+        props.preview.state = PreviewPaneState::Ready { format, integrity: Some(IntegrityBadge::Verified), body };
+        props
+    };
     // With and without a file, which another program could open, too.
     for (props, copies, opens) in [
+        (in_view(PreviewFormat::Image, false), true, true),
+        (in_view(PreviewFormat::Image, true), false, true),
+        (in_view(PreviewFormat::Film, false), false, true),
+        (in_view(PreviewFormat::HtmlSandbox, false), false, true),
         (shown(drawn(), Some("a.png")), true, true),
         (shown(drawn(), None), true, false),
         (shown(PictureView::Unreadable, Some("a.png")), false, true),
@@ -1248,6 +1260,49 @@ fn an_edit_that_is_not_in_its_file_says_why_and_offers_the_one_way_out() {
         assert_eq!(intent_action(&props, UiIntent::Command(other)), None, "{step:?}");
         let saving = ViewProps { draft: Some(DraftView { saving: true, ..draft }), ..props };
         assert_eq!(intent_action(&saving, intent), None, "one at a time");
+    }
+}
+
+/// In the words of the conflict, once, and with the places: whether the file is read or edited. Of a version that a save
+/// took the place of it says that it was saved, and nothing of a conflict.
+#[test]
+fn the_page_of_a_file_says_where_the_versions_lie_that_are_not_in_it() {
+    let words = ChoiceLabel::from(Message::WorkspaceFileChangedOutside);
+    let places = ["docs/.codepuppy-stage-1", "docs/.codepuppy-aside-2"].map(String::from).to_vec();
+    let file = Some(String::from("docs/plan.md"));
+    let preview = PreviewPaneView { file, state: PreviewPaneState::Gone, ..PreviewPaneView::default() };
+    let read = ViewProps { preview, beside: places.clone(), ..on(WorkspaceTab::Preview) };
+    let problem = DraftProblemView { message: Message::WorkspaceFileChangedOutside, step: DraftStep::Overwrite };
+    let draft = DraftView {
+        path: String::from("docs/plan.md"),
+        lines: vec![(0, String::new())],
+        line_count: 1,
+        problem: Some(problem),
+        ..DraftView::default()
+    };
+    let edited = ViewProps { draft: Some(draft), ..read.clone() };
+    for props in [read, edited] {
+        let tree = view(&props);
+        assert_eq!((tree.validate(), I18nCatalog::new(Locale::EnUs).missing_keys(&tree)), (Ok(()), Vec::new()));
+        let notice = <&InlineNotice>::try_from(tree.find("workspace/file-beside").unwrap()).unwrap();
+        assert_eq!((&notice.words, notice.tone), (&words, Tone::Warning));
+        assert!(tree.find("workspace/draft-problem").is_none());
+        let rt = runtime(tree, Locale::ZhCn);
+        let said: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+        assert!(places.iter().all(|place| said.contains(place)), "{said:?}");
+
+        let alone = view(&ViewProps { beside: Vec::new(), ..props.clone() });
+        assert!(alone.find("workspace/file-beside").is_none());
+        assert_eq!(alone.find("workspace/draft-problem").is_some(), props.draft.is_some());
+
+        let still_open = I18nCatalog::new(Locale::ZhCn).filled(Message::WorkspaceFileStillOpen, &places[0]);
+        let saved = view(&ViewProps { beside: Vec::new(), still_open: vec![still_open], ..props.clone() });
+        assert_eq!((saved.validate(), I18nCatalog::new(Locale::EnUs).missing_keys(&saved)), (Ok(()), Vec::new()));
+        let notice = <&InlineNotice>::try_from(saved.find("workspace/file-still-open:0").unwrap()).unwrap();
+        let words = "已保存。另一个程序还开着原来的文件，它的内容留在：docs/.codepuppy-stage-1";
+        assert_eq!((&notice.words, notice.tone), (&ChoiceLabel::Text(words.to_owned()), Tone::Info));
+        assert!(saved.find("workspace/file-beside").is_none());
+        assert_eq!(saved.find("workspace/draft-problem").is_some(), props.draft.is_some(), "a conflict is one still");
     }
 }
 

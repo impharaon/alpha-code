@@ -17,18 +17,19 @@ use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_platform::network::cloud::attachment::decoded_size;
-use codepuppy_session::QueuedPrompt;
 use codepuppy_session::timeline::{
     AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload,
     ReasoningPart, SaidAs, Span, StoppedPart, TextPart, TokenCount,
 };
 use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, SubagentFacts, ToolCallStatus, WorkModel};
 use codepuppy_session::tool_result;
+use codepuppy_session::{QueuedPrompt, WaitsThere};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::attached;
 
+mod failed_connectors;
 pub(crate) mod failure;
 mod installs;
 mod pictures;
@@ -120,8 +121,18 @@ pub(crate) fn queued_prompt(id: &str, item: &Value) -> Option<QueuedPrompt> {
     Some(QueuedPrompt {
         id: InboxItemId::new(id).ok()?,
         text: item.get("payload").and_then(|payload| text(payload, "text")).unwrap_or_default().to_owned(),
+        files: item.get("payload").map(stored_files).unwrap_or_default().iter().filter_map(attached_file).collect(),
         delivery: delivery_of(item)?,
     })
+}
+
+/// What of the user the inbox item `item` is, by whatever name it waits. `None` when it is nothing they asked for.
+pub(crate) fn waits_there(item: &Value) -> Option<WaitsThere> {
+    let id = text(item, "id")?;
+    if text(item, "type")? == "compaction" {
+        return Some(WaitsThere::Summary(InboxItemId::new(id).ok()?));
+    }
+    queued_prompt(id, item).map(WaitsThere::Said)
 }
 
 /// The message a delivered inbox item becomes: its payload under the item's id. `None` when it
@@ -185,27 +196,32 @@ pub(crate) fn given_of<'a>(message: &'a Value, call: &PartId, index: usize) -> O
     message.get("content")?.as_array()?.iter().find(is_it)?.pointer("/state/content")?.get(index)
 }
 
-fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
-    let files = message.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    let attachment = |(index, file): (usize, &Value)| {
-        let recorded =
-            text(file, "name").zip(text(file, "data")).and_then(|(name, data)| attached::recorded(name, data));
-        if let Some(recorded) = recorded {
-            return part(file_part_id(message_id, index), PartPayload::Attachment(recorded));
-        }
-        let mime = text(file, "mime").unwrap_or("application/octet-stream").to_owned();
-        let data = text(file, "data");
-        let url = match file.get("source").and_then(|source| text(source, "uri")) {
-            Some(uri) => uri.to_owned(),
-            None => format!("data:{mime};base64,{}", data?),
-        };
-        // Of a folder only what is in it went along.
-        let size = data.filter(|_| mime != "application/x-directory").and_then(decoded_size);
-        let filename = text(file, "name").map(str::to_owned);
-        let sent = AttachmentPart { mime, url, filename, size, reader: None };
-        part(file_part_id(message_id, index), PartPayload::Attachment(sent))
+fn stored_files(message: &Value) -> &[Value] {
+    message.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
+/// What `file` of a message is, as the engine stores it. `None` when that says neither what is in it nor where it is.
+fn attached_file(file: &Value) -> Option<AttachmentPart> {
+    let data = text(file, "data");
+    if let Some(recorded) = text(file, "name").zip(data).and_then(|(name, data)| attached::recorded(name, data)) {
+        return Some(recorded);
+    }
+    let mime = text(file, "mime").unwrap_or("application/octet-stream").to_owned();
+    let url = match file.get("source").and_then(|source| text(source, "uri")) {
+        Some(uri) => uri.to_owned(),
+        None => format!("data:{mime};base64,{}", data?),
     };
-    files.iter().enumerate().filter_map(attachment).collect()
+    // Of a folder only what is in it went along.
+    let size = data.filter(|_| mime != "application/x-directory").and_then(decoded_size);
+    let filename = text(file, "name").map(str::to_owned);
+    Some(AttachmentPart { mime, url, filename, size, reader: None })
+}
+
+fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
+    let attachment = |(index, file): (usize, &Value)| {
+        part(file_part_id(message_id, index), PartPayload::Attachment(attached_file(file)?))
+    };
+    stored_files(message).iter().enumerate().filter_map(attachment).collect()
 }
 
 /// The provenance snapshot the shipped extension writes for a tool call.
@@ -359,10 +375,15 @@ pub(crate) fn connector_calls<'a>(
     if display.identity.source == ToolOrigin::Mcp {
         return CalledConnector::of(metadata, input).into_iter().collect();
     }
-    let is_script = display.is_builtin() && display.identity.name == "execute";
-    let rows = metadata.get("toolCalls").and_then(Value::as_array).filter(|_| is_script);
     let called = |row: &'a Value| CalledConnector::of(row.get("metadata")?, row.get("input"));
-    rows.into_iter().flatten().filter_map(called).collect()
+    script_calls(display, Some(metadata)).filter_map(called).collect()
+}
+
+/// What the script of an `execute` called, as the engine keeps it. Nothing for any other tool.
+fn script_calls<'a>(display: &ToolDisplay, metadata: Option<&'a Value>) -> impl Iterator<Item = &'a Value> + use<'a> {
+    let is_script = display.is_builtin() && display.identity.name == "execute";
+    let rows = metadata.filter(|_| is_script).and_then(|metadata| metadata.get("toolCalls")?.as_array());
+    rows.into_iter().flatten()
 }
 
 /// One tool call, as an event or the history has it.
@@ -425,9 +446,11 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
         .flatten();
     let calls: Vec<_> = connector_calls(display, metadata, input).into_iter().map(|called| called.call).collect();
     let connector_calls = Some(calls).filter(|calls| !calls.is_empty()).map(Box::new);
+    let failed = failed_connectors::failed_in(display, metadata, status);
+    let failed_connectors = Some(failed).filter(|failed| !failed.is_empty()).map(Box::new);
     let readings = Some(readings).filter(|readings| !readings.is_empty()).map(Box::new);
     let video = video::video_progress(metadata, status).map(Box::new);
-    Some(PartPayload::ToolCall(ReportedToolCall {
+    Some(PartPayload::ToolCall(Box::new(ReportedToolCall {
         canonical_id: canonical_tool_id(origin, namespace, tool)?,
         origin,
         claimed_authority: display.map_or(ToolAuthority::NotAsserted, |display| display.authority.clone()),
@@ -448,11 +471,12 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
             install,
             subagent,
             connector_calls,
+            failed_connectors,
             readings,
             picture,
             video,
         },
-    }))
+    })))
 }
 
 /// The document a tool of ours answered with.

@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration};
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, SessionId};
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::admission::LedgerEntryKind;
@@ -273,6 +273,35 @@ impl Turns {
     }
 }
 
+/// A call of a connector that waits for the user.
+#[derive(Clone, Copy, Debug)]
+pub struct WaitingCall<'a> {
+    pub chat: &'a SessionId,
+    /// What the engine calls the connector; `None` where it did not say.
+    pub connector: Option<&'a str>,
+    /// The folder it works in; `None` where nobody knows it.
+    pub folder: Option<&'a CanonicalDirectory>,
+}
+
+/// Those `waiting` that are denied as the connector they wait in is among those that `turned` and went off: one in each
+/// chat, as a denial releases its whole chat in the engine. `waits_in` says whether what waits in such a folder under the
+/// name of a connector does so in that one.
+pub fn denied<'a, R>(
+    turned: &[ConnectorTurn],
+    waiting: impl IntoIterator<Item = (R, WaitingCall<'a>)>,
+    waits_in: impl Fn(&ConnectorTurn, Option<&CanonicalDirectory>) -> bool,
+) -> Vec<R> {
+    let mut chats = BTreeSet::new();
+    let mut denied = Vec::new();
+    for (request, WaitingCall { chat, connector, folder }) in waiting {
+        let mut off = turned.iter().filter(|turn| !turn.is_on && Some(turn.name.as_str()) == connector);
+        if off.any(|turn| waits_in(turn, folder)) && chats.insert(chat) {
+            denied.push(request);
+        }
+    }
+    denied
+}
+
 /// Where an engine holds a connector: one name in one open folder of one engine generation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnectorPlace {
@@ -443,6 +472,8 @@ pub enum PrepareAction {
 #[derive(Debug, Default)]
 pub struct ConnectorRegistrations {
     held: BTreeMap<ConnectorPlace, HeldRegistration>,
+    /// The names the user has given to connectors they wrote themselves.
+    theirs: BTreeSet<String>,
 }
 
 impl ConnectorRegistrations {
@@ -710,7 +741,20 @@ impl ConnectorRegistrations {
     /// Whether what an engine lists as `listed` at `place` came with no package: the user has a connector of that name
     /// there. It is nobody's to test, sign in to or replace but the user's.
     pub fn is_the_users(&self, place: &ConnectorPlace, listed: ListedConnector) -> bool {
-        !listed.is_free() && !self.held.contains_key(place)
+        // What is off here points nowhere: under a name of theirs it is theirs that is there.
+        let is_ours = |held: &HeldRegistration| held.phase != RegistrationPhase::Off || !self.gives_way(&place.name);
+        !listed.is_free() && !self.held.get(place).is_some_and(is_ours)
+    }
+
+    /// The user has connectors of their own under `names` now, and under no other.
+    pub fn leave_to_the_user(&mut self, names: BTreeSet<String>) {
+        self.theirs = names;
+    }
+
+    /// Whether what was registered under `name` ends without a word to what an engine lists there: that is the user's, or
+    /// will be once the engine has read what they wrote.
+    pub fn gives_way(&self, name: &str) -> bool {
+        self.theirs.contains(name)
     }
 
     /// Whether a connector of `project` that was switched off still remains active in any of `folders`.
@@ -869,6 +913,48 @@ mod tests {
             code: code.into_iter().collect(),
             is_allowed: true,
         }
+    }
+
+    /// The user has given the name to a connector of their own. What was told of a package's there is the package's until
+    /// it is off, and then it is out of the way of theirs.
+    #[test]
+    fn a_place_that_is_off_is_the_users_as_soon_as_they_have_one_of_that_name() {
+        let folder = CanonicalDirectory::new("/work").unwrap();
+        let place = ConnectorPlace { generation: EngineGeneration::new(1), name: String::from("docs"), folder };
+        let spec = ConnectorSpec { project: None, setup: None, config: digest("docs"), is_remote: true };
+        let mut regs = ConnectorRegistrations::default();
+        regs.record_confirmed(place.clone(), spec);
+        for (is_off, theirs, expected) in
+            [(false, "notes", false), (false, "docs", false), (true, "docs", true), (true, "notes", false)]
+        {
+            if is_off {
+                regs.record_off(&place);
+            }
+            regs.leave_to_the_user(BTreeSet::from([theirs.to_owned()]));
+            assert_eq!(regs.is_the_users(&place, ListedConnector::Connected), expected, "{is_off} {theirs}");
+            assert!(!regs.is_the_users(&place, ListedConnector::Absent), "nothing is there");
+        }
+    }
+
+    #[test]
+    fn what_waits_in_a_connector_that_went_off_is_denied_once_in_each_chat() {
+        let turn =
+            |name: &str, is_on| ConnectorTurn { name: name.to_owned(), project: None, setup: digest(name), is_on };
+        let turned = [turn("notes", false), turn("files", true), turn("mail", false)];
+        let [one, two, three] = ["ses_1", "ses_2", "ses_3"].map(|chat| SessionId::new(chat).unwrap());
+        let [here, elsewhere] = ["/work/here", "/work/elsewhere"].map(|at| CanonicalDirectory::new(at).unwrap());
+        let call = |chat, connector, folder| WaitingCall { chat, connector, folder };
+        let waiting = [
+            ("first", call(&one, Some("notes"), Some(&here))),
+            ("second of its chat", call(&one, Some("mail"), Some(&here))),
+            ("of one that is on", call(&two, Some("files"), Some(&here))),
+            ("of nobody knows whom", call(&two, None, Some(&here))),
+            ("where another of that name runs", call(&two, Some("notes"), Some(&elsewhere))),
+            ("nobody knows where", call(&three, Some("notes"), None)),
+        ];
+        let waits_in = |_: &ConnectorTurn, folder: Option<&CanonicalDirectory>| folder != Some(&elsewhere);
+        assert_eq!(denied(&turned, waiting, waits_in), ["first", "nobody knows where"]);
+        assert_eq!(denied(&[], waiting, waits_in), [""; 0], "nothing went off");
     }
 
     #[test]

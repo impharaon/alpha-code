@@ -2,7 +2,8 @@
 //! the Production desktop over an engine that speaks its own HTTP protocol. The numbers of a chart and a table are in
 //! the file the user names. A formula and a diagram are drawn where their source stood, without anybody touching the
 //! window. A drawing is made larger, copied as it was written, and opened by itself. A picture is loaded from where the
-//! answer says it is, and copied and saved from the menu on it. A time leads to the recording in the preview.
+//! answer says it is, moves if it is one that does, and is copied and saved from the menu on it, or copied from the
+//! preview of its file. A time leads to the recording in the preview.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/entrypoints.rs"]
@@ -13,6 +14,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -25,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{SessionId, WindowId};
+use codepuppy_contracts::entities::{PreviewResourceRef, SessionId, WindowId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::application::PreviewViewsPort;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
@@ -34,11 +37,12 @@ use codepuppy_platform::{
     DrawingDesk, DrawingPagePort, PictureFilePort, PreviewDocumentSource, WebSurfaceError, WebSurfaceHandle,
 };
 use codepuppy_preview::{
-    Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, NativeTarget, PageFormat, Picture, Snapshot, decode_icon,
+    Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, NativeTarget, PageFormat, Picture, PreviewStatus,
+    Snapshot, decode_icon,
 };
-use codepuppy_ui::Message;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime};
 use codepuppy_ui::system::png_of;
+use codepuppy_ui::{Command, Message};
 use entrypoints::*;
 use feature_workspace::{FeatureAction as WorkspaceAction, MARKDOWN_KEY, PREVIEW_SURFACE_KEY};
 use support::*;
@@ -201,7 +205,7 @@ impl DrawingPagePort for Drawer {
         }
         let [width, height] = if drawing.kind == DrawingKind::Diagram { [300.0, 150.0] } else { [60.0, 50.0] };
         let picture = Some(Picture { width: 1, height: 1, rgba: Arc::new([200, 0, 0, 255]) });
-        Ok(Drawn { width, height, ascent: 40.0, margin: 4.0, picture })
+        Ok(Drawn { width, height, ascent: 40.0, margin: 4.0, picture, film: None })
     }
 
     fn close_page(&self, _: WebSurfaceHandle) {}
@@ -296,6 +300,35 @@ fn formulas_and_a_diagram_are_drawn_where_their_source_stood_without_a_touch() {
     world.nothing_left_this_computer();
 }
 
+/// A drawing has the pixels its place has on the screen, however large the user has everything: none of them is made up,
+/// and none is drawn for nothing.
+#[test]
+fn a_drawing_has_the_pixels_of_its_place_at_every_size_of_the_page() {
+    let world = World::new("answers-zoomed");
+    let drawer = Arc::<Drawer>::default();
+    let mut composed = world.compose();
+    composed.environment.drawings = Some(DrawingDesk::new(Some(drawer.clone()), None));
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, false);
+    answered(&world, &mut rt, &format!("```mermaid\n{DIAGRAM}\n```"));
+    by_itself(&mut rt, "the diagram", |rt| diagram(rt).is_some());
+
+    // A point has two pixels here. One step makes it 80 % as large, and four steps make that 160 %.
+    let mut asked = vec![(false, 200)];
+    for (command, steps, pixels) in [(Command::ZoomOut, 1, 160), (Command::ZoomIn, 4, 320)] {
+        let before = drawer.diagrams().len();
+        for _ in 0..steps {
+            host.run_command(id_of(&rt), command).unwrap();
+        }
+        by_itself(&mut rt, "the diagram in its new size", |_| drawer.diagrams().len() > before);
+        // Whatever else is asked for is asked for by then.
+        let moment = Instant::now() + Duration::from_millis(300);
+        by_itself(&mut rt, "a moment", |_| Instant::now() > moment);
+        asked.push((false, pixels));
+        assert_eq!(drawer.diagrams(), asked, "{command:?}");
+    }
+}
+
 /// Stands in for the views of the system: has laid out what it is to show at once, and notes from where it is played.
 #[derive(Default)]
 struct Player {
@@ -308,7 +341,7 @@ impl PreviewViewsPort for Player {
     fn serve_documents(&self, _: Arc<dyn PreviewDocumentSource>) {}
 
     fn laid_out_formats(&self) -> Vec<PageFormat> {
-        vec![PageFormat::Media(MediaFormat::Wav)]
+        MediaFormat::ALL.map(PageFormat::Media).to_vec()
     }
 
     fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
@@ -450,6 +483,146 @@ fn a_picture_is_shown_copied_and_saved_as_it_came_and_one_that_does_not_come_say
     assert_eq!(asked.iter().filter(|asked| ***asked == cat).count(), 1, "{asked:?}");
     assert!(asked.iter().all(|(_, whose)| whose.is_none()), "{asked:?}");
     // What is not read in secret is not asked for at all.
+    world.nothing_left_this_computer();
+}
+
+/// A GIF of 40 by 24 pixels, of which the first is red, green and blue, a tenth of a second each, over and over.
+#[cfg(target_os = "macos")]
+fn moving() -> Vec<u8> {
+    let mut file = b"GIF89a\x28\0\x18\0\x91\0\0".to_vec();
+    file.extend([255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
+    file.extend(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0");
+    for colour in 0..3 {
+        file.extend(b"\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02");
+        file.extend([0x44 | colour << 3, 1, 0]);
+    }
+    file.push(0x3b);
+    file
+}
+
+/// A photo in AVIF, which the system makes of one in PNG. That one has 40 by 24 pixels.
+#[cfg(target_os = "macos")]
+fn photo(folder: &Path) -> Vec<u8> {
+    let [from, to] = ["made.png", "made.avif"].map(|name| folder.join(name));
+    fs::write(&from, include_bytes!("../../crates/codepuppy-preview/samples/pillow-rgb.png")).unwrap();
+    let mut sips = std::process::Command::new("/usr/bin/sips");
+    let made = sips.args(["-s", "format", "avif"]).arg(from).arg("--out").arg(&to).output().unwrap();
+    assert!(made.status.success(), "{made:?}");
+    fs::read(to).unwrap()
+}
+
+/// The first colour of each picture in the window as it is painted now.
+#[cfg(target_os = "macos")]
+fn corners(rt: &Runtime<WindowShell>) -> Vec<[u8; 3]> {
+    let pages = &rt.core().images.pages;
+    let painted = rt.instances().iter().filter(|instance| format!("{:?}", instance.kind()) == "Some(Image)");
+    let first = painted.map(|instance| {
+        let page = &pages[instance.params[0] as usize];
+        let at = (instance.uv[1] as u32 * page.width + instance.uv[0] as u32) as usize * 4;
+        [0, 1, 2].map(|channel| page.data()[at + channel])
+    });
+    first.collect()
+}
+
+/// As in the released client a picture that moves does so, and a drawing and a photo in AVIF are seen: the system makes
+/// pixels of these two. Each is copied as a picture and saved as the file it is.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_picture_that_moves_a_drawing_and_a_photo_in_avif_are_shown_copied_and_saved() {
+    const PLACE: &str = "https://codepuppy.cn/catalog/pictures";
+    const DRAWING: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'>\
+        <rect width='40' height='30' fill='navy'/></svg>";
+    let world = World::new("answers-pictures-kinds");
+    // The words, the file, the points it takes on the page, and the pixels that are copied.
+    let pictures = [
+        ("Moving", "moving.gif", moving(), [40.0, 24.0], (40, 24)),
+        ("Drawing", "drawing.svg", DRAWING.to_vec(), [40.0, 30.0], (80, 60)),
+        ("Photo", "photo.avif", photo(&world.folder.path), [40.0, 24.0], (40, 24)),
+    ];
+    for (_, name, file, ..) in &pictures {
+        world.platform.state().catalog.insert(format!("pictures/{name}"), file.clone());
+    }
+    let host = world.start();
+    let mut rt = window(&host, false);
+    let answer = pictures.each_ref().map(|(words, name, ..)| format!("![{words}]({PLACE}/{name})")).join("\n\n");
+    answered(&world, &mut rt, &answer);
+    for (words, _, _, size, _) in &pictures {
+        by_itself(&mut rt, words, |rt| picture(rt, words).is_some_and(|shown| shown.rect[2..] == *size));
+    }
+    for colour in [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 0, 0]] {
+        by_itself(&mut rt, "the next picture", |rt| corners(rt).contains(&colour));
+    }
+    // It holds still as long as nobody sees the window.
+    rt.set_live_visible(false);
+    assert!(rt.animated_images_paused());
+    rt.set_live_visible(true);
+    assert!(!rt.animated_images_paused());
+
+    for (words, name, file, _, pixels) in &pictures {
+        let titles = picks(&mut rt, words, "copy");
+        assert!(titles.iter().all(Option::is_some), "{words}: {titles:?}");
+        let mut asked = rt.take_copy_request().expect("something is copied");
+        asked.encode_image().unwrap();
+        assert_eq!(asked.content().image().expect("a picture").size(), *pixels, "{words}");
+        picks(&mut rt, words, "save");
+        until(&mut rt, "the question where it goes", |rt| rt.file_dialog().is_some());
+        assert_eq!(rt.file_dialog().unwrap().1.file_name.as_deref(), Some(*name));
+        let place = world.folder.path.join(name);
+        save_to(&mut rt, Some(&place));
+        until(&mut rt, "the file", |_| fs::read(&place).is_ok_and(|there| there == *file));
+        assert_eq!(error(&rt), None);
+    }
+    world.nothing_left_this_computer();
+}
+
+/// As in the released client the menu of the preview copies any picture. These three are in the view of the system, which
+/// hands out no pixels: what is copied is made of the file, and of one that moves it is the first picture.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_picture_that_moves_a_drawing_and_a_photo_in_avif_are_copied_from_their_preview() {
+    const DRAWING: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'>\
+        <rect width='40' height='30' fill='rgb(40,80,200)'/></svg>";
+    let world = World::new("answers-preview-pictures");
+    // The file, the pixels that are copied, and the first of them where it is known to the letter.
+    let pictures = [
+        ("moving.gif", moving(), (40, 24), Some([255, 0, 0, 255])),
+        ("drawing.svg", DRAWING.to_vec(), (80, 60), Some([40, 80, 200, 255])),
+        ("photo.avif", photo(&world.folder.path), (40, 24), None),
+    ];
+    for (name, file, ..) in &pictures {
+        fs::write(world.folder.path.join(name), file).unwrap();
+    }
+    let mut composed = world.compose();
+    composed.environment.preview_views = Some(Arc::<Player>::default());
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = opened(host.open_window(Surface::Workspace).headless(VIEWPORT, Env::new(false, 2.0)));
+    for (name, _, size, first) in &pictures {
+        host.workspace_action(id_of(&rt), WorkspaceAction::OpenFile { path: String::from(*name) }).unwrap();
+        let is_seen = |rt: &Runtime<WindowShell>| {
+            let Some(pane) = host_of(rt).preview_pane(id_of(rt)) else { return false };
+            let of = pane.current().map(|entry| &entry.resource);
+            let is_it =
+                matches!(of, Some(PreviewResourceRef::WorkspaceFile { relative_path, .. }) if relative_path == name);
+            is_it && matches!(pane.status, PreviewStatus::Ready(_)) && pane.laying_out.is_none()
+        };
+        until(&mut rt, name, is_seen);
+        rail::of_file(&mut rt, Message::WorkspaceImageCopy);
+        let since = Instant::now();
+        let asked = loop {
+            refresh(&mut rt);
+            if let Some(asked) = rt.take_copy_request() {
+                break asked;
+            }
+            assert!(since.elapsed() < Duration::from_secs(20), "{name}: {:?} {:?}", error(&rt), drawn(&rt));
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(rt.complete_copy(asked.id().unwrap(), Ok(())));
+        let copied = decode_icon(asked.content().image().expect("a picture").png()).expect("a whole one");
+        assert_eq!((copied.width, copied.height), *size, "{name}");
+        let is_it = |wanted: &[u8; 4]| copied.rgba.iter().zip(wanted).all(|(is, wanted)| is.abs_diff(*wanted) < 8);
+        assert!(first.as_ref().is_none_or(is_it), "{name}: {:?}", &copied.rgba[..4]);
+        assert_eq!(error(&rt), None);
+    }
     world.nothing_left_this_computer();
 }
 

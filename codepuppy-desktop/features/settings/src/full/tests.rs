@@ -4,11 +4,12 @@
 
 use std::collections::BTreeMap;
 
+use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_ui::components::{
-    Banner, Button, Component, IconButton, InlineNotice, Mark, NumberStepper, Segmented, Select, SettingRow,
-    ShortcutField, Status, StatusMark, Switch,
+    Banner, Button, Component, Dialog, IconButton, InlineNotice, Mark, NumberStepper, Segmented, Select, SettingRow,
+    ShortcutField, Status, StatusMark, Switch, TextArea, TextField,
 };
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime};
 use codepuppy_ui::{
@@ -19,8 +20,8 @@ use codepuppy_ui::{
 use super::*;
 use crate::tool_rules::tests::{rules, view as tools};
 use crate::{
-    CAPABILITY_CLASHES, ComponentAction, ComponentState, DocumentHealth, NO_OS_SANDBOX, ShortcutProblem, Told,
-    shortcut_taken_by,
+    CAPABILITY_CLASHES, ComponentAction, ComponentState, DocumentHealth, MemoryCounts, MemoryDraftView, MemoryListView,
+    MemoryRowView, NO_OS_SANDBOX, ShortcutProblem, Told, shortcut_taken_by,
 };
 
 fn settings() -> CodePuppySettings {
@@ -64,6 +65,22 @@ fn editor(id: &str, name: &str) -> EditorChoice {
     EditorChoice { id: id.to_owned(), name: name.to_owned(), icon: None }
 }
 
+fn memory(file: &str, title: &str, scope: MemoryScopeView) -> MemoryRowView {
+    let (file, title, day) = (file.to_owned(), title.to_owned(), String::from("12-28"));
+    MemoryRowView { revision: RevisionToken::of_bytes(file.as_bytes()), file, title, scope, day, waits: false }
+}
+
+/// One that waits and two of the user, in a window with a project.
+fn memories() -> MemoryListView {
+    let rows = vec![
+        MemoryRowView { waits: true, ..memory("a.md", "提交前先跑测试", MemoryScopeView::Here) },
+        memory("b.md", "用两个空格缩进", MemoryScopeView::Project(String::from("report"))),
+        memory("c.md", "回答用中文", MemoryScopeView::Everywhere),
+    ];
+    let counts = Some(MemoryCounts { all: 3, of_project: 2 });
+    MemoryListView { rows, unread: Vec::new(), waiting: 1, counts, is_of_project: false }
+}
+
 fn props(section: SettingsSectionTab) -> ViewProps {
     let ui = settings();
     let shortcuts = ShortcutReport::new(&ui.keybinds, KeyPlatform::Mac);
@@ -74,11 +91,7 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         saves: BTreeMap::new(),
         language: Locale::ZhCn,
         editors: vec![editor("com.microsoft.VSCode", "Visual Studio Code"), editor("com.example.editor", "Example")],
-        memory: MemoryProjectionView {
-            status: MemoryProjectionStatus::Synced,
-            text: String::from("偏好简洁的中文回答"),
-            candidates: Vec::new(),
-        },
+        memory: MemoryView { list: Some(Ok(memories())), draft: None },
         capability: Some(CapabilityDocumentView {
             status: CapabilityDocumentStatus::Edited,
             text: String::from("{\n  // 我的服务\n  \"permission\": \"ask\"\n}\n"),
@@ -180,10 +193,16 @@ fn expected_field(action: &FeatureAction) -> Option<&'static str> {
         | A::SetLanguage(_)
         | A::RecordShortcut(_)
         | A::TrySound(_)
-        | A::SaveMemory(_)
-        | A::ReloadMemory
-        | A::ConfirmMemoryCandidate(_)
-        | A::DismissMemoryCandidate(_)
+        | A::OpenMemoryFolder
+        | A::ReviewMemories
+        | A::ListMemories { .. }
+        | A::AddMemory
+        | A::EditMemory(_)
+        | A::GiveMemoryTo(_)
+        | A::SaveMemory
+        | A::CloseMemory
+        | A::ConfirmMemory { .. }
+        | A::DeleteMemory { .. }
         | A::SaveCapability(_)
         | A::OpenCapabilityFile
         | A::RevokeRule(_)
@@ -260,6 +279,10 @@ fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
 }
 
 /// Whether the button keyed `key` can be pressed.
+fn named(words: &str) -> ChoiceLabel {
+    ChoiceLabel::Text(words.to_owned())
+}
+
 fn can_press(page: &Node, key: &str) -> bool {
     page.component::<Button>(key).unwrap_or_else(|| panic!("no button {key}")).is_usable()
 }
@@ -589,44 +612,121 @@ fn every_memory_limit_from_one_to_forty_can_be_set() {
     assert_eq!(ui, CodePuppySettings::default());
 }
 
+/// The memories one by one, each with its own buttons, as the released page has them.
 #[test]
-fn memory_projection_states_gate_save_and_reload() {
+fn every_memory_is_listed_with_where_it_belongs_and_its_own_buttons() {
     let mut props = props(SettingsSectionTab::Memory);
-    let save = |props: &ViewProps| intent_action(props, UiIntent::Command("settings.memory.save"));
-    let reload = |props: &ViewProps| intent_action(props, UiIntent::Command("settings.memory.reload"));
-    assert_eq!(save(&props), Some(FeatureAction::SaveMemory(String::from("偏好简洁的中文回答"))));
-    assert_eq!(reload(&props), Some(FeatureAction::ReloadMemory));
-    assert!(matches!(
-        view(&props).find("settings/memory-status"),
-        Some(Node::Notice { message: "settings.memory.synced", .. })
-    ));
-    props.memory.status = MemoryProjectionStatus::Conflict;
     let tree = view(&props);
-    assert!(matches!(
-        tree.find("settings/memory-status"),
-        Some(Node::Alert { message: "settings.memory.conflict", .. })
-    ));
-    assert!(!can_press(&tree, "settings/memory-save"));
-    assert_eq!(save(&props), None, "saving over a change made elsewhere is refused");
-    assert_eq!(reload(&props), Some(FeatureAction::ReloadMemory));
-    props.memory.status = MemoryProjectionStatus::Pending;
-    assert_eq!((save(&props), reload(&props)), (None, None));
-    // One that was not saved says why instead of being up to date, and the same press saves it.
-    props.memory.status = MemoryProjectionStatus::NotSaved(Message::WorkspaceDiskFull);
-    assert!(matches!(
-        view(&props).find("settings/memory-status"),
-        Some(Node::Alert { message: "workspace.disk.full", .. })
-    ));
-    assert_eq!(save(&props), Some(FeatureAction::SaveMemory(String::from("偏好简洁的中文回答"))));
-    props.memory.status = MemoryProjectionStatus::Unavailable(Message::SettingsMemoryUnavailable);
-    let tree = view(&props);
-    assert!(matches!(tree.find("settings/memory-text"), Some(Node::TextInput { editable: false, .. })));
-    assert!(matches!(
-        tree.find("settings/memory-status"),
-        Some(Node::Alert { message: "settings.memory.unavailable", .. })
-    ));
-    let rt = runtime(tree, Locale::EnUs);
-    assert_eq!(element(&rt, "settings/memory-text").label.as_deref(), Some("Memory"));
+    assert_eq!(tree.validate(), Ok(()));
+    let rt = runtime(tree, Locale::ZhCn);
+    let read = |key: &str| element(&rt, key).label.unwrap_or_default();
+    let choose = |props: &ViewProps, list, index| intent_action(props, UiIntent::Choose { listbox: list, index });
+    for (index, (title, where_and_when)) in
+        [("提交前先跑测试", "本项目 · 12-28"), ("用两个空格缩进", "report · 12-28"), ("回答用中文", "所有项目 · 12-28")]
+            .into_iter()
+            .enumerate()
+    {
+        let row = view(&props).component::<SettingRow>(&format!("settings/memory-item:{index}")).cloned().unwrap();
+        assert_eq!((row.title, row.description), (named(title), Some(named(where_and_when))));
+        assert_eq!(read(&format!("settings/memory-edit:{index}")), format!("编辑 {title}"));
+        assert_eq!(read(&format!("settings/memory-delete:{index}")), format!("删除 {title}"));
+        let file = ["a.md", "b.md", "c.md"][index].to_owned();
+        let shown = RevisionToken::of_bytes(file.as_bytes());
+        assert_eq!(choose(&props, "settings/memory-edit", index), Some(FeatureAction::EditMemory(file.clone())));
+        let delete = Some(FeatureAction::DeleteMemory { file, shown });
+        assert_eq!(choose(&props, "settings/memory-delete", index), delete, "the version the row shows");
+    }
+    // Only the one that waits can be confirmed, as it is shown; the notice above the list leads to it.
+    let confirm = |props: &ViewProps, index| choose(props, "settings/memory-confirm", index);
+    let shown = RevisionToken::of_bytes(b"a.md");
+    assert_eq!(confirm(&props, 0), Some(FeatureAction::ConfirmMemory { file: String::from("a.md"), shown }));
+    assert_eq!(confirm(&props, 1), None);
+    let drawn = |key: &str| rt.elements().iter().any(|info| info.key.as_deref() == Some(key));
+    assert!(drawn("settings/memory-confirm:0") && !drawn("settings/memory-confirm:1"));
+    assert_eq!(crate::first_waiting_memory(&props).as_deref(), Some("settings/memory-confirm:0"));
+    let notice = view(&props).component::<InlineNotice>("settings/memory-waiting").cloned().unwrap();
+    assert_eq!(notice.words, named("有 1 条来自对话的新记忆等你确认"));
+
+    // Which are listed can be chosen in a window with a project.
+    let which = |props: &ViewProps| {
+        let page = view(props);
+        let which = page.component::<Segmented>("settings/memory-filter")?;
+        Some((which.chosen, which.items.iter().map(|item| item.count).collect::<Vec<_>>()))
+    };
+    assert_eq!(which(&props), Some((Some(0), vec![Some(3), Some(2)])));
+    let of_project = Some(FeatureAction::ListMemories { of_project: true });
+    assert_eq!(choose(&props, "settings/memory-filter", 1), of_project);
+    let list = |props: &mut ViewProps, change: &dyn Fn(&mut MemoryListView)| {
+        let mut list = memories();
+        change(&mut list);
+        props.memory.list = Some(Ok(list));
+    };
+    list(&mut props, &|list| list.counts = None);
+    assert_eq!(which(&props), None);
+
+    // A file nobody can read is named with the reason and hides no other. An empty list says how to begin.
+    list(&mut props, &|list| list.unread = vec![(String::from("photo.md"), Message::SettingsMemoryNoText)]);
+    let page = view(&props);
+    let file = page.component::<SettingRow>("settings/memory-file:0").unwrap();
+    assert_eq!((&file.title, file.is_alert), (&named("photo.md"), true));
+    assert_eq!(file.description, Some(Message::SettingsMemoryNoText.into()));
+    assert!(page.find("settings/memory-item:2").is_some() && page.find("settings/memory-empty").is_none());
+    props.memory.list = Some(Ok(MemoryListView::default()));
+    let page = view(&props);
+    assert!(page.find("settings/memory-empty").is_some() && page.find("settings/memory-waiting").is_none());
+    props.memory.list = Some(Err(Message::SettingsMemoryUnavailable));
+    let page = view(&props);
+    let why = page.component::<InlineNotice>("settings/memory-unread").unwrap();
+    assert_eq!(why.words, Message::SettingsMemoryUnavailable.into());
+    assert!(page.find("settings/memory-empty").is_none(), "one that cannot be read is not empty");
+    for command in ["open-folder", "review", "add"] {
+        let press = UiIntent::Command(Box::leak(format!("settings.memory.{command}").into_boxed_str()));
+        assert!(intent_action(&props, press).is_some(), "{command}");
+    }
+}
+
+#[test]
+fn a_memory_is_written_in_a_dialog_that_needs_a_title() {
+    let mut props = props(SettingsSectionTab::Memory);
+    let press = |props: &ViewProps, id| intent_action(props, UiIntent::Command(id));
+    assert_eq!(press(&props, "settings.memory.save"), None, "nothing is open");
+    let scopes = vec![MemoryScopeView::Here, MemoryScopeView::Everywhere, MemoryScopeView::Nowhere];
+    let (title, body) = (String::from(" "), String::from("先结论\n再细节"));
+    let draft = MemoryDraftView { is_new: true, title, body, scope: MemoryScopeView::Here, scopes, is_saving: false };
+    props.memory.draft = Some(draft);
+    let change = |props: &mut ViewProps, change: &dyn Fn(&mut MemoryDraftView)| {
+        change(props.memory.draft.as_mut().unwrap());
+    };
+    let dialog = |props: &ViewProps| view(props).component::<Dialog>("settings/memory-dialog").unwrap().title.clone();
+    assert_eq!(dialog(&props), Message::SettingsMemoryNew.into());
+    assert!(!can_press(&view(&props), "settings/memory-save"));
+    assert_eq!(press(&props, "settings.memory.save"), None);
+    change(&mut props, &|draft| (draft.is_new, draft.title) = (false, String::from("周报格式")));
+    assert_eq!(dialog(&props), Message::SettingsMemoryChange.into());
+    assert!(can_press(&view(&props), "settings/memory-save"));
+    assert_eq!(press(&props, "settings.memory.save"), Some(FeatureAction::SaveMemory));
+    assert_eq!(press(&props, "settings.memory.close"), Some(FeatureAction::CloseMemory));
+    let give =
+        |props: &ViewProps, index| intent_action(props, UiIntent::Choose { listbox: "settings/memory-scope", index });
+    assert_eq!(give(&props, 2), Some(FeatureAction::GiveMemoryTo(MemoryScopeView::Nowhere)));
+    assert_eq!(give(&props, 3), None);
+    let text = [SettingsTextField::MemoryTitle, SettingsTextField::MemoryBody].map(|field| props.field_text(field));
+    assert_eq!(text, [Some(String::from("周报格式")), Some(String::from("先结论\n再细节"))]);
+
+    props.composing = Some((SettingsTextField::MemoryTitle, String::from("er")));
+    let page = view(&props);
+    let title = page.component::<TextField>("settings/memory-title").unwrap();
+    assert_eq!((title.value.as_str(), title.preedit.as_deref()), ("周报格式", Some("er")));
+    assert_eq!(page.component::<TextArea>("settings/memory-body").unwrap().preedit, None);
+
+    // While it is stored nothing of it changes.
+    change(&mut props, &|draft| draft.is_saving = true);
+    assert_eq!(press(&props, "settings.memory.save"), None);
+    assert!(!props.editable(SettingsTextField::MemoryTitle) && !props.editable(SettingsTextField::MemoryBody));
+    let rt = runtime(view(&props), Locale::ZhCn);
+    assert_eq!(element(&rt, "settings/memory-title").label.as_deref(), Some("标题"));
+    props.memory.draft = None;
+    assert_eq!((props.field_text(SettingsTextField::MemoryBody), give(&props, 0)), (None, None));
 }
 
 /// 本机存储 of the released page (`StorageSection.tsx`): how much of each kind there is and how much of all, and what of
@@ -828,49 +928,12 @@ fn what_cannot_be_used_says_so_and_offers_the_way_out() {
         assert!(tree.find("settings/allowed").is_some(), "what was allowed can be taken back all the same");
         assert!(tree.find("settings/capability-text").is_some());
         props.section = SettingsSectionTab::Memory;
-        assert!(view(&props).find("settings/memory-text").is_some(), "memory has its own source");
+        assert!(view(&props).find("settings/memory-item:0").is_some(), "memory has its own source");
         assert_eq!(
             intent_action(&props, UiIntent::Choose { listbox: "settings/tabs", index: 4 }),
             Some(FeatureAction::SelectSection(SettingsSectionTab::Tools))
         );
     }
-}
-
-#[test]
-fn each_memory_candidate_can_be_confirmed_or_dismissed_by_its_own_buttons() {
-    let mut props = props(SettingsSectionTab::Memory);
-    props.memory.candidates = vec![
-        MemoryCandidateView { id: String::from("mem_a"), text: String::from("用两个空格缩进") },
-        MemoryCandidateView { id: String::from("mem_b"), text: String::from("提交前先跑测试") },
-    ];
-    let tree = view(&props);
-    tree.validate().unwrap();
-    let Some(Node::ActionList { entries, enabled: true, .. }) = tree.find("settings/memory-candidates") else {
-        panic!("no candidate list")
-    };
-    assert_eq!(entries, &["用两个空格缩进", "提交前先跑测试"]);
-    let Some(Node::TextInput { value, .. }) = tree.find("settings/memory-text") else { panic!("no memory text") };
-    assert_eq!(value, "偏好简洁的中文回答", "candidates are never part of the editable text");
-    let choose = |props: &ViewProps, index| {
-        intent_action(props, UiIntent::Choose { listbox: "settings/memory-candidates", index })
-    };
-    assert_eq!(choose(&props, 0), Some(FeatureAction::ConfirmMemoryCandidate(String::from("mem_a"))));
-    assert_eq!(choose(&props, 1), Some(FeatureAction::DismissMemoryCandidate(String::from("mem_a"))));
-    assert_eq!(choose(&props, 2), Some(FeatureAction::ConfirmMemoryCandidate(String::from("mem_b"))));
-    assert_eq!(choose(&props, 3), Some(FeatureAction::DismissMemoryCandidate(String::from("mem_b"))));
-    assert_eq!(choose(&props, 4), None);
-    let mut rt = runtime(tree, Locale::ZhCn);
-    let dismiss = codepuppy_ui::action_list_key("settings/memory-candidates", 1, "dismiss");
-    let (x, y) = rt.find(&dismiss).unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.0);
-    assert_eq!(rt.state.intents, [UiIntent::Choose { listbox: "settings/memory-candidates", index: 3 }]);
-    props.memory.status = MemoryProjectionStatus::Conflict;
-    assert!(matches!(view(&props).find("settings/memory-candidates"), Some(Node::ActionList { enabled: false, .. })));
-    assert_eq!(choose(&props, 0), None, "a candidate is not changed over a memory that changed elsewhere");
-    props.memory.candidates.clear();
-    assert!(view(&props).find("settings/memory-candidates").is_none());
 }
 
 /// The input method's open composition shows in the text it is in, after what is typed there, and is not part of it.
@@ -941,10 +1004,10 @@ fn every_problem_has_a_row_with_what_can_be_done_and_without_one_all_is_well() {
     let well = page.component::<StatusMark>("settings/all-well").unwrap();
     assert_eq!((&well.status, &well.label), (&Status::Success, &Some(Message::ProblemsAllWell.into())));
 
-    let problem = |key: &str, title: &str, detail, action| ProblemView {
+    let problem = |key: &str, title: &str, detail: Option<Message>, action| ProblemView {
         key: key.to_owned(),
         title: title.to_owned(),
-        detail,
+        detail: detail.map(Into::into),
         action,
     };
     props.problems = vec![
@@ -1145,10 +1208,12 @@ fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with
 fn nothing_in_any_section_leaves_the_side_of_the_window_at_any_font_size() {
     for tab in SettingsSectionTab::ALL {
         let mut props = props(tab);
-        props.memory.candidates = vec![MemoryCandidateView {
-            id: String::from("mem_a"),
-            text: String::from("提交前先跑测试，再核对每一项改动，最后写清楚为什么要改"),
-        }];
+        let title = "提交前先跑测试，再核对每一项改动，最后写清楚为什么要改";
+        let mut list = memories();
+        list.rows[0].title = title.repeat(3);
+        list.rows[1].scope = MemoryScopeView::Project("weekly-report".repeat(9));
+        list.unread = vec![(format!("{}.md", "photo".repeat(30)), Message::SettingsMemoryNoText)];
+        props.memory.list = Some(Ok(list));
         props.capability.as_mut().unwrap().problem = Some(CapabilityProblemView {
             reason: Message::SettingsCapabilityBroken,
             file: format!("/Users/someone{}/capability", "/a folder with a long name".repeat(9)),

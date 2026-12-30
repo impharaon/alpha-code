@@ -18,12 +18,18 @@
 //! * [`host_names`]: what the parts of a package are called on this computer.
 //! * [`provenance`]: where a package came from, what of it does not run here and which others are the same.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
+//! * [`sign_in`]: one sign-in with the service of a connector, from the press to its end, and what a window shows of it.
+//! * [`connector_accounts`]: what the user asks of their accounts with those services, and what the ledger hears of it.
+//! * [`called`]: which connector a step of a chat means that came to nothing, and whether a sign-in helps there.
 //! * [`in_use`]: what is on of the connectors, and whether what was begun of one is about that still.
 //! * [`connector_failure`]: what the engine says a connector failed at.
 //! * [`connector_tools`]: what a page says of a tool of a connector.
 //! * [`connector_verdict`]: what a connector that was tested says of itself.
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`own_connector`]: a connector the user types themselves, as a package of their own.
+//! * [`own_plugin`]: a plugin the assistant makes for the user in a chat, as a package of their own.
+//! * [`declared`]: what only whoever installs a connector can say that it needs.
+//! * [`to_install`]: what is about to be installed, and its place among what is there.
 //! * [`foreign`]: reading and translating existing Claude Code and Codex setups (MCP servers,
 //!   agents, commands) with immediate secret separation (U-37).
 //! * [`foreign_import`]: pure naming, fingerprinting, idempotency, batch-failure and retry rules
@@ -33,6 +39,7 @@
 //! * [`process`]: what a connector is started as on this computer.
 //! * [`container`]: a connector that is a container image, as Docker is asked for it.
 //! * [`local_app`]: what a connector that works in an application of this computer finds of it.
+//! * [`mirrors`]: where connectors download their packages from while the application speaks Chinese.
 //! * [`project_extensions`]: what a project brings along that waits for the user, and when they are asked.
 //! * [`project_plugin`]: a plugin of a project as the package the ledger has of it.
 //! * [`reach`]: which services a connector that is on opens the way to.
@@ -52,6 +59,9 @@
 //! * [`change`]: what a change of the installed packages asks of the engines that run.
 //! * [`language_service`]: what the engines say of the language services packages bring along.
 //! * [`call_log`]: the calls of a package's connectors, as far back as its page shows them.
+//! * [`presses`]: what a window waits for, and where its page says so.
+//! * [`rounds`]: when what runs is looked at again without anybody pressing for it.
+//! * [`start`]: the start of a connector on this computer: how far it is, what it stopped at and what helps then.
 //! * [`written`]: the connectors the user wrote into the configuration themselves, and what engines say of them.
 //!
 //! [`apply_command`] is the only way a [`Command`] changes the installed packages: it checks the
@@ -63,17 +73,21 @@ pub mod archive;
 pub mod assistant;
 pub mod builtin;
 pub mod call_log;
+pub mod called;
 pub mod catalog;
+pub mod catalog_files;
 pub mod catalog_shelf;
 pub mod catalog_trust;
 pub mod change;
 pub mod chat_install;
 pub mod connection;
+pub mod connector_accounts;
 pub mod connector_failure;
 pub mod connector_tools;
 pub mod connector_verdict;
 pub mod container;
 pub mod conversion;
+pub mod declared;
 pub mod decoder;
 pub mod definition;
 pub mod encoding;
@@ -91,9 +105,12 @@ pub mod key;
 pub mod known;
 pub mod language_service;
 pub mod local_app;
+pub mod mirrors;
 pub mod own_connector;
+pub mod own_plugin;
 pub mod package_validator;
 pub mod preinstalled;
+pub mod presses;
 pub mod process;
 pub mod programs;
 pub mod project_extensions;
@@ -103,13 +120,17 @@ pub mod published;
 pub mod reach;
 pub mod receiver;
 pub mod recovery;
+pub mod rounds;
 pub mod secrets;
 pub mod settings;
 mod sha256;
+pub mod sign_in;
 pub mod skill_consent;
 pub mod sources;
 pub mod standing;
+pub mod start;
 pub mod supervisor;
+pub mod to_install;
 pub mod wants;
 pub mod written;
 

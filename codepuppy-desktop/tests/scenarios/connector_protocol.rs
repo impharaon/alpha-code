@@ -30,7 +30,9 @@ use std::time::Instant;
 use asking::*;
 use candidate::{ENGINE_PATIENCE, Machine};
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_desktop::Surface;
+use codepuppy_desktop::runtime::resource_registry::ResourceKind;
 use codepuppy_ui::Message;
 use entrypoints::*;
 use feature_conversation::{ELICITATION_SUBMIT, elicitation_input};
@@ -247,6 +249,87 @@ fn a_task_the_user_ends_as_its_engine_is_lost_is_ended() {
     task_is(&stand_in, "cancelled", "12 of 42 pages");
     it_is_over(&mut run, &["Cancelled"]);
     assert_eq!((stand_in.heard("tasks/cancel").len(), stand_in.calls("count").len()), (1, 1));
+    run.quits();
+}
+
+/// The user ends a task while no engine runs, and so many engines that are started for it are `lost` as well before they
+/// say whether they have it. That is no answer.
+fn ends_it_as_engines_are_lost<'a>(machine: &'a Machine, lost: usize) -> (Run<'a>, StandIn) {
+    let mut run = Run::start(machine);
+    let stand_in = StandIn::joins(&mut run, "stand-in");
+    choose_tier(&mut run.chat, PermissionTier::Ask);
+    task_is(&stand_in, "working", "12 of 42 pages");
+    run.uses("count", &of_it("count({})"), &["allow-once"]);
+    until_card_says(&mut run, &["12 of 42 pages"]);
+
+    machine.engine_crashes();
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the engine", |_| machine.engine_processes().is_empty());
+    press(&mut run.chat, END_TASK);
+    let host = run.host.clone();
+    for number in 1..=lost {
+        until_within(&mut run.chat, ENGINE_PATIENCE, &format!("engine {number} that takes it up"), |_| {
+            let is_ready = host.resource_states(ResourceKind::Engine) == [RuntimeState::Ready];
+            is_ready && !machine.engine_processes().is_empty()
+        });
+        machine.engine_crashes();
+        assert_eq!(stand_in.heard("tasks/cancel").len(), 0, "{number}: it was lost before that");
+    }
+    (run, stand_in)
+}
+
+/// The connector hears once that the user wants the task ended, and says itself when it is over.
+fn it_is_told_and_over(run: &mut Run<'_>, stand_in: &StandIn) {
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the word to the connector", |_| {
+        !stand_in.heard("tasks/cancel").is_empty()
+    });
+    task_is(stand_in, "cancelled", "12 of 42 pages");
+    it_is_over(run, &["Cancelled"]);
+    assert_eq!((stand_in.heard("tasks/cancel").len(), stand_in.calls("count").len()), (1, 1));
+}
+
+/// What they pressed stands, and the engine after the lost one has the connector told.
+#[test]
+fn a_task_the_user_ends_is_ended_although_the_engine_that_takes_it_up_is_lost_too() {
+    let machine = machine("connector-task-end-lost-twice");
+    let (mut run, stand_in) = ends_it_as_engines_are_lost(&machine, 1);
+    it_is_told_and_over(&mut run, &stand_in);
+    run.quits();
+}
+
+/// So many in a row that the user hears that it did not work. What they pressed stands all the same: the next engine that
+/// runs, whatever it is there for, has the connector told.
+#[test]
+fn a_task_the_user_ends_is_ended_by_the_next_engine_though_five_were_lost_in_a_row() {
+    let machine = machine("connector-task-end-lost-often");
+    let (mut run, stand_in) = ends_it_as_engines_are_lost(&machine, 5);
+    until_card_alone_says(&mut run, &["Couldn’t cancel. Try again."]);
+    run.says("are you there?", "here");
+    it_is_told_and_over(&mut run, &stand_in);
+    run.quits();
+}
+
+/// The connector is a program that has its tasks in memory: the task ended with the engine that ran that program. The user
+/// presses what ends it, an engine is started for that, and the card says that the task is over instead of offering it
+/// again.
+#[test]
+fn a_task_that_ended_with_its_program_is_over_and_not_offered_to_be_ended() {
+    let machine = machine("connector-task-lost");
+    let mut run = Run::start(&machine);
+    let stand_in = StandIn::joins(&mut run, "stand-in");
+    choose_tier(&mut run.chat, PermissionTier::Ask);
+    task_is(&stand_in, "working", "12 of 42 pages");
+    run.uses("count", &of_it("count({})"), &["allow-once"]);
+    until_card_says(&mut run, &["12 of 42 pages"]);
+
+    machine.engine_crashes();
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the engine", |_| machine.engine_processes().is_empty());
+    stand_in.is(&json!({ "note": "text" }));
+    press(&mut run.chat, END_TASK);
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the chat with its new engine", |rt| {
+        element(rt, TASK).is_none() && Run::is_idle(rt)
+    });
+    it_is_over(&mut run, &["Ended without a result"]);
+    assert_eq!(stand_in.calls("count").len(), 1, "it is not started again");
     run.quits();
 }
 

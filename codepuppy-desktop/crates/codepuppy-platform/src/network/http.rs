@@ -119,6 +119,11 @@ impl HttpUrl {
         &self.host
     }
 
+    /// The server and the port that is asked, also where the address leaves that out.
+    pub fn authority(&self) -> String {
+        format!("{}:{}", self.host, self.port.unwrap_or(if self.https { 443 } else { 80 }))
+    }
+
     /// `localhost`, `127.0.0.1` or `[::1]`, the hosts the endpoint registry treats as loopback.
     pub fn is_loopback(&self) -> bool {
         matches!(self.host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
@@ -186,6 +191,20 @@ const PERMIT_HEADER: &str = "x-codepuppy-upload-consent";
 /// Is told how much of a body has left, again and again while it does.
 pub type SentPort = Arc<dyn Fn(usize) + Send + Sync>;
 
+/// Which way a server is reached.
+#[derive(Clone)]
+enum Way {
+    /// It is one of ours.
+    Straight,
+    /// By the proxy the user has set up, as from any other program of theirs.
+    AsTheUser,
+    /// By the proxy at this address and no other way.
+    Through(Redacted<String>),
+}
+
+/// Says whether anybody still waits for something.
+type IsWaitedFor = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// One HTTP request. Headers carry no secret; the bearer token, the key and the permit travel separately.
 #[derive(Clone)]
 pub struct HttpRequest {
@@ -198,8 +217,8 @@ pub struct HttpRequest {
     body: Vec<u8>,
     sent: Option<SentPort>,
     timeout: Duration,
-    /// It is to somebody else's server ([`Self::to_others`]).
-    is_to_others: bool,
+    way: Way,
+    is_waited_for: Option<IsWaitedFor>,
     response_cap: Option<usize>,
 }
 
@@ -215,16 +234,33 @@ impl HttpRequest {
             body: Vec::new(),
             sent: None,
             timeout,
-            is_to_others: false,
+            way: Way::Straight,
+            is_waited_for: None,
             response_cap: None,
         }
     }
 
     /// The server is none of ours: it is reached by the proxy the user has set up, as from any other program of theirs.
     #[must_use]
-    pub const fn to_others(mut self) -> Self {
-        self.is_to_others = true;
-        self
+    pub fn to_others(self) -> Self {
+        Self { way: Way::AsTheUser, ..self }
+    }
+
+    /// The server is reached by the proxy at this address or not at all: it decides about the server.
+    #[must_use]
+    pub fn through(self, proxy: Redacted<String>) -> Self {
+        Self { way: Way::Through(proxy), ..self }
+    }
+
+    /// The answer is given up as soon as `is_waited_for` says that nobody waits for it any more.
+    #[must_use]
+    pub fn while_waited_for(self, is_waited_for: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self { is_waited_for: Some(Arc::new(is_waited_for)), ..self }
+    }
+
+    /// Whether anybody still waits for the answer.
+    pub fn is_waited_for(&self) -> bool {
+        self.is_waited_for.as_ref().is_none_or(|is_waited_for| is_waited_for())
     }
 
     /// Keeps at most `bytes` of the answer, in place of what the client keeps of any.
@@ -762,9 +798,12 @@ impl HttpExchangePort for CurlHttpsClient {
             None => Some(BodyFile::create(&request.body).map_err(|_| TransportFailure::NotPermitted)?),
         };
         let mut config = curl_config(request, file.as_ref())?;
-        if request.is_to_others {
-            config.push_str(&proxy_config(user_proxy().map_err(|_| TransportFailure::Unreachable)?.as_ref())?);
-        }
+        let proxy = match &request.way {
+            Way::Straight => None,
+            Way::AsTheUser => user_proxy().map_err(|_| TransportFailure::Unreachable)?,
+            Way::Through(proxy) => Some(UserProxy { url: proxy.clone(), bypass: Vec::new() }),
+        };
+        config.push_str(&proxy_config(proxy.as_ref())?);
         let response_cap = request.response_cap.unwrap_or(self.response_cap);
         let tool = ToolRun {
             program: &self.program,
@@ -776,7 +815,8 @@ impl HttpExchangePort for CurlHttpsClient {
             stdout_cap: response_cap.saturating_add(MAX_HEAD_BYTES * 4),
         };
         let bar = request.sent.clone().map(|sent| bar_of(sent, request.body.len()));
-        let output = run_hearing(tool, bar.unwrap_or_else(|| Box::new(|_| ()))).map_err(|error| match error {
+        let hears = bar.unwrap_or_else(|| Box::new(|_| ()));
+        let output = run_hearing(tool, &mut || request.is_waited_for(), hears).map_err(|error| match error {
             RunError::Spawn(_) => TransportFailure::NotPermitted,
             RunError::TimedOut => TransportFailure::Timeout,
             RunError::Wait(_) => TransportFailure::ConnectionLost,

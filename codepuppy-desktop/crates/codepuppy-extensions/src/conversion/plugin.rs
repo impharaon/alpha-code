@@ -218,7 +218,7 @@ pub fn convert(
 }
 
 /// The kernel that understands all of it (`requiredKernelRevision`).
-fn needed_kernel(entries: &[Value], needs: &[Value]) -> u32 {
+pub(super) fn needed_kernel(entries: &[Value], needs: &[Value]) -> u32 {
     let has = |value: &Value, fields: &[&str]| fields.iter().any(|field| value.get(field).is_some());
     let is_newer = |entry: &Value| {
         (entry["kind"] != "skill" && has(entry, &["display"]))

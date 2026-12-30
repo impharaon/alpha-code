@@ -15,7 +15,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 
 use crate::content::{Carrier, ContentKind, MediaFormat, OfficeFormat, PageFormat, TextForm, classify};
-use crate::image::{ImageSummary, PictureJob, PictureState};
+use crate::image::{ImageSummary, Picture, PictureJob, PictureState};
 use crate::integrity::{ChunkProgress, MAX_PREVIEW_BYTES, VerifiedContent};
 use crate::office::{
     CancellationToken, OfficeAdvisory, OfficeConversionJob, OfficeLimits, OfficeRendition, OfficeRenditionCache,
@@ -215,6 +215,17 @@ impl PreviewDocuments {
     }
 }
 
+/// The picture a pane shows, for who copies what is seen of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanePicture {
+    /// Its file, which is what a clipboard takes.
+    Png(Arc<[u8]>),
+    /// The pixels it is drawn with.
+    Pixels(Picture),
+    /// The file of one the native view shows. What is seen of it is still to be found.
+    OnPage(Arc<[u8]>),
+}
+
 /// Owner of every window's preview pane.
 #[derive(Debug)]
 pub struct PreviewService {
@@ -281,6 +292,27 @@ impl PreviewService {
     /// They passed every recorded check; an entry that was refused, replaced or closed has none.
     pub fn document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
         self.documents.document(digest)
+    }
+
+    /// The picture that is seen in the pane of `window` now.
+    pub fn picture(&self, window: WindowId) -> Option<PanePicture> {
+        let pane = self.panes.get(&window)?;
+        if let Some(LaidOut { format, digest, .. }) = pane.layout() {
+            let is_picture = matches!(format, PageFormat::Media(format) if format.is_picture());
+            let is_seen = is_picture && pane.laid_out == Some(digest);
+            return is_seen.then(|| self.document(&digest)).flatten().map(PanePicture::OnPage);
+        }
+        let PreviewStatus::Ready(ReadyPreview {
+            content,
+            body: PreviewBody::Image { summary, picture: PictureState::Drawn(picture) },
+            ..
+        }) = &pane.status
+        else {
+            return None;
+        };
+        let own = content.filter(|_| summary.media_type == Some("image/png"));
+        let own = own.and_then(|content| self.document(&content.digest));
+        Some(own.map_or_else(|| PanePicture::Pixels(picture.clone()), PanePicture::Png))
     }
 
     /// The same documents for an adapter that asks for them on its own, such as the web view that loads

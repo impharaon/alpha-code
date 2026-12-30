@@ -7,6 +7,7 @@ import type { RemoteSkillRef } from "@opencode/util/codepuppy-skill-consent"
 export type McpRuntimeRequest =
   | { op: "tasks.list"; sessionID: string }
   | { op: "tasks.cancel"; owner: McpTaskOwner }
+  | { op: "servers.isTakenBack"; directory: string; server: string }
   | { op: "apps.toolView"; directory: string; server: string; tool: string }
   | { op: "apps.resource"; directory: string; serverKey: string; uri: `ui://${string}` }
   | { op: "apps.toolIcons"; directory: string; server: string }
@@ -129,6 +130,8 @@ export function serveMcpRuntime(input: {
         }
         throw last
       }
+      case "servers.isTakenBack":
+        return at(request.directory).isTakenBack(request.server)
       case "apps.toolView":
         return at(request.directory).apps.toolView(request.server, request.tool)
       case "apps.toolIcons":

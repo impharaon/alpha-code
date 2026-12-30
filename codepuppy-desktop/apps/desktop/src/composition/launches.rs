@@ -8,19 +8,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::{LeaseId, Redacted};
 use codepuppy_engine::sidecar_wire::{
-    AppEndpoints, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWayOut, EgressEvidence, LaunchHolding,
-    LaunchIdentity, LaunchSnapshot, LauncherEnvironment, PinnedFileDelivery, PinnedFileProgress, PinnedFileRequest,
-    PinnedFileSource, PreparationPhase, RuntimeDependencies,
+    AppEndpoints, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWay, ConnectorWayOut, ConnectorWays,
+    EgressEvidence, LaunchHolding, LaunchIdentity, LaunchSnapshot, LauncherEnvironment, PinnedFileDelivery,
+    PinnedFileProgress, PinnedFileRequest, PinnedFileSource, PreparationPhase, RuntimeDependencies,
 };
+use codepuppy_extensions::container::DockerState;
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::programs::brought_along;
+use codepuppy_extensions::start::{Diagnosis, Starts};
 use codepuppy_platform::addon_runners::AddonRunners;
+use codepuppy_platform::filesystem::read_named_file;
 use codepuppy_platform::process::EndState;
 use codepuppy_platform::programs::locate_program;
-use codepuppy_platform::proxy::{EgressHost, EgressProxyHost, ProxyFence};
+use codepuppy_platform::proxy::{EgressHost, EgressProxyHost, LoopbackEndpoint, PluginMcpConnector, ProxyFence};
+use codepuppy_settings::WrittenAddress;
 
 use super::computer::ComputerDriver;
 use super::containers::{ContainerSurroundings, LinePipe};
@@ -38,6 +43,9 @@ pub(super) struct ConnectorPrograms {
     /// It runs in a container.
     pub is_contained: bool,
 }
+
+/// In place of the package of a connector the user wrote themselves. A package has its source in its name (`acme:notes`).
+const OF_THE_USER: &str = "written";
 
 /// The proxy the connectors of an engine leave through.
 pub(super) struct Proxied {
@@ -69,6 +77,10 @@ struct Leaving {
     is_contained: bool,
 }
 
+/// How much is read of what the engine wrote down of a start. Of one that said more than that the user is told what the
+/// engine named.
+const MOST_WRITTEN_DOWN: u64 = 16 * 1024 * 1024;
+
 /// The starts of the connectors of one engine, from before the engine runs until it is gone.
 pub(super) struct Launches {
     files: Arc<PinnedFiles>,
@@ -83,10 +95,12 @@ pub(super) struct Launches {
     reach: Arc<LocalReach>,
     /// The starts in a container.
     contained: Mutex<HashSet<LaunchIdentity>>,
-    /// Where the last start of each connector stands, by its folder and its name.
-    rows: Mutex<BTreeMap<(String, String), LaunchSnapshot>>,
+    /// Where the last start of each connector stands.
+    starts: Mutex<Arc<Starts>>,
     /// The starts whose connections are reported.
     leaving: Mutex<HashMap<LaunchIdentity, Leaving>>,
+    /// The ways to connectors on this computer the engine was told of last, and how often it was.
+    ways: Mutex<(u64, ConnectorWays)>,
     /// The requests for files that are not answered, each while its flag stands.
     wanted: Mutex<HashMap<u64, Arc<AtomicBool>>>,
 }
@@ -109,8 +123,9 @@ impl Launches {
             drives: Mutex::default(),
             reach,
             contained: Mutex::default(),
-            rows: Mutex::default(),
+            starts: Mutex::default(),
             leaving: Mutex::default(),
+            ways: Mutex::default(),
             wanted: Mutex::default(),
         }
     }
@@ -130,22 +145,31 @@ impl Launches {
         self.services.as_ref().map(|services| services.app_places(connector)).unwrap_or_default()
     }
 
-    /// Notes where a start stands. What arrives late says nothing.
-    pub fn changed(&self, snapshot: LaunchSnapshot) {
-        let mut rows = lock(&self.rows);
-        let of = (snapshot.identity.directory.clone(), snapshot.identity.server.clone());
-        let is_late = |known: &LaunchSnapshot| {
-            known.identity.attempt == snapshot.identity.attempt && known.sequence >= snapshot.sequence
-        };
-        if !rows.get(&of).is_some_and(is_late) {
-            rows.insert(of, snapshot);
+    /// Notes where a start stands. Whether it stopped there: something may be written down of it then.
+    pub fn changed(&self, snapshot: &LaunchSnapshot) -> bool {
+        let start = snapshot.start();
+        let has_stopped = start.obstacle().is_some();
+        Arc::make_mut(&mut lock(&self.starts)).hear(start, snapshot.sequence) && has_stopped
+    }
+
+    /// Reads what the engine wrote down of the start `identity`, which stopped.
+    pub fn look_into(&self, identity: &LaunchIdentity) {
+        let Some(root) = self.launchers().map(LauncherEnvironment::runtime_root) else { return };
+        let (file, of) = (identity.transcript(root), identity.start());
+        let written = read_named_file(&file, MOST_WRITTEN_DOWN).ok();
+        if let Some(diagnosis) = written.and_then(|(_, written)| Diagnosis::read(&written, file, &of)) {
+            Arc::make_mut(&mut lock(&self.starts)).learn(&of, diagnosis);
         }
+    }
+
+    /// The last start of each connector.
+    pub fn starts(&self) -> Arc<Starts> {
+        Arc::clone(&lock(&self.starts))
     }
 
     /// Whether `identity` is the last start of its connector.
     fn is_current(&self, identity: &LaunchIdentity) -> bool {
-        let of = (identity.directory.clone(), identity.server.clone());
-        lock(&self.rows).get(&of).is_some_and(|row| row.identity == *identity)
+        lock(&self.starts).is_last(&identity.start())
     }
 
     /// A start gave back what it had. A connector that runs goes on leaving the way it was started with, and
@@ -180,6 +204,52 @@ impl Launches {
         }
     }
 
+    /// Gives the engine a way to those of the user's connectors that `read` finds on this computer, which its fence
+    /// keeps it from: to that one address and port each, by a pass no other program is shown. One that is not among
+    /// them any more leads nowhere from here on. `tell` is not called when the engine knows them all. The user agreed
+    /// to each by writing it. Read, bound and told one after another, so no older configuration comes last.
+    pub fn ways_to(
+        &self,
+        read: impl FnOnce() -> Option<BTreeMap<String, WrittenAddress>>,
+        tell: impl FnOnce(u64, ConnectorWays),
+    ) {
+        let (Some(Proxied { proxy, port, fence }), Ok(package)) = (&self.proxied, PackageId::new(OF_THE_USER)) else {
+            return;
+        };
+        let mut told = lock(&self.ways);
+        // The passes of an engine end with the start of the next one, which has its own by the same names.
+        let Some(addresses) = read().filter(|_| proxy.current_fence() == *fence) else { return };
+        let way = |(name, address): (&String, &WrittenAddress)| {
+            // The engine opens no tunnel to one (`plugin-mcp-sender.ts`), so none by `https`.
+            let url = Some(address.url.expose_secret()).filter(|url| url.starts_with("http:"))?;
+            let endpoint = LoopbackEndpoint::parse(url).ok()?;
+            let endpoint = LoopbackEndpoint { is_event_stream: address.is_event_stream, ..endpoint };
+            let connector = PluginMcpConnector { package: package.clone(), entry: name.clone() };
+            let bound = proxy.bind_plugin_mcp(*fence, connector, endpoint, address.revision).ok()?;
+            let way = ConnectorWay {
+                package_id: package.as_str().to_owned(),
+                entry_id: name.clone(),
+                generation: fence.engine_generation.get().to_string(),
+                definition_digest: format!("sha256:{}", address.revision.to_hex()),
+                server_url: address.url.clone(),
+                proxy_url: format!("http://127.0.0.1:{port}"),
+                proxy_authorization: bound.minted.proxy_authorization(),
+            };
+            Some((name.clone(), [way]))
+        };
+        let ways: ConnectorWays = addresses.iter().filter_map(way).collect();
+        let (revision, known) = &mut *told;
+        if *known == ways {
+            return;
+        }
+        for gone in known.keys().filter(|name| !ways.contains_key(*name)) {
+            proxy.revoke_connector(&package, Some(gone));
+        }
+        *revision = revision.saturating_add(1);
+        known.clone_from(&ways);
+        tell(*revision, ways);
+    }
+
     /// The engine waits for the container of `identity` from here on, and may give it back.
     pub fn awaits_container(&self, identity: &LaunchIdentity) {
         let mut contained = lock(&self.contained);
@@ -201,6 +271,11 @@ impl Launches {
     /// Takes away what a run of this app that crashed left in Docker, if a Docker answers.
     pub fn clean_up(&self, may_write: &dyn Fn(&Path) -> bool) {
         self.reach.containers.clean_up(may_write);
+    }
+
+    /// How it is with the Docker some connectors run in.
+    pub fn docker_state(&self, may_write: &dyn Fn(&Path) -> bool) -> Option<DockerState> {
+        self.reach.containers.state(may_write)
     }
 
     /// How it is with the application a connector works in.

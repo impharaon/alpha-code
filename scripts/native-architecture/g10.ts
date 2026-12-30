@@ -230,17 +230,18 @@ function checkLayout(files: Map<string, string>, report: Report) {
 
 function checkScripts(scripts: Map<string, string>, report: Report) {
   const uses = {
-    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "processorProblems(", "tellingProblems(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "await holding(out,", "exchange(made, out)"],
+    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "processorProblems(", "tellingProblems(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "= desktopNotices()", "...noticeProblems(", "await holding(out,", "exchange(made, out)"],
     "engine-runtime.ts": ["placeNode(", "askNode(", "await placeServices(", "signPrograms(", "await checkServices("],
     "engine-drive.ts": ["= runningProblems(", "= turnProblems("],
     "verify-candidate.ts": ["openCandidate(", "unpack(opened,", "...links.problems", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "await checkServices(", "lsof", `"otool"`, "ownedChildrenAfterExit", "smokeProblems(", "strayEngine("],
     // What has to hold before anything of a candidate is unpacked or started.
-    "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems(", "...identityProblems(", "...missingContents(", "...forbiddenContents(", "...processorProblems(", "...tellingProblems("],
+    "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems(", "...identityProblems(", "...noticeProblems(", "...missingContents(", "...forbiddenContents(", "...processorProblems(", "...tellingProblems("],
     "verify-t22-t25.ts": ["openCandidate(", "unpack(opened,"],
     "verify-services.ts": ["openCandidate(", "unpack(opened,", "downloadBuildAsset("],
     // The records of the permissions are of the package that was played, and checked once more against it.
     "verify-permissions.ts": ["openCandidate(", "unpack(opened,", "sourceProblems(", "= reportProblems(", "...reportProblems("],
     "verify-scenes.ts": ["openCandidate(", "unpack(opened,", "sourceProblems("],
+    "verify-on-screen.ts": ["openCandidate(", "unpack(opened,", "sourceProblems("],
     "run-benchmarks.ts": ["openCandidate(", "unpack(opened,"],
     // Who is replaced and who takes the place, and what is seen before a released client is started and before it installs.
     "verify-upgrade.ts": ["unpack(opened,", "= replacementProblems(", `"a keychain is in reach"`, "untouched(when)", "flatMap(applicationsIn)", "arrived() &&", "= await offer(native, true)", "smokeProblems(", "request.targetBundleURL", "!request.launchAfterInstallation"],

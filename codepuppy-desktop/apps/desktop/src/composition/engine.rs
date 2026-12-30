@@ -47,8 +47,10 @@ use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError, Lineage,
     LiveModelsFileAdapter, RegistersFor, SessionLine, ToolRulesError, ToolRulesOf, TurnLeft, UnattendedDelivery,
 };
+use codepuppy_extensions::host_code::CodeTools;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
+use codepuppy_extensions::start::Starts;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
@@ -57,6 +59,7 @@ use codepuppy_permissions::tool_inventory::ToolInventory;
 use codepuppy_permissions::tool_policy::{KnownRule, ToolPolicyRecord, ToolPolicySelector, ToolRulePlace, ToolRules};
 use codepuppy_platform::EndState;
 use codepuppy_platform::package_managers::Destination;
+use codepuppy_preview::PagePort;
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, HeldBack,
@@ -255,9 +258,19 @@ pub trait EngineLivePort: Send + Sync {
     fn plugins_hear(&self, news: &NewsOfChat) {
         self.connection().map(|connection| connection.plugins_hear(news));
     }
-    /// The tasks `back` are there for chats of this engine: each goes on with its own as soon as its folder is open, and
-    /// one of `_of_runs` as soon as the engine was told that nobody attends it.
-    fn tasks_came_back(&self, _back: &[RunReturn], _of_runs: &BTreeSet<SessionId>) {}
+    /// How often it opened the project in `_folder` so far. It works in none it did not open.
+    fn openings(&self, _folder: &CanonicalDirectory) -> u32 {
+        0
+    }
+    /// Whether it was told that nobody attends `_session`. Before that it would ask somebody.
+    fn is_told_unattended(&self, _session: &SessionId) -> bool {
+        false
+    }
+    /// Gives it a task that is back, for the chat that ordered it. Returns whether that was sent: what became of it the
+    /// engine says itself.
+    fn gives_task(&self, _back: &RunReturn) -> bool {
+        false
+    }
 }
 
 /// What one approved install card carried, so its allowed install is bound directly to its own
@@ -364,6 +377,9 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Hands over the account its engines call models as, once, before the first start. An activator
     /// that does not configure its engines has no use for it.
     fn call_models_as(&self, _account: Arc<AccountLink>) {}
+    /// Hands over what draws the pages of HTML its engines ask for, once. An activator whose engines ask for none has no
+    /// use for it.
+    fn draw_pages_with(&self, _drawer: Arc<dyn PagePort>) {}
     /// Hands the user's own configuration, as it is stored now, to the engines that run, with `builtin` in it. They
     /// work by it once they loaded it, which [`Self::load_packages`] asks them to.
     fn hand_over_configuration(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
@@ -413,6 +429,11 @@ pub trait EngineActivatorPort: Send + Sync {
     fn slide_kit(&self) -> Option<SlideKit> {
         None
     }
+    /// What the code of a plugin is prepared with that needs packages of npm. An activator that runs no installation of
+    /// its own has nothing.
+    fn code_tools(&self) -> Option<Arc<dyn CodeTools>> {
+        None
+    }
     /// What the installation of the engine has for `connector`. An activator that runs no installation of its
     /// own has nothing.
     fn app_places(&self, _instance: EngineInstanceId, _connector: &str) -> AppPlaces {
@@ -426,6 +447,10 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Whether a container is made or runs for `connector` in `folder`.
     fn contains(&self, _instance: EngineInstanceId, _folder: &str, _connector: &str) -> bool {
         false
+    }
+    /// The last start of each connector on this computer, as the engine tells of them.
+    fn starts(&self, _instance: EngineInstanceId) -> Arc<Starts> {
+        Arc::default()
     }
 }
 
@@ -547,6 +572,8 @@ struct Generations {
     registered: Mutex<Option<(EngineGeneration, Result<EngineModelsSnapshot, CatalogError>)>>,
     /// The registry's instance each engine that was started and not stopped is.
     instances: Mutex<BTreeMap<EngineGeneration, Instance>>,
+    /// Held as one begins, and for as long as none is to ([`LazyEngine::between_engines`]).
+    begins: Mutex<()>,
     /// How often this application kept another list of models.
     lists: AtomicU64,
     /// Says what the engine of a start registers its models for, for a host that keeps them.
@@ -595,6 +622,10 @@ impl Generations {
         self.instances.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn begins(&self) -> MutexGuard<'_, ()> {
+        self.begins.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn starting(&self, start: &EngineStart, context: &StartContext) {
         let (key, lease) = (context.key.clone(), context.generation);
         let registers_for = self.registers_for.get().map(|now| now());
@@ -602,7 +633,9 @@ impl Generations {
         let closings = self.projects.get().map_or(0, UserProjects::closings);
         let (engine, end, live, signs) = (None, None, None, None);
         let instance = Instance { key, generation: lease, engine, end, live, registers_for, lists, closings, signs };
+        let begins = self.begins();
         self.instances().insert(start.generation, instance);
+        drop(begins);
         self.note(Fact::Starts(start.generation));
     }
 
@@ -1060,6 +1093,7 @@ impl LazyEngine {
             next: AtomicU64::new(site.generation.get()),
             registered: Mutex::new(None),
             instances: Mutex::new(BTreeMap::new()),
+            begins: Mutex::default(),
             lists: AtomicU64::default(),
             registers_for: OnceLock::new(),
             projects: OnceLock::new(),
@@ -1174,6 +1208,11 @@ impl LazyEngine {
         // The composition hands them over once.
         self.generations.answers.set(answers.clone()).ok();
         self.activator.answer_with(answers);
+    }
+
+    /// Hands `drawer` to what starts the engines.
+    pub(super) fn draw_pages_with(&self, drawer: Arc<dyn PagePort>) {
+        self.activator.draw_pages_with(drawer);
     }
 
     /// [`EngineActivatorPort::left_over`].
@@ -1443,6 +1482,11 @@ impl LazyEngine {
         self.activator.runtimes()
     }
 
+    /// What the code of a plugin is prepared with.
+    pub(crate) fn code_tools(&self) -> Option<Arc<dyn CodeTools>> {
+        self.activator.code_tools()
+    }
+
     /// What the installation draws slides with.
     pub(super) fn slide_kit(&self) -> Option<SlideKit> {
         self.activator.slide_kit()
@@ -1464,6 +1508,12 @@ impl LazyEngine {
     pub(crate) fn contains_in(&self, generation: EngineGeneration, folder: &str, connector: &str) -> bool {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
         engine.is_some_and(|engine| self.activator.contains(engine, folder, connector))
+    }
+
+    /// The last start of each connector of the engine of `generation`.
+    pub(crate) fn starts_in(&self, generation: EngineGeneration) -> Arc<Starts> {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.map(|engine| self.activator.starts(engine)).unwrap_or_default()
     }
 
     /// Another list of models was kept: the engines that run have read the one before.
@@ -1910,7 +1960,7 @@ impl LazyEngine {
 
     /// What the engine of `generation` says and takes, without holding it: it may end meanwhile. `None` for
     /// an engine of an earlier account.
-    fn live_of(&self, generation: EngineGeneration) -> Option<Arc<dyn EngineLivePort>> {
+    pub(crate) fn live_of(&self, generation: EngineGeneration) -> Option<Arc<dyn EngineLivePort>> {
         let instances = self.generations.instances();
         let there = instances.get(&generation).filter(|instance| self.is_handed_out(&instance.key));
         there.and_then(|instance| instance.live.clone())
@@ -2245,11 +2295,6 @@ impl LazyEngine {
         }
     }
 
-    /// Tells the engine of `generation` which cloud tasks are back. See [`EngineLivePort::tasks_came_back`].
-    pub fn tasks_came_back(&self, generation: EngineGeneration, back: &[RunReturn], of_runs: &BTreeSet<SessionId>) {
-        self.on_live_of(generation, "cloud.returns", |live| live.tasks_came_back(back, of_runs));
-    }
-
     /// Reads the history of `session`, which an automation run had, from the engine: the runs are not
     /// among the conversations this host follows. Never on the UI thread.
     pub fn run_history(&self, session: &SessionId) -> Option<HistorySnapshot> {
@@ -2390,6 +2435,29 @@ impl LazyEngine {
     /// before the thread that ends it is at it: nobody gets an answer from it.
     pub fn running_generation(&self) -> Option<EngineGeneration> {
         self.latest().filter(|(_, state)| *state == RuntimeState::Ready).map(|(generation, _)| generation)
+    }
+
+    /// The engines that are there, those that still start or end among them. One the host let go of goes by no number
+    /// here until it has ended: it may be the first there was.
+    pub fn there(&self) -> Vec<EngineGeneration> {
+        let mut there: Vec<_> = self.generations.instances().keys().copied().collect();
+        // Looked at after the book: whoever had left that by then was ending already.
+        if self.registry.is_in_between(ResourceKind::Engine) {
+            there.push(EngineGeneration::new(0));
+        }
+        there
+    }
+
+    /// Does `work` where none is [there](Self::there), and lets none begin before it is done. Returns whether it was.
+    /// Whoever starts an engine meanwhile waits for it, so it waits for none.
+    pub fn between_engines(&self, work: &mut dyn FnMut()) -> bool {
+        let begins = self.generations.begins();
+        let is_free = self.there().is_empty();
+        if is_free {
+            work();
+        }
+        drop(begins);
+        is_free
     }
 
     /// The engine that registered last and was not let go of yet, and how it is with that.
@@ -2747,8 +2815,11 @@ pub(crate) mod tests {
     use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
     use codepuppy_contracts::primitives::UtcTimestamp;
     use codepuppy_permissions::partitions::account_partition;
+    use codepuppy_platform::{BrowserError, BrowserOpener, HttpUrl};
 
+    use super::super::connectors::{EngineConnectorLauncher, EngineConnectors};
     use super::*;
+    use crate::application::extensions_host::ConnectorLauncher;
     use crate::runtime::TaskSubmitError;
     use crate::runtime::resource_registry::RuntimeWork;
 
@@ -2868,6 +2939,8 @@ pub(crate) mod tests {
         hangs_through: AtomicUsize,
         /// This one of them comes up just then all the same.
         comes_up: AtomicUsize,
+        /// What goes on while the next one ends, and what is known of that then.
+        ends: Mutex<Option<Box<dyn FnOnce() -> StopReport + Send>>>,
         /// What the next one registers is read late.
         reads_late: Mutex<Option<Late>>,
     }
@@ -2902,7 +2975,8 @@ pub(crate) mod tests {
 
         fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
             self.stops.fetch_add(1, Ordering::SeqCst);
-            StopReport::Released
+            let ends = self.ends.lock().unwrap().take();
+            ends.map_or(StopReport::Released, |ends| ends())
         }
 
         fn disconnect_engine(&self, _: EngineInstanceId) {}
@@ -3212,6 +3286,73 @@ pub(crate) mod tests {
         drop(goes_on);
         start().unwrap();
         assert!(engine.running_generation().is_some_and(|next| next > first));
+    }
+
+    /// What an engine may still use stays as long as that is there: from before its process begins until it has ended, when
+    /// nobody can hold it any more either, and for good where nobody can say that it has.
+    #[test]
+    fn an_engine_is_there_from_before_it_starts_until_it_has_ended_for_certain() {
+        struct NoBrowser;
+        impl BrowserOpener for NoBrowser {
+            fn open(&self, _: &HttpUrl) -> Result<(), BrowserError> {
+                Err(BrowserError::Unavailable)
+            }
+        }
+        let activator = Arc::new(StandInActivator::default());
+        let engine = Arc::new(engines(&activator, "/test/there"));
+        let connectors = EngineConnectors::new(Arc::clone(&engine), Arc::new(NoBrowser), None);
+        let launcher = Arc::new(EngineConnectorLauncher(Arc::new(connectors)));
+        let numbers = |numbers: &[u64]| numbers.iter().copied().map(EngineGeneration::new).collect::<Vec<_>>();
+        let (looks, looked) = channel();
+        let of_it = Arc::downgrade(&launcher);
+        let look = move || looks.send(of_it.upgrade().unwrap().engines()).unwrap();
+        let seen = || looked.recv_timeout(Duration::from_secs(20)).unwrap();
+        let as_it_starts = look.clone();
+        assert!(engine.generations.settles_first.set(Box::new(move |_| as_it_starts())).is_ok());
+        assert_eq!(launcher.engines(), []);
+        for (number, report) in [(1, StopReport::Released), (2, StopReport::Unconfirmed)] {
+            let as_it_ends = look.clone();
+            *activator.ends.lock().unwrap() = Some(Box::new(move || {
+                as_it_ends();
+                report
+            }));
+            engine.give_back(engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap());
+            assert_eq!((seen(), launcher.engines()), (numbers(&[number, 0]), numbers(&[number])));
+            let (key, instance) = {
+                let instances = engine.generations.instances();
+                let runs = &instances[&EngineGeneration::new(number)];
+                (runs.key.clone(), runs.generation)
+            };
+            assert!(engine.registry.retire(&key, instance));
+            assert_eq!(seen(), numbers(&[0]), "the host let go of it, and it has not ended yet");
+            let is_over = |state: &RuntimeState| !matches!(state, RuntimeState::Ready | RuntimeState::Stopping);
+            by_and_by("its end", || engine.registry.states(ResourceKind::Engine).iter().all(is_over));
+            assert_eq!(launcher.engines(), if report == StopReport::Released { numbers(&[]) } else { numbers(&[0]) });
+        }
+    }
+
+    /// What is done between the engines is done before the next one can read any of it, and not at all once one is on its
+    /// way.
+    #[test]
+    fn an_engine_begins_only_once_what_is_done_between_them_is_done() {
+        let activator = Arc::new(StandInActivator::default());
+        let engine = Arc::new(engines(&activator, "/test/between"));
+        let starts = || activator.starts.load(Ordering::SeqCst);
+        let demand = EngineDemand::user("test");
+        let mut asked = None;
+        let is_done = engine.between_engines(&mut || {
+            let asks = Arc::clone(&engine);
+            asked = Some(std::thread::spawn(move || {
+                asks.give_back(asks.request_blocking(LeaseOwner::Application, demand).unwrap());
+            }));
+            by_and_by("its start", || !engine.there().is_empty());
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(starts(), 0, "it waits until this is done");
+        });
+        assert!(is_done);
+        asked.unwrap().join().unwrap();
+        assert_eq!(starts(), 1);
+        assert!(!engine.between_engines(&mut || panic!("an engine is there")));
     }
 
     /// A turn waits for what holds an engine that is behind in the files, but not for long, and neither for another turn

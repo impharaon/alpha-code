@@ -305,6 +305,9 @@ pub struct CallFacts {
     /// The calls of connectors in it. They say who was called and nothing of what was said, so a card that hides that
     /// has them too.
     pub connector_calls: Option<Box<Vec<ConnectorCallRef>>>,
+    /// The connectors a call in it failed of, by what the engine or its script calls them. A card that hides what was said
+    /// has them too.
+    pub failed_connectors: Option<Box<Vec<String>>>,
     /// The files of messages it was to read. They hold also for a tool nobody vouches for: nothing of them is shown,
     /// and a file is only looked up among them.
     pub readings: Option<Box<Vec<FileReading>>>,
@@ -416,6 +419,7 @@ impl ToolDisplaySnapshotV1 {
             install,
             subagent,
             connector_calls,
+            failed_connectors,
             readings,
             picture,
             video,
@@ -440,6 +444,7 @@ impl ToolDisplaySnapshotV1 {
             }),
             subagent: subagent.filter(|_| is_shown),
             connector_calls,
+            failed_connectors,
             readings,
             picture,
             video: video.filter(|_| is_shown),
@@ -518,6 +523,7 @@ impl ToolDisplaySnapshotV1 {
             self.title = later.title;
         }
         let connector_calls = later.facts.connector_calls.take().or(self.facts.connector_calls.take());
+        let failed_connectors = later.facts.failed_connectors.take().or(self.facts.failed_connectors.take());
         let (summary, facts) = match self.is_metadata_only() {
             true => (String::new(), CallFacts { cause: later.facts.cause, ..CallFacts::default() }),
             false => {
@@ -535,7 +541,8 @@ impl ToolDisplaySnapshotV1 {
                 (later.summary, CallFacts { subagent, result, made, file, ..later.facts })
             }
         };
-        (self.summary, self.facts) = (summary, CallFacts { time, connector_calls, readings, ..facts });
+        let facts = CallFacts { time, connector_calls, failed_connectors, readings, ..facts };
+        (self.summary, self.facts) = (summary, facts);
     }
 }
 

@@ -42,7 +42,9 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::pipe_frame::{ControlEnvelopeHeader, PipeFrame, PipeFrameError};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, sha256_prefixed};
+use codepuppy_extensions::chat_install::AskedInstall;
 use codepuppy_extensions::language_service::LanguageReport;
+use codepuppy_extensions::own_plugin::Draft;
 use codepuppy_models::suggestion_counts;
 use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_platform::HostTarget;
@@ -58,14 +60,16 @@ mod documents;
 mod execution;
 mod hub;
 mod launch;
+mod listing;
 mod packages;
 
+pub(crate) use connectors::passes;
 pub use connectors::{
     AppEndpoints, ComputerHostGrant, ConfiguredCommand, ConnectorApp, ConnectorLaunchFailure, ConnectorLaunchReply,
-    ConnectorLaunchRequest, ConnectorLaunchState, ConnectorWayOut, ContainerStart, ContainerStarted, DockerFault,
-    EgressEvidence, FirstPartyBinding, LaunchHolding, LaunchIdentity, LaunchSnapshot, PinnedFileDelivery,
-    PinnedFileError, PinnedFileFailure, PinnedFileKey, PinnedFileProgress, PinnedFileRequest, PinnedFileSource,
-    PreparationPhase, PreparationProgress, PreparationStage, RuntimeDependencies, WorkspaceFault,
+    ConnectorLaunchRequest, ConnectorLaunchState, ConnectorWay, ConnectorWayOut, ConnectorWays, ContainerStart,
+    ContainerStarted, DockerFault, EgressEvidence, FirstPartyBinding, LaunchHolding, LaunchIdentity, LaunchSnapshot,
+    PinnedFileDelivery, PinnedFileError, PinnedFileFailure, PinnedFileKey, PinnedFileProgress, PinnedFileRequest,
+    PinnedFileSource, PreparationPhase, PreparationProgress, PreparationStage, RuntimeDependencies, WorkspaceFault,
 };
 pub use documents::{
     CheckAdmission, CheckRecord, DeferredCheckState, DeferredDocumentCheck, DocumentAnswer, DocumentArtifact,
@@ -82,16 +86,17 @@ pub use execution::{
 };
 pub use hub::{
     AuthorizationItem, Candidate, DiagnosticsReport, HubDiagnosticsReply, HubDiagnosticsRequest,
-    HubInstallSubjectReply, HubRequestQuery, HubRequestRecord, HubRequestReply, InstallSubjectShown, InstalledPart,
-    MissingKey, PackageAuthorizationReply, PackageAuthorizationRequest, PackageDiagnosis, PackagePlace, PartDiagnosis,
-    PlaceAsked, PlaceFault, Readiness, SearchResult, SourcesSearchReply, SourcesSearchRequest, UnmaskedSecret,
-    WantedBy,
+    HubInstallSubjectReply, HubRequestQuery, HubRequestRecord, HubRequestReply, InstallSubjectShown, InstalledNow,
+    InstalledPart, MissingKey, PackageAuthorizationReply, PackageAuthorizationRequest, PackageDiagnosis, PackagePlace,
+    PartDiagnosis, PartNotRunning, PlaceAsked, PlaceFault, Readiness, SearchResult, SourcesSearchReply,
+    SourcesSearchRequest, UnmaskedSecret, WantedBy,
 };
 pub use launch::{
     BOOTSTRAP_VERSION, BootstrapInput, BootstrapPaths, BootstrapSwitches, CodePuppyBootstrap, DocumentBootstrap,
     EngineLaunch, ExtPluginPaths, FenceRuntime, LauncherEnvironment, LauncherPaths, LauncherPlatform, ModelTimeouts,
     PackageManagerEnvironment, PinnedArchive, PlatformBootstrap,
 };
+pub use listing::ListedPackage;
 pub use packages::{
     ConnectorDeclaration, DynamicResources, HubInstallRef, HubInstallRefusal, HubInstallReply, HubInstallRequest,
     PackageFoldersQuestion, PackageLanguageOpen, PackageManagerAuthorization, PackageManagerCancelReason,
@@ -118,6 +123,7 @@ pub mod kind {
     pub const FENCE_REVISION: &str = "fence-revision";
     pub const CREDENTIALS_SNAPSHOT: &str = "credentials.snapshot";
     pub const EGRESS_PROXY: &str = "egress-proxy";
+    pub const CONNECTOR_WAYS: &str = "plugin-mcp-proxies";
     pub const WRITE_PROBE_RESULT: &str = "write-probe-result";
     pub const STOP: &str = "stop";
     pub const CREDENTIALS_REPLY: &str = "credentials.reply";
@@ -369,6 +375,8 @@ struct StartBody<'a> {
     bootstrap: Option<&'a CodePuppyBootstrap>,
     #[serde(skip_serializing_if = "Option::is_none")]
     package_manager_environment: Option<&'a PackageManagerEnvironment>,
+    #[serde(rename = "pluginMcpProxies", skip_serializing_if = "Option::is_none")]
+    connector_ways: Option<&'a ConnectorWays>,
     credentials: &'a CredentialsTable,
 }
 
@@ -413,7 +421,8 @@ impl StartCommand {
 
     /// The secret values this command carries.
     pub(crate) fn secrets(&self) -> impl Iterator<Item = &Redacted<String>> {
-        std::iter::once(&self.password).chain(self.credentials.secrets())
+        let passes = self.launch.iter().flat_map(|launch| passes(&launch.connector_ways));
+        std::iter::once(&self.password).chain(self.credentials.secrets()).chain(passes)
     }
 
     /// Attaches the launch documents. A Seatbelt fence needs a fence runtime; any other engine
@@ -466,6 +475,7 @@ impl StartCommand {
             fence,
             bootstrap: self.launch.as_ref().map(|launch| &launch.bootstrap),
             package_manager_environment: self.launch.as_ref().map(|launch| &launch.package_manager_environment),
+            connector_ways: self.launch.as_ref().map(|launch| &launch.connector_ways).filter(|ways| !ways.is_empty()),
             credentials: &self.credentials,
         };
         Ok(mux.notify(kind::START, &body)?)
@@ -655,6 +665,11 @@ pub enum HostNotice {
     Credentials(CredentialsSnapshot),
     /// Holds for what leaves the fence from here on.
     EgressProxy(EgressProxyEnv),
+    /// All the ways to connectors on this computer there are from here on, each time with a higher revision.
+    ConnectorWays {
+        revision: u64,
+        ways: ConnectorWays,
+    },
     /// The host knows this engine from here on, under the generation of the pipe.
     NetworkAttached,
     /// What became of a connection nobody had allowed, for the assistant to read.
@@ -691,6 +706,14 @@ impl HostNotice {
                 mux.notify(kind::CREDENTIALS_SNAPSHOT, &body)?
             }
             Self::EgressProxy(body) => mux.notify(kind::EGRESS_PROXY, body)?,
+            Self::ConnectorWays { revision, ways } => {
+                #[derive(Serialize)]
+                struct Ways<'a> {
+                    revision: u64,
+                    bindings: &'a ConnectorWays,
+                }
+                mux.notify(kind::CONNECTOR_WAYS, &Ways { revision: *revision, bindings: ways })?
+            }
             Self::NetworkAttached => {
                 let generation = mux.generation().ok_or(LedgerError::NoGeneration)?.get();
                 let message = NetworkAttachedMessage { message_type: kind::NETWORK_ATTACHED, generation };
@@ -1237,6 +1260,55 @@ pub struct HubInstallSubjectRequest {
     /// What the assistant says of its connector. The catalog knows that of its packages itself.
     #[serde(default)]
     pub connector: Option<ConnectorDeclaration>,
+}
+
+/// The package `id` names, whose connector needs what `connector` says.
+fn listed<'a>(id: &'a str, connector: Option<&ConnectorDeclaration>) -> AskedInstall<'a> {
+    AskedInstall::Listed { id, needs: connector.map(ConnectorDeclaration::members).unwrap_or_default() }
+}
+
+/// The same for what the assistant made as `draft` says.
+fn made<'a>(draft: &'a CreatedPluginDraft, connector: Option<&ConnectorDeclaration>) -> AskedInstall<'a> {
+    let files = draft.files.iter().map(|file| (file.path.clone(), file.text.clone()));
+    let made = Draft {
+        name: draft.name.clone(),
+        description: draft.description.clone(),
+        files: files.collect(),
+        needs: connector.map(ConnectorDeclaration::members).unwrap_or_default(),
+    };
+    AskedInstall::Made { search: &draft.search_id, draft: made }
+}
+
+impl HubInstallSubjectRequest {
+    /// What a call with `input` is about, of the tool that installs or of the one that makes a plugin.
+    pub(crate) fn of_call(input: &Value) -> Option<Self> {
+        let text = |field: &str| input.get(field).and_then(Value::as_str);
+        let subject = if let Some(id) = text("id") {
+            InstallSubjectRef::Reference(id.to_owned())
+        } else {
+            let draft = CreatedPluginDraft::deserialize(input).ok()?;
+            InstallSubjectRef::Created(CreatedDraftRef::Created { draft })
+        };
+        let scope = match text("scope") {
+            Some("this-project") => InstallSubjectScope::ThisProject,
+            _ => InstallSubjectScope::AllProjects,
+        };
+        let connector = ConnectorDeclaration::of_call(input);
+        Some(Self { subject, scope: Some(scope), directory: None, connector })
+    }
+
+    pub fn asked(&self) -> AskedInstall<'_> {
+        match &self.subject {
+            InstallSubjectRef::Reference(id) => listed(id, self.connector.as_ref()),
+            InstallSubjectRef::Created(CreatedDraftRef::Created { draft }) => made(draft, self.connector.as_ref()),
+        }
+    }
+
+    /// The folder of the project it is for; `None` for all of them, and where nobody knows which folder that is.
+    pub fn project(&self) -> Option<CanonicalDirectory> {
+        let folder = self.directory.as_ref().filter(|_| self.scope == Some(InstallSubjectScope::ThisProject));
+        folder.and_then(|folder| CanonicalDirectory::new(folder.clone()).ok())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

@@ -124,10 +124,14 @@ export async function collectEngineChanges(create: (deps: CatalogDeps) => Pick<R
         agent.permissions = []
         appends(editor)
       }
-      const { prune } = create({ tools: async () => desk.tools, snapshot: () => store.snapshot(), reload, log: () => {},
-        transform: callback => ((appends = callback), reload()) })
+      const { prune } = create({ tools: async () => desk.tools, snapshot: () => store.snapshot(), reload, log: () => {}, agents: async () => [agent],
+        transform: async callback => {
+          appends = callback
+          await reload()
+          return { dispose: async () => {} }
+        } })
       const step = async () => {
-        const cache = await prune({ tools: {} }, async () => false)
+        const cache = await prune({ agent: agent.id, tools: {} }, async () => false)
         const isOff = agent.permissions.some(rule => rule.action === canonicalToolIdentity(off.identity) && rule.effect === "deny")
         return cache + (isOff ? ", and it is off" : ", and it is on")
       }

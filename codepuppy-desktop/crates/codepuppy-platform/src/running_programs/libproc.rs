@@ -16,12 +16,16 @@ const OPEN_FILES: c_int = 1;
 const PROCESS: c_int = 3;
 /// `PROC_PIDCOALITIONINFO`.
 const COALITION: c_int = 20;
+/// `PROC_PIDFDVNODEINFO`.
+const FILE: c_int = 1;
 /// `PROC_PIDFDSOCKETINFO`.
 const SOCKET: c_int = 3;
 /// `RUSAGE_INFO_V4`.
 const USAGE: c_int = 4;
 /// `PROC_PIDPATHINFO_MAXSIZE`.
 const LONGEST_PATH: usize = 4096;
+/// `sizeof(struct vnode_fdinfo)`.
+const FILE_BYTES: usize = 176;
 /// `sizeof(struct socket_fdinfo)`.
 const SOCKET_BYTES: usize = 792;
 /// Room for what begins while it is counted.
@@ -128,11 +132,21 @@ pub(super) fn open_files(id: i32) -> Option<Vec<u8>> {
     }
 }
 
+/// `struct vnode_fdinfo` of what `id` has open under the number `file`.
+pub(super) fn file(id: i32, file: i32) -> Option<Vec<u8>> {
+    opened(id, file, FILE, FILE_BYTES)
+}
+
 /// `struct socket_fdinfo` of what `id` has open under the number `file`.
 pub(super) fn socket(id: i32, file: i32) -> Option<Vec<u8>> {
-    let mut buffer = room(SOCKET_BYTES);
+    opened(id, file, SOCKET, SOCKET_BYTES)
+}
+
+/// The record `what` of `length` bytes, a multiple of eight, about what `id` has open under the number `file`.
+fn opened(id: i32, file: i32, what: c_int, length: usize) -> Option<Vec<u8>> {
+    let mut buffer = room(length);
     let (place, bytes) = given(&mut buffer);
     // SAFETY: the rule of this module.
-    let written = unsafe { proc_pidfdinfo(id, file, SOCKET, place, bytes) };
-    (written == bytes).then(|| taken(&buffer, SOCKET_BYTES))
+    let written = unsafe { proc_pidfdinfo(id, file, what, place, bytes) };
+    (written == bytes).then(|| taken(&buffer, length))
 }

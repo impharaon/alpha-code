@@ -1,0 +1,242 @@
+//! What the user has the application ask the assistant for them begins a chat of its own. What they have in the composer of
+//! a new chat is not sent for it, moved or lost.
+
+use codepuppy_contracts::entities::{AccountId, SessionId, WorkspaceId};
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
+use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptDelivery};
+
+use super::{account, definite, dir, here, key, session, signs_in};
+use crate::left_by_another::Whose;
+use crate::prompt::PromptOrigin;
+use crate::service::{PreparedPrompt, SessionService};
+use crate::{AttachmentRef, Command, Draft, DraftKey, ModelPick, Question, UnsentTexts};
+
+const CHAT: &str = "ses_asked";
+
+const ASKS: &str = "Look into it.";
+
+fn file() -> AttachmentRef {
+    AttachmentRef {
+        mime: String::new(),
+        url: String::from("file:///said.json"),
+        filename: Some(String::from("said.txt")),
+    }
+}
+
+/// It is in the composer, and its files are looked at there as before every message.
+fn ask(sessions: &mut SessionService, slot: &DraftKey) {
+    let question = sessions.press_to_ask((ASKS.to_owned(), vec![file()]), (None, None), None);
+    sessions.lift_to_ask(slot, question, session(CHAT));
+    sessions.look_at_files(slot, &|_, _| None);
+}
+
+/// What a new chat in another folder begins with: whatever was written for one and is in no composer.
+fn elsewhere(sessions: &mut SessionService, slot: &DraftKey) -> Option<Draft> {
+    let other = DraftKey { workspace: WorkspaceId::new("ws_2").unwrap(), ..slot.clone() };
+    sessions.apply(Command::ChatShown { key: other.clone() }).unwrap();
+    sessions.snapshot().drafts.get(&other).cloned()
+}
+
+/// A new chat with `has` in its composer, which goes out read-only and on a model of its own.
+fn new_chat(has: &str) -> (SessionService, DraftKey) {
+    let (mut sessions, slot) = (SessionService::new(), key(1, None));
+    sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+    sessions.apply(Command::ChatShown { key: slot.clone() }).unwrap();
+    if !has.is_empty() {
+        sessions.apply(Command::EditDraft { key: slot.clone(), text: has.to_owned() }).unwrap();
+    }
+    sessions.apply(Command::SelectTier { key: slot.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+    let model = ModelKey {
+        source: ModelSource::Platform,
+        provider_id: ProviderId::new("openai").unwrap(),
+        model_id: ModelId::new("slow").unwrap(),
+    };
+    let pick = ModelPick { model, variant: None };
+    sessions.apply(Command::PickModel { key: slot.clone(), pick }).unwrap();
+    (sessions, slot)
+}
+
+/// All there is in the composer of `key`, whoever looks at it: in this run, and in the next one.
+fn composer(sessions: &SessionService, key: &DraftKey) -> impl PartialEq + std::fmt::Debug + use<> {
+    let of = |sessions: &SessionService| {
+        let draft = sessions.snapshot().drafts.get(key).cloned().unwrap_or_default();
+        (draft.text, draft.attachments)
+    };
+    let snapshot = sessions.snapshot();
+    let chosen = (snapshot.tier(key), snapshot.picked_models.get(key).cloned());
+    let mut next = SessionService::new();
+    let texts = UnsentTexts::decode(&snapshot.unsent.encode()).unwrap();
+    next.apply(Command::UnsentRead { texts }).unwrap();
+    next.apply(Command::ChatShown { key: key.clone() }).unwrap();
+    (of(sessions), chosen, snapshot.set_aside(key).len(), of(&next))
+}
+
+fn press(sessions: &mut SessionService, slot: &DraftKey) -> PreparedPrompt {
+    ask(sessions, slot);
+    sessions.prepare_prompt_submission(slot, dir(), PromptOrigin::Composer, &SequentialIdMint::default()).unwrap()
+}
+
+#[test]
+fn a_question_begins_a_chat_of_its_own_and_leaves_the_new_one_as_it_is() {
+    for has in ["", "half a thought"] {
+        let (mut sessions, slot) = new_chat(has);
+        let (had, asked) = (composer(&sessions, &slot), key(1, Some(CHAT)));
+        let sent = press(&mut sessions, &slot);
+        assert_eq!(sessions.lower(), Some(session(CHAT)), "{has}");
+        assert_eq!(composer(&sessions, &slot), had, "{has}");
+        assert_eq!(elsewhere(&mut sessions, &slot), None, "{has}");
+        let submission = sent.submission().clone();
+        assert_eq!((submission.text.as_str(), submission.parts.len()), (ASKS, 1));
+        assert_eq!(submission.session_id, Some(session(CHAT)));
+        let as_any_begins = (Some(PermissionTier::default()), None);
+        assert_eq!((submission.tier, submission.model), as_any_begins, "whatever is chosen for the next one");
+        // It is listed and seen at once, also while no engine runs yet.
+        let on_its_way = |sessions: &SessionService, key: &DraftKey| sessions.snapshot().on_its_way(key).len();
+        assert_eq!([on_its_way(&sessions, &asked), on_its_way(&sessions, &slot)], [1, 0], "{has}");
+        assert_eq!(sessions.snapshot().chat_folder(&session(CHAT)), Some(&dir()));
+
+        sessions.begin_prompt_submission(sent);
+        sessions.settle_prompt_submission(&submission.message_id, PromptAdmission::Admitted.into()).unwrap();
+        assert_eq!(composer(&sessions, &slot), had, "{has}");
+        assert!(sessions.take_started_chats().is_empty(), "the new chat is a new one still");
+        assert_eq!(sessions.snapshot().tier(&asked), Some(PermissionTier::default()), "{has}");
+    }
+}
+
+#[test]
+fn a_question_that_was_refused_is_in_the_composer_of_its_chat() {
+    for has in ["", "half a thought"] {
+        let (mut sessions, slot) = new_chat(has);
+        let (had, asked) = (composer(&sessions, &slot), key(1, Some(CHAT)));
+        let sent = press(&mut sessions, &slot);
+        sessions.lower();
+        let id = sent.submission().message_id.clone();
+        sessions.begin_prompt_submission(sent);
+        let refused = definite(DefiniteSendError::Conflict);
+        sessions.settle_prompt_submission(&id, refused.into()).unwrap();
+        assert_eq!(composer(&sessions, &slot), had, "{has}");
+        let back = sessions.snapshot().drafts.get(&asked).cloned().unwrap_or_default();
+        assert_eq!((back.text.as_str(), back.attachments), (ASKS, vec![file()]), "{has}");
+        // Sent from there it goes to that chat.
+        let ids = SequentialIdMint::default();
+        let again = sessions.prepare_prompt_submission(&asked, dir(), PromptOrigin::Composer, &ids).unwrap();
+        assert_eq!(again.submission().session_id, Some(session(CHAT)));
+    }
+}
+
+/// Nothing of it went out: it is the user's to send where they have nothing else, and is asked again with another press
+/// where they do.
+#[test]
+fn a_question_that_cannot_go_out_waits_in_an_empty_composer_only() {
+    for (has, stays) in [("", ASKS), ("half a thought", "half a thought")] {
+        let (mut sessions, slot) = new_chat(has);
+        ask(&mut sessions, &slot);
+        assert_eq!(sessions.lower(), None::<SessionId>);
+        assert_eq!(elsewhere(&mut sessions, &slot), None, "{has}");
+        let snapshot = sessions.snapshot();
+        let draft = snapshot.drafts.get(&slot).cloned().unwrap_or_default();
+        assert_eq!((draft.text.as_str(), draft.attachments.len()), (stays, usize::from(has.is_empty())));
+        assert_eq!(snapshot.tier(&slot), Some(PermissionTier::ReadOnly), "what is chosen there is still chosen");
+        assert!(snapshot.chat_folder(&session(CHAT)).is_none() && snapshot.outgoing.is_empty());
+        let mut next = SessionService::new();
+        next.apply(Command::UnsentRead { texts: UnsentTexts::decode(&snapshot.unsent.encode()).unwrap() }).unwrap();
+        next.apply(Command::ChatShown { key: slot.clone() }).unwrap();
+        assert_eq!(next.snapshot().drafts.get(&slot).map(|draft| draft.text.as_str()), Some(stays));
+    }
+}
+
+/// A model of the provider `of`, which is who is paid.
+fn model(of: &str) -> EngineModelRef {
+    EngineModelRef { provider_id: ProviderId::new(of).unwrap(), model_id: ModelId::new("fast").unwrap() }
+}
+
+/// The user presses, and a new chat goes on the model of `mine` then.
+fn presses(sessions: &SessionService) -> Question {
+    sessions.press_to_ask((ASKS.to_owned(), vec![file()]), (Some(model("mine")), None), Some(true))
+}
+
+/// The folder of `question` was found, and a new chat goes on the model of `theirs` by now.
+fn is_found(sessions: &mut SessionService, slot: &DraftKey, question: Question, ids: &SequentialIdMint) {
+    sessions.lift_to_ask(slot, question, session(CHAT));
+    assert!(sessions.is_sent_by_its_press(slot));
+    let now = (Some(model("theirs")), None, true);
+    sessions.prepare_outgoing_submission(slot, now, dir(), PromptDelivery::Queue, ids, &[]).unwrap();
+    assert_eq!(sessions.lower(), Some(session(CHAT)));
+}
+
+/// The user presses, and somebody signs in while the folder is looked up: another account, the same one again, or it is
+/// over. None of them pressed. It is in the composer of its chat, and the press that sends it from there says who pays.
+#[test]
+fn a_question_pressed_under_another_sign_in_goes_out_with_the_next_press_only() {
+    let next: [fn() -> Option<AccountId>; 3] = [|| account("b"), || account("a"), || None];
+    for (has, next) in ["", "half a thought"].into_iter().flat_map(|has| next.map(|next| (has, next()))) {
+        let what = format!("{has:?}, {next:?}");
+        let ((mut sessions, slot), ids) = (new_chat(has), SequentialIdMint::default());
+        let asked = key(1, Some(CHAT));
+        signs_in(&mut sessions, account("a"));
+        let question = presses(&sessions);
+        signs_in(&mut sessions, next.clone());
+        let had = composer(&sessions, &slot);
+        is_found(&mut sessions, &slot, question, &ids);
+        assert!(sessions.snapshot().outgoing.is_empty(), "{what}: {:?}", sessions.snapshot().outgoing);
+        assert_eq!(sessions.take_returned_queued(), std::slice::from_ref(&asked), "{what}: the user is told");
+        assert_eq!(composer(&sessions, &slot), had, "{what}");
+        let back = sessions.snapshot().drafts.get(&asked).cloned().unwrap_or_default();
+        assert_eq!((back.text.as_str(), back.attachments), (ASKS, vec![file()]), "{what}");
+
+        let choice = (Some(model("theirs")), None, true);
+        sessions.prepare_outgoing_submission(&asked, choice, dir(), PromptDelivery::Queue, &ids, &[]).unwrap();
+        let sent: Vec<_> = sessions.snapshot().outgoing.values().collect();
+        let [sent] = &sent[..] else { panic!("{what}: {sent:?}") };
+        assert_eq!((&sent.whose, &sent.submission.session_id), (&Whose::Of(next), &Some(session(CHAT))), "{what}");
+    }
+}
+
+/// While the sign-in is the same it goes out for whoever pressed, on the model that was there then: another one that new
+/// chats go on by now may be paid by somebody else. Before anybody knows who is signed in it is of whoever that is.
+#[test]
+fn a_question_goes_out_as_it_was_pressed_while_its_sign_in_lasts() {
+    for (known, since, goes) in [
+        (true, &[1][..], true),
+        (false, &[], true),
+        (false, &[1], true),
+        // Another one signed in before the folder was found.
+        (false, &[1, 2], false),
+    ] {
+        let what = format!("{known}, {since:?}");
+        let ((mut sessions, slot), ids) = (new_chat("half a thought"), SequentialIdMint::default());
+        let signs = |sessions: &mut SessionService, epoch: u64| {
+            let who = if epoch == 1 { "a" } else { "b" };
+            sessions.apply(Command::AccountIs(here(epoch, account(who)))).unwrap();
+        };
+        if known {
+            signs(&mut sessions, 1);
+        }
+        let question = presses(&sessions);
+        since.iter().for_each(|epoch| signs(&mut sessions, *epoch));
+        is_found(&mut sessions, &slot, question, &ids);
+        let sent: Vec<_> = sessions.snapshot().outgoing.values().collect();
+        assert_eq!(sent.len(), usize::from(goes), "{what}");
+        for sent in sent {
+            assert_eq!(sent.decided_model(), Some((&model("mine"), None)), "{what}");
+            let whose = if since.is_empty() { Whose::Now } else { Whose::Of(account("a")) };
+            assert_eq!(sent.whose, whose, "{what}");
+        }
+    }
+}
+
+/// Two presses are one question while the first one waits. The press of whoever signed in since is their own, and so is
+/// one about something else.
+#[test]
+fn a_press_is_the_same_question_for_the_same_sign_in_only() {
+    let (mut sessions, _) = new_chat("");
+    signs_in(&mut sessions, account("a"));
+    let before = presses(&sessions);
+    assert!(sessions.is_asked_already(&before, &presses(&sessions)));
+    let other = sessions.press_to_ask((String::from("And that."), Vec::new()), (None, None), None);
+    assert!(!sessions.is_asked_already(&before, &other));
+    signs_in(&mut sessions, account("b"));
+    assert!(!sessions.is_asked_already(&before, &presses(&sessions)));
+}

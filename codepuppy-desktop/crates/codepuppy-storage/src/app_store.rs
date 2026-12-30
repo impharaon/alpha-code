@@ -16,12 +16,12 @@ use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionT
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_workspace::{
     AppStateCommand, AppStateDocument, AppStateV1, CommitKind, CommitOutcome, CommitSource, ExpectedTarget,
-    FileCommitRequest, FileFailure, FileReplacePort, LayoutChange, RecoveryVerdict, UnknownCommit, decode_app_state,
+    FileCommitRequest, FileReplacePort, LayoutChange, RecoveryVerdict, UnknownCommit, decode_app_state,
     encode_app_state,
 };
 
 use crate::io::{WriteHardening, classify, read_raw};
-use crate::workspace_files::{NoPlatformFacts, WorkspaceFileStore};
+use crate::workspace_files::{NoPlatformFacts, WorkspaceFileStore, stored_failure};
 
 /// Maximum times an update re-reads when an unlocked external editor changes the file during the commit.
 const EXTERNAL_ATTEMPTS: usize = 64;
@@ -387,13 +387,9 @@ impl AppStateFileStore {
         match outcome {
             CommitOutcome::Saved { .. } => Ok(()),
             CommitOutcome::Changed { .. } => Err(MutationFailure::definite(PutError::Changed)),
-            CommitOutcome::Failed(failure) => Err(MutationFailure::definite(PutError::Storage(match failure {
-                FileFailure::NoPermission => StorageFailure::PermissionDenied,
-                FileFailure::NotAFile => StorageFailure::NotAFile,
-                FileFailure::Outside => StorageFailure::OutsideDataRoot,
-                FileFailure::Full => StorageFailure::StorageFull,
-                FileFailure::Missing | FileFailure::Device | FileFailure::Changed => StorageFailure::Other,
-            }))),
+            CommitOutcome::Failed(failure) => {
+                Err(MutationFailure::definite(PutError::Storage(stored_failure(failure))))
+            }
             CommitOutcome::Unknown(UnknownCommit::DurabilityUnconfirmed) => Err(MutationFailure::Ambiguous {
                 correlation_id: self.path.display().to_string(),
                 cause: AmbiguousCause::DurabilityUnconfirmed,

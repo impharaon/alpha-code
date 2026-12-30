@@ -24,21 +24,24 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::ops::Range;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
     use std::time::{Duration, Instant};
-    use std::{fs, thread};
+    use std::{fmt, fs, thread};
 
-    use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId, OcclusionState};
+    use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId, OcclusionState, WindowId};
     use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
     use codepuppy_platform::crypto::sha256;
+    use codepuppy_platform::page_files::PageRequestFiles;
     use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressTarget};
     use codepuppy_platform::web_surface::{
         BackendOperation, McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents, SurfaceBounds,
@@ -49,11 +52,16 @@ mod macos {
         WebOrigin, WebSurfaceCarrier, WebSurfaceHandle,
     };
     use codepuppy_preview::{
-        Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, OfficeFormat, PageFormat, PageZoom,
+        CancellationToken, Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, NotDrawn, OfficeFormat, PageFault,
+        PageFormat, PageOrder, PageReceipt, PageSize, PageUse, PageZoom, PagesUnderWay, Picture, PictureJob,
+        PreviewRequestId, decode_picture,
     };
     use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
-    use rune_objc::runtime::objc_getClass;
-    use rune_objc::{AnyObject, NIL, NO, NSPoint, NSRect, NSSize, autoreleasepool, msg_send};
+    use rune_objc::runtime::{class_addMethod, objc_getClass};
+    use rune_objc::{
+        AnyObject, BOOL, Class, Imp, NIL, NO, NSPoint, NSRect, NSSize, RcBlock, Sel, Weak, autoreleasepool, msg_send,
+        msg_send_super, register_once, sel,
+    };
 
     use crate::drawing_page::drawing_libraries;
     use crate::office_page::office_page;
@@ -61,7 +69,7 @@ mod macos {
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 19] = [
+    const CASES: [Case; 22] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
         ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
         ("a_storage_is_gone_once_nobody_writes_to_it_any_more", written_late),
@@ -74,12 +82,15 @@ mod macos {
         ("recordings_films_and_moving_pictures_are_shown", recordings),
         ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
         ("a_capture_has_the_pixels_it_was_asked_for", capture),
+        ("a_page_the_assistant_wrote_is_a_picture_and_reaches_no_network", rendered),
         ("formulas_and_diagrams_are_drawn_as_the_released_client_draws_them", drawings),
         ("the_page_that_draws_reaches_nothing_and_one_that_hangs_is_left", drawing_page),
         ("an_answer_brings_no_script_to_where_it_is_drawn_and_nothing_it_names_is_loaded", untrusted),
+        ("a_drawing_the_system_draws_in_part_is_drawn_whole_and_brings_nothing_in", drawing_of_a_file),
         ("a_page_that_cannot_be_loaded_is_told_and_loads_when_it_is_asked_for_again", unreachable),
         ("a_covered_view_stops_and_a_page_that_ended_comes_back", covered),
         ("a_page_has_the_keyboard_again_after_it_was_covered", keyboard),
+        ("a_shortcut_pressed_in_a_page_reaches_the_window_once", shortcuts),
         ("fifty_rounds_leave_nothing_behind", fifty_rounds),
     ];
     const TICKET: &str = "ticket-nobody-may-read";
@@ -172,25 +183,54 @@ mod macos {
         }
     }
 
+    /// The keys that came to a container: which one, the modifiers and what was typed.
+    static REACHED: Mutex<Vec<(usize, usize, String)>> = Mutex::new(Vec::new());
+
+    /// The class of a container: a view that notes each key which reaches it, as the view of the shell takes
+    /// it for the window.
+    fn around_a_page() -> &'static Class {
+        static CLASS: OnceLock<&'static Class> = OnceLock::new();
+        extern "C-unwind" fn reached(view: *mut AnyObject, _: Sel, event: *mut AnyObject) {
+            let (held, typed) = unsafe {
+                let flags: usize = msg_send![event, modifierFlags];
+                let typed: *mut AnyObject = msg_send![event, charactersIgnoringModifiers];
+                let typed: *const c_char = msg_send![typed, UTF8String];
+                (flags & (SHIFT | CONTROL | OPTION | COMMAND), CStr::from_ptr(typed).to_string_lossy().into_owned())
+            };
+            REACHED.lock().unwrap().push((view as usize, held, typed));
+        }
+        type Reached = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+        let view = unsafe { objc_getClass(c"NSView".as_ptr()).cast::<Class>().as_ref() }.unwrap();
+        register_once(&CLASS, view, c"CodePuppyTestContainer", |class| {
+            let reached = unsafe { std::mem::transmute::<Reached, Imp>(reached) };
+            unsafe { class.add_method(sel!(keyDown:), reached, c"v@:@") };
+        })
+    }
+
     impl Desk {
         fn container(&self) -> Container {
             let window = self.window;
             on_main(move || unsafe {
                 let content: *mut AnyObject = msg_send![window as *mut AnyObject, contentView];
                 let bounds: NSRect = msg_send![content, bounds];
-                let view: *mut AnyObject = msg_send![objc_getClass(c"NSView".as_ptr()), alloc];
+                let view: *mut AnyObject = msg_send![around_a_page(), alloc];
                 let view: *mut AnyObject = msg_send![view, initWithFrame: bounds];
                 let (): () = msg_send![content, addSubview: view];
                 Container(view as usize)
             })
         }
 
-        /// Colours of the window as the window server has it, at points of its content.
-        fn colours(&self, points: &[(usize, usize)]) -> Vec<[u8; 3]> {
+        /// Colours at points of the content of the window. While the screen is locked no window is drawn: then they are
+        /// those of the page that is in it, as WebKit draws it. `None` when there is no picture of that.
+        fn colours(&self, points: &[(usize, usize)]) -> Option<Vec<[u8; 3]>> {
+            if supervised::is_screen_locked() { self.drawn(points) } else { Some(self.on_screen(points)) }
+        }
+
+        /// The window as the window server has it.
+        fn on_screen(&self, points: &[(usize, usize)]) -> Vec<[u8; 3]> {
             type Snapshot = unsafe extern "C" fn(NSRect, u32, u32, u32) -> *mut c_void;
             const THIS_WINDOW: u32 = 8;
             const WITHOUT_FRAME: u32 = 1;
-            const RED_GREEN_BLUE_ALPHA: u32 = 1;
             const DEFAULT: *mut c_void = -2_isize as *mut c_void;
             let (window, points) = (self.window, points.to_vec());
             on_main(move || unsafe {
@@ -199,33 +239,40 @@ mod macos {
                 let number: isize = msg_send![window as *mut AnyObject, windowNumber];
                 let everything = NSRect::new(NSPoint::new(f64::INFINITY, f64::INFINITY), NSSize::new(0.0, 0.0));
                 let image = snapshot(everything, THIS_WINDOW, number as u32, WITHOUT_FRAME);
-                let (width, height) = (CGImageGetWidth(image), CGImageGetHeight(image));
-                let mut pixels = vec![0_u8; width * height * 4];
-                let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                let data = pixels.as_mut_ptr().cast();
-                let context = CGBitmapContextCreate(data, width, height, 8, width * 4, space, RED_GREEN_BLUE_ALPHA);
-                let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width as f64, height as f64));
-                CGContextDrawImage(context, whole, image);
-                CGContextRelease(context);
-                CGColorSpaceRelease(space);
+                let colours = colours_in(image, &points);
                 CGImageRelease(image);
-                let scale = (width / WIDTH).max(1);
-                // The title bar is above the content.
-                let top = height - HEIGHT * scale;
-                let at = |(x, y): (usize, usize)| ((top + y * scale) * width + x * scale) * 4;
-                points.iter().map(|point| pixels[at(*point)..at(*point) + 3].try_into().unwrap()).collect()
+                colours
             })
+        }
+
+        /// The page in the window as WebKit itself draws it at this moment, which takes no screen. The page is asked for
+        /// nothing and stays as it is.
+        fn drawn(&self, points: &[(usize, usize)]) -> Option<Vec<[u8; 3]>> {
+            let (window, points) = (self.window, points.to_vec());
+            let (done, said) = mpsc::channel();
+            on_main(move || unsafe {
+                let view = page_in(window)?;
+                let taken = RcBlock::<dyn Fn(*mut AnyObject, *mut AnyObject)>::new(
+                    move |image: *mut AnyObject, _: *mut AnyObject| {
+                        let mut whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH as f64, HEIGHT as f64));
+                        // Null has none.
+                        let image: *mut c_void =
+                            msg_send![image, CGImageForProposedRect: &raw mut whole, context: NIL, hints: NIL];
+                        done.send((!image.is_null()).then(|| colours_in(image, &points))).ok();
+                    },
+                );
+                let (): () = msg_send![view, takeSnapshotWithConfiguration: NIL, completionHandler: taken.as_ptr()];
+                Some(())
+            })?;
+            said.recv_timeout(Duration::from_secs(20)).expect("WebKit draws the page or says that it does not")
         }
 
         /// Waits until the window is about `wanted`: the display has colours of its own.
         fn shows(&self, wanted: [u8; 3]) {
-            if supervised::is_out_of_sight() {
-                return;
-            }
-            let mut seen = Vec::new();
+            let mut seen = None;
             until(|| {
                 seen = self.colours(&[(WIDTH / 2, HEIGHT / 2), (WIDTH / 4, HEIGHT / 4), (WIDTH - 20, HEIGHT - 20)]);
-                seen.iter().all(|seen| is_about(*seen, wanted))
+                seen.as_ref().is_some_and(|seen| seen.iter().all(|seen| is_about(*seen, wanted)))
             })
             .unwrap_or_else(|| panic!("the window shows {seen:?} and not {wanted:?}"));
         }
@@ -233,7 +280,106 @@ mod macos {
         /// How much of the row in the middle of the window is about `colour`.
         fn width_of(&self, colour: [u8; 3]) -> usize {
             let row: Vec<_> = (0..WIDTH).map(|x| (x, HEIGHT / 2)).collect();
-            self.colours(&row).into_iter().filter(|seen| is_about(*seen, colour)).count()
+            self.colours(&row).into_iter().flatten().filter(|seen| is_about(*seen, colour)).count()
+        }
+
+        /// Where the window shows the bar of a player. `None` when there is no picture of its page.
+        fn player(&self) -> Option<Player> {
+            /// The bar of `media_page/page.css`, and what there is to press and to read on it.
+            const BAR: [u8; 3] = [24, 24, 27];
+            const ON_THE_BAR: [u8; 3] = [250, 250, 250];
+            let all: Vec<_> = (0..HEIGHT).flat_map(|y| (0..WIDTH).map(move |x| (x, y))).collect();
+            let mut player = Player::default();
+            for (y, row) in self.colours(&all)?.chunks(WIDTH).enumerate() {
+                let width_of = |colour| row.iter().filter(|seen| is_about(**seen, colour)).count();
+                if width_of(ON_THE_BAR) > 10 {
+                    player.bright.push(y);
+                } else if width_of(BAR) > 400 {
+                    player.bare.push(y);
+                }
+                // The bar has nothing on it that near to its end.
+                player.edge.push(row[WIDTH - 10]);
+            }
+            Some(player)
+        }
+    }
+
+    /// What the rows of the window tell of a player.
+    #[derive(Default)]
+    struct Player {
+        /// Those that are nothing but as dark as its bar.
+        bare: Vec<usize>,
+        /// Those with something bright in them.
+        bright: Vec<usize>,
+        /// The colour of each beside all that: the film, the bar and the page below it.
+        edge: Vec<[u8; 3]>,
+    }
+
+    impl Player {
+        /// The rows with something to press and to read on the bar: it is bare close above them and close below them. An empty
+        /// page has none: it is white or, where the system is dark, bare from its top to its end.
+        fn on_the_bar(&self) -> Vec<usize> {
+            const HALF_OF_IT: usize = 20;
+            let is_bare = |mut rows: Range<usize>| rows.any(|y| self.bare.contains(&y));
+            let is_on_it = |y: &usize| is_bare(y.saturating_sub(HALF_OF_IT)..*y) && is_bare(y + 1..y + 1 + HALF_OF_IT);
+            self.bright.iter().copied().filter(is_on_it).collect()
+        }
+    }
+
+    impl fmt::Debug for Player {
+        fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let [bare, bright] = [&self.bare, &self.bright].map(|rows| {
+                let together = rows.chunk_by(|one, next| one + 1 == *next);
+                together.map(|rows| rows[0]..=rows[rows.len() - 1]).collect::<Vec<_>>()
+            });
+            let mut end = 0;
+            let of_one_colour = self.edge.chunk_by(|one, next| one == next).map(|rows| {
+                end += rows.len();
+                (end - rows.len()..=end - 1, rows[0])
+            });
+            let edge: Vec<_> = of_one_colour.collect();
+            write!(to, "as dark as the bar in rows {bare:?}, something bright in rows {bright:?}, at the edge {edge:?}")
+        }
+    }
+
+    /// The colours of `image` at points of the content of the window, whose title bar may be above it.
+    fn colours_in(image: *mut c_void, points: &[(usize, usize)]) -> Vec<[u8; 3]> {
+        const RED_GREEN_BLUE_ALPHA: u32 = 1;
+        let (width, height) = unsafe { (CGImageGetWidth(image), CGImageGetHeight(image)) };
+        let mut pixels = vec![0_u8; width * height * 4];
+        unsafe {
+            let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            let data = pixels.as_mut_ptr().cast();
+            let context = CGBitmapContextCreate(data, width, height, 8, width * 4, space, RED_GREEN_BLUE_ALPHA);
+            let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width as f64, height as f64));
+            CGContextDrawImage(context, whole, image);
+            CGContextRelease(context);
+            CGColorSpaceRelease(space);
+        }
+        let scale = (width / WIDTH).max(1);
+        let top = height - HEIGHT * scale;
+        let at = |(x, y): (usize, usize)| ((top + y * scale) * width + x * scale) * 4;
+        points.iter().map(|point| pixels[at(*point)..at(*point) + 3].try_into().unwrap()).collect()
+    }
+
+    /// The web view somebody before `window` has in front of them: the upmost one that is not hidden, if it fills the
+    /// window. For the main thread.
+    fn page_in(window: usize) -> Option<*mut AnyObject> {
+        unsafe {
+            let content: *mut AnyObject = msg_send![window as *mut AnyObject, contentView];
+            let whole: NSRect = msg_send![content, bounds];
+            let containers: *mut AnyObject = msg_send![content, subviews];
+            let count: usize = msg_send![containers, count];
+            let seen = (0..count).rev().find_map(|at| {
+                let container: *mut AnyObject = msg_send![containers, objectAtIndex: at];
+                let views: *mut AnyObject = msg_send![container, subviews];
+                let view: *mut AnyObject = msg_send![views, lastObject];
+                let is_hidden: bool = msg_send![view, isHiddenOrHasHiddenAncestor];
+                (!view.is_null() && !is_hidden).then_some(view)
+            })?;
+            let bounds: NSRect = msg_send![seen, bounds];
+            let place: NSRect = msg_send![seen, convertRect: bounds, toView: content];
+            (place == whole).then_some(seen)
         }
     }
 
@@ -338,6 +484,36 @@ mod macos {
                 let taken: bool = msg_send![window, makeFirstResponder: view];
                 assert!(taken);
             });
+        }
+
+        /// Gives the page in it a key, as the system does, and says how often that reached the container
+        /// at once. What the page does with it comes later, and so does what WebKit does then.
+        fn is_pressed(self, key: Key) -> usize {
+            on_main(move || unsafe {
+                let before = self.reached(key);
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let window: *mut AnyObject = msg_send![view, window];
+                let holder: *mut AnyObject = msg_send![window, firstResponder];
+                let event = key.event(window);
+                // WebKit sends an event again that a page had no use for. It may not count then.
+                for _ in 0..2 {
+                    let is_offered = key.held & (COMMAND | CONTROL) != 0;
+                    let is_taken: bool = is_offered && msg_send![view, performKeyEquivalent: event];
+                    if !is_taken && holder == view {
+                        let (): () = msg_send![view, keyDown: event];
+                    }
+                }
+                self.reached(key) - before
+            })
+        }
+
+        /// How often this key came to the container.
+        fn reached(self, key: Key) -> usize {
+            let is_it = |(view, held, typed): &&(usize, usize, String)| {
+                (*view, *held, typed.as_str()) == (self.0, key.held, key.typed)
+            };
+            REACHED.lock().unwrap().iter().filter(is_it).count()
         }
 
         /// Whether what the user types goes to the page in it.
@@ -986,11 +1162,8 @@ mod macos {
             host.show(shown);
             host.heard.is_loaded(shown, 1);
             let mut wide = 0;
-            // Waits until the block is as wide as `is_due` says, where a screen shows it.
+            // Waits until the block is as wide as `is_due` says.
             let mut widens = |what: &str, is_due: &dyn Fn(usize) -> bool| {
-                if supervised::is_out_of_sight() {
-                    return 0;
-                }
                 until(|| {
                     wide = desk.width_of(colour);
                     is_due(wide)
@@ -1193,11 +1366,21 @@ mod macos {
             let view = host.open_page(PageFormat::Media(format), bytes);
             host.show(view);
             host.heard.is_loaded(view, 1);
-            if format == MediaFormat::Svg && !supervised::is_out_of_sight() {
+            if format == MediaFormat::Svg {
                 until(|| desk.width_of(GREEN) > 100).expect("the drawing is there");
             }
             assert_eq!(host.heard.not_laid_out.lock().unwrap().len(), 0, "{format:?}");
             if matches!(format, MediaFormat::Mp4 | MediaFormat::Wav) {
+                // The bar of a recording is at the top. That of a film is below its picture, wherever that ends. The picture
+                // itself is not looked at: whether WebKit has the pixels of a film without a screen is not known.
+                let is_in_place = |y: &usize| (*y < 40) == (format == MediaFormat::Wav);
+                let mut seen = None;
+                until(|| {
+                    seen = desk.player();
+                    seen.as_ref().is_some_and(|player| player.on_the_bar().iter().any(is_in_place))
+                })
+                .unwrap_or_else(|| panic!("{format:?} has no player to see: {seen:?}"));
+                println!("the player of {format:?}: {:?}", seen.unwrap());
                 host.container.runs(PLAYS);
                 let title = || host.container.title();
                 until(|| title() == "it plays").unwrap_or_else(|| panic!("{format:?} is {:?}", title()));
@@ -1358,6 +1541,238 @@ mod macos {
             );
         }
         host.carrier.close(handle).unwrap();
+    }
+
+    /// The pixels of the picture at `path`.
+    fn picture_at(path: impl AsRef<Path>) -> Picture {
+        let png = fs::read(path).unwrap();
+        let (window, request, cancel) = (WindowId::new(1), PreviewRequestId::new(1), CancellationToken::default());
+        decode_picture(&PictureJob { window, request, source_digest: Sha256Digest::hash_bytes(&png), cancel }, &png)
+            .unwrap()
+    }
+
+    /// A view that was given a page, which this does not keep, and the process it has or had at its end.
+    struct Noted {
+        view: Weak<AnyObject>,
+        process: c_int,
+    }
+
+    impl Noted {
+        /// Whether the view is still there.
+        fn looks(&mut self) -> bool {
+            let view = self.view.load();
+            let process: c_int =
+                view.as_ref().map_or(0, |view| unsafe { msg_send![view.as_ptr(), _webProcessIdentifier] });
+            if process > 0 {
+                self.process = process;
+            }
+            view.is_some()
+        }
+    }
+
+    thread_local! {
+        /// The views since [`notes_views`], on the main thread.
+        static NOTED: RefCell<Vec<Noted>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Has each view noted from here on that is given a page: one nobody sees is in no container. The first one of a
+    /// run makes the class they all have, so there was one before.
+    fn notes_views() {
+        type Loads = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject;
+        type Stops = extern "C-unwind" fn(*mut AnyObject, Sel);
+        fn web_view() -> &'static Class {
+            unsafe { objc_getClass(c"WKWebView".as_ptr()).as_ref() }.unwrap()
+        }
+        extern "C-unwind" fn loads(view: *mut AnyObject, _: Sel, request: *mut AnyObject) -> *mut AnyObject {
+            let noted = Noted { view: unsafe { Weak::from_raw(view) }, process: 0 };
+            NOTED.with_borrow_mut(|views| views.push(noted));
+            unsafe { msg_send_super![&*view, web_view(), loadRequest: request] }
+        }
+        // A view is told this right before it is let go, and has its process then.
+        extern "C-unwind" fn stops(view: *mut AnyObject, _: Sel) {
+            NOTED.with_borrow_mut(|views| {
+                for noted in views {
+                    noted.looks();
+                }
+            });
+            unsafe {
+                let (): () = msg_send_super![&*view, web_view(), stopLoading];
+            }
+        }
+        let are_noted = on_main(|| unsafe {
+            let class = objc_getClass(c"CodePuppyPageView".as_ptr()).cast_mut();
+            let (loads, stops) = (std::mem::transmute::<Loads, Imp>(loads), std::mem::transmute::<Stops, Imp>(stops));
+            !class.is_null()
+                && class_addMethod(class, sel!(loadRequest:), loads, c"@@:@".as_ptr()) != NO
+                && class_addMethod(class, sel!(stopLoading), stops, c"v@:".as_ptr()) != NO
+        });
+        assert!(are_noted, "the views have a class of their own");
+    }
+
+    /// Whether each view that was noted is still there, and its process.
+    fn noted() -> Vec<(bool, c_int)> {
+        on_main(|| {
+            NOTED.with_borrow_mut(|views| views.iter_mut().map(|noted| (noted.looks(), noted.process)).collect())
+        })
+    }
+
+    /// Waits until each of them is gone and its process with it. There were `count` or more.
+    fn none_is_left(host: &Host, count: usize) {
+        until(|| noted().iter().all(|(is_there, _)| !is_there))
+            .unwrap_or_else(|| panic!("a view is still there: {:?}", noted()));
+        let views = noted();
+        let processes: BTreeSet<c_int> = views.iter().map(|(_, process)| *process).collect();
+        assert!(views.len() >= count && !processes.contains(&0), "each had a process: {views:?}");
+        host.is_closed(&processes);
+    }
+
+    /// Looks for a cookie, an entry of the storage and one of a database that a page before it left, leaves each
+    /// itself, and shows in this order what became of them: [`BLUE`] for one it found, [`GREEN`] for one it keeps, red
+    /// for one it cannot keep and [`ORANGE`] as long as it does not know.
+    const KEEPS: &str = "<!doctype html><style>body { margin: 0 }
+        i { position: absolute; top: 0; width: 100px; height: 100px; background: rgb(240,140,20) }</style>
+        <i></i><i style='left: 100px'></i><i style='left: 200px'></i><script>
+        const shown = document.querySelectorAll('i');
+        const tries = async (at, find, keep) => {
+          let became = 'rgb(200,0,0)';
+          try {
+            const before = await find();
+            await keep();
+            if (before) became = 'rgb(30,80,220)';
+            else if (await find()) became = 'rgb(20,180,60)';
+          } catch {}
+          shown[at].style.background = became;
+        };
+        const database = (mode, ask) => new Promise((yes, no) => {
+          const opened = indexedDB.open('kept');
+          opened.onupgradeneeded = () => opened.result.createObjectStore('kept');
+          opened.onerror = no;
+          opened.onsuccess = () => {
+            const change = opened.result.transaction('kept', mode), asked = ask(change.objectStore('kept'));
+            change.oncomplete = () => yes(asked.result);
+            change.onabort = no;
+          };
+        });
+        tries(0, () => document.cookie.includes('kept'), () => { document.cookie = 'kept=yes' });
+        tries(1, () => localStorage.getItem('kept'), () => localStorage.setItem('kept', 'yes'));
+        tries(2, () => database('readonly', (kept) => kept.get('kept')),
+          () => database('readwrite', (kept) => kept.put('yes', 'kept')));
+        </script>";
+
+    fn rendered(desk: &Desk) {
+        let site = Site::start(|_| filled(ORANGE));
+        let host = Host::new(desk, "rendered", None);
+        let project = desk.home.join("project");
+        fs::create_dir_all(project.join("art")).unwrap();
+        fs::write(project.join("art/logo.svg"), PICTURE).unwrap();
+        let near = site.url("/near.png");
+        let style = "body { margin: 0 } canvas { display: block } img { position: absolute; top: 0; left: 0 }";
+        fs::write(project.join("own.css"), style).unwrap();
+        let script = format!(
+            "const canvas = document.querySelector('canvas'), context = canvas.getContext('2d');
+             context.fillStyle = 'rgb(30,80,220)';
+             context.fillRect(0, 0, canvas.width, canvas.height);
+             fetch('{near}').catch(() => {{}});
+             open('{near}');
+             onload = () => {{ location.href = '{near}' }};"
+        );
+        fs::write(project.join("draw.js"), script).unwrap();
+        let pages = PagesUnderWay::default();
+        let draw = |request: u64, is_for: PageUse, html: &str, viewport| -> Result<PageReceipt, NotDrawn> {
+            let (name, id) = (format!("page-{request}.html"), request.to_string());
+            fs::write(project.join(&name), html).unwrap();
+            let at = |name: &str| project.join(name).to_str().unwrap().to_owned();
+            let order = PageOrder {
+                check: String::from("chk_1"),
+                revision: 0,
+                is_for,
+                source: at(&name),
+                source_digest: Sha256Digest::hash_bytes(html.as_bytes()),
+                target: (is_for == PageUse::Design).then(|| at(&format!("page-{request}.png"))),
+                viewport,
+            };
+            let folder = project.to_str().unwrap();
+            let files = PageRequestFiles::new(folder, &order, [".document-output", &id], &|_| true).unwrap();
+            pages.draw(request, (&order, &id), &files, files.beside(), Some(&host.carrier))
+        };
+        let seen = |picture: &Picture, x: u32, y: u32| -> [u8; 3] {
+            let at = (y * picture.width + x) as usize * 4;
+            std::array::from_fn(|part| picture.rgba[at + part])
+        };
+
+        // It is laid out and drawn by files that lie beside it. What it names in the web is not asked for, and it goes
+        // nowhere.
+        let design = format!(
+            "<!doctype html><link rel=stylesheet href=own.css><canvas width=320 height=200></canvas>
+             <img src='art/logo.svg'><img style='left:60px' src='art/gone.svg'><img style='left:120px' src='{near}'>
+             <img style='left:180px' src='https://pictures.example.test/far.png'><script src=draw.js></script>"
+        );
+        let receipt = draw(1, PageUse::Design, &design, None).unwrap();
+        let picture = picture_at(&receipt.artifact.artifact_path);
+        assert_eq!((picture.width, picture.height), (320, 200), "one pixel for each of its own: {receipt:?}");
+        assert!(is_about(seen(&picture, 160, 150), BLUE), "{:?}", seen(&picture, 160, 150));
+        assert!(is_about(seen(&picture, 20, 20), GREEN), "what lies beside it: {:?}", seen(&picture, 20, 20));
+        for named in [
+            "3 image decode(s) failed",
+            "local reference unavailable: art/gone.svg",
+            "external reference blocked: http:",
+            "external reference blocked: https:",
+        ] {
+            assert!(receipt.diagnostics.iter().any(|said| said == named), "{named}: {:?}", receipt.diagnostics);
+        }
+        assert!(!receipt.renderer_version.is_empty());
+
+        // A page is looked at from its top to its end while another hangs, which ends once nobody waits for it. Nothing
+        // is left of either.
+        notes_views();
+        let long = "<!doctype html><style>body { margin: 0; height: 1300px;
+            background: linear-gradient(rgb(30,80,220) 1000px, rgb(240,140,20) 1000px) }</style>";
+        let (is_begun, drawn, hung) = thread::scope(|scope| {
+            pages.awaits(2);
+            let hangs = scope.spawn(|| draw(2, PageUse::Html, "<!doctype html><p>a<script>for(;;){}</script>", None));
+            let is_begun = until(|| noted().iter().any(|(_, process)| *process > 0));
+            let drawn = draw(3, PageUse::Html, long, Some(PageSize { width: 800, height: 900 }));
+            pages.take_back(2);
+            (is_begun, drawn, hangs.join().unwrap())
+        });
+        is_begun.expect("the one that hangs has a process");
+        assert_eq!(hung.unwrap_err().fault, PageFault::Timeout);
+        none_is_left(&host, 2);
+        let receipt = drawn.unwrap();
+        let [top, end] = &receipt.pages[..] else { panic!("{receipt:?}") };
+        let [top, end] = [top, end].map(|page| picture_at(&page.path));
+        assert_eq!([top.width, top.height, end.width, end.height], [800, 900, 800, 400]);
+        assert!(is_about(seen(&top, 799, 899), BLUE), "no bar at its edge: {:?}", seen(&top, 799, 899));
+        let colours = [90, 110, 399].map(|y| seen(&end, 400, y));
+        let is_right = colours.into_iter().zip([BLUE, ORANGE, ORANGE]).all(|(seen, wanted)| is_about(seen, wanted));
+        assert!(is_right, "it goes on where the first ends: {colours:?}");
+
+        // Nor of what a page kept: the same one finds nothing of it at the same address.
+        let becomes = |request| {
+            let mut became = [""; 3];
+            until(|| {
+                let size = PageSize { width: 300, height: 200 };
+                let receipt = draw(request, PageUse::Design, KEEPS, Some(size)).unwrap();
+                let picture = picture_at(&receipt.artifact.artifact_path);
+                became = [50, 150, 250].map(|x| {
+                    let colours = [("unknown", ORANGE), ("found", BLUE), ("kept", GREEN), ("not kept", [200, 0, 0])];
+                    let shown = colours.into_iter().find(|(_, colour)| is_about(seen(&picture, x, 50), *colour));
+                    shown.map_or("not drawn", |(name, _)| name)
+                });
+                !became.contains(&"unknown")
+            })
+            .unwrap_or_else(|| panic!("a page does not come to an end: {became:?}"));
+            became
+        };
+        let [first, next] = [4, 5].map(becomes);
+        // Not every system has a cookie for an address that is none of the web.
+        println!("a cookie, an entry of the storage and one of a database: {first:?}");
+        assert_eq!(first[1..], ["kept"; 2], "or the next one would say nothing");
+        assert!(!first.contains(&"found") && next == first, "{first:?}, and then {next:?}");
+        none_is_left(&host, 4);
+        assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "it keeps nothing");
+        assert_eq!(host.heard.failed.lock().unwrap().len(), 0, "nobody hears of it but who asked");
     }
 
     /// How long one drawing may take here.
@@ -1581,6 +1996,73 @@ mod macos {
         host.carrier.close(page).unwrap();
     }
 
+    fn drawing_of_a_file(desk: &Desk) {
+        let (site, own) = (Site::start(|_| String::new()), desk.home.join("own.svg"));
+        fs::write(&own, PICTURE).unwrap();
+        let host = Host::new(desk, "drawing-of-a-file", None);
+        host.carrier.backend().draw_with(drawing_libraries());
+        let page = host.carrier.open_drawing_page().unwrap();
+        let draw = |source: &str| host.carrier.draw(page, &drawing(DrawingKind::Picture, source), DRAWN_WITHIN);
+        // Three things the system leaves out, each in a colour of its own: a text that is written as a page, the head of
+        // an arrow and a text along a line. Beside them is a line half a point wide.
+        let paint = |[red, green, blue]: [u8; 3]| format!("rgb({red},{green},{blue})");
+        let [green, blue, orange] = [GREEN, BLUE, ORANGE].map(paint);
+        let document = |label: &str, beside: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'>\
+                 <defs><marker id='head' markerWidth='4' markerHeight='4' refX='2' refY='2'>\
+                 <rect width='4' height='4' fill='{blue}'/></marker><path id='line' d='M50 70H110'/></defs>\
+                 <foreignObject width='40' height='80'><div xmlns='http://www.w3.org/1999/xhtml' \
+                 style='height:80px;background:{green}'>{label}</div></foreignObject>\
+                 <path d='M50 20H90' stroke='black' stroke-width='4' marker-end='url(#head)'/>\
+                 <text font-size='30' fill='{orange}'><textPath href='#line'>MMM</textPath></text>\
+                 <rect x='110.5' width='.5' height='10' fill='{blue}'/>{beside}</svg>"
+            )
+        };
+        let is_whole = |drawn: &Drawn| {
+            let picture = drawn.picture.as_ref().unwrap();
+            assert_eq!([drawn.width, drawn.height, drawn.ascent, drawn.margin], [120.0, 80.0, 80.0, 0.0]);
+            assert_eq!([picture.width, picture.height], [240, 160], "two pixels a point");
+            let pixels = picture.rgba.as_chunks::<4>().0;
+            let has = |x: usize, y: usize, colour: [u8; 3]| {
+                let [red, green, blue, alpha] = pixels[y * 240 + x];
+                alpha == 255 && is_about([red, green, blue], colour)
+            };
+            assert!(has(40, 140, GREEN), "the page in it: {:?}", pixels[140 * 240 + 40]);
+            assert!(has(180, 40, BLUE), "the head of the arrow: {:?}", pixels[40 * 240 + 180]);
+            assert!((90..150).any(|y| (100..220).any(|x| has(x, y, ORANGE))), "the text along the line");
+            assert!(has(221, 10, BLUE), "a line of one pixel: {:?}", pixels[10 * 240 + 221]);
+            assert_eq!([220, 222].map(|x| pixels[10 * 240 + x][3]), [0; 2], "and nothing beside it");
+            assert!(!(60..90).any(|y| (200..240).any(|x| has(x, y, GREEN))), "a file of this computer");
+        };
+        let before = draw(&document("", "")).unwrap();
+        is_whole(&before);
+
+        for address in [site.url("/"), format!("file://{}", own.display())] {
+            let label = format!(
+                "<div style='height:0;overflow:hidden'><img src='{address}?label' onerror='{TAKEN}'/>\
+                 <iframe src='{address}?frame'></iframe><object data='{address}?object'></object></div>\
+                 <script>{TAKEN}</script>"
+            );
+            let beside = format!(
+                "<style>@import url('{address}?style');</style><script>document.documentElement.remove()</script>\
+                 <image href='{address}?picture' x='100' y='30' width='20' height='15' onerror='{TAKEN}'/>\
+                 <use href='{address}?use'/>"
+            );
+            is_whole(&draw(&document(&label, &beside)).unwrap());
+            settle();
+        }
+        assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        // One that is broken takes nothing with it.
+        for broken in ["<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><g></svg>", "no drawing"] {
+            let came = draw(broken);
+            assert!(matches!(came, Ok(_) | Err(DrawingFailure::Refused(_))), "{broken}: {came:?}");
+        }
+        assert_eq!(draw(&document("", "")).unwrap(), before);
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
+        host.carrier.close(page).unwrap();
+    }
+
     fn unreachable(desk: &Desk) {
         let hangs_up = Arc::new(AtomicBool::new(true));
         let hung = Arc::clone(&hangs_up);
@@ -1608,6 +2090,127 @@ mod macos {
         until(|| failed() == [wallet, wallet]).expect("nobody hears that the next page did not come");
         host.sign_in(SECOND, "anna");
         assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+    }
+
+    const SHIFT: usize = 1 << 17;
+    const CONTROL: usize = 1 << 18;
+    const OPTION: usize = 1 << 19;
+    const COMMAND: usize = 1 << 20;
+
+    /// A key as the keyboard sends it: the modifiers held, what it types and where it is.
+    #[derive(Clone, Copy)]
+    struct Key {
+        held: usize,
+        typed: &'static str,
+        code: u16,
+        is_repeated: bool,
+    }
+
+    impl Key {
+        const fn new(held: usize, typed: &'static str, code: u16) -> Self {
+            Self { held, typed, code, is_repeated: false }
+        }
+
+        /// The event of it for `window`, which lives until the main thread is done with this work.
+        unsafe fn event(self, window: *mut AnyObject) -> *mut AnyObject {
+            const KEY_DOWN: usize = 10;
+            let typed = CString::new(self.typed).unwrap();
+            unsafe {
+                let typed: *mut AnyObject =
+                    msg_send![objc_getClass(c"NSString".as_ptr()), stringWithUTF8String: typed.as_ptr()];
+                let number: isize = msg_send![window, windowNumber];
+                msg_send![
+                    objc_getClass(c"NSEvent".as_ptr()),
+                    keyEventWithType: KEY_DOWN,
+                    location: NSPoint::new(0.0, 0.0),
+                    modifierFlags: self.held,
+                    timestamp: 0.0_f64,
+                    windowNumber: number,
+                    context: NIL,
+                    characters: typed,
+                    charactersIgnoringModifiers: typed,
+                    isARepeat: BOOL::from(self.is_repeated),
+                    keyCode: self.code
+                ]
+            }
+        }
+    }
+
+    /// Gives the application a bar with one menu, which has nothing but ⌘N, or takes it away.
+    fn set_menu(is_there: bool) {
+        on_main(move || unsafe {
+            let made = |class: &CStr| -> *mut AnyObject { msg_send![objc_getClass(class.as_ptr()), new] };
+            let app: *mut AnyObject = msg_send![objc_getClass(c"NSApplication".as_ptr()), sharedApplication];
+            if !is_there {
+                let (): () = msg_send![app, setMainMenu: NIL];
+                return;
+            }
+            let (bar, title, menu, entry) =
+                (made(c"NSMenu"), made(c"NSMenuItem"), made(c"NSMenu"), made(c"NSMenuItem"));
+            let key: *mut AnyObject =
+                msg_send![objc_getClass(c"NSString".as_ptr()), stringWithUTF8String: c"n".as_ptr()];
+            let (): () = msg_send![entry, setKeyEquivalent: key];
+            let (): () = msg_send![entry, setKeyEquivalentModifierMask: COMMAND];
+            let (): () = msg_send![menu, setAutoenablesItems: NO];
+            let (): () = msg_send![menu, addItem: entry];
+            let (): () = msg_send![title, setSubmenu: menu];
+            let (): () = msg_send![bar, addItem: title];
+            let (): () = msg_send![app, setMainMenu: bar];
+        });
+    }
+
+    /// The window hears of a key that may be its own, whether the page uses it or not, and of none twice. The
+    /// keys are where a keyboard with Latin letters has them.
+    fn shortcuts(desk: &Desk) {
+        const USED: Key = Key::new(COMMAND, "j", 38);
+        const UNUSED: Key = Key::new(COMMAND, "k", 40);
+        let site = Site::start(|path| match path {
+            "/wallet" => format!(
+                "{}<script>addEventListener('keydown', (event) => {{
+                     if (event.key === 'j') event.preventDefault();
+                     fetch('/pressed-' + (event.metaKey ? 'command-' : '') + event.key);
+                 }})</script>",
+                filled(GREEN)
+            ),
+            _ => String::new(),
+        });
+        let host = Host::new(desk, "shortcuts", Some(&site));
+        set_menu(true);
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        host.show(wallet);
+        until(|| host.heard.loaded.lock().unwrap().contains_key(&wallet)).unwrap();
+        assert_eq!(host.container.is_pressed(UNUSED), 0, "the page does not have the keyboard");
+        host.container.is_clicked();
+        for key in [USED, UNUSED, Key::new(OPTION, "k", 40), Key::new(COMMAND | SHIFT, "n", 45)] {
+            assert_eq!(host.container.is_pressed(key), 1, "{} with {:#x}", key.typed, key.held);
+        }
+        let for_nobody = [Key { is_repeated: true, ..Key::new(COMMAND, "l", 37) }, Key::new(COMMAND, "\r", 36)];
+        let for_the_menu = [Key::new(COMMAND, "a", 0), Key::new(COMMAND, "z", 6), Key::new(COMMAND, "n", 45)];
+        for key in for_nobody.into_iter().chain(for_the_menu).chain([Key::new(0, "m", 46)]) {
+            assert_eq!(host.container.is_pressed(key), 0, "{:?} with {:#x}", key.typed, key.held);
+        }
+        // The page got them all, one after the other. What it said of the first ones is dealt with when it
+        // hears of the last one.
+        assert_eq!(host.container.is_pressed(Key::new(0, "o", 31)), 0);
+        site.is_asked("/pressed-o", 1);
+        for key in [USED, UNUSED] {
+            assert!(!site.requests(&format!("/pressed-command-{}", key.typed)).is_empty(), "the page has it as well");
+            assert_eq!(host.container.reached(key), 1, "WebKit gave {} back", key.typed);
+        }
+        assert_eq!(for_nobody.map(|key| host.container.reached(key)), [0; 2], "WebKit gave them back");
+        host.carrier.close(wallet).unwrap();
+        host.sign_in(SECOND, "anna");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+
+        // A document has no script to use a key with, and is no other view.
+        let host = Host::new(desk, "shortcuts-of-a-document", None);
+        let page = host.open_preview(&filled(GREEN));
+        host.show(page);
+        host.container.is_clicked();
+        assert_eq!(host.container.is_pressed(UNUSED), 1);
+        host.carrier.close(page).unwrap();
+        set_menu(false);
     }
 
     /// No window has to be seen for this: the keyboard belongs to a view of the window, whether it is the

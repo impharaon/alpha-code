@@ -24,6 +24,7 @@ use codepuppy_engine::{
     project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
+use codepuppy_platform::network::UploadShelf;
 use codepuppy_platform::web_surface::{
     EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend, SurfaceBounds, ViewContainer, WalletOwner,
 };
@@ -39,7 +40,7 @@ use codepuppy_storage::{
     CloudStateFileStore, CredentialFileStore, CredentialLook, CredentialSealer, CustomProvidersFileStore,
     DataRootWiper, EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb,
     PackagesDbError, PolicyJsonStores, ProjectsFileStore, SettingsFileStore, UnavailableSealer, UnsavedFilesStore,
-    UnsentTextsFileStore, WorkspaceFileStore, WriteHardening, data_root_memory_dir, resolve_data_layout,
+    UnsentTextsFileStore, WorkspaceFileStore, WriteHardening, resolve_data_layout,
 };
 use codepuppy_ui::Locale;
 use codepuppy_workspace::{FolderDisk, MemoryPorts, WorkspaceFsPorts};
@@ -48,7 +49,7 @@ use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
-use crate::application::connector_apps::ConnectorAppsPort;
+use crate::application::ConnectorAppsPort;
 use crate::application::extensions_host::CustomizationServices;
 use crate::application::system::SystemPorts;
 use crate::application::{DesktopHost, PreviewViewsPort, UserFiles};
@@ -79,14 +80,12 @@ mod runtimes;
 mod services;
 pub(crate) mod system;
 mod terminals;
-pub mod uploads;
 
 use self::account_link::{AccountLink, CatalogFeedPort};
 use self::egress::EngineEgress;
 use self::engine::LazyEngine;
 use self::local::{LexicalWorkspaces, LocalPreviewAuthority, WorkspaceRoots, workspace_file_reader};
 use self::projects::UserProjects;
-use self::uploads::UploadShelf;
 use crate::runtime::RuntimeDiagnostics;
 
 /// Storage hardening backed by the platform adapter (storage may not use OS APIs itself).
@@ -171,8 +170,6 @@ pub struct Composition {
     pub perception: PerceptionFiles,
     /// The endpoint route word and the imported instructions directory the engine reads.
     pub engine_inputs: EngineInputFiles,
-    /// The user's memory files, inside the data root so a data clear takes them.
-    pub memory: MemoryFileStore,
     /// The one-click data clear of this data root.
     pub wiper: DataRootWiper,
     /// The engine's extension runtime snapshot, published only from committed ledger rows.
@@ -212,7 +209,6 @@ pub struct SealedAccountComposition {
     capability_config: CapabilityConfigFileStore,
     perception: PerceptionFiles,
     engine_inputs: EngineInputFiles,
-    memory: MemoryFileStore,
     wiper: DataRootWiper,
     runtime_snapshot: ExtensionRuntimeSnapshotStore,
     custom_providers: CustomProvidersFileStore,
@@ -239,7 +235,6 @@ impl SealedAccountComposition {
             capability_config: self.capability_config,
             perception: self.perception,
             engine_inputs: self.engine_inputs,
-            memory: self.memory,
             wiper: self.wiper,
             runtime_snapshot: self.runtime_snapshot,
             custom_providers: self.custom_providers,
@@ -300,7 +295,6 @@ pub fn compose_with_sealer(
     let capability_config = CapabilityConfigFileStore::new(&resolved, hardening.clone());
     let perception = PerceptionFiles::new(&resolved, hardening.clone())?;
     let engine_inputs = EngineInputFiles::new(&resolved, hardening.clone());
-    let memory = MemoryFileStore::new(data_root_memory_dir(&resolved), hardening.clone());
     let wiper = DataRootWiper::new(&resolved, hardening.clone());
     let runtime_snapshot = ExtensionRuntimeSnapshotStore::new(&resolved, hardening.clone());
     let custom_providers = CustomProvidersFileStore::new(&resolved, hardening.clone());
@@ -321,7 +315,6 @@ pub fn compose_with_sealer(
         capability_config,
         perception,
         engine_inputs,
-        memory,
         wiper,
         runtime_snapshot,
         custom_providers,
@@ -438,6 +431,7 @@ impl Composition {
         let engines = engine.clone();
         let own_tools = system.own_tools.clone();
         let projects = UserProjects::new(self.projects.clone(), self.protected_roots());
+        let memory = MemoryFileStore::new(user_files.default_folder.as_deref(), &self.layout, self.hardening.0.clone());
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
             registration: registration
@@ -451,7 +445,7 @@ impl Composition {
             process_endpoints,
             gateway,
             secrets,
-            memory: Box::new(self.memory.clone()),
+            memory: Box::new(memory),
             app_state: self.app_state.clone(),
             wiper: self.wiper.clone(),
             engine_database: self.engine_storage.database.clone(),

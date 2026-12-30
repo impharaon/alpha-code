@@ -9,14 +9,10 @@ use crate::bindings::activity::{Activity, ActivityPress, ActivityStop};
 impl HostCore {
     /// Looks at what goes on, and has the windows drawn again when that changed. Returns whether it did.
     pub(super) fn follow_activity(&mut self) -> bool {
-        let tasks = listed(self.runs_of_mine(), self.kernel.clock.now_utc()).into_iter().map(|(run, standing)| {
-            let is_asked = run.job.as_ref().is_some_and(|job| self.cloud.is_stop_asked(job));
-            Activity::task(&run, standing, is_asked)
-        });
+        let tasks = listed(self.runs_of_mine(), self.kernel.clock.now_utc(), |job| self.cloud.is_stop_asked(job));
         let components = self.runtimes.statuses();
-        let mut goes_on: Vec<_> = components.iter().filter_map(Activity::component).chain(tasks).collect();
-        // Those that are over stay behind all that go on.
-        goes_on.sort_by_key(Activity::is_over);
+        let tasks = tasks.iter().map(|(run, standing)| Activity::task(run, *standing));
+        let goes_on = components.iter().filter_map(Activity::component).chain(tasks).collect();
         let is_news = self.shell.says_goes_on(goes_on);
         if is_news {
             self.kernel.redraw();
@@ -49,9 +45,7 @@ impl DesktopHost {
                 self.set_surface(window, Surface::Conversation);
                 self.go_to_chat_in(window, Some(known.unwrap_or(folder)), Some(session))
             }
-            (ActivityPress::Stop(_), _, Some(ActivityStop::Task(job))) => {
-                self.core.borrow_mut().stop_job(Some(window), job)
-            }
+            (ActivityPress::Stop(_), _, Some(ActivityStop::Task(job))) => self.core.borrow_mut().stop_job(job),
             (ActivityPress::Stop(_), _, Some(ActivityStop::Component(part))) => {
                 self.stop_runtime(part);
                 Ok(())

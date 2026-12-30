@@ -580,7 +580,12 @@ fn a_switch_nobody_confirmed_counts_until_a_tier_is_confirmed() {
         sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("waits") }).unwrap();
         sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
         let item = InboxItemId::new("msg_elsewhere").unwrap();
-        let queued = QueuedPrompt { id: item.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+        let queued = QueuedPrompt {
+            id: item.clone(),
+            text: String::from("waits"),
+            files: Vec::new(),
+            delivery: PromptDelivery::Queue,
+        };
         sessions.apply_live_event(ses.clone(), live(1, 2, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued })));
         sessions.take_effects();
 
@@ -645,7 +650,12 @@ fn a_message_that_is_sent_now_goes_on_in_the_tier_of_that_press() {
             }
             send(&mut sessions, &chat, text, &engine, &ids);
             let id = InboxItemId::new(engine.sent_ids().pop().unwrap().as_str()).unwrap();
-            let item = QueuedPrompt { id: id.clone(), text: text.to_owned(), delivery: PromptDelivery::Queue };
+            let item = QueuedPrompt {
+                id: id.clone(),
+                text: text.to_owned(),
+                files: Vec::new(),
+                delivery: PromptDelivery::Queue,
+            };
             let seq = 2 + items.len() as u64;
             sessions.apply_live_event(ses.clone(), live(1, seq, TimelineEvent::Inbox(InboxEvent::Enqueued { item })));
             items.push(id);

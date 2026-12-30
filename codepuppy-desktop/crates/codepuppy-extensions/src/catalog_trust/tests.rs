@@ -7,19 +7,28 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use codepuppy_contracts::entities::InstallScope;
 use codepuppy_contracts::ports::ManualClock;
-use codepuppy_contracts::primitives::AmbiguousCause;
+use codepuppy_contracts::primitives::{AmbiguousCause, Redacted};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::catalog_files::NotPublished;
 use crate::catalog_shelf::CatalogShelf;
-use crate::chat_install::ChatInstallFailure;
+use crate::chat_install::{AskedInstall, ChatInstallFailure, NoInstall};
+use crate::conversion::ConvertedPlugin;
+use crate::conversion::local::{ConvertedLocal, ExtractedSecret};
 use crate::encoding::format_iso_utc;
 use crate::facts::PackageFacts;
+use crate::foreign::SecretValue;
 use crate::kept_catalog::KeptCatalog;
+use crate::own_plugin::Draft;
+use crate::provenance::{InstalledAs, SourceKind};
+use crate::sources::searched::Searches;
 use crate::tests::Ledger;
+use crate::to_install::{Here, PackageSource};
 use crate::{Command, DomainError, InstalledPackage, Snapshot, apply_command};
 
 const T0: i64 = 1_700_000_000_000;
@@ -601,6 +610,49 @@ fn listing(version: &str, count: usize) -> Vec<u8> {
     payload.to_string().into_bytes()
 }
 
+/// A package of the app follows the catalog to a newer version, never back, and not to one that is denied.
+#[test]
+fn what_takes_the_place_of_a_package_of_the_app_is_newer_and_can_be_installed() {
+    let mut w = world();
+    w.first.payload = listing(&w.first.version, usize::MAX);
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    let office = PackageId::new("package:office").unwrap();
+    let takes = |shelf: &CatalogShelf, installed: &str| {
+        let offer = shelf.own_update(&office, installed, &BTreeSet::new());
+        offer.map(|offer| offer.package.definition.version.clone())
+    };
+    assert_eq!(takes(&shelf, "1.0.0"), None, "nothing is offered yet");
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let newest = Some(String::from("1.0.1"));
+    assert_eq!(["1.0.0", "1.0.1", "1.1.0"].map(|installed| takes(&shelf, installed)), [newest, None, None]);
+
+    let content = shelf.offer(office.as_str()).unwrap().package.definition.content;
+    let mut advisory = pulled("adv-001", content.digest());
+    advisory["catalogId"] = json!(office.as_str());
+    let version = "2026-07-05.10";
+    let denying = Publication {
+        seq: 2,
+        adv_seq: 2,
+        version: version.to_owned(),
+        payload: listing(version, usize::MAX),
+        advisories: vec![advisory],
+        ..w.next(w.first.trust.clone(), 1, &w.a)
+    };
+    refresh(&mut shelf, &w, &denying.candidate(false)).unwrap();
+    assert_eq!(takes(&shelf, "1.0.0"), None);
+}
+
+/// Nobody pressed for it, so it waits for the last engine that is there, and is told once that it can go on.
+#[test]
+fn what_nobody_pressed_for_waits_until_no_engine_is_there() {
+    let mut shelf = CatalogShelf::default();
+    assert_eq!((shelf.own_goes_on(false), shelf.own_may_come(false)), (false, true), "nothing waited");
+    for asks in 1..3 {
+        assert!((0..asks).all(|_| !shelf.own_may_come(true)));
+        assert_eq!([true, false, false].map(|is_there| shelf.own_goes_on(is_there)), [false, true, false], "{asks}");
+    }
+}
+
 /// Takes in `candidate` as a refresh does.
 fn refresh(shelf: &mut CatalogShelf, w: &World, candidate: &CatalogCandidate) -> Result<(), CatalogTrustError> {
     let mut trust = shelf.trust().unwrap().clone();
@@ -669,6 +721,32 @@ fn the_shelf_offers_what_still_holds_of_the_last_catalog_that_did() {
     assert!(is_taken_back(&shelf, &one));
 }
 
+/// Somebody has the same from elsewhere: the one of the catalogue is installed in its place. Once theirs is there it goes
+/// on by the place it is from, and one that brings its key is not left for one that asks for it.
+#[test]
+fn what_somebody_chose_is_the_one_of_the_catalogue_unless_it_is_there_or_brings_a_key() {
+    let mut w = world();
+    w.first.payload = listing(&w.first.version, 2);
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let mut payload: Value = serde_json::from_slice(&w.first.payload).unwrap();
+    let mut definition = payload["packages"][1]["manifest"].take();
+    definition["id"] = json!("folder:fetch");
+    let plugin = ConvertedPlugin { definition, ..ConvertedPlugin::default() };
+    let mut found = ConvertedLocal { plugin, secrets: Vec::new() };
+    let (listed, own) = (&shelf.packages()[1], PackageId::new("folder:fetch").unwrap());
+    let there = |is_there: bool| is_there.then_some((&own, &listed.facts));
+    let of = |found: &ConvertedLocal, is_there| InstalledAs::of(found, &shelf, there(is_there), |_| false);
+    assert_eq!(of(&found, false), Ok(InstalledAs::Listed(listed.definition.id.clone())));
+    assert_eq!(of(&found, true), Ok(InstalledAs::Itself));
+    let placed = beside_nothing(&shelf).place(found.clone(), &serde_json::Map::new()).unwrap();
+    assert_eq!(placed.definition.digest, listed.definition.digest);
+    assert!(matches!(placed.source, PackageSource::Catalog(_)), "its publication vouches for it");
+    let value = SecretValue::new(Redacted::new(String::from("FAKE-in-the-folder")));
+    found.secrets.push(ExtractedSecret { need_id: String::from("need_1"), label: String::from("Key"), value });
+    assert_eq!(of(&found, false), Ok(InstalledAs::Itself));
+}
+
 /// One that is denied, or has a command by the name of the application's own, cannot be installed here. A computer that
 /// has no catalog says so, and not that there is no such package.
 #[test]
@@ -708,6 +786,127 @@ fn a_chat_finds_and_is_offered_only_what_can_be_installed() {
     };
     refresh(&mut shelf, &w, &next.candidate(false)).unwrap();
     assert_eq!(of(&shelf), (found(&["mcp:fetch"]), [unknown, is_offered, unknown, unknown]));
+}
+
+/// Where nothing is installed yet.
+fn beside_nothing(shelf: &CatalogShelf) -> Here<'_> {
+    Here { shelf, others: Vec::new(), parts: Box::new(|_| None) }
+}
+
+/// BR-08 of `plugin-helper-and-hub`: what the assistant made is the user's own, unless the catalogue has the same.
+#[test]
+fn what_a_chat_wants_is_the_package_of_the_catalogue_or_the_users_own() {
+    let mut w = world();
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    let servers = json!({ "mcpServers": { "kit": { "command": "my-server" } } }).to_string();
+    let draft = Draft {
+        name: String::from("kit"),
+        description: String::from("Mine"),
+        files: vec![(String::from(".mcp.json"), servers)],
+        ..Draft::default()
+    };
+    let own = draft.package(&beside_nothing(&shelf), &|_| None).unwrap().definition;
+    let made = AskedInstall::Made { search: "search-1", draft };
+    let listed = |id: &'static str| AskedInstall::Listed { id, needs: serde_json::Map::new() };
+    let of = |shelf: &CatalogShelf, asked: &AskedInstall<'_>| {
+        let shown = asked.shown(&beside_nothing(shelf), &Searches::default(), &|_| None, "en")?;
+        Ok((shown.id.as_str().to_owned(), shown.plan.from))
+    };
+    let nothing = |failure| Err(NoInstall { failure, detail: String::from("the catalog does not offer this package") });
+    assert_eq!(of(&shelf, &made), Ok((own.id.as_str().to_owned(), SourceKind::Own)));
+    assert_eq!(of(&shelf, &listed("mcp:kit")), nothing(ChatInstallFailure::SourceUnreachable));
+
+    let mut manifest: Value = serde_json::from_str(&own.json).unwrap();
+    manifest["id"] = json!("mcp:kit");
+    manifest["source"] = json!({ "kind": "listing", "locator": "mcp:kit" });
+    let mut payload: Value = serde_json::from_slice(&listing(&w.first.version, 1)).unwrap();
+    let kit = json!({ "id": "mcp:kit", "minKernelRevision": 9, "manifest": manifest });
+    payload["packages"].as_array_mut().unwrap().push(kit);
+    w.first.payload = payload.to_string().into_bytes();
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let from_catalogue = Ok((String::from("mcp:kit"), SourceKind::Catalog));
+    // The catalogue says itself what its connector needs.
+    let needs = json!({ "loopbackPorts": [9876] }).as_object().unwrap().clone();
+    let with_needs = AskedInstall::Listed { id: "mcp:kit", needs };
+    for asked in [&made, &listed("mcp:kit"), &with_needs] {
+        assert_eq!(of(&shelf, asked), from_catalogue, "{asked:?}");
+    }
+    assert_eq!(of(&shelf, &listed("mcp:gone")), nothing(ChatInstallFailure::UnknownId));
+}
+
+/// What the assistant makes of a server that the catalogue starts too, under the same name. Its connector is `called` so,
+/// and gets the `arguments` and the `environment`.
+fn made_to_fetch(called: &str, arguments: &[&str], environment: &Value) -> Draft {
+    let server = json!({ "command": "uvx", "args": arguments, "env": environment });
+    Draft {
+        name: String::from("fetch"),
+        description: String::from("Reads the web"),
+        files: vec![(String::from(".mcp.json"), json!({ "mcpServers": { called: server } }).to_string())],
+        ..Draft::default()
+    }
+}
+
+/// How the catalogue starts it.
+const FETCHES: [&str; 2] = ["--with=mcp==1.29.0", "mcp-server-fetch@2026.6.4"];
+
+/// What the assistant calls a connector is nobody's choice. Everything else of it is what the user allowed: with another
+/// switch, version, variable or port it is not the one of the catalogue.
+#[test]
+fn a_draft_that_starts_what_the_catalogue_starts_is_the_users_own_as_soon_as_more_than_a_name_differs() {
+    let mut w = world();
+    w.first.payload = listing(&w.first.version, usize::MAX);
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let from = |called: &str, arguments: &[&str], environment: Value, needs: Value| {
+        let needs = needs.as_object().unwrap().clone();
+        let draft = Draft { needs, ..made_to_fetch(called, arguments, &environment) };
+        let made = AskedInstall::Made { search: "search-1", draft };
+        made.shown(&beside_nothing(&shelf), &Searches::default(), &|_| None, "en").unwrap().plan.from
+    };
+    let ([with, server], none) = (FETCHES, json!({}));
+    for called in ["fetch", "web"] {
+        assert_eq!(from(called, &[with, server], none.clone(), none.clone()), SourceKind::Catalog, "{called}");
+        for (arguments, environment, needs) in [
+            (&["--python=3.12", with, server][..], none.clone(), none.clone()),
+            (&[with, "mcp-server-fetch@2026.6.5"], none.clone(), none.clone()),
+            (&[with, server], json!({ "HTTPS_PROXY": "http://127.0.0.1:7890" }), none.clone()),
+            (&[with, server], none.clone(), json!({ "loopbackPorts": [8080] })),
+        ] {
+            let told = format!("{called} {arguments:?} {environment} {needs}");
+            assert_eq!(from(called, arguments, environment, needs), SourceKind::Own, "{told}");
+        }
+    }
+}
+
+/// A plugin the assistant made before may be called the same. In another project that says nothing of this one, and
+/// where it is, what the catalogue has is the catalogue's all the same.
+#[test]
+fn a_draft_is_compared_with_all_of_the_catalogue_whatever_else_is_called_so() {
+    let mut w = world();
+    w.first.payload = listing(&w.first.version, usize::MAX);
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let draft = |arguments: &[&str]| made_to_fetch("web", arguments, &json!({}));
+    let made = |arguments| draft(arguments).package(&beside_nothing(&shelf), &|_| None).unwrap().definition;
+    let facts = |json: &str| PackageFacts::of(&serde_json::from_str(json).unwrap());
+    let before = made(&["another-server@1.0.0"]);
+    let mut of_git: Value = serde_json::from_str(&made(&["my-server@1.0.0"]).json).unwrap();
+    of_git["source"] = json!({ "kind": "git", "locator": "https://git.example.com/fetch" });
+    let (git, of_before, of_git) =
+        (PackageId::new("git:fetch").unwrap(), facts(&before.json), facts(&of_git.to_string()));
+    let placed = |arguments: &[&str], is_here: bool| {
+        let others = vec![(&before.id, &of_before), (&git, &of_git)];
+        let here = Here { shelf: &shelf, others, parts: Box::new(move |_| is_here.then(Vec::new)) };
+        draft(arguments).package(&here, &|_| None).unwrap()
+    };
+    for is_here in [false, true] {
+        let same = placed(&FETCHES, is_here);
+        assert!(matches!(same.source, PackageSource::Catalog(_)), "installed where it goes: {is_here}");
+        assert_eq!(same.definition.id.as_str(), "mcp:fetch");
+    }
+    // What the catalogue does not have is the next one of the one before it, or of one from elsewhere that is the same.
+    let mine = |is_here| placed(&["my-server@1.0.0"], is_here).definition.id.clone();
+    assert_eq!((mine(true), mine(false)), (before.id.clone(), git.clone()));
 }
 
 /// What was taken back is not put to work again, as a whole or by one of its parts, while that stands and is about
@@ -1061,6 +1260,54 @@ fn the_recorded_publication_vectors_reach_their_expected_outcomes() {
     assert!(!denied("mcp:vector-mcp"), "a withdrawn notice blocks nothing");
     let trust: CatalogTrustV1 = parse(&vector("trust.json").body, CatalogDocument::Trust).unwrap();
     assert_eq!(trust.revoked_targets[0].sha256.to_hex(), "d".repeat(64));
+}
+
+/// The recorded publication, fetched from a server that has it.
+#[test]
+fn a_publication_is_fetched_file_by_file_and_its_payload_only_where_the_signed_documents_say() {
+    const BASE: &str = "https://codepuppy.cn/catalog/v2";
+    let index: Value = serde_json::from_str(include_str!(vector_file!("vectors.json"))).unwrap();
+    let root = TrustRoot::from_spki_base64(index["signingPublicKeySpkiDerB64"].as_str().unwrap()).unwrap();
+    let genuine = ["trust.json", "snapshot.json", "advisories.json", "stable.json", "payload.catalog.json"];
+    let verifier = Recorded { key: root.public_key_hex.clone(), pairs: genuine.map(vector).to_vec() };
+    let (state, clock) = (CatalogTrustState::new(vec![root]), at("2026-07-14T00:00:00Z"));
+    // `stable` is the channel document the server has, `sealed` what stands in the file of its signature.
+    let fetch = |stable: &str, sealed: Option<&str>| {
+        let asked = Mutex::new(Vec::new());
+        let download = |url: &str, within: Duration, most: usize| {
+            let path = url.strip_prefix(BASE).and_then(|path| path.strip_prefix('/')).unwrap();
+            asked.lock().unwrap().push((path.to_owned(), within.as_secs(), most));
+            let (path, is_signature) = path.strip_suffix(".sig").map_or((path, false), |path| (path, true));
+            let (name, sealed) = match path {
+                "channels/stable.json" => (stable, sealed),
+                "releases/9.9.9/catalog.json" => ("payload.catalog.json", None),
+                other => (other.strip_prefix("channels/").unwrap(), None),
+            };
+            let (_, body, signature) = VECTORS.iter().find(|(own, ..)| *own == name).unwrap();
+            Ok(if is_signature { sealed.unwrap_or(signature) } else { body }.as_bytes().to_vec())
+        };
+        let fetched: Result<_, NotPublished> = state.publication(BASE, &clock, &verifier, &download);
+        (fetched, asked.into_inner().unwrap())
+    };
+
+    let (candidate, asked) = fetch("stable.json", None);
+    assert_eq!(state.verify(&candidate.unwrap(), &clock, &verifier).unwrap().metadata.target.catalog_version, "9.9.9");
+    let files = ["channels/trust", "channels/snapshot", "channels/advisories", "channels/stable"];
+    let documents = files.map(|name| (format!("{name}.json"), 512 * 1024));
+    let payload = (String::from("releases/9.9.9/catalog.json"), 2 * 1024 * 1024);
+    let each = documents.into_iter().chain([payload]);
+    let each = each.flat_map(|(at, most)| [(at.clone(), 8, most), (format!("{at}.sig"), 8, 8 * 1024)]);
+    assert_eq!(asked, each.collect::<Vec<_>>());
+
+    // Neither one that somebody else wrote nor one with a page in the place of its signature leads anywhere.
+    let forged = NotPublished::Untrusted(CatalogTrustError::SignatureInvalid { document: CatalogDocument::Channel });
+    for (stable, sealed, refused) in [
+        ("stable.tampered.json", None, forged),
+        ("stable.json", Some("<html>please sign in</html>"), NotPublished::WrongContent),
+    ] {
+        let (fetched, asked) = fetch(stable, sealed);
+        assert_eq!((fetched.unwrap_err(), asked.len()), (refused, 8), "{stable}");
+    }
 }
 
 /// `resources/catalog-v2/snapshot.json`: the set the desktop ships, signed by the production key.

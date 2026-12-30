@@ -9,19 +9,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef, ProjectId, ServerOwner, WorkspaceId};
+use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef, ProjectId, WorkspaceId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
-use codepuppy_contracts::primitives::{
-    AmbiguousCause, EpochFence, MutationFailure, ResourceLease, RevisionToken, UtcTimestamp,
-};
+use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, ResourceLease, UtcTimestamp};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::settings::MemorySettings;
-use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
@@ -36,11 +33,10 @@ use codepuppy_platform::{
 };
 use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
 use codepuppy_settings::SettingsService;
-use codepuppy_storage::{ClearGate, RootWipeOutcome, RootWipePort, read_files, read_raw, relative_path, write_durable};
+use codepuppy_storage::{ClearGate, MemoryContextStore, RootWipeOutcome, RootWipePort, relative_path};
 use codepuppy_workspace::{
-    DirectoryRequest, DomainError as WorkspaceError, IdentityOptions, MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR,
-    MEMORY_CONTEXT_LIMIT_FILE, MemoryCommitError, MemoryContextKey, MemoryPorts, MemoryScope, MemoryService,
-    WorkspaceFsPorts, WorkspaceService, memory_context_limit, resolve_location,
+    DomainError as WorkspaceError, MemoryCarrier, MemoryPorts, MemoryService, NumberedRefresh, WorkspaceFsPorts,
+    WorkspaceService,
 };
 
 use super::engine::{DirectoryOpened, EngineDemand, LazyEngine};
@@ -453,25 +449,6 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals {
 
 // ── workspace and memory assembly ─────────────────────────────────────────────────────
 
-/// Memory storage behind one trait object, so the service is the same type whichever store the
-/// composition root chose.
-pub struct MemoryPortsBox(pub Box<dyn MemoryPorts>);
-
-impl MemoryPorts for MemoryPortsBox {
-    fn read_memory(&self, scope: &MemoryScope) -> Result<RawReadOutcome, StorageFailure> {
-        self.0.read_memory(scope)
-    }
-
-    fn commit_memory(
-        &self,
-        scope: &MemoryScope,
-        expected: Option<&RevisionToken>,
-        bytes: &[u8],
-    ) -> Result<(), MutationFailure<MemoryCommitError>> {
-        self.0.commit_memory(scope, expected, bytes)
-    }
-}
-
 /// Workspace identity from the spelling alone: a directory names a workspace only when it is already
 /// a canonical absolute path. Nothing is read from the disk, so a link spelled differently opens its
 /// own workspace. Tests and replays without real directories use it.
@@ -546,176 +523,58 @@ impl ClockPort for SharedClock {
 }
 
 /// The memory domain of one desktop host.
-pub type DesktopMemory = MemoryService<MemoryPortsBox, SharedClock>;
-
-/// What decides which memories are carried besides the memory itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CarriedUnder {
-    settings: MemorySettings,
-    open: Vec<(ProjectId, CanonicalDirectory)>,
-}
-
-/// Stored memories, each at the revision it had when it was read; one that could not be read has none.
-type ReadMemories = Vec<(MemoryScope, Option<RevisionToken>)>;
+pub type DesktopMemory = MemoryService<Box<dyn MemoryPorts>, SharedClock>;
 
 /// The files a running engine reads its memories from before every model call: what is written here
-/// holds from its next one, without a restart (engine:ADR-045#injection). They are only ever a copy
-/// of what the memory domain stores, as far as the user's settings let it into a conversation.
+/// holds from its next one, without a restart (engine:ADR-045#injection).
 pub struct MemoryContext {
-    folder: PathBuf,
+    carrier: MemoryCarrier<MemoryContextStore>,
     settings: Arc<SettingsService<SettingsPortsBox>>,
     memory: Arc<DesktopMemory>,
-    workspaces: Arc<DesktopWorkspaces>,
-    /// What the files were last asked to follow. Held only to compare, never while the disk is used.
-    followed: Mutex<Option<CarriedUnder>>,
-    /// The stored memories the files were made of. `None` while the files may not say what is stored.
-    /// Held only to look or to replace.
-    made_of: Mutex<Option<ReadMemories>>,
-    /// Held for a whole refresh: the last one to run reads everything after every earlier one.
-    writing: Mutex<()>,
-    /// Monotonic sequence number for every refresh execution or refusal on this `MemoryContext`,
-    /// so an older unread refresh result never overwrites a newer one.
-    sync_seq: AtomicU64,
 }
 
 impl MemoryContext {
     /// The files of the data root `root`. Nothing is read or written until [`Self::refresh`].
-    pub fn new(
-        root: &Path,
-        settings: Arc<SettingsService<SettingsPortsBox>>,
-        memory: Arc<DesktopMemory>,
-        workspaces: Arc<DesktopWorkspaces>,
-    ) -> Self {
-        let folder = root.join(MEMORY_CONTEXT_DIR);
-        let (followed, made_of, writing, sync_seq) =
-            (Mutex::default(), Mutex::default(), Mutex::default(), AtomicU64::new(0));
-        Self { folder, settings, memory, workspaces, followed, made_of, writing, sync_seq }
+    pub fn new(root: &Path, settings: Arc<SettingsService<SettingsPortsBox>>, memory: Arc<DesktopMemory>) -> Self {
+        let files = MemoryContextStore::new(root, Arc::new(PlatformWriteHardening));
+        Self { carrier: MemoryCarrier::new(files), settings, memory }
     }
 
-    /// Next monotonic sequence number for a refresh attempt or refusal on this context.
-    pub fn next_sync_seq(&self) -> u64 {
-        self.sync_seq.fetch_add(1, Ordering::SeqCst) + 1
+    /// The number of the next refresh, or of one that was refused.
+    pub fn next_seq(&self) -> u64 {
+        self.carrier.next_seq()
     }
 
     /// `None` while the settings cannot be read: what the user wants is not known, so the files stay.
-    fn now(&self) -> Option<CarriedUnder> {
-        let settings = self.settings.shared_snapshot().ui.as_ref()?.value.memory.clone();
-        let open = self.workspaces.snapshot().open;
-        Some(CarriedUnder { settings, open: open.into_iter().map(|open| (open.project, open.directory)).collect() })
+    fn now(&self) -> Option<MemorySettings> {
+        self.settings.shared_snapshot().ui.as_ref().map(|ui| ui.value.memory.clone())
     }
 
-    /// Whether the settings or the open projects changed since the last refresh that succeeded.
-    /// Reads no file and never advances `followed`.
+    /// Whether the settings changed since the files were made, or not all of them could be. Reads no file.
     pub fn is_due(&self) -> bool {
-        let Some(now) = self.now() else { return false };
-        self.followed.lock().unwrap_or_else(PoisonError::into_inner).as_ref() != Some(&now)
+        self.now().is_some_and(|now| self.carrier.is_due(&now))
     }
 
-    /// [`Self::refresh`], unless every memory in the files is stored as it was when they were made of it.
-    /// The user edits and removes those in other programs too, where nobody tells of it. Off the frame
-    /// only.
-    pub fn refresh_if_edited(&self) -> Result<(), MutationFailure<StorageFailure>> {
-        self.refresh_if_edited_numbered().map_or(Ok(()), |(_, res)| res)
-    }
-
-    /// Like [`Self::refresh_if_edited`], returning the execution sequence number when a refresh ran.
-    pub fn refresh_if_edited_numbered(&self) -> Option<(u64, Result<(), MutationFailure<StorageFailure>>)> {
-        let made_of = self.made_of.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let as_it_was = |(scope, at): &(MemoryScope, _)| self.memory.stored_revision(scope).ok() == *at;
-        if !self.is_due() && made_of.is_some_and(|made_of| made_of.iter().all(as_it_was)) {
-            None
-        } else {
-            Some(self.refresh_numbered())
+    /// Brings the files up to date. Off the frame only.
+    pub fn refresh(&self) -> NumberedRefresh {
+        match self.now() {
+            Some(now) => self.carrier.refresh(&self.memory, &now),
+            None => (self.next_seq(), Ok(())),
         }
     }
 
-    /// Brings the files up to date with the memory and the settings as they are now. A file that says
-    /// so already is not written again, and a data root with nothing to carry gets none. One that
-    /// cannot be written keeps no other from being brought up to date. Off the frame only.
-    pub fn refresh(&self) -> Result<(), MutationFailure<StorageFailure>> {
-        self.refresh_numbered().1
+    /// [`Self::refresh`], unless they say what is stored. Off the frame only.
+    pub fn refresh_if_changed(&self) -> Option<NumberedRefresh> {
+        (self.is_due() || self.carrier.is_edited(&self.memory)).then(|| self.refresh())
     }
-
-    /// Like [`Self::refresh`], returning the monotonic sequence number minted under the refresh lock.
-    pub fn refresh_numbered(&self) -> (u64, Result<(), MutationFailure<StorageFailure>>) {
-        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-        let seq = self.next_sync_seq();
-        (seq, self.refresh_locked())
-    }
-
-    fn refresh_locked(&self) -> Result<(), MutationFailure<StorageFailure>> {
-        let Some(now) = self.now() else { return Ok(()) };
-        // Until all of it worked the files are not known to say what is stored.
-        let made_of = |of| *self.made_of.lock().unwrap_or_else(PoisonError::into_inner) = of;
-        made_of(None);
-        let mut read = ReadMemories::new();
-        let written = read_files(&self.folder).map_err(MutationFailure::definite)?;
-        let mut scopes = BTreeMap::new();
-        // Whoever's memories were written here before, by this run or an earlier one: a project that is closed now may
-        // still have a chat that runs.
-        let mut closed = Vec::new();
-        for (name, read) in written.iter().flatten() {
-            match read {
-                Ok(RawReadOutcome::Bytes(bytes)) => {
-                    let key = MemoryContextKey::of_file(&String::from_utf8_lossy(bytes));
-                    scopes.extend(key.map(|key| (key.clone(), project_of(&key))));
-                }
-                Ok(RawReadOutcome::Missing) => {}
-                Err(failure) => closed.push((name, *failure)),
-            }
-        }
-        scopes.insert(MemoryContextKey::user_private(), Some(MemoryScope::UserPrivate));
-        for (id, folder) in &now.open {
-            scopes.insert(MemoryContextKey::of_directory(folder), Some(MemoryScope::Project(id.clone())));
-        }
-        let mut carried = |scope: Option<MemoryScope>| {
-            let Some(scope) = scope.filter(|_| now.settings.inject) else { return Some(Vec::new()) };
-            let (entries, at) = self.memory.carried(&scope).unzip();
-            read.push((scope, at));
-            entries
-        };
-        let mut carries = now.settings.max_items != MEMORY_CONTEXT_DEFAULT_ITEMS;
-        let mut files = vec![(MEMORY_CONTEXT_LIMIT_FILE.to_owned(), memory_context_limit(&now.settings))];
-        for (key, scope) in scopes {
-            let Some(entries) = carried(scope) else { continue };
-            carries |= !entries.is_empty();
-            files.push((key.file_name(), key.render(&entries)));
-        }
-        if written.is_some() || carries {
-            let outcomes: Vec<_> = files.iter().map(|(name, text)| self.write(name, text)).collect();
-            outcomes.into_iter().collect::<Result<(), _>>()?;
-        }
-        // One nobody can look into, and that is not one of these, may go on telling what it holds.
-        if let Some((_, failure)) = closed.into_iter().find(|(name, _)| files.iter().all(|(own, _)| own != *name)) {
-            return Err(MutationFailure::definite(failure));
-        }
-        *self.followed.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
-        made_of(Some(read));
-        Ok(())
-    }
-
-    fn write(&self, name: &str, text: &str) -> Result<(), MutationFailure<StorageFailure>> {
-        let path = self.folder.join(name);
-        let says_so = || matches!(read_raw(&path), Ok(RawReadOutcome::Bytes(kept)) if kept == text.as_bytes());
-        if says_so() {
-            return Ok(());
-        }
-        let written = write_durable(&path, text.as_bytes(), Confidentiality::OwnerOnly, &PlatformWriteHardening);
-        // An engine reads what is there, also when nobody could confirm that it survives a power cut.
-        if says_so() { Ok(()) } else { written }
-    }
-}
-
-/// The project whose directory `key` names. `None` when it names none, which then carries nothing.
-fn project_of(key: &MemoryContextKey) -> Option<MemoryScope> {
-    let request = DirectoryRequest { owner: ServerOwner::Managed, endpoint: None, raw: key.as_str().to_owned() };
-    let location = resolve_location(&LexicalWorkspaces, &request, IdentityOptions::default()).ok()?;
-    location.project_id().ok().map(MemoryScope::Project)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::storage::Confidentiality;
+    use codepuppy_storage::write_durable;
+    use codepuppy_workspace::MEMORY_CONTEXT_DIR;
 
     use super::*;
 
@@ -789,24 +648,20 @@ mod tests {
             crate::compose(&layout, &codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
         let settings = Arc::new(SettingsService::new(SettingsPortsBox::new(Box::new(composed.settings))));
         settings.reload().unwrap();
-        let memory = Arc::new(DesktopMemory::new(
-            MemoryPortsBox(Box::new(composed.memory)),
-            SharedClock(Arc::new(codepuppy_platform::SystemClock::new())),
-        ));
-        let workspaces = Arc::new(DesktopWorkspaces::new(
-            HostWorkspaces { folders: Arc::new(LexicalWorkspaces), pty: None },
-            IdentityOptions::default(),
-        ));
-        let context = MemoryContext::new(&dir, settings, memory, workspaces);
+        let layout = codepuppy_storage::resolve_data_layout(&layout).unwrap();
+        let files = codepuppy_storage::MemoryFileStore::new(None, &layout, Arc::new(PlatformWriteHardening));
+        let clock = SharedClock(Arc::new(codepuppy_platform::SystemClock::new()));
+        let memory = Arc::new(DesktopMemory::new(Box::new(files), clock));
+        let context = MemoryContext::new(&dir, settings, memory);
         assert!(context.is_due(), "fresh context has not synced yet");
 
         let blocker = dir.join(MEMORY_CONTEXT_DIR);
         write_durable(&blocker, b"blocked", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
-        assert!(context.refresh().is_err(), "refresh must fail while memory-context is a file");
+        assert!(context.refresh().1.is_err(), "refresh must fail while memory-context is a file");
         assert!(context.is_due(), "failed refresh must not advance followed");
 
         codepuppy_platform::own_files::remove_folder(&dir).unwrap();
-        context.refresh().unwrap();
+        context.refresh().1.unwrap();
         assert!(!context.is_due(), "successful refresh advances followed");
         codepuppy_platform::own_files::remove_folder(&dir).unwrap();
     }

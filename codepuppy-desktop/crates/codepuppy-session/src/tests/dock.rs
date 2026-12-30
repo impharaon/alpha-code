@@ -29,7 +29,12 @@ fn status(sessions: &SessionService) -> ExecutionStatus {
 fn queued_session() -> SessionService {
     let mut sessions = SessionService::new();
     let enqueued = InboxEvent::Enqueued {
-        item: QueuedPrompt { id: item("in_1"), text: String::from("再补一张图"), delivery: PromptDelivery::Queue },
+        item: QueuedPrompt {
+            id: item("in_1"),
+            text: String::from("再补一张图"),
+            files: Vec::new(),
+            delivery: PromptDelivery::Queue,
+        },
     };
     sessions.apply_live_event(session("ses_1"), live(1, 1, TimelineEvent::Inbox(enqueued)));
     sessions
@@ -101,7 +106,12 @@ fn a_message_sent_at_once_and_deleted_elsewhere_is_gone() {
         (ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::Accepted), SequentialIdMint::default());
     sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
     let id = item(sessions.snapshot().outgoing.keys().next().unwrap().as_str());
-    let waits = QueuedPrompt { id: id.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+    let waits = QueuedPrompt {
+        id: id.clone(),
+        text: String::from("waits"),
+        files: Vec::new(),
+        delivery: PromptDelivery::Queue,
+    };
     sessions.apply_live_event(session("ses_1"), live(1, 2, TimelineEvent::Inbox(InboxEvent::Enqueued { item: waits })));
     sessions.apply(asks(id.as_str())).unwrap();
     let effects = sessions.take_effects();

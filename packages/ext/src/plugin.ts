@@ -1,4 +1,4 @@
-import { NEUTRALIZED_MCP_SERVER } from "../host/main/mcp-default-deny"
+import { NEUTRALIZED_MCP_SERVER, usersMcpNames } from "../host/main/mcp-default-deny"
 import { declaredAddonCommands } from "../host/shared/extension-runtime-snapshot"
 import { readRuntimeSnapshot, runtimeSnapshotCache } from "../host/shared/extension-runtime-snapshot-read"
 import { registerExecutionPolicy, type ExecutionBinding } from "./policy/execution"
@@ -570,15 +570,18 @@ export const CodePuppyExt: Plugin.Plugin = {
           const owned = new Set(snapshot?.packagesList.flatMap(pkg => pkg.entries.flatMap(item => item.entry.kind === "mcp" && item.hostName ? [item.hostName] : [])))
           for (const name of owned) seenMcp.add(name)
           const allowSet = snapshot?.allowSet
+          // 原生端用户自己写的连接器归用户,同名的包停用或被隔离都不连带停掉它;读不到快照时仍与别的一样全停。
+          const usersOwn = usersMcpNames(bootstrap.ownConnectors?.inUserConfig ? bootstrap.paths.userConfig : undefined)
+          const isNeutral = (config: { type: string; url?: string }) => config.type === NEUTRALIZED_MCP_SERVER.type && config.url === NEUTRALIZED_MCP_SERVER.url
           const managed = new Set([...(allowSet?.mcp.map((entry) => entry.name) ?? []), ...(allowSet?.scoped.filter(entry => entry.kind === "mcp").map(entry => entry.name) ?? [])])
           // #1994 R1: a package the snapshot still lists but whose entry the reader isolated keeps its servers stopped (main
           // still projects them); with an isolated package whose entries cannot be read, so does any server a package owned
           // earlier in this process. A project's own server, and one an accepted package owns, keep their owner.
-          const withheld = (name: string) => !owned.has(name) && (snapshot?.withheldMcp.has(name) === true || (snapshot?.withheldUnnamed === true && seenMcp.has(name)))
+          const withheld = (name: string) => !owned.has(name) && !usersOwn.has(name) && (snapshot?.withheldMcp.has(name) === true || (snapshot?.withheldUnnamed === true && seenMcp.has(name)))
           for (const [name, config] of editor.list()) {
             // A Location rebuild replays the process's launch image. Only retire our old
             // neutral placeholder; a later user-authored definition keeps its own owner.
-            if (snapshot && seenMcp.has(name) && !owned.has(name) && config.type === NEUTRALIZED_MCP_SERVER.type && config.url === NEUTRALIZED_MCP_SERVER.url && config.disabled === true) {
+            if (snapshot && seenMcp.has(name) && !owned.has(name) && isNeutral(config) && config.disabled === true) {
               editor.remove(name)
               continue
             }
@@ -587,11 +590,12 @@ export const CodePuppyExt: Plugin.Plugin = {
               editor.update(name, (config) => void (config.disabled = true))
               continue
             }
-            if (allowSet && !managed.has(name)) continue
+            // Under the name of one the user switched off, a package may have been told to point nowhere.
+            if (allowSet && (!managed.has(name) || (usersOwn.has(name) && !isNeutral(config)))) continue
             const disabled = !managedMcpAllowedHere(name, allowSet, projectRootFor(directory)?.directory)
             editor.update(name, (config) => {
               // Main publishes real definitions only after the credential acknowledgement.
-              config.disabled = config.type === NEUTRALIZED_MCP_SERVER.type && config.url === NEUTRALIZED_MCP_SERVER.url || disabled
+              config.disabled = isNeutral(config) || disabled
             })
           }
           for (const [name, config] of editor.list()) {
@@ -745,7 +749,7 @@ export const CodePuppyExt: Plugin.Plugin = {
         else {
           const mcpNamespaceTaken = consent ? await trackMcpNamespaces(context.mcp) : () => false
           cleanups.push(
-            ...(await loadProjectPlugins(project?.root ?? "", () => projectPluginContext(context, error, mcpNamespaceTaken), consent, {
+            ...(await loadProjectPlugins(project?.root ?? "", (plugin) => projectPluginContext(context, error, mcpNamespaceTaken, plugin), consent, {
               verifyIdentity: () => !!project && withProjectDirectoryIdentity(project, () => true).ok,
               existsSync,
               readdirSync,
@@ -830,7 +834,13 @@ export const CodePuppyExt: Plugin.Plugin = {
       })
       void timeoutTail.settle().catch((cause) => error(`[@codepuppy/ext] model timeout defaults not placed: ${describe(cause)}`))
       void (async () => {
-        for await (const _ of context.event.subscribe({ types: ["plugin.updated"], signal: providerTail.signal })) await Promise.all([tail.place(), timeoutTail.place(), agentTail.place(), skillTail.place()])
+        for await (const _ of context.event.subscribe({ types: ["plugin.updated"], signal: providerTail.signal })) {
+          await Promise.all([tail.place(), timeoutTail.place(), agentTail.place(), skillTail.place()])
+          // #366: behind the tier's configured rules, which the same activation may have loaded anew.
+          await policy
+            .rulesLast()
+            .catch((cause) => error(`[@codepuppy/ext] approval rules not placed anew: ${describe(cause)}`))
+        }
       })().catch((cause) => {
         if (!providerTail.signal.aborted) error(`[@codepuppy/ext] plugin event subscription ended: ${describe(cause)}`)
       })

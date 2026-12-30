@@ -5,6 +5,7 @@
 //! pre-minted message id and is never resent automatically (S2).
 #![forbid(unsafe_code)]
 
+mod asked;
 mod attended;
 mod called;
 pub mod chats;
@@ -25,6 +26,7 @@ pub mod readers;
 pub mod record;
 pub mod recovery;
 pub mod service;
+mod stopped;
 pub mod timeline;
 pub mod tool_display;
 pub mod tool_result;
@@ -34,8 +36,8 @@ pub mod unsent;
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    AccountId, CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, PartId,
-    SessionId, WindowId, WorkspaceId,
+    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, PartId, SessionId,
+    WindowId, WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelKey, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -47,6 +49,7 @@ use codepuppy_contracts::session::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use asked::{ModelChoice, Question};
 pub use attended::{ChatLeft, ChatNews, ChatWaits, NewsOfChat};
 pub use called::{Called, CalledOf};
 pub use chats::{ChatEntry, KnownChat, ListedChat};
@@ -56,7 +59,8 @@ pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedP
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use helpers::Helper;
-pub use left_by_another::{LookUp, LookedUp, TakenOut, ToTakeOut, take_out};
+use left_by_another::Whose;
+pub use left_by_another::{LookUp, LookedUp, SignedIn, TakenOut, ToTakeOut, WaitsThere, take_out};
 pub use made_picture::{MadePicture, NotSaved, PictureOutcome, PictureRefusal};
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
@@ -137,13 +141,30 @@ pub struct Draft {
     /// not another. Neither its words nor those of another draft say so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) made_of: Option<MessageId>,
+    /// The messages in it of which an engine said only the words, while what was kept of them here could not be read. Once it
+    /// can be, their files come along ([`Self::files_come`]), whatever the user wrote since. One that was sent or emptied waits
+    /// for none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) awaits_files_of: BTreeSet<MessageId>,
 }
 
 impl Draft {
-    /// Whether the user sees nothing in it that they wrote or chose.
+    /// Whether there is nothing in it that the user wrote or chose.
     pub fn is_blank(&self) -> bool {
         let Self { text, attachments, agent, model, variant, .. } = self;
-        text.is_empty() && attachments.is_empty() && agent.is_none() && model.is_none() && variant.is_none()
+        let is_empty = text.is_empty() && attachments.is_empty() && !self.is_unseen();
+        is_empty && agent.is_none() && model.is_none() && variant.is_none()
+    }
+
+    /// Whether something is written in it or attached to it: a file alone is as much of a message as words are.
+    pub fn says_something(&self) -> bool {
+        !self.text.trim().is_empty() || !self.attachments.is_empty()
+    }
+
+    /// Whether it is a message that came back and of which nobody could say yet what is in it. The user sees nothing of it,
+    /// and it is there all the same.
+    pub(crate) fn is_unseen(&self) -> bool {
+        self.made_of.is_some() && !self.awaits_files_of.is_empty() && !self.says_something()
     }
 
     /// Whether it only says that the last turn is to go on, which the user pressed and did not write.
@@ -171,30 +192,43 @@ impl Draft {
     }
 
     /// What was written before goes before what is here. The two are another message than either was.
-    pub(crate) fn put_before(
-        &mut self,
-        text: &str,
-        mut attachments: Vec<AttachmentRef>,
-        mentions: Vec<composer::Mention>,
-        revisions: BTreeMap<String, FileVersion>,
-    ) {
-        (self.text, self.made_of) = (on_its_way::joined(text, &self.text), None);
+    pub(crate) fn put_before(&mut self, before: Self) {
+        let Self { text, attachments, mentions, revisions, awaits_files_of, .. } = before;
+        (self.text, self.made_of) = (on_its_way::joined(&text, &self.text), None);
+        mentions.into_iter().for_each(|mention| self.mention(mention));
+        self.attached_before(attachments, revisions);
+        self.awaits_files_of.extend(awaits_files_of);
+    }
+
+    /// `attachments` were attached before those here, which `revisions` says something of. What is known of one here counts.
+    fn attached_before(&mut self, mut attachments: Vec<AttachmentRef>, revisions: BTreeMap<String, FileVersion>) {
         self.attachments.retain(|file| !attachments.iter().any(|before| before.url == file.url));
         attachments.append(&mut self.attachments);
         self.attachments = attachments;
-        mentions.into_iter().for_each(|mention| self.mention(mention));
         for (url, version) in revisions {
             self.revisions.entry(url).or_insert(version);
         }
         self.prune_revisions();
     }
 
+    /// The message `id` is known by now as it was `sent`. If this waits for its files they are here from now on, and what was
+    /// picked for its words is where these are there still. All the user wrote, attached and chose since stays as it is.
+    pub(crate) fn files_come(&mut self, id: &MessageId, sent: &Self) {
+        let Self { attachments, mentions, revisions, .. } = sent;
+        if !self.awaits_files_of.remove(id) || attachments.is_empty() && mentions.is_empty() {
+            return;
+        }
+        // Of two by one name the one that was picked since counts.
+        let mut picked: Vec<_> = mentions.iter().filter(|mention| !self.mentions.contains(mention)).cloned().collect();
+        picked.append(&mut self.mentions);
+        // With more in it this is another message than one that came back.
+        (self.mentions, self.made_of) = (picked, None);
+        self.attached_before(attachments.clone(), revisions.clone());
+    }
+
     /// What was written `later` goes behind what is here, with everything it takes along. What was chosen for it counts.
     pub(crate) fn goes_on_with(&mut self, later: Self) {
-        let before = self.text.trim();
-        if !later.text.trim().is_empty() {
-            self.text = if before.is_empty() { later.text } else { format!("{before}\n\n{}", later.text) };
-        }
+        self.text = on_its_way::joined(&self.text, &later.text);
         for file in later.attachments {
             if !self.attachments.iter().any(|kept| kept.url == file.url) {
                 self.attachments.push(file);
@@ -202,6 +236,7 @@ impl Draft {
         }
         self.revisions.extend(later.revisions);
         self.prune_revisions();
+        self.awaits_files_of.extend(later.awaits_files_of);
         later.mentions.into_iter().for_each(|mention| self.mention(mention));
         if later.agent.is_some() {
             (self.agent, self.agent_of) = (later.agent, later.agent_of);
@@ -266,6 +301,7 @@ pub struct SubmissionRecord {
     pub unconfirmed: Option<AmbiguousSendCause>,
     /// The press this attempt is of.
     pub(crate) pressed: Press,
+    pub(crate) whose: Whose,
     /// When this submission attempt was sent.
     pub(crate) seq: HandOver,
     /// What an earlier attempt of this same id was sent as that nobody heard of, the one in the widest tier: what the
@@ -397,9 +433,28 @@ pub(crate) struct CommandSent {
     pub(crate) sent: SentCommand,
     /// It was written down to go out, so an engine may be at it. Before that its chat was only looked at.
     pub(crate) may_run: bool,
+    /// An engine was asked for it since and had nothing it left. What is found there later can be of it still.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) is_not_found: bool,
     /// What the user sent, from when an engine has it until nothing waits in its chat: what waits there does not say it.
+    /// It is nowhere else, so it stays until that is known, whoever is signed in by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) said: Option<Box<unsent::PersistedOutgoing>>,
+    /// The names an engine gave to what it left in the queue, as far as they were asked for.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) made: BTreeSet<MessageId>,
+}
+
+impl CommandSent {
+    /// Nothing of it waits anywhere any more.
+    pub(crate) fn is_over(&mut self) {
+        self.said = None;
+    }
+
+    /// Whether an engine may be at it, as far as one could say.
+    pub(crate) const fn may_be_at_work(&self) -> bool {
+        self.may_run && !self.is_not_found
+    }
 }
 
 /// The last message of a chat the engine got, or that is no message any more, and the tier the user sent it in, or one
@@ -573,6 +628,8 @@ pub struct Snapshot {
     pub media: MediaPrefetchCoordinator,
     /// The chats this host sent to or opened, whichever window did, and those the engine keeps.
     pub chats: BTreeMap<SessionId, KnownChat>,
+    /// Those that began with a message this host sent: whoever listens to the engine heard all of them.
+    pub(crate) begun: BTreeSet<SessionId>,
     /// Chats that were here and are not any more. One that comes back is not among them.
     pub gone: BTreeSet<SessionId>,
     /// The sessions that work for another one, by whom they are.
@@ -680,7 +737,7 @@ impl Snapshot {
     /// Whether an engine may have the message `id`, as far as what it is says that: a command that was only looked at
     /// did not go out.
     pub(crate) fn may_have_gone(&self, id: &MessageId) -> bool {
-        self.commands.get(id).is_none_or(|of| of.may_run)
+        self.commands.get(id).is_none_or(CommandSent::may_be_at_work)
     }
 
     /// Those of the messages `ids` that are commands.
@@ -899,6 +956,14 @@ impl Snapshot {
         self.timelines.get(session)
     }
 
+    /// Whether all that was said in `session` is here: its history was read, or it began here. What only the live stream
+    /// told may begin in the middle of it: a chat goes on by itself before anybody opens it.
+    pub fn has_all_of(&self, session: &SessionId) -> bool {
+        self.timeline(session).is_some_and(|timeline| {
+            !timeline.awaiting_snapshot() && (timeline.is_read() || self.begun.contains(session))
+        })
+    }
+
     /// The card of the call that is the part `call` of `message` in `session`.
     pub fn card(&self, session: &SessionId, message: &MessageId, call: &PartId) -> Option<&ToolDisplaySnapshotV1> {
         let parts = &self.timeline(session)?.message(message)?.parts;
@@ -1095,11 +1160,17 @@ pub enum Command {
     },
     /// The one that is signed in changed, or was read, and none is there without a name. What was read of the chats was
     /// read for the one before; the chats themselves, and what the user wrote and did not send yet, are this computer's.
-    AccountChanged(Option<AccountId>),
-    /// It is known who is signed in now, or that nobody is. No engine is asked for a message or gets one before that.
-    AccountIs(Option<AccountId>),
+    AccountChanged(SignedIn),
+    /// It is known who is signed in now, or that nobody is. No engine is asked for a message or gets one before that. It
+    /// may be told as often as anybody looks.
+    AccountIs(SignedIn),
     /// The sign-in is there and could not be read, so it is not known who that is.
     AccountUnread,
+    /// The files of earlier runs were looked at, and [each that could be read](Self::UnsentRead) was: `is_all` when that
+    /// is every one of them.
+    UnsentLooked {
+        is_all: bool,
+    },
     /// A window opened the chat `session` in `directory`.
     ChatOpened {
         session: SessionId,
@@ -1223,10 +1294,9 @@ pub trait PromptReconcilePort: Send + Sync {
             ReconcileOutcome::StillUnknown => QueuedProbe::StillUnknown,
         }
     }
-    /// What waits in the queue of `session` by a name the engine gave it, and whether a command made it: else it is a
-    /// request to sum the chat up. `None` when the engine does not say.
-    fn made_in_queue(&self, _session: &SessionId) -> Option<Vec<(MessageId, bool)>> {
-        Some(Vec::new())
+    /// What waits in the queue of `session`. `None` when the engine does not say.
+    fn in_queue(&self, _session: &SessionId) -> Option<Vec<WaitsThere>> {
+        None
     }
     /// The chat of `submission` before the command `name` goes to it. `None` when the engine does not say.
     fn before_command(&self, _submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {

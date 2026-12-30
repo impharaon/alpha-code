@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_contracts::system::SystemFailure;
+use codepuppy_extensions::start::StartId;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
 use codepuppy_ui::frame::{NARROW_WINDOW, RAIL_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
@@ -27,10 +28,10 @@ use codepuppy_ui::host::{
 };
 use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page, power_change};
 use codepuppy_ui::{
-    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Locale,
-    Message, ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame,
-    WindowParts, dress_app, floating_bottom, key_in_place, name_menus, press_scope, render_node, render_node_in,
-    window_frame,
+    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, DesktopTheme, I18nCatalog,
+    IconName, Locale, Message, ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext,
+    UiIntent, WindowFrame, WindowParts, dress_app, floating_bottom, key_in_place, name_menus, press_scope, render_node,
+    render_node_in, window_frame,
 };
 use feature_settings::SettingsTextField;
 
@@ -55,6 +56,8 @@ pub(crate) enum SystemAsk {
     Copy { text: String, is_chat: bool },
     /// The version of this build goes to the clipboard; the menu of the account says so.
     CopyVersion(String),
+    /// Why a sign-in failed goes to the clipboard; its dialog says so.
+    CopyDiagnosis(String),
     /// The browser opens this address.
     OpenLink(String),
     /// What is keyed so gets the keyboard, as soon as it is shown.
@@ -77,6 +80,9 @@ pub(crate) enum SystemAsk {
     TaskFolder { task: TaskKey, title: Message },
     /// The user chooses the folder of an extension.
     ExtensionFolder,
+    /// The user chooses the folder in which the connector works from now on whose start this is, instead of the one it
+    /// says it works in.
+    ConnectorFolder(StartId, Option<String>),
     /// The user chooses a project and then files of it, which go with this task to the cloud.
     TaskFiles { task: TaskKey },
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
@@ -795,7 +801,8 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     shell.full_screen.set(cx.is_full_screen());
     shell.drawn.set(true);
     shell.slots.redrawn(cx.unix_ms());
-    shell.slots.set_density(cx.env().scale * shell.host.zoom());
+    // The scale of the page has its zoom in it.
+    shell.slots.set_density(cx.env().scale);
     let width = cx.window_size().0;
     match shell.host.present(shell.window, cx.env(), width) {
         Frame::Closed { locale, theme } => {
@@ -805,6 +812,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
         }
         Frame::Open(open) => {
             let OpenFrame { summary, theme, title, room, columns, places, account_epoch } = *open;
+            let theme = DesktopTheme { has_keyboard: cx.window_focused(), ..theme };
             theme.dress(cx);
             let catalog = I18nCatalog::new(summary.locale);
             let context = RenderContext { catalog: &catalog, theme: &theme };
@@ -966,6 +974,9 @@ impl WindowShell {
             SystemAsk::CopyVersion(text) => tx.copy_then(text, |shell: &mut Self, copied, _| {
                 shell.host.version_copied(shell.window, copied.is_ok());
             }),
+            SystemAsk::CopyDiagnosis(text) => tx.copy_then(text, |shell: &mut Self, copied, _| {
+                shell.host.diagnosis_copied(shell.window, copied.is_ok());
+            }),
             SystemAsk::OpenLink(link) => {
                 open_page(tx, &link);
             }
@@ -1027,6 +1038,7 @@ impl WindowShell {
             SystemAsk::Quit => tx.quit(),
             SystemAsk::ChooseFolder { .. }
             | SystemAsk::ExtensionFolder
+            | SystemAsk::ConnectorFolder(..)
             | SystemAsk::ChooseImport
             | SystemAsk::SaveCopy { .. }
             | SystemAsk::SaveText { .. }
@@ -1049,6 +1061,16 @@ impl WindowShell {
                 tx.open_folder(options, |shell: &mut Self, chosen, _| {
                     shell.has_dialog = false;
                     shell.host.extension_folder_chosen(shell.window, chosen.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::ConnectorFolder(of, from) => {
+                let title = I18nCatalog::new(locale).text(Message::CustomizationStartFolder).to_owned();
+                self.has_dialog = true;
+                let directory = Some(PathBuf::from(&of.folder));
+                let options = FileDialogOptions { title, directory, ..FileDialogOptions::default() };
+                tx.open_folder(options, move |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.connector_folder_chosen(shell.window, (of, from), chosen.map_err(|error| error.kind()));
                 });
             }
             SystemAsk::ChooseImport => {

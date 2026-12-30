@@ -13,13 +13,15 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
 
 use crate::DraftKey;
-use crate::timeline::ExecutionStatus;
+use crate::timeline::{AttachmentPart, ExecutionStatus};
 
 /// One follow-up waiting in the session inbox. It is not part of the timeline until delivered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedPrompt {
     pub id: InboxItemId,
     pub text: String,
+    /// The files that go along with it, as the engine has them.
+    pub files: Vec<AttachmentPart>,
     pub delivery: PromptDelivery,
 }
 

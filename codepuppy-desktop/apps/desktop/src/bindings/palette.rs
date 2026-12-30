@@ -6,7 +6,7 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_session::{ChatDay, ProjectEntry};
 use codepuppy_storage::packages_db::LedgerPackage;
 use codepuppy_ui::components::{CommandPalette, PaletteGroup, PaletteItem, PaletteSends, PaletteState, shortcut_word};
-use codepuppy_ui::{Command, I18nCatalog, IconName, Message, Node, UiIntent};
+use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Message, Node, UiIntent};
 use feature_customization::{CustomizationChannel, ItemRef};
 use feature_settings::ProblemView;
 
@@ -189,7 +189,11 @@ pub fn problems(problems: Vec<ProblemView>, catalog: &I18nCatalog) -> Vec<Palett
     let words = |message: Message| catalog.text(message).to_owned();
     let entry = |problem: ProblemView| {
         let item = PaletteItem::new(PaletteGroup::Commands, IconName::CircleAlert, problem.title);
-        let place = Some(words(problem.detail.unwrap_or(Message::ProblemsTitle)));
+        let place = Some(match problem.detail {
+            Some(ChoiceLabel::Text(words)) => words,
+            Some(ChoiceLabel::Message(key)) => catalog.text_or_key(key).to_owned(),
+            None => words(Message::ProblemsTitle),
+        });
         let item = PaletteItem {
             place,
             end: Some(words(problem.action)),

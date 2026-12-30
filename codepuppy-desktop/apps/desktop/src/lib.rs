@@ -37,6 +37,8 @@ pub mod bindings {
     pub(crate) mod chat_installs;
     pub(crate) mod cloud_task;
     pub(crate) mod components;
+    pub(crate) mod connector_sign_in;
+    pub(crate) mod connector_start;
     pub mod conversation;
     pub mod customization;
     pub mod dialog;

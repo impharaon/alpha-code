@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, ProjectId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ use crate::tools::{CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool, Uplo
 use crate::{AccountEpochPort, Attempt, DomainError, Hearer};
 
 /// The entry `id` of the package of cloud tasks as alpha-web published it.
-fn published(id: &str) -> Value {
+pub(super) fn published(id: &str) -> Value {
     let bundle: Value =
         serde_json::from_str(include_str!("../../../../tests/samples/catalog-v2/snapshot.json")).unwrap();
     let payload = bundle["channels"]["stable"]["payload"]["body"].as_str().unwrap();
@@ -44,7 +44,7 @@ fn described() -> Value {
     } })
 }
 
-fn filled(values: &[(&str, &str)]) -> BTreeMap<String, String> {
+pub(super) fn filled(values: &[(&str, &str)]) -> BTreeMap<String, String> {
     values.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
 }
 
@@ -173,10 +173,16 @@ fn send(
     (prepared, folder): (PreparedTask, &str),
     said: Result<CloudAnswer, MutationFailure<CloudFailure>>,
 ) -> Result<DispatchOutcome, DomainError> {
-    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let (limits, mut consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    consents.agree(&prepared);
     h.transport.answer(said);
     let folder = CanonicalDirectory::new(folder).unwrap();
     service.send_task(prepared, folder, &CloudRequestPlanner::new(&limits, &consents), &h.ctx())
+}
+
+/// The project in `folder`.
+pub(super) fn project_in(folder: &str) -> ProjectId {
+    ProjectId::new(format!("prj_{}", folder.trim_start_matches('/').replace('/', "_"))).unwrap()
 }
 
 #[test]
@@ -278,7 +284,7 @@ fn changes_of_code_go_out_as_they_are_in_the_project_and_the_same_ones_are_one_w
 
     let in_folder = |folder: &str| CanonicalDirectory::new(folder).unwrap();
     h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
-    let first = bare.with_changes("-one\n+two\n", &in_folder("/work/a")).unwrap();
+    let first = bare.with_changes("-one\n+two\n", project_in("/work/a"), &in_folder("/work/a")).unwrap();
     send(&h, &service, (first, "/work/a"), lost()).unwrap();
     let body: Value = serde_json::from_slice(h.transport.sent(0).body()).unwrap();
     assert_eq!((&body["kind"], &body["input"]), (&json!("code-review"), &json!({ "diff": "-one\n+two\n" })));
@@ -286,7 +292,7 @@ fn changes_of_code_go_out_as_they_are_in_the_project_and_the_same_ones_are_one_w
     let pressed = |changes: &str, folder: &str| {
         let next = form.prepare_or_reask(&nothing, Some(&unheard), &h.account.current()).unwrap();
         assert!(next.lacks_changes() && next.needs_folder(), "the user chooses again");
-        next.with_changes(changes, &in_folder(folder)).unwrap()
+        next.with_changes(changes, project_in(folder), &in_folder(folder)).unwrap()
     };
     let key = |at: usize| h.transport.sent(at).idempotency_key().cloned();
     send(&h, &service, (pressed("-one\n+three\n", "/work/a"), "/work/a"), taken("job_2")).unwrap();
@@ -312,7 +318,7 @@ fn files_of_a_project_go_with_a_review_and_the_same_ones_are_one_wish() {
     let taken = |name: &str| Ok(CloudAnswer::Accepted { job: job(name) });
     let with = |bare: PreparedTask, content: &str, folder: &str, at: &str| {
         let file = ChosenFile { path: String::from("src/a.rs"), bytes: content.as_bytes().to_vec() };
-        bare.with_files(vec![file], &CanonicalDirectory::new(folder).unwrap(), at, &limits)
+        bare.with_files(vec![file], project_in(folder), &CanonicalDirectory::new(folder).unwrap(), at, &limits)
     };
     let bare = || form.prepare(&nothing, &h.account.current()).unwrap();
     let at = "2026-12-28T10:00:00.000Z";
@@ -356,6 +362,47 @@ fn files_of_a_project_go_with_a_review_and_the_same_ones_are_one_wish() {
         assert_eq!(of_first(at), of_first(0), "{at}");
     }
     assert_eq!(service.activity(&account(1)).len(), 3);
+}
+
+/// What a task has of a project, its changes or files of it, leaves only where the user agreed for that project under the
+/// account the task is of. Whoever sends one without that is refused before anything goes out. The user agrees with the
+/// choice of its folder, and a task that has nothing of a project needs nothing of that.
+#[test]
+fn what_is_of_a_project_leaves_only_with_the_users_agreement_for_that_project() {
+    let h = Harness::new(1);
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let review = TaskForm::of(&published("cloud:code-review")).unwrap();
+    let limits = CheckedLimits::locked().unwrap();
+    let (project, folder) = (project_in("/work/a"), CanonicalDirectory::new("/work/a").unwrap());
+    let bare = || review.prepare(&BTreeMap::new(), &h.account.current()).unwrap();
+    let file = ChosenFile { path: String::from("src/a.rs"), bytes: b"fn main() {}".to_vec() };
+    let with_files = bare().with_files(vec![file], project.clone(), &folder, "2026-12-29T10:00:00.000Z", &limits);
+    let of_project = [bare().with_changes("-one\n+two\n", project.clone(), &folder).unwrap(), with_files.unwrap().0];
+    for (at, task) in of_project.into_iter().enumerate() {
+        assert_eq!(task.project(), Some(&project));
+        let send = |consents: &UploadConsentLedger| {
+            let planner = CloudRequestPlanner::new(&limits, consents);
+            service.send_task_kept(task.clone().saved_in(folder.clone()), &planner, &h.ctx())
+        };
+        let mut consents = UploadConsentLedger::new();
+        consents.grant_project(task.epoch(), project_in("/work/b"));
+        consents.grant_project(AccountEpoch::new(9), project.clone());
+        assert_eq!(send(&consents), Err(DomainError::ProjectConsentMissing), "{at}");
+        assert_eq!(h.transport.send_count(), at);
+        consents.agree(&task);
+        assert!(consents.covers_project(task.epoch(), &project));
+        h.transport.answer(Ok(CloudAnswer::Accepted { job: job(&format!("job_{at}")) }));
+        send(&consents).unwrap();
+        assert_eq!(h.transport.send_count(), at + 1);
+    }
+
+    let mut consents = UploadConsentLedger::new();
+    let plain = TaskForm::of(&described()).unwrap().prepare(&filled(&[("prompt", "summarize")]), &h.account.current());
+    let plain = plain.unwrap();
+    consents.agree(&plain);
+    assert_eq!((plain.project(), &consents), (None, &UploadConsentLedger::new()));
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_plain") }));
+    service.send_task(plain, folder, &CloudRequestPlanner::new(&limits, &consents), &h.ctx()).unwrap();
 }
 
 /// Two windows have the same form filled in alike and each a folder of its own. The first press gets no answer before
@@ -411,7 +458,7 @@ fn trying_again_fetches_what_was_paid_for_and_sends_nothing() {
 
     let mut image = CloudToolCall::new(FirstPartyCloudTool::ImageGenerate, b"{}".to_vec());
     let folder = CanonicalDirectory::new("/work/out").unwrap();
-    image.order = Some(TaskOrder { kind: None, folder, session: None });
+    image.order = Some(TaskOrder { kind: None, folder, session: None, run: None });
     h.transport.answer(Ok(CloudAnswer::Body(b"{}".to_vec())));
     let answer = service.call(&image, Hearer::Engine, &planner, &h.ctx()).unwrap();
     let is_image = |entry: &RunActivity| entry.tool == FirstPartyCloudTool::ImageGenerate;

@@ -20,8 +20,7 @@ use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{EngineModelRef, ModelKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{
-    EpochFence, LeaseGeneration, LeaseId, LeaseOwner, MutationFailure, Redacted, ResourceLease, RevisionToken,
-    Sha256Digest,
+    EpochFence, LeaseGeneration, LeaseId, LeaseOwner, MutationFailure, Redacted, ResourceLease, Sha256Digest,
 };
 use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
 use codepuppy_contracts::settings::CodePuppySettings;
@@ -31,6 +30,7 @@ use codepuppy_models::{
     AccountFacts, CatalogError, CatalogFacts, Command as ModelsCommand, DomainError as ModelsError,
     EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot,
 };
+use codepuppy_platform::network::{UnderWay, UploadShelf};
 use codepuppy_platform::web_surface::EpochWipeReport;
 use codepuppy_platform::{ProxyFence, PtySupervisor, RunningInstance, SecretSource};
 use codepuppy_preview::NativeBounds;
@@ -50,8 +50,7 @@ use codepuppy_ui::{
 };
 use codepuppy_workspace::{
     AppStateCommand, AppStateDocument, ClearError, ClearLevel, ClearPhase, Command as WorkspaceCommand, DeepLinkError,
-    DeepLinkQueue, DeepLinkRoute, IdentityOptions, Ingested, MemoryEntryId, MemoryScope, Snapshot as WorkspaceSnapshot,
-    WorkspaceService,
+    DeepLinkQueue, DeepLinkRoute, IdentityOptions, Ingested, Snapshot as WorkspaceSnapshot, WorkspaceService,
 };
 #[cfg(test)]
 use codepuppy_workspace::{ClearSubsystem, DataClearCoordinator};
@@ -79,9 +78,8 @@ use crate::composition::account_link::{AccountFactsSource, CatalogFeedPort};
 use crate::composition::egress::EngineEgress;
 use crate::composition::engine::{LazyEngine, SessionRead};
 use crate::composition::local::{
-    DesktopMemory, DesktopWorkspaces, HostWorkspaces, MemoryPortsBox, SharedClock, SharedRegistration, WorkspaceRoots,
+    DesktopMemory, DesktopWorkspaces, HostWorkspaces, SharedClock, SharedRegistration, WorkspaceRoots,
 };
-use crate::composition::uploads::{UnderWay, UploadShelf};
 use crate::composition::{
     AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox, StartOrder,
     WalletPagePort,
@@ -138,7 +136,6 @@ pub mod automation_wakes;
 pub(crate) mod background;
 mod begin;
 pub(crate) mod cloud;
-pub mod connector_apps;
 mod conversation;
 mod customization;
 mod data_clear;
@@ -179,12 +176,11 @@ pub(crate) use customization::{CustomizationWindow, ForeignFailure, language};
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
 pub(crate) use models::ServiceTest;
-pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume, Woken};
 pub use system::updates::UpdateState;
 pub(crate) use use_cases::WindowParts;
-pub use workspace::{FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};
+pub use workspace::{ConnectorAppsPort, FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};
 pub(crate) use workspace::{WorkspacePart, WorkspaceWindow};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
@@ -248,8 +244,6 @@ pub enum HostError {
     Gateway(#[from] GatewayError),
     #[error(transparent)]
     DeepLink(#[from] DeepLinkError),
-    #[error("no memory is available")]
-    MemoryUnavailable,
     #[error(transparent)]
     Memory(#[from] codepuppy_workspace::MemoryError),
     #[error(transparent)]
@@ -446,8 +440,7 @@ impl DesktopHost {
             egress,
         });
         let fence = EpochFence { account_epoch: account.epoch(), engine_generation, workspace_id: None };
-        let memory: Arc<DesktopMemory> =
-            Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
+        let memory: Arc<DesktopMemory> = Arc::new(DesktopMemory::new(memory, SharedClock(Arc::clone(&clock))));
         let writes = Arc::<WriteGate>::default();
         let data_clear = ClearScope::start(wiper, &engine_database);
         let settings = SettingsScope::start(settings, app_state.clone(), memory, language, &diagnostics, &writes);
@@ -473,6 +466,7 @@ impl DesktopHost {
             runtime_snapshot,
             engine_generation,
             Arc::clone(&clock),
+            diagnostics.refers(&ids),
             is_staged,
         );
         let mut automations = AutomationHost::unread(automations, automation_engine, engine.clone());
@@ -555,15 +549,7 @@ impl DesktopHost {
 
 impl HostCore {
     pub(super) fn draft_key(&self, window: WindowId) -> Option<DraftKey> {
-        let chat = self.windows.get(&window)?.chat.as_ref()?;
-        Some(DraftKey { window, workspace: chat.workspace.clone(), session: chat.session.clone() })
-    }
-
-    pub(super) fn mark(&mut self, milestone: StartupMilestone) {
-        if self.kernel.timeline.elapsed_nanos(milestone).is_none() {
-            // Recording twice is the only failure and is ruled out just above.
-            self.kernel.timeline.mark(milestone, self.kernel.clock.monotonic(), None).ok();
-        }
+        Some(self.windows.get(&window)?.chat.as_ref()?.draft(window))
     }
 
     /// The fence every approval, preview and background decision is taken under: the current account epoch and engine

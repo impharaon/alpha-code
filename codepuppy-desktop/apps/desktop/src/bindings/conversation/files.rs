@@ -29,7 +29,7 @@ pub struct KnownFiles<'a> {
 /// reads it.
 fn file(url: &str, name: Option<&str>, mime: &str, is_read_here: impl FnOnce(&str) -> bool) -> AttachmentChipView {
     let name = name.unwrap_or(url);
-    let is_picture = is_picture(name, mime);
+    let class = classify_attachment(name, mime);
     let way = || {
         if is_read_here(name) { Message::ConversationAttachmentLocal } else { Message::ConversationAttachmentInline }
     };
@@ -37,8 +37,8 @@ fn file(url: &str, name: Option<&str>, mime: &str, is_read_here: impl FnOnce(&st
         url: url.to_owned(),
         name: name.to_owned(),
         // The line under the text tells how the pictures get to the model.
-        way: (classify_attachment(name, mime) != AttachmentClass::Image).then(way),
-        picture: is_picture.then_some(PictureView::Loading),
+        way: (class != AttachmentClass::Image).then(way),
+        picture: class.is_seen().then_some(PictureView::Loading),
         ..AttachmentChipView::default()
     }
 }
@@ -74,7 +74,7 @@ pub(super) fn given(call: &PartId, tool: &ToolDisplaySnapshotV1) -> Vec<GivenFil
             GivenFrom::Task { run, id } => (None, GivenPlace::Task { run: run.clone(), id: id.clone(), path: None }),
         };
         // What is not here yet cannot be seen.
-        let is_picture = mime.as_deref().is_some_and(|mime| is_picture(&file.name, mime));
+        let is_picture = mime.as_deref().is_some_and(|mime| classify_attachment(&file.name, mime).is_seen());
         let chip = AttachmentChipView {
             part: given_part(call, file.index),
             name: file.name.clone(),
@@ -84,11 +84,6 @@ pub(super) fn given(call: &PartId, tool: &ToolDisplaySnapshotV1) -> Vec<GivenFil
         GivenFileView { file: chip, mime, place }
     };
     files.iter().map(view).collect()
-}
-
-/// Whether there is something to see of it. A drawing is a picture to whoever looks at it.
-fn is_picture(name: &str, mime: &str) -> bool {
-    matches!(classify_attachment(name, mime), AttachmentClass::Image | AttachmentClass::Drawing)
 }
 
 /// Says of the files of tasks on `page` where they are in `folder`: `path_of` a run, the id and the name of a file there.
@@ -106,7 +101,7 @@ pub fn find_task_files(
         *path = path_of(run, id.as_deref(), &given.file.name);
         if let Some(path) = path {
             given.file.url = super::address_in(folder, path);
-            given.file.picture = is_picture(&given.file.name, "").then_some(PictureView::Loading);
+            given.file.picture = classify_attachment(&given.file.name, "").is_seen().then_some(PictureView::Loading);
         }
     }
 }
@@ -141,7 +136,7 @@ pub fn show_files(page: &mut ViewProps, timeline: Option<&SessionTimeline>, know
         let sent = timeline.and_then(|timeline| Some((timeline, timeline.attached(&row.message, &row.part)?)));
         file.note = sent.and_then(|(timeline, sent)| {
             let reader = sent.reader.zip(known.readers).and_then(|(reader, readers)| readers.get(reader).copied());
-            Some(note(timeline.file_state(&row.message, sent, reader)?, !sent.url.is_empty()))
+            Some(note(timeline.file_state(&row.message, sent, reader)?, sent.may_go_again()))
         });
     }
     for file in page.files_mut() {
@@ -164,7 +159,7 @@ fn picture(picture: &codepuppy_preview::Picture) -> Picture {
 /// The picture of `page` that is `looked` at large, with the pixels it has small until the others are there. `None` when
 /// it is not there to see.
 pub fn large_picture(page: &ViewProps, looked: &LargePicture) -> Option<LargePictureView> {
-    let file = page.files().find(|file| file.id() == looked.name())?;
+    let file = page.file(looked.name())?;
     let Some(PictureView::Shown { picture: small, size }) = &file.picture else { return None };
     let picture = looked.picture().map_or_else(|| small.clone(), |large| picture(&large.picture));
     Some(LargePictureView { name: file.name.clone(), picture, size: *size, bytes: file.size })

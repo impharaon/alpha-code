@@ -35,9 +35,9 @@ use crate::client::wire::lock;
 use crate::client::{ClientTimeouts, EngineEndpoint, EngineInfo, HandshakeError};
 use crate::connection::{ConnectionIdentity, ConnectionSpec, EngineConnectionHandle, EngineConnections, OpenError};
 use crate::sidecar_wire::{
-    BootstrapInput, CodePuppyBootstrap, CredentialsSnapshot, CredentialsTable, EngineLaunch, EngineRuntime,
-    FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment, PermissionStep,
-    StartCommand, StartCommandInput, UnattendedSession, WireError,
+    BootstrapInput, CodePuppyBootstrap, ConnectorWays, CredentialsSnapshot, CredentialsTable, EngineLaunch,
+    EngineRuntime, FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment,
+    PermissionStep, StartCommand, StartCommandInput, UnattendedSession, WireError,
 };
 use crate::sse::EngineEventStream;
 
@@ -116,6 +116,8 @@ pub struct ManagedEngineSpec {
     /// nothing. It is no part of the bootstrap, which the engine publishes to its extensions.
     pub egress_credential: Option<Redacted<String>>,
     pub package_manager_environment: PackageManagerEnvironment,
+    /// To the connectors on this computer that are in its configuration.
+    pub connector_ways: ConnectorWays,
     pub credentials: CredentialsTable,
     /// The permissions owner decided this engine must run fenced.
     pub fence_required: bool,
@@ -610,6 +612,7 @@ fn prepare(spec: &ManagedEngineSpec) -> Result<Launch, StartError> {
     .with_launch(EngineLaunch {
         bootstrap: CodePuppyBootstrap::new(bootstrap)?,
         package_manager_environment: spec.package_manager_environment.clone(),
+        connector_ways: spec.connector_ways.clone(),
         fence_runtime: spec.fence_runtime.clone(),
     })
     .map_err(WireError::from)?;

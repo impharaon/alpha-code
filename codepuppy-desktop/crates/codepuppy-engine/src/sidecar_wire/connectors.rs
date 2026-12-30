@@ -8,6 +8,7 @@ use std::path::Path;
 
 use codepuppy_contracts::entities::{EngineGeneration, IdError};
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_extensions::start::{Fetched, Obstacle, Start, StartId, StartState};
 use codepuppy_platform::EgressOutcome;
 use codepuppy_platform::proxy::proxy_variables;
 use serde::{Deserialize, Serialize, Serializer};
@@ -43,6 +44,12 @@ impl LaunchIdentity {
             }
         }
         runtime_root.join("diagnostics").join(name).join("transcript.json")
+    }
+
+    /// What the pages know this attempt by.
+    pub fn start(&self) -> StartId {
+        let [folder, connector, attempt] = [&self.directory, &self.server, &self.attempt].map(String::clone);
+        StartId { folder, connector, attempt }
     }
 }
 
@@ -192,6 +199,29 @@ impl fmt::Debug for ConnectorWayOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "ConnectorWayOut({:?})", self.proxy_environment.keys().collect::<Vec<_>>())
     }
+}
+
+/// How the engine reaches one connector on this computer, which its fence keeps it from otherwise (`McpProxyBinding` of
+/// `packages/util/src/codepuppy-plugin-mcp.ts`): that one address, by a pass which only the requests to it show.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorWay {
+    pub package_id: String,
+    pub entry_id: String,
+    pub generation: String,
+    pub definition_digest: String,
+    /// As the engine has it from the configuration: it goes this way for no other.
+    pub server_url: Redacted<String>,
+    pub proxy_url: String,
+    pub proxy_authorization: Redacted<String>,
+}
+
+/// Each by the name the engine has for the connector.
+pub type ConnectorWays = BTreeMap<String, [ConnectorWay; 1]>;
+
+/// What the engine shows on `ways`, for keeping it out of what is retained or shown.
+pub(crate) fn passes(ways: &ConnectorWays) -> impl Iterator<Item = &Redacted<String>> {
+    ways.values().flatten().map(|way| &way.proxy_authorization)
 }
 
 /// A container that runs, and the stream its messages travel on (`ContainerStartedV1`).
@@ -361,6 +391,41 @@ pub struct LaunchSnapshot {
     sidecar_generation: String,
     pub sequence: u64,
     pub state: ConnectorLaunchState,
+}
+
+impl LaunchSnapshot {
+    /// What it says of the start, for the user.
+    pub fn start(&self) -> Start {
+        let state = match &self.state {
+            ConnectorLaunchState::Preparing { progress, .. } => StartState::Preparing(match *progress {
+                PreparationProgress::Bytes { completed, total } => Some(Fetched::Bytes(completed, total)),
+                PreparationProgress::Packages { completed, total } => Some(Fetched::Packages(completed, total)),
+                PreparationProgress::Activity { .. } => None,
+            }),
+            ConnectorLaunchState::Connecting => StartState::Connecting,
+            ConnectorLaunchState::Connected => StartState::Connected,
+            ConnectorLaunchState::Disabled => StartState::Over,
+            ConnectorLaunchState::Failed { failure, .. } => StartState::Stopped(failure.into()),
+        };
+        Start::new(self.identity.start(), state)
+    }
+}
+
+impl From<&ConnectorLaunchFailure> for Obstacle {
+    fn from(failure: &ConnectorLaunchFailure) -> Self {
+        match failure {
+            ConnectorLaunchFailure::Download { detail } => Self::NotDownloaded(detail.clone()),
+            ConnectorLaunchFailure::Egress { host, port } => Self::NotLetOut { host: host.clone(), port: *port },
+            ConnectorLaunchFailure::Secret { fields, .. } => Self::KeysMissing(fields.clone()),
+            ConnectorLaunchFailure::Auth { service } => Self::SignIn(service.clone()),
+            ConnectorLaunchFailure::Workspace { reason: WorkspaceFault::Missing } => Self::FolderMissing,
+            ConnectorLaunchFailure::Workspace { reason: WorkspaceFault::NotGit } => Self::FolderNoRepository,
+            ConnectorLaunchFailure::Dependency { program } => Self::ProgramMissing(program.clone()),
+            ConnectorLaunchFailure::Docker { state: DockerFault::NotInstalled } => Self::DockerMissing,
+            ConnectorLaunchFailure::Docker { state: DockerFault::NotRunning } => Self::DockerStopped,
+            ConnectorLaunchFailure::Unknown { detail } => Self::Unknown(detail.clone()),
+        }
+    }
 }
 
 /// `{ type, snapshot }`: the only message whose generation is inside.

@@ -28,6 +28,7 @@ const HOSTS: Host[] = [
   { title: "plugin folder picker ignores CODEPUPPY_OPEN_DIR when packaged (#1850)", cases: "src/main/ext-ipc.cases.ts", pass: 5, timeout: 60_000 },
   { title: "directory picker ignores CODEPUPPY_OPEN_DIR when packaged; generic store IPC opens only renderer stores (#1850, #1857)", cases: "src/main/ipc.cases.ts", pass: 5, timeout: 60_000 },
   { title: "automation moderation cases run green in an isolated child process", cases: "src/main/moderation-automation.cases.ts", pass: 44, timeout: 120_000 },
+  { title: "a source command runs once, fenced, with an environment built from nothing, and every outcome is named", cases: "src/main/plugin-command-source.cases.ts", pass: 4, args: ["--timeout", "120000"], timeout: 180_000 },
   { title: "plugin catalog default transport goes through the main cloud client: x-request-id, no authorization (#1895 R1)", cases: "src/main/remote-catalog-transport.cases.ts", pass: 3, timeout: 120_000 },
   // CSP 注入只在 darwin / win32(platform seam),别的平台那一条跳过。
   { title: "packaged renderer origin and CSP take no environment override (#1850)", cases: "src/main/windows.cases.ts", pass: process.platform === "darwin" || process.platform === "win32" ? 3 : 2, timeout: 60_000 },

@@ -6,6 +6,10 @@ use super::{Canvas, Picture};
 use crate::convert::inflate::Bits;
 use crate::office::CancellationToken;
 
+/// What a container says that has more than one picture.
+const MOVES: u8 = 2;
+const CLEAR: u8 = 0;
+
 /// The parts of a container, each with its name.
 struct Chunks<'a>(&'a [u8]);
 
@@ -27,25 +31,66 @@ fn side(bytes: [u8; 3]) -> usize {
     (high << 16 | middle << 8 | low) + 1
 }
 
-/// Decodes a whole picture, or the first one of an animation that covers all of it. One that is cut
-/// decodes to nothing.
+/// How many whole pictures there are in `bytes`, which are played one after the other. One that does not move is one.
+pub(super) fn count(bytes: &[u8]) -> usize {
+    let mut chunks = Chunks(bytes.get(12..).unwrap_or_default());
+    if !matches!(chunks.next(), Some((b"VP8X", [flags, ..])) if flags & MOVES > 0) {
+        return 1;
+    }
+    std::iter::from_fn(|| chunks.next()).filter(|(name, _)| *name == b"ANMF").count()
+}
+
+/// Decodes a whole picture, or the first one of an animation. One that is cut decodes to nothing.
 pub(super) fn decode(bytes: &[u8], cancel: &CancellationToken) -> Option<Picture> {
     let mut chunks = Chunks(bytes.get(12..)?);
-    let (mut size, mut alpha) = (None, None);
-    loop {
+    let (mut size, mut alpha, mut whole) = (None, None, None);
+    let picture = loop {
         let (name, content) = chunks.next()?;
         match (name, content) {
             (b"VP8X", [_, _, _, _, w0, w1, w2, h0, h1, h2, ..]) => {
                 size = Some((side([*w0, *w1, *w2]), side([*h0, *h1, *h2])))
             }
             // Where it stands, its size and how long it is shown come before its own parts.
-            (b"ANMF", content) => chunks = Chunks(content.get(16..)?),
+            (b"ANMF", [x0, x1, x2, y0, y1, y2, w0, w1, w2, h0, h1, h2, _, _, _, _, parts @ ..]) => {
+                let corner = [[*x0, *x1, *x2], [*y0, *y1, *y2]].map(|two| 2 * (side(two) - 1));
+                let own = (side([*w0, *w1, *w2]), side([*h0, *h1, *h2]));
+                whole = size.replace(own).filter(|whole| *whole != own).map(|whole| (whole, corner));
+                chunks = Chunks(parts);
+            }
             (b"ALPH", content) => alpha = Some(content),
-            (b"VP8L", content) => return lossless(content, size, cancel),
-            (b"VP8 ", content) => return lossy(content, alpha, size, cancel),
+            (b"VP8L", content) => break lossless(content, size, cancel)?,
+            (b"VP8 ", content) => break lossy(content, alpha, size, cancel)?,
             _ => {}
         }
+    };
+    match whole {
+        Some((whole, corner)) => placed(&picture, corner, whole, cancel),
+        None => Some(picture),
     }
+}
+
+/// `picture` with its corner `left` and `top` in one of this size, which is clear everywhere else.
+fn placed(
+    picture: &Picture,
+    [left, top]: [usize; 2],
+    (width, height): (usize, usize),
+    cancel: &CancellationToken,
+) -> Option<Picture> {
+    let [across, down] = [picture.width, picture.height].map(|side| side as usize);
+    // More pixels than this no animation has (RFC 9649, 2.7).
+    if left + across > width || top + down > height || u32::try_from(width * height).is_err() {
+        return None;
+    }
+    let mut canvas = Canvas::new(width, height, cancel)?;
+    let clear = vec![CLEAR; width * 4];
+    let mut drawn = clear.clone();
+    (0..top).try_for_each(|_| canvas.push(&clear))?;
+    for row in picture.rgba.chunks_exact(across * 4) {
+        drawn[left * 4..(left + across) * 4].copy_from_slice(row);
+        canvas.push(&drawn)?;
+    }
+    (top + down..height).try_for_each(|_| canvas.push(&clear))?;
+    canvas.finish()
 }
 
 fn lossless(data: &[u8], whole: Option<(usize, usize)>, cancel: &CancellationToken) -> Option<Picture> {

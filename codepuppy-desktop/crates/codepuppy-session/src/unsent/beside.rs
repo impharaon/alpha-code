@@ -2,14 +2,15 @@
 //! there until the user sends it, as it was sent the first time, or takes it away. What is in the composer meanwhile is
 //! the user's, and neither of the two touches it.
 
-use codepuppy_contracts::entities::{InboxItemId, MessageId};
+use codepuppy_contracts::entities::{InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
 
 use super::{Composer, DraftId, KeptDraft, set};
 use crate::composer::{ENGINE_AGENT, Mention, Mentioned};
 use crate::on_its_way::Repeated;
-use crate::outgoing::OutgoingWish;
-use crate::{Draft, DraftKey, GoesOn, ModelPick, ReviewComment, SessionService, Snapshot, SubmissionRecord, unsent};
+use crate::{
+    Draft, DraftKey, GoesOn, ModelPick, Question, ReviewComment, SessionService, Snapshot, SubmissionRecord, unsent,
+};
 
 /// A message that is set aside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +30,12 @@ pub(crate) struct Lifted {
     pub(crate) key: DraftKey,
     /// What the chat goes on with, whatever the message goes out with.
     pub(crate) goes_on: GoesOn,
+    /// The chat that what goes out begins, which is not the one of this composer.
+    pub(crate) begins: Option<SessionId>,
+    /// What that asks.
+    pub(crate) asks: Option<Question>,
+    /// The message made of it, where that is to come back.
+    pub(crate) comes_back: Option<MessageId>,
     /// The message, which is as it was if it does not go out after all. `None` for one nobody wrote.
     message: Option<(DraftId, KeptDraft)>,
     draft: Option<Draft>,
@@ -142,6 +149,17 @@ impl SessionService {
         self.snapshot.drafts.insert(key.clone(), says);
     }
 
+    /// The composer of the new chat `key` says what `question` does, which the user pressed for and did not write. It goes
+    /// out as the first message of any new chat does, whatever is chosen there for the next, on the model it was pressed
+    /// with, and begins `chat`; what the user has there is given back with [`Self::lower`].
+    pub fn lift_to_ask(&mut self, key: &DraftKey, question: Question, chat: SessionId) {
+        self.put_by(key, None, None);
+        self.snapshot.drafts.insert(key.clone(), question.draft());
+        if let Some(lifted) = &mut self.lifted {
+            (lifted.begins, lifted.asks) = (Some(chat), Some(question));
+        }
+    }
+
     /// What is in the composer of `key` is out of the way of `message`.
     fn put_by(&mut self, key: &DraftKey, runs_on: Option<ModelPick>, message: Option<(DraftId, KeptDraft)>) {
         let tier = self.snapshot.chosen_tiers.remove(key);
@@ -150,6 +168,9 @@ impl SessionService {
         self.lifted = Some(Lifted {
             key: key.clone(),
             goes_on,
+            begins: None,
+            asks: None,
+            comes_back: None,
             message,
             draft: snapshot.drafts.remove(key),
             comments: snapshot.comments.remove(key),
@@ -181,10 +202,20 @@ impl SessionService {
     }
 
     /// The composer is as the user left it. The message that was [lifted](Self::lift) is on its way from here, or set
-    /// aside as before when it did not go out.
-    pub fn lower(&mut self) {
-        let Some(lifted) = self.lifted.take() else { return };
-        let Lifted { key, message, draft, comments, tier, pick, before_edit, back, composer, .. } = lifted;
+    /// aside as before when it did not go out. What was [asked](Self::lift_to_ask) stays there then for the user to send,
+    /// unless they have something there. Returns the chat it begins otherwise, where it is in the composer if the sign-in
+    /// is over that it was pressed under.
+    pub fn lower(&mut self) -> Option<SessionId> {
+        let lifted = self.lifted.take()?;
+        let Lifted { key, begins, message, draft, comments, tier, pick, before_edit, back, composer, .. } = lifted;
+        let comes_back = lifted.comes_back;
+        let is_unasked = begins.is_some() && self.snapshot.drafts.contains_key(&key);
+        let has_nothing = draft.as_ref().is_none_or(Draft::is_blank) && comments.is_none() && before_edit.is_none();
+        let draft = if is_unasked && has_nothing { self.snapshot.drafts.remove(&key) } else { draft };
+        // What was in the composer meanwhile was written down like any draft, and is none.
+        if let Some(id) = self.typed.composers.get(&key).and_then(|of| self.snapshot.unsent.shown_in(of)) {
+            self.snapshot.unsent.drafts.remove(&id);
+        }
         if let Some((id, kept)) = message {
             if self.is_empty(&key) {
                 self.snapshot.unsent.drafts.remove(&id);
@@ -209,6 +240,8 @@ impl SessionService {
         self.typed.given(key.clone());
         self.keep_draft(&key);
         self.snapshot.sync_outgoing_to_unsent();
+        comes_back.into_iter().for_each(|id| self.was_of_another_sign_in(&id));
+        begins.filter(|_| !is_unasked)
     }
 
     /// The user does not want the message `item` any more that is set aside in the chat of `key`. Where nobody knows
@@ -217,7 +250,7 @@ impl SessionService {
         let Some(id) = self.snapshot.beside_as(key, item) else { return false };
         let Some(kept) = self.snapshot.unsent.drafts.remove(&id) else { return false };
         for repeated in &kept.written.back {
-            if !self.set_outgoing_wish(&repeated.message, OutgoingWish::Drop) {
+            if !self.is_unwanted(&repeated.message) {
                 self.snapshot.submissions.remove(&repeated.message);
                 self.release_unused_latest(&repeated.message);
             }

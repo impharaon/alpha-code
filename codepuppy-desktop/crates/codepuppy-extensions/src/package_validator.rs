@@ -300,7 +300,6 @@ pub enum AdmissionDiagnosticCode {
     SymlinkTargetInvalid,
     SymlinkEscape,
     SymlinkCycle,
-    SymlinkInHostCodePackage,
     ContentDigestMismatch {
         declared: ContentDigest,
         computed: ContentDigest,
@@ -550,6 +549,12 @@ fn resolve_package_path(
     Ok(resolved)
 }
 
+/// Where `path` really is in the package, past every link on its way.
+pub(crate) fn real_path(path: &str, symlinks: &BTreeMap<&str, &str>) -> Result<String, SymlinkFault> {
+    let parts: Vec<&str> = path.split('/').collect();
+    Ok(resolve_package_path(&parts, symlinks, Vec::new(), BTreeSet::new())?.join("/"))
+}
+
 /// Why the symlink at `path` pointing at `target` does not stay inside the package.
 pub(crate) fn symlink_fault(path: &str, target: &str, symlinks: &BTreeMap<&str, &str>) -> Option<SymlinkFault> {
     if invalid_symlink_target(target) {
@@ -714,11 +719,7 @@ fn check_scopes(pkg: &PluginPackageV2, target: &InstallScope, findings: &mut Fin
 }
 
 /// Validates the archive and returns the non-directory entries by exact path.
-fn check_archive<'a>(
-    archive: &'a [ArchiveEntry],
-    host_code: bool,
-    findings: &mut Findings,
-) -> BTreeMap<&'a str, &'a ArchiveNode> {
+fn check_archive<'a>(archive: &'a [ArchiveEntry], findings: &mut Findings) -> BTreeMap<&'a str, &'a ArchiveNode> {
     use AdmissionDiagnosticCode as Code;
     let mut sorted: Vec<&ArchiveEntry> = archive.iter().collect();
     sorted.sort_by(|left, right| left.path.cmp(&right.path));
@@ -736,9 +737,6 @@ fn check_archive<'a>(
         match &entry.node {
             ArchiveNode::Directory { mode } | ArchiveNode::File { mode, .. } if *mode > MAX_MODE => {
                 findings.push(pointer.clone(), Code::InvalidMode { mode: *mode });
-            }
-            ArchiveNode::Symlink { .. } if host_code => {
-                findings.push(pointer.clone(), Code::SymlinkInHostCodePackage);
             }
             _ => {}
         }
@@ -1027,7 +1025,7 @@ fn check_definition(pkg: &PluginPackageV2, target: &InstallScope, findings: &mut
     check_metadata(pkg, findings);
     check_scopes(pkg, target, findings);
     let host_code = pkg.components.iter().any(|component| component.host_code.is_some());
-    let contents = check_archive(&pkg.archive, host_code, findings);
+    let contents = check_archive(&pkg.archive, findings);
     let computed = package_content_digest(&pkg.archive);
     if !may_be_digest_of(&pkg.content_digest, &pkg.archive) {
         let code = AdmissionDiagnosticCode::ContentDigestMismatch { declared: pkg.content_digest, computed };

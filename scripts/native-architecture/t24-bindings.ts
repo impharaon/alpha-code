@@ -53,7 +53,6 @@ export const SURFACES: Record<string, Binding> = {
       ],
     },
     seen: ["NoWorkspace", "CONFIGURATION"],
-    says: { gap: "首页" },
   },
   "route.directory": {
     action: "DeepLinkRoute",
@@ -159,7 +158,7 @@ export const SURFACES: Record<string, Binding> = {
         'assert!(sent.starts_with("read the notes") && sent.contains("the notes say friday")',
       ],
     },
-    seen: ["TIER_BUTTON", "attachment_input"],
+    seen: ["TIER_BUTTON", "attachment_input", "QueuedPromptView", "conversation/no-platform"],
     says: { gap: "四档权限" },
   },
   "overlay.model-picker": {
@@ -629,21 +628,20 @@ export const IPC: Record<string, Binding> = {
         'assert_eq!(written, "你好 vim\\n\\tpasted\\n  as it is\\n");',
       ],
     },
-    seen: ["WayOut", "PtySize", "terminal(&mut rt)"],
+    seen: ["WayOut", "PtySize", "terminal(&mut rt)", "OpenLink"],
     says: { gap: "macOS 的规定" },
     published: /\/terminal-rail-panel\.tsx$/,
   },
   "ipc.memory": {
     action: "MemoryScope",
-    unserved: 1,
     proof: {
       says: [
         'desk.press(settings, "settings/memory-save");',
         'assert_eq!(told(&mut desk, "two", "reply-two"), [PROJECT_MEMORY, USER_MEMORY]);',
       ],
     },
-    seen: ["SaveMemory"],
-    says: { gap: "记忆" },
+    seen: ["settings/memory-", "machine.remember("],
+    says: { gap: "指定归属" },
     published: /^memory-/,
   },
   "ipc.preview": {
@@ -661,7 +659,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.office": {
     action: "OfficeRendition",
-    unserved: 2,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
@@ -669,7 +666,7 @@ export const IPC: Record<string, Binding> = {
         'assert!(text.contains("First bold & plain text")',
       ],
     },
-    seen: ["convert_office", "docx", "deck.pptx", "workspace/preview-pages", "OfficeLayout"],
+    seen: ["convert_office", "docx", "deck.pptx", "workspace/preview-pages", "OfficeLayout", "chromiumRender"],
     says: { gap: "LibreOffice" },
     published: /^(rail-preview-(plan|open-high-fidelity)|ext-office-runtime)$/,
   },
@@ -682,7 +679,7 @@ export const IPC: Record<string, Binding> = {
         '"it is not black");',
       ],
     },
-    seen: ["PreviewPicture", "RasterImage", "workspace/preview-picture"],
+    seen: ["PreviewPicture", "RasterImage", "workspace/preview-picture", "MediaFormat"],
     says: { gap: "GIF" },
     published: /^(image-action|write-clipboard)$/,
   },
@@ -703,7 +700,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.extensions": {
     action: "HostCodeSupervisor",
-    unserved: 12,
+    unserved: 9,
     proof: {
       says: [
         "answers.engine_broke(EngineGeneration::new(11), TripReason::SidecarUnexpectedExit);",
@@ -712,7 +709,7 @@ export const IPC: Record<string, Binding> = {
         "assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::Active));",
       ],
     },
-    seen: ["customization/", "PackagesDb", "ask(&engine, command)", "lease.nodes"],
+    seen: ["customization/", "PackagesDb", "ask(&engine, command)", "lease.nodes", "settings/storage-free"],
     absent: ["residuals_check", "list_generations"],
     says: { gap: "代次回滚", justification: "ext-factory-skill-ids" },
     published:
@@ -729,14 +726,13 @@ export const IPC: Record<string, Binding> = {
         "installed(machine) == with_the_kit",
       ],
     },
-    seen: ["customization/request", "CatalogSource"],
+    seen: ["customization/request", "CatalogSource", "CHECK", "UPDATE_ALL", "install_request", "Checked::Newer"],
     says: { gap: "目录验签", justification: "只在当前项目" },
     published:
       /^(ext-hub-.+|ext-remote-catalog|ext-install-(package|catalog)|extensions-install|ext-package-(installed|detail)|ext-seed-browse|ext-curation-blob|ext-check-package-updates)$/,
   },
   "ipc.local-import": {
     action: "LocalFile",
-    unserved: 4,
     proof: {
       in: "a_connector_is_imported",
       says: [
@@ -745,15 +741,22 @@ export const IPC: Record<string, Binding> = {
         'imported(machine).is_some_and(|id| element(rt, &card_of(&id)).is_some())',
       ],
     },
-    seen: ["import_file", "IMPORT_KEY", "IMPORT_CHOOSE_KEY", "FOREIGN_IMPORT_KEY"],
-    absent: ["sources_search", "preflight_package_source"],
+    seen: [
+      "CustomizationCodeUnready",
+      "import_file",
+      "IMPORT_KEY",
+      "IMPORT_CHOOSE_KEY",
+      "FOREIGN_IMPORT_KEY",
+      "SOURCE_ADD_KEY",
+      "CustomizationAddFolder",
+      "SEARCH_KEY",
+    ],
     says: { gap: "按路径导入" },
     published:
       /^(ext-import-agent-.+|ext-install-from-source|extensions-(import-selected|discover-external)-candidates|ext-prepare-plugin-source|ext-preflight-package-source|ext-sources-search.*)$/,
   },
   "ipc.connectors": {
     action: "ConnectionState",
-    unserved: 3,
     proof: {
       in: "a_connector_asks_the_user",
       says: [
@@ -770,8 +773,16 @@ export const IPC: Record<string, Binding> = {
       "tasks/get",
       "tasks/cancel",
       "connector_calls",
+      "SIGN_IN_ADDRESS",
+      "customization/sign-in:",
+      ":authorize",
+      "ConnectorAccountChange",
+      "Obstacle",
+      "CustomizationFailureFolder",
+      "look_into",
+      "CustomizationWrittenReady",
+      "END_TASK",
     ],
-    absent: ["reset_oauth_client"],
     says: { gap: "OAuth", justification: "登录由宿主" },
     published:
       /^(extensions-(reconnect|track-oauth-attempt|report-oauth-failure|cancel-prerequisite|save-credentials|reset-oauth-client)|connector-launch-.+|ext-(persist|remove)-mcp|mcp-(tasks|task-.+|tool-.+))$/,
@@ -848,7 +859,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.wipe": {
     action: "DataRootWiper",
-    unserved: 1,
     proof: {
       says: [
         'ask_to_clear(&mut rt, ClearLevel::Data);',
@@ -856,9 +866,7 @@ export const IPC: Record<string, Binding> = {
         "assert!(!composition.layout.path(LayoutKey::Settings).exists());",
       ],
     },
-    seen: ["ClearLevel"],
-    absent: ["storage_usage"],
-    says: { gap: "清空数据根" },
+    seen: ["ClearLevel", "settings/storage-usage"],
     published: /^storage-usage$|\/data-clear(-boot)?\.ts$/,
   },
   "ipc.feedback": {
@@ -1404,6 +1412,10 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
       { file: "codepuppy-desktop/Cargo.toml", contains: ["https://github.com/anomalyco/rune"] },
       { file: "codepuppy-desktop/crates/codepuppy-ui/Cargo.toml", contains: ["rune = { workspace = true }"] },
       {
+        file: "codepuppy-desktop/crates/codepuppy-ui/src/render.rs",
+        contains: ["render_with(node, &context, parts, &Rc::new(dispatch))"],
+      },
+      {
         file: "codepuppy-desktop/apps/desktop/src/shell.rs",
         contains: ['open_window(WindowSpec::from_app(format!("window-{}", window.get())'],
       },
@@ -1518,7 +1530,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
-    seen: ["ConnectorState", "EngineConnectors", "bind_plugin_mcp", "mcpServers", "generic-mcp-runtime"],
+    seen: ["ConnectorState", "EngineConnectors", "bind_plugin_mcp", "mcpServers", "generic-mcp-runtime", ":account"],
     says: { hold: "MCP 协议", gap: "MCP 任务" },
     component: "MCP",
     consumers: [
@@ -1604,7 +1616,10 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     consumers: [
       { file: "packages/core/src/config.ts", contains: ["@opencode/Config"] },
       { file: "packages/ext/host/main/codepuppy-config-injection.ts", contains: ["CodePuppyConfigInjectionFailure"] },
-      { file: "packages/ext/host/main/engine-server-options.ts", contains: ["content: input.config.content"] },
+      {
+        file: "packages/ext/host/main/engine-server-options.ts",
+        contains: ["...(input.config.file ? { file: input.config.file } : {}),", "content: input.config.content"],
+      },
     ],
     probes: /\/config-injection-throat\.test\.ts$/,
     facts: new RegExp(of267("runtimeProbe/observed/injectionLine")),
@@ -1639,7 +1654,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         "ModelStreamError::MissingCredential { route: RouteKind::Byok }",
       ],
     },
-    seen: ["MissingCredential"],
+    seen: ["MissingCredential", "Call::open"],
     says: { hold: "ADR-037#switch", gap: "没有进入生产" },
     component: "Rust AI SDK",
     consumers: [
@@ -2025,7 +2040,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       ],
     },
     seen: ["BEHAVIOR", "engine_storage"],
-    says: { closure: "身份与行为说明", gap: "说明" },
+    says: { closure: "身份与行为说明", gap: "模型请求里带着这些说明" },
   },
   "execution-fence-scope": {
     action: "compile_seatbelt_profile",
@@ -2040,6 +2055,19 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     },
     seen: ["fence-revision", "UNSANDBOXED_AGENT", "WriteProbe", "SANDBOX_EXEC", "LiveFence", "ApprovalChanged"],
     says: { gap: "FullUnsandboxed" },
+  },
+  "mcp-oauth-client-and-revocation": {
+    action: "start_sign_in",
+    proof: {
+      says: [
+        "let second = page_after(&mut run, |rt| choose_only(rt, &menu, Message::ConnectorAccountChange));",
+        'assert_eq!(notes.did().clients, ["Code Puppy"; 4],',
+        'assert!(notes.did().taken_back.iter().any(|key| key.ends_with("-2")),',
+      ],
+    },
+    seen: ["SignIn::anew()", "sign_out("],
+    says: { gap: "Code Puppy" },
+    crate: "codepuppy-engine",
   },
   "runtime-plugin-admission": {
     action: "prepare_runtime",

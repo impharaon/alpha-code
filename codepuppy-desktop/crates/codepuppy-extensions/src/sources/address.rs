@@ -31,6 +31,16 @@ impl Address {
         let typed = typed.trim();
         GitHubPlace::read(typed).map(Self::GitHub).or_else(|| is_cloned(typed).then(|| Self::Clone(typed.to_owned())))
     }
+
+    /// The `folder` of what the `locator` of a source names: a page, with `#` and what git calls the state that was asked
+    /// for where one was. The page of a folder names that one where no other is given.
+    pub(super) fn recorded(locator: &str, folder: &str) -> Option<Self> {
+        let (page, named) = locator.split_once('#').map_or((locator, None), |(page, named)| (page, Some(named)));
+        let Self::GitHub(place) = Self::read(page)? else { return Self::read(locator) };
+        let reference = named.map_or(Some(place.reference), decoded).filter(|named| is_reference(named))?;
+        let folder = if folder.is_empty() { place.folder } else { folder.to_owned() };
+        Some(Self::GitHub(GitHubPlace { repository: place.repository, reference, folder }))
+    }
 }
 
 impl GitHubPlace {
@@ -66,6 +76,12 @@ impl GitHubPlace {
     /// Its page, by which its plugins are known.
     pub fn page(&self) -> String {
         format!("https://github.com/{}", self.repository)
+    }
+
+    /// The page of its folder, as [`Self::read`] reads it.
+    pub(super) fn folder_page(&self) -> String {
+        let parts = std::iter::once(self.reference.as_str()).chain(self.folder.split('/'));
+        format!("{}/tree/{}", self.page(), parts.map(encoded).collect::<Vec<_>>().join("/"))
     }
 
     /// Whether it names one commit, which never becomes another one.
@@ -188,6 +204,15 @@ mod tests {
             "a/b c",
         ] {
             assert_eq!(read(typed), None, "{typed}");
+        }
+        for typed in ["a/b#main", "https://github.com/a/b/tree/feature%2Fx/%E6%8A%80%20%E8%83%BD/one"] {
+            let place = GitHubPlace::read(typed).unwrap();
+            let folder = GitHubPlace { folder: String::from("技 能/#1"), ..place };
+            let page = folder.folder_page();
+            assert_eq!(GitHubPlace::read(&page).as_ref(), Some(&folder), "{page}");
+            assert_eq!(Address::recorded(&page, ""), Some(Address::GitHub(folder.clone())));
+            let other = Address::GitHub(GitHubPlace { folder: String::from("other"), ..folder });
+            assert_eq!(Address::recorded(&page, "other"), Some(other));
         }
         let place = GitHubPlace::read("a/b#feature/x y".trim_end_matches(" y")).unwrap();
         assert_eq!(place.archive(), "https://codeload.github.com/a/b/tar.gz/feature/x");

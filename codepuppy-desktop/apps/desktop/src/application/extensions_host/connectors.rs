@@ -6,6 +6,8 @@
 //! A start, a test and a sign-in take their time, so what they were begun of is asked for again before anything comes
 //! of them ([`InUse::holds`]).
 
+use codepuppy_extensions::sign_in::SignInTo;
+
 use super::*;
 
 /// A connector of an installed package.
@@ -13,32 +15,13 @@ use super::*;
 pub struct HeldConnector {
     /// Its id in the definition of the package.
     pub entry_id: String,
+    /// What the engine calls it.
+    pub host_name: Option<String>,
     pub transport: ConnectorTransport,
-    /// It is on and allowed as its package is, and waits and works by itself.
+    /// It is on and allowed as its package is, and waits, works and is signed in to by itself.
     pub standing: Standing,
-}
-
-/// A connector's sign-in, ready to be asked of the user.
-pub struct PendingAuthorization {
-    authorizer: Arc<dyn ConnectorSignIns>,
-    turn: u64,
-    begun: Begun,
-    request: AuthorizationRequest,
-}
-
-/// A sign-in the user finished.
-pub struct GrantedAuthorization {
-    begun: Begun,
-    request: AuthorizationRequest,
-    account: AuthorizedAccount,
-}
-
-impl PendingAuthorization {
-    /// Waits for the user.
-    pub fn run(self) -> Result<GrantedAuthorization, CustomizationError> {
-        let account = self.authorizer.authorize_in_turn(self.turn, &self.request)?;
-        Ok(GrantedAuthorization { begun: self.begun, request: self.request, account })
-    }
+    /// Its service did not confirm that it took back the account the user had there before.
+    pub is_unconfirmed: bool,
 }
 
 /// A connector as it was on when somebody asked for it, and the one instance of it.
@@ -72,7 +55,7 @@ impl ConnectionTest {
                 runtime.lets(&connector.key).then_some(tested)
             });
             let (verdict, by) = tested.unwrap_or((Verdict::Unknown, None));
-            let revision = setup_of(&connector.launch.package, connector.launch.entry()?);
+            let revision = connector.launch.package.setup_of(connector.launch.entry()?);
             Some((connector.begun.entry.clone(), verdict, Seen { by, revision, works: verdict.into() }))
         });
         TestOutcome { key, found: found.collect() }
@@ -80,22 +63,13 @@ impl ConnectionTest {
 }
 
 impl ExtensionsHost {
-    /// The authorizations the ledger holds for the package of `key`, also from before it was removed
-    /// and installed again.
-    pub(super) fn connections_of(&self, key: &PackageKey) -> Vec<ConnectionRecordV1> {
-        let own = |(package, record): &&(Option<PackageKey>, ConnectionRecordV1)| match package {
-            Some(package) => package == key,
-            None => record.was_made_for(&key.id, &key.scope),
-        };
-        self.committed.connections.iter().filter(own).map(|(_, record)| record.clone()).collect()
-    }
-
     /// The connectors of the package that wait for something, and for what.
     pub(super) fn unmet(&self, key: &PackageKey) -> Vec<(ConnectorDefinition, ConnectorNeeds)> {
         let Some(package) = self.runtime_package(key) else { return Vec::new() };
-        let connections = self.connections_of(key);
+        let connections = self.committed.connections.of(key);
         let held = self.committed.secrets.of(key).open_ids();
-        connectors_of(package)
+        package
+            .connectors()
             .into_iter()
             .filter_map(|connector| {
                 let needs =
@@ -109,13 +83,25 @@ impl ExtensionsHost {
     pub(super) fn held_connectors(&self, key: &PackageKey, of: Standing) -> Vec<HeldConnector> {
         let Some(package) = self.runtime_package(key) else { return Vec::new() };
         let read = self.loads.read(key, self.present());
-        let unmet = self.unmet(key);
-        let entries: Vec<Value> = package.entries.iter().map(|entry| entry.entry.clone()).collect();
-        let held = connector_definitions(&entries, &package.secrets).into_iter().map(|connector| {
+        let (unmet, connections) = (self.unmet(key), self.committed.connections.of(key));
+        let held = package.connectors_among(|_| true).into_iter().map(|connector| {
             let needs = unmet.iter().find(|(own, _)| own.entry_id == connector.entry_id).map(|(_, needs)| needs);
-            let works = entry_of(package, &connector).map(|entry| self.works(key, package, entry));
-            let standing = Standing { waits: needs.map(wait_of), works: Works::of_package(read, works), ..of };
-            HeldConnector { transport: transport_of(&connector.endpoint), standing, entry_id: connector.entry_id }
+            let entry = package.entry_of(&connector);
+            let standing = Standing {
+                waits: needs.map(ConnectorWait::from),
+                is_signed_in: is_signed_in(&connector, &connections, self.last_seen),
+                works: Works::of_package(read, entry.map(|entry| self.works(key, package, entry))),
+                ..of
+            };
+            HeldConnector {
+                host_name: entry.and_then(|entry| entry.host_name.clone()),
+                transport: transport_of(&connector.endpoint),
+                standing,
+                is_unconfirmed: package
+                    .account(&connector)
+                    .is_some_and(|account| self.accounts.is_unconfirmed(&account.of)),
+                entry_id: connector.entry_id,
+            }
         });
         held.collect()
     }
@@ -147,88 +133,84 @@ impl ExtensionsHost {
         }
         let live = |package: &RuntimePackage| {
             let live = package.entries.iter().filter(|entry| entry.live());
-            let key = key_of(package);
-            live.filter_map(|entry| Some((key.clone()?, id_of(entry)?.to_owned()))).collect::<Vec<_>>()
+            let key = package.key();
+            live.filter_map(|entry| Some((key.clone()?, entry.id()?.to_owned()))).collect::<Vec<_>>()
         };
         let in_use = self.in_use().flat_map(live).collect();
         self.heard.keep(&in_use);
-        if self.sign_ins.end_what_is_over(&now) {
-            self.next_turn();
-        }
+        self.accounts.end_what_is_over(self.services.authorizer.as_ref(), &now);
     }
 
-    /// The sign-in the connector `part` of the package waits for, or without one the first that waits for any,
-    /// ready to be asked of the user.
-    pub fn authorization(
-        &mut self,
-        key: &PackageKey,
-        part: Option<&str>,
-    ) -> Result<PendingAuthorization, CustomizationError> {
-        let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
-        let mut unmet = self.unmet(key);
-        let meant = connectors_of(package).into_iter();
-        let candidates =
-            meant.filter(|connector| part.is_none_or(|part| part == connector.entry_id)).map(|connector| {
-                let waits = unmet.iter().position(|(own, _)| *own == connector);
-                SignInCandidate {
-                    waits_for: waits.map(|at| unmet.swap_remove(at).1).unwrap_or_default(),
-                    is_asked: self.heard.wants_sign_in(&(key.clone(), connector.entry_id.clone())),
-                    connector,
-                }
-            });
-        let (connector, login) = next_sign_in(candidates.collect())?;
-        let authorizer =
-            self.services.authorizer.clone().ok_or(CustomizationError::NotConnected("connector sign-in"))?;
-        let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
-        let name = entry_of(package, &connector).and_then(|entry| entry.host_name.clone());
-        let project = project_of(package);
-        let turn = authorizer.take_turn();
-        let step = BegunStep::SignIn { login: login.clone(), turn, was_allowed: self.usable.contains(key) };
-        let begun = Begun { package: key.clone(), entry: connector.entry_id.clone(), step };
-        self.sign_ins.asked(begun.clone());
-        let request = AuthorizationRequest {
-            package: key.id.clone(),
-            entry_id: connector.entry_id,
-            name: name.ok_or(CustomizationError::NothingToAuthorize)?,
-            project,
-            connector: connector.name,
-            login,
+    fn authorizer(&self) -> Result<Authorizer, CustomizationError> {
+        self.services.authorizer.clone().ok_or(CustomizationError::NotConnected("connector sign-in"))
+    }
+
+    /// The sign-in the user asks for, ready to be asked of them. `is_anew` for one that takes the place of what they are
+    /// signed in with.
+    pub fn authorization(&mut self, to: &SignInTo, is_anew: bool) -> Result<PendingSignIn, CustomizationError> {
+        let (request, is_allowed) = match to {
+            // To write it was to allow it.
+            SignInTo::Written(name) => (self.written.account(name), true),
+            SignInTo::Package(key, part) => {
+                let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
+                let mut meant = package.connectors();
+                meant.retain(|connector| part.as_ref().is_none_or(|part| *part == connector.entry_id));
+                let is_asked =
+                    |one: &ConnectorDefinition| self.heard.wants_sign_in(&(key.clone(), one.entry_id.clone()));
+                let next = next_sign_in(&meant, &self.unmet(key), is_asked, is_anew)?;
+                (package.account(next), self.usable.contains(key))
+            }
         };
-        Ok(PendingAuthorization { authorizer, turn, begun, request })
+        let request = request.ok_or(CustomizationError::NothingToAuthorize)?;
+        Ok(self.accounts.sign_in(self.authorizer()?, request, is_allowed))
     }
 
-    /// Records a finished sign-in in the ledger. The credential stays with the authorizer.
-    pub fn record_authorization(
-        &mut self,
-        granted: GrantedAuthorization,
-        at: UtcTimestamp,
-    ) -> Result<(), CustomizationError> {
+    /// The way out of a connector, that of a package on or not, ready to be taken.
+    pub fn sign_out(&mut self, of: &SignInTo) -> Result<PendingSignOut, CustomizationError> {
+        let request = match of {
+            SignInTo::Written(name) => self.written.account(name),
+            SignInTo::Package(key, part) => {
+                let connector = part.as_ref().and_then(|part| self.connector_of(key, part));
+                let connector = connector.ok_or(DomainError::NotInstalled)?;
+                self.runtime_package(key).and_then(|package| package.account(&connector))
+            }
+        };
+        let request = request.ok_or(CustomizationError::NothingToAuthorize)?;
+        Ok(self.accounts.sign_out(self.authorizer()?, request))
+    }
+
+    fn connector_of(&self, key: &PackageKey, entry: &str) -> Option<ConnectorDefinition> {
+        let connectors = self.runtime_package(key)?.connectors_among(|_| true);
+        connectors.into_iter().find(|connector| connector.entry_id == entry)
+    }
+
+    /// Records what is `done` of an account with a connector, as far as it counts: that of a package in the ledger.
+    pub fn record_account(&mut self, done: AccountDone, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.observe(at);
-        let GrantedAuthorization { begun, request, account } = granted;
-        // The package may have gone while the user was signing in, or be at another service by now.
         let now = self.now_in_use();
-        if !self.sign_ins.book(&begun, &now) {
-            return Err(AuthorizationFailure::Cancelled.into());
+        let Some(change) = self.accounts.book(done, &now, &self.committed.connections, at)? else { return Ok(()) };
+        self.written.account_changed(&change, self.present());
+        let ConnectorOf::Package { package: key, entry, .. } = &change.of else { return Ok(()) };
+        // Its package may have gone meanwhile, and the ledger keeps the row without it.
+        let package = self.committed.packages.iter().any(|package| package.key == *key).then(|| key.clone());
+        for record in &change.records {
+            let row = ConnectionRecord {
+                connection_id: record.id().to_owned(),
+                package: package.clone(),
+                record_json: record.to_json(),
+            };
+            self.db(at)?.upsert_connection_tx(&row, at)?;
         }
-        let key = begun.package;
-        let record = ConnectionRecordV1::ready(account, (&key.id, &key.scope), &request.entry_id, at)?;
-        if !record.authorizes(&request.entry_id, &request.login, at) {
-            // An account of another service, or one that is over already, connects nothing.
-            return Err(AuthorizationFailure::Refused.into());
+        // Whatever was observed of the connector was observed with the account before.
+        self.forget_connectors(|own, part| own == key && part == entry);
+        if let Some(connector) = self.connector_of(key, entry).filter(|connector| change.leaves(connector))
+            && let Some(package) = self.runtime_package(key)
+            && let Some(part) = package.entry_of(&connector)
+        {
+            let revision = package.setup_of(part);
+            let seen = Seen { by: self.present(), revision, works: Works::NeedsSignIn };
+            self.heard.hear((key.clone(), entry.to_owned()), seen, self.present());
         }
-        let previous = self.committed.connections.iter().find(|(_, held)| held.id() == record.id());
-        let record = match previous {
-            Some((_, held)) => record.renewing(held),
-            None => record,
-        };
-        let row = ConnectionRecord {
-            connection_id: record.id().to_owned(),
-            package: Some(key.clone()),
-            record_json: record.to_json(),
-        };
-        self.db(at)?.upsert_connection_tx(&row, at)?;
-        // Whatever was observed was observed without this authorization.
-        self.forget_connectors(|own, entry| own == &key && entry == request.entry_id);
         self.reload()
     }
 
@@ -242,8 +224,8 @@ impl ExtensionsHost {
         project: Option<&(WorkspaceId, CanonicalDirectory)>,
     ) -> Result<ConnectionTest, CustomizationError> {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
-        let (unmet, connections) = (self.unmet(key), self.connections_of(key));
-        let mut connectors = connectors_of(package);
+        let (unmet, connections) = (self.unmet(key), self.committed.connections.of(key));
+        let mut connectors = package.connectors();
         connectors.retain(|connector| part.is_none_or(|part| part == connector.entry_id));
         let is_none_meant = connectors.is_empty();
         connectors.retain(|connector| unmet.iter().all(|(waits, _)| waits != connector));
@@ -277,7 +259,7 @@ impl ExtensionsHost {
         account: &str,
         workspace: Option<&WorkspaceId>,
     ) -> Option<ResourceKey> {
-        let setup = setup_of(&launch.package, launch.entry()?);
+        let setup = launch.package.setup_of(launch.entry()?);
         let base = KeyBase {
             config_revision: KeyPart::Known(RevisionToken::from_digest(setup)),
             ..KeyBase::local(crate::BUILD_CHANNEL, DataRootKey::of_path(&self.roots.as_ref()?.data_root))

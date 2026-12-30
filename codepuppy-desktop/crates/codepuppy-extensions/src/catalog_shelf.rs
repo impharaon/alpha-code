@@ -2,6 +2,7 @@
 //! is newer than what is installed, and whether what an install was begun from still holds. The documents and their
 //! signatures are in [`crate::catalog_trust`], what a payload lists is in [`crate::catalog`].
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{ContentDigest, PackageId};
@@ -14,6 +15,7 @@ use crate::chat_install::ChatInstallFailure;
 use crate::definition::PackageDefinition;
 use crate::facts::PackageFacts;
 use crate::kept_catalog::KeptCatalog;
+use crate::preinstalled;
 
 /// A package a verified catalog offers, with the publication that vouches for it.
 #[derive(Clone)]
@@ -28,6 +30,8 @@ pub struct CatalogShelf {
     trust: Option<CatalogTrustState>,
     /// The publication that holds, with what it lists.
     held: Option<(Arc<CoherentCatalogSet>, Vec<Arc<CatalogPackage>>)>,
+    /// What takes the place of the app's own packages waits for the end of the engines.
+    own_wait: bool,
 }
 
 /// Whether `trust` no longer holds for the publication `set`, which it held for once.
@@ -43,7 +47,7 @@ fn takes_back(
 impl CatalogShelf {
     /// One that goes by `roots`. The default goes by none and never offers anything.
     pub const fn new(roots: Vec<TrustRoot>) -> Self {
-        Self { trust: Some(CatalogTrustState::new(roots)), held: None }
+        Self { trust: Some(CatalogTrustState::new(roots)), held: None, own_wait: false }
     }
 
     /// What a refresh goes on from.
@@ -66,10 +70,11 @@ impl CatalogShelf {
         Some(Offer { package: Arc::clone(package), set: Arc::clone(set) })
     }
 
-    /// The package that is the same extension as `found`, which is from elsewhere, and has all that has.
+    /// The package that is the same extension as `found`, which is from elsewhere, and has all that has. It can be
+    /// installed.
     pub fn stands_for(&self, found: &PackageFacts) -> Option<&PackageId> {
         let is_it = |package: &&Arc<CatalogPackage>| {
-            found.provenance.is_all_in(&package.facts) && !self.is_denied(&package.definition)
+            found.provenance.is_all_in(&package.facts) && self.is_installable(&package.definition)
         };
         self.packages().iter().find(is_it).map(|package| &package.definition.id)
     }
@@ -163,6 +168,30 @@ impl CatalogShelf {
         let definition = &self.offer(id.as_str())?.package.definition;
         let is_newer = version_less(installed, &definition.version) && !self.is_denied(definition);
         is_newer.then(|| definition.version.clone())
+    }
+
+    /// What takes the place of the package `id`, which came with the app and is `installed` in this version, by itself:
+    /// a newer one that can be installed and [asks the user nothing](preinstalled::asks_nothing) beyond the keys they
+    /// have `given` it.
+    pub fn own_update(&self, id: &PackageId, installed: &str, given: &BTreeSet<&str>) -> Option<Offer> {
+        self.offer(id.as_str()).filter(|offer| {
+            let definition = &offer.package.definition;
+            version_less(installed, &definition.version)
+                && self.is_installable(definition)
+                && preinstalled::asks_nothing(definition, given)
+        })
+    }
+
+    /// Whether [what nobody pressed for](Self::own_update) may come now. An engine keeps what it began with: where one
+    /// `is_there`, also one that only starts or has still to end, it waits until none is.
+    pub const fn own_may_come(&mut self, is_there: bool) -> bool {
+        self.own_wait |= is_there;
+        !is_there
+    }
+
+    /// Whether some of that waited and no engine `is_there` any more. Says so once.
+    pub const fn own_goes_on(&mut self, is_there: bool) -> bool {
+        !is_there && std::mem::replace(&mut self.own_wait, false)
     }
 
     /// Whether the package `id`, which came from the catalog, is offered no more, in any version. Before there is a

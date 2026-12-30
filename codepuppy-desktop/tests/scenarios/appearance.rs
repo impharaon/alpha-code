@@ -174,15 +174,18 @@ fn a_scheme_that_could_not_be_saved_changes_no_window_and_can_be_picked_again() 
     assert_eq!(stored(&world).unwrap()["colorScheme"], "system");
 }
 
-/// A document with a scheme this build does not know is not used and not touched. The shortcut still
-/// switches its window, and the page says what to do.
-/// The settings name a scheme nobody knows, from the start or since the window opened. What is picked then
-/// holds for that window and its line says that it was not saved; the file keeps every byte until the user
-/// has it repaired, and from then on the page and the windows show what is saved.
+/// The settings name a scheme nobody knows. Where the page says from the start that they are damaged, what is picked is
+/// the repair and holds everywhere. Where that came about since, what is picked holds for its window and its line says
+/// that it was not saved; the file keeps every byte until the user has it repaired or picks once more, now that the page
+/// says so, and from then on the page and the windows show what is saved. The shortcut switches its window all the same.
 #[test]
-fn a_scheme_picked_while_the_settings_cannot_be_read_holds_for_its_window_until_they_are_repaired() {
+fn a_scheme_picked_in_damaged_settings_repairs_them_once_the_page_says_that_they_are() {
     let foreign: &[u8] = br#"{"v":1,"ui":{"appearance":{"fontSize":17,"colorScheme":"sepia"}}}"#;
-    for since_the_start in [true, false] {
+    let kept = |world: &World| -> Vec<Vec<u8>> {
+        let backups = std::fs::read_dir(world.root.compose().layout.path(LayoutKey::Backups)).unwrap();
+        backups.map(|entry| std::fs::read(entry.unwrap().path()).unwrap()).collect()
+    };
+    for (since_the_start, asks) in [(true, false), (false, true), (false, false)] {
         let world = World::new("look-unknown");
         let path = world.root.compose().layout.path(LayoutKey::Settings).to_owned();
         let spoil = || write(&path, foreign);
@@ -196,6 +199,16 @@ fn a_scheme_picked_while_the_settings_cannot_be_read_holds_for_its_window_until_
             spoil();
         }
         assert_eq!((looks(&mut picked), is_unsaved(&picked)), (ColorMode::Light, false));
+        if since_the_start {
+            press(&mut picked, DARK);
+            until(&mut picked, "the save", |_| stored(&world).unwrap()["colorScheme"] == "dark");
+            for rt in [&mut picked, &mut other] {
+                assert_eq!(looks(rt), ColorMode::Dark);
+                assert_eq!((chosen(rt), is_unsaved(rt), element(rt, REPAIR).is_none()), (Some(1), false, true));
+            }
+            assert_eq!(kept(&world), [foreign]);
+            continue;
+        }
 
         press(&mut picked, DARK);
         assert_eq!(looks(&mut picked), ColorMode::Dark);
@@ -208,24 +221,24 @@ fn a_scheme_picked_while_the_settings_cannot_be_read_holds_for_its_window_until_
         host.run_command(id_of(&picked), Command::WindowNew).unwrap();
         let mut opened = opened(host.open_windows().pop().unwrap().headless(VIEWPORT, Env::new(false, 2.0)));
         assert_eq!((id_of(&opened) != id_of(&picked), looks(&mut opened)), (true, ColorMode::Dark));
-        // The shortcut goes on from there, and back.
-        toggle(&mut picked);
-        assert_eq!(looks(&mut picked), ColorMode::Light);
-        toggle(&mut picked);
-        assert_eq!(looks(&mut picked), ColorMode::Dark);
-        press(&mut picked, LIGHT);
-        assert_eq!(looks(&mut picked), ColorMode::Light);
-        press(&mut picked, DARK);
-        assert_eq!(looks(&mut picked), ColorMode::Dark);
+        if !asks {
+            // The shortcut goes on from there, and back.
+            toggle(&mut picked);
+            assert_eq!(looks(&mut picked), ColorMode::Light);
+            toggle(&mut picked);
+            assert_eq!(looks(&mut picked), ColorMode::Dark);
+        }
         host.flush_background();
         assert_eq!(std::fs::read(&path).unwrap(), foreign);
 
-        press(&mut picked, REPAIR);
+        // The repair takes the defaults; a pick is one with that in it.
+        press(&mut picked, if asks { REPAIR } else { LIGHT });
         until(&mut picked, "the repair", |rt| host_of(rt).settings_snapshot().ui.is_some());
         for rt in [&mut picked, &mut other] {
             assert_eq!(looks(rt), ColorMode::Light);
-            assert_eq!((chosen(rt), is_unsaved(rt)), (Some(2), false));
+            assert_eq!((chosen(rt), is_unsaved(rt)), (Some(if asks { 2 } else { 0 }), false));
         }
+        assert_eq!(kept(&world), [foreign]);
         press(&mut picked, DARK);
         assert_eq!(looks(&mut picked), ColorMode::Dark);
         assert_eq!(
@@ -242,9 +255,10 @@ fn a_scheme_that_was_not_saved_does_not_come_back_after_one_that_was() {
     let foreign: &[u8] = br#"{"v":1,"ui":{"appearance":{"fontSize":17,"colorScheme":"sepia"}}}"#;
     let world = World::new("look-over");
     let path = world.root.compose().layout.path(LayoutKey::Settings).to_owned();
-    write(&path, foreign);
     let host = world.start();
     let mut rt = window(&host);
+    host.flush_background();
+    write(&path, foreign);
     press(&mut rt, DARK);
     assert_eq!((looks(&mut rt), is_unsaved(&rt)), (ColorMode::Dark, true));
     press(&mut rt, REPAIR);

@@ -16,7 +16,7 @@
     "node": "v22.22.3"
   },
   "corpus": {
-    "definitions.json": "a554c13152a681ab61febc0147d722c94ab6bfdd838c234c979e9bb0673d72b0",
+    "definitions.json": "40eed29262ce8d48aea4ef13e16ed735fcc5b9a493c05dc38cd86f7e38c82794",
     "conversions.json": "9ea2ec2c59fd9373e273c18ce409282da725461be2c12c2c206a9ef0c6fc9b07",
     "record-conversions.ts": "47fdb9f815e81e8ff55b40bd6d1fa86be14b8de004abbacda3e6f03176a8ba06"
   },
@@ -72,12 +72,6 @@
         "kernel": "accepts",
         "desktop": "InvalidArchivePath",
         "why": "Windows cannot create the file"
-      },
-      {
-        "case": "a link in a host-code package",
-        "kernel": "accepts",
-        "desktop": "SymlinkInHostCodePackage",
-        "why": "a link could point the engine at code the digest does not cover"
       },
       {
         "case": "a plain default on a sensitive setting",
@@ -229,7 +223,7 @@
       "callbackAddresses": 51,
       "conversions": 8,
       "staging": 2,
-      "namedDifferences": 8,
+      "namedDifferences": 7,
       "role": "a decoder of its own: cross-verified, not compiled from one source and not a Wasm artifact. It converts nothing and checks what the converter recorded"
     },
     "ext runtime snapshot reader": {

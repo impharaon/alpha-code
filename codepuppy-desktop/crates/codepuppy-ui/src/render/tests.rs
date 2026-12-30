@@ -208,9 +208,9 @@ fn settings_section() -> Node {
             },
             Node::TextInput {
                 key: "settings/memory-text",
-                label_message: Message::SettingsMemoryText.key(),
+                label_message: Message::SettingsMemoryItems.key(),
                 value: String::from("偏好简洁的中文回答"),
-                placeholder_message: Message::SettingsMemoryTextPlaceholder.key(),
+                placeholder_message: Message::SettingsMemoryEmpty.key(),
                 editable: true,
             },
         ],
@@ -498,10 +498,10 @@ fn composites_follow_the_locale() {
 fn each_action_list_entry_has_its_own_buttons_and_a_press_names_the_entry_and_the_button() {
     let list = |enabled| Node::ActionList {
         key: "settings/memory-candidates",
-        label_message: Message::SettingsMemoryCandidates.key(),
+        label_message: Message::SettingsMemoryItems.key(),
         buttons: vec![
-            ActionListButton { part: "confirm", message: Message::SettingsMemoryCandidateConfirm.key() },
-            ActionListButton { part: "dismiss", message: Message::SettingsMemoryCandidateDismiss.key() },
+            ActionListButton { part: "confirm", message: Message::SettingsMemoryConfirm.key() },
+            ActionListButton { part: "dismiss", message: Message::ModelsCustomRemove.key() },
         ],
         entries: vec![String::from("用两个空格缩进"), String::from("提交前先跑测试")],
         enabled,
@@ -608,10 +608,10 @@ fn large_text_moves_to_another_line_instead_of_out_of_the_window() {
             },
             Node::ActionList {
                 key: "settings/memory-candidates",
-                label_message: Message::SettingsMemoryCandidates.key(),
+                label_message: Message::SettingsMemoryItems.key(),
                 buttons: vec![
-                    ActionListButton { part: "confirm", message: Message::SettingsMemoryCandidateConfirm.key() },
-                    ActionListButton { part: "dismiss", message: Message::SettingsMemoryCandidateDismiss.key() },
+                    ActionListButton { part: "confirm", message: Message::SettingsMemoryConfirm.key() },
+                    ActionListButton { part: "dismiss", message: Message::ModelsCustomRemove.key() },
                 ],
                 entries: vec![String::from("提交前先跑测试，再核对每一项改动"), "用两个空格缩进；".repeat(24)],
                 enabled: true,
@@ -854,6 +854,23 @@ fn an_unchanged_raster_is_handed_to_rune_once_and_let_go_with_its_last_owner() {
     drop((first, rgba));
     forget_unused_rasters();
     assert_eq!(held.strong_count(), 0);
+}
+
+#[test]
+fn a_picture_that_moves_is_loaded_once_and_let_go_with_its_picture_that_stands_still() {
+    let same = |one: &rune::Pixels, other: &rune::Pixels| std::sync::Arc::ptr_eq(&one.source, &other.source);
+    let still = Picture { width: 8, height: 8, rgba: raster(8, 8) };
+    let film = Film { file: b"GIF89a, and nothing of it is there"[..].into(), held: 0 };
+    drop(film_pixels(&film, &still));
+    assert!(!films_are_ready(), "Rune cannot play it");
+    let shown = film_pixels(&film, &still);
+    assert!(same(&shown, &raster_pixels(8, 8, &still.rgba)), "then the one that stands still is shown");
+    let count = || FILMS.with_borrow(Vec::len);
+    forget_unused_rasters();
+    assert_eq!(count(), 1, "it is loaded once, and somebody still has it");
+    drop((shown, still));
+    forget_unused_rasters();
+    assert_eq!(count(), 0);
 }
 
 #[test]

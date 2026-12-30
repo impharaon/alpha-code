@@ -128,8 +128,8 @@ impl ExtensionsHost {
     /// The code `entry` of the package an engine calls by this id and scope, with what stands for it as it is installed.
     fn code_called(&self, id: &PackageId, scope_key: &str, entry: &str) -> Option<(PartKey, Sha256Digest)> {
         let package = self.package_called(id, scope_key)?;
-        let code = package.entries.iter().find(|known| id_of(known) == Some(entry)).and_then(code_of)?;
-        Some(((key_of(package)?, entry.to_owned()), code))
+        let code = package.entries.iter().find(|known| known.id() == Some(entry)).and_then(RuntimeEntry::code)?;
+        Some(((package.key()?, entry.to_owned()), code))
     }
 
     /// The installed package the engine calls by this id and scope.
@@ -149,9 +149,9 @@ impl ExtensionsHost {
         let unagreed = HostCodeError::ConsentRequired;
         // Only code the user granted for the installed definition is in the snapshot at all.
         let package = self.package_called(&request.package_id, &request.scope_key).ok_or(unagreed)?;
-        let key = key_of(package).ok_or(unagreed)?;
+        let key = package.key().ok_or(unagreed)?;
         let row = self.committed.packages.iter().find(|row| row.key == key).ok_or(unagreed)?;
-        let entry = package.entries.iter().find(|entry| id_of(entry) == Some(request.entry_id.as_str()));
+        let entry = package.entries.iter().find(|entry| entry.id() == Some(request.entry_id.as_str()));
         let entry = entry.ok_or(unagreed)?;
         let binding = entry.host_code.as_ref().ok_or(unagreed)?;
         match self.committed.allows(row, self.supervisor.quarantine_state(&key)) {
@@ -223,14 +223,14 @@ impl ExtensionsHost {
             return;
         };
         let entries = self.runtime_package(&package).map(|package| &package.entries[..]).unwrap_or_default();
-        let entry = entries.iter().find(|entry| id_of(entry) == Some(entry_id.as_str()));
+        let entry = entries.iter().find(|entry| entry.id() == Some(entry_id.as_str()));
         let is_it = |entry: &&RuntimeEntry| match &entry.host_code {
             Some(HostCodeBinding::Copy { runtime_digest, .. }) => runtime_digest == runtime.digest(),
             // A file of the user, of which there is no other copy.
             Some(HostCodeBinding::Link { .. }) => true,
             None => false,
         };
-        if let Some(revision) = entry.filter(is_it).and_then(code_of) {
+        if let Some(revision) = entry.filter(is_it).and_then(RuntimeEntry::code) {
             let seen = Seen { by: Some(generation), revision, works: Works::Yes };
             self.heard.hear((package, entry_id), seen, self.present());
         }

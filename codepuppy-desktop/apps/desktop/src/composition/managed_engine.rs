@@ -24,8 +24,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use codepuppy_account::{EndpointUrl, ModelAccess, ServiceAt};
 use codepuppy_cloud::{CallUnderWay, RunReturn};
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, CloudJobId, EngineGeneration, EnginePurpose, InboxItemId, MessageId, ServerOwner,
-    SessionId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, MessageId, ServerOwner, SessionId,
 };
 use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout,
@@ -37,20 +36,21 @@ use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_engine::configuration::HandOver;
+use codepuppy_engine::jsonc::parse_jsonc;
 use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
-    CloudFailureNext, CloudRunAdmission, CloudRunReady, CloudRunStanding, CloudToolFailure, ConnectorLaunchReply,
-    ConnectorLaunchRequest, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable,
-    DocumentAnswer, DocumentRequest, EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, FenceRevision,
-    FenceRuntime, HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubDiagnosticsReply,
-    HubInstallRefusal, HubInstallReply, HubInstallSubjectReply, HubRequestReply, HubStatusReply, HubViewReply,
-    InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport,
-    PackageAuthorizationReply, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment,
-    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure,
-    SkillConsentReply, SourcesSearchReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UnfenceRequest,
-    UnmaskedSecret, UserFilesQuestion, VideoUnderstandReply, WorkspaceWriteProbe, WorkspaceWriteProbeReply,
-    WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
+    CloudFailureNext, CloudRunReady, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWays,
+    CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer,
+    DocumentRequest, EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime,
+    HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubDiagnosticsReply, HubInstallRefusal,
+    HubInstallReply, HubInstallSubjectReply, HubRequestReply, HubStatusReply, HubViewReply, InstallSubjectFailure,
+    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageAuthorizationReply,
+    PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment, PackageManagerReply, PermissionStep,
+    PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure, SkillConsentReply, SourcesSearchReply,
+    ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UnfenceRequest, UnmaskedSecret, UserFilesQuestion,
+    VideoUnderstandReply, WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
+    WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
@@ -61,10 +61,12 @@ use codepuppy_engine::{
     prepare_engine_directory, project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_extensions::encoding::format_iso_utc;
+use codepuppy_extensions::host_code::CodeTools;
 use codepuppy_extensions::language_service::LanguageReport;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::published::PublishedList;
+use codepuppy_extensions::start::Starts;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
     KeptOffer, applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, packaged_byok_catalog,
@@ -80,6 +82,7 @@ use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use codepuppy_platform::package_managers::{Destination, Variables, helper_beside};
+use codepuppy_platform::plugin_code::SystemCodeTools;
 use codepuppy_platform::process::LetGo;
 use codepuppy_platform::proxy::ProxyFence;
 use codepuppy_platform::system::log_files::rotate_engine_log;
@@ -88,12 +91,14 @@ use codepuppy_platform::{
     PackageManagerSetup, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, make_directory,
     own_executable, own_folder, packaged_resources, prepare_channel_root, user_home, user_proxy,
 };
+use codepuppy_preview::PagePort;
 use codepuppy_session::timeline::{HistoryExecution, HistorySnapshot, TimelineEvent};
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, InboxEvent,
-    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
+    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall, WaitsThere,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
+use codepuppy_settings::{WrittenAddress, connector_addresses};
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
 use codepuppy_storage::runtime_snapshot::read_what_counts;
 use codepuppy_storage::{
@@ -110,7 +115,7 @@ use super::chats::database_of;
 use super::computer::{ComputerDriver, DriverPlan, ShowsAccess};
 use super::connectors::{PackagedCredentials, programs_of};
 use super::containers::{DockerPlan, LinePipe};
-use super::documents::{Asking, DocumentKit, Documents, InUse, SlideKit};
+use super::documents::{Asking, DocumentKit, Documents, InUse, PageDrawer, SlideKit};
 use super::egress::EngineEgress;
 use super::engine::{
     AllowedInstallGrant, Aspect, ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened,
@@ -476,7 +481,10 @@ struct KnownEngine {
     opened: Mutex<VecDeque<String>>,
     /// What it said of language services that the host has not taken in yet, the oldest first.
     languages: Mutex<VecDeque<LanguageReport>>,
-    came_back: Mutex<CameBack>,
+    /// How often it opened each folder, by its own names for them.
+    openings: Mutex<BTreeMap<String, u32>>,
+    /// The chats it was told of that nobody attends.
+    unattended: Mutex<BTreeSet<SessionId>>,
     /// The platform's endpoint it was started for.
     endpoint: Option<EndpointUrl>,
     /// The keys of providers it was started with, as [`told_apart`]. They are part of what it loaded then.
@@ -504,19 +512,6 @@ struct KnownEngine {
     gone: AtomicBool,
     /// Held while what ran for it is put away.
     put_away: Mutex<()>,
-}
-
-/// The cloud tasks that are back for the chats of an engine.
-#[derive(Default)]
-struct CameBack {
-    /// The folders it works in, by its own names for them.
-    open: BTreeSet<String>,
-    /// Those whose chat did not say yet that it goes on, and whether it was told.
-    tasks: Vec<(RunReturn, bool)>,
-    /// The chats among them of runs nobody attends, and those the engine was told of as such: before that it would ask
-    /// somebody.
-    of_runs: BTreeSet<SessionId>,
-    unattended: BTreeSet<SessionId>,
 }
 
 /// The tables an engine was handed since its start.
@@ -552,38 +547,6 @@ impl KnownEngine {
         };
         let answer = self.packages.as_ref().map(|packages| packages.answer(request, writes.as_ref(), chat_workspace));
         answer.unwrap_or(PackageManagerReply::UNAVAILABLE)
-    }
-
-    /// Takes the tasks that are back to their chats, as far as it works in the folder of each.
-    fn go_on_with_tasks(&self) {
-        let Some((process, connection)) = self.running.get() else { return };
-        let mut came_back = lock(&self.came_back);
-        let CameBack { open, tasks, of_runs, unattended } = &mut *came_back;
-        let is_ready = |of: &SessionId| !of_runs.contains(of) || unattended.contains(of);
-        for (back, is_told) in tasks.iter_mut().filter(|(back, is_told)| !is_told && is_ready(&back.session)) {
-            let named = connection.directories().to_engine(&back.folder).ok();
-            let Some(directory) = named.filter(|named| open.contains(named)) else { continue };
-            let run = CloudRunReady {
-                dir: format!("{directory}/{}", back.saved_in().join("/")),
-                directory,
-                session_id: back.session.as_str().to_owned(),
-                run_id: back.job.as_str().to_owned(),
-                files: back.files.clone(),
-            };
-            *is_told = process.notify(&HostNotice::CloudRunReady(run)).is_ok();
-        }
-    }
-
-    /// The engine says what became of a task it was told of. Returns that one when nobody waits for it any more.
-    fn went_on(&self, said: &CloudRunAdmission) -> Option<CloudJobId> {
-        let mut came_back = lock(&self.came_back);
-        let index = came_back.tasks.iter().position(|(back, _)| back.job.as_str() == said.run_id)?;
-        if said.status == CloudRunStanding::Elsewhere {
-            // It is told again when it opens a folder.
-            came_back.tasks[index].1 = false;
-            return None;
-        }
-        Some(came_back.tasks.remove(index).0.job)
     }
 
     /// Ends what runs outside its fence. Nothing new is started for it.
@@ -951,7 +914,9 @@ impl Question {
                         let (_, connection) = engine.running.get().ok_or(NOT_READY)?;
                         connection.user_files(asked).map_err(|error| error.to_string())
                     };
-                    HostReply::Document(documents.answer(asked, &Asking { may_write: &writes, user_files: &files }))
+                    let request = self.reply.request();
+                    let host = Asking { request, may_write: &writes, user_files: &files };
+                    HostReply::Document(documents.answer(asked, &host))
                 })
             }
             (SidecarInbound::Unfence(asked), Some((answers, admitted)), Some(engine)) => {
@@ -964,7 +929,8 @@ impl Question {
                 (self.asked_at.elapsed() < UNFENCE_ANSWER).then_some(HostReply::Unfence(decided))
             }
             (asked, Some((answers, admitted)), Some(engine)) => {
-                answers.answer_admitted(admitted, &engine.asking(), asked)
+                let docker = || engine.launches.docker_state(&|place| engine.reaches(place));
+                answers.answer_admitted(admitted, &engine.asking(), asked).map(|answer| answer.with_docker(docker))
             }
             _ => None,
         };
@@ -1225,14 +1191,13 @@ impl SidecarHost for EngineDesk {
                 (SidecarInbound::Heartbeat(beat), Some(engine)) => self.hear(engine, beat),
                 (SidecarInbound::CredentialsUnavailable, Some(engine)) => engine.recover(&credentials),
                 (SidecarInbound::FolderReady(ready), Some(engine)) => {
-                    lock(&engine.came_back).open.insert(ready.directory.clone());
+                    *lock(&engine.openings).entry(ready.directory.clone()).or_default() += 1;
                     lock(&engine.opened).push_back(ready.directory);
-                    aside(engine, |engine| engine.go_on_with_tasks()).ok();
                 }
-                (SidecarInbound::CloudRunAdmitted(said), Some(engine)) => {
-                    if let (Some(job), Some((answers, admitted))) = (engine.went_on(&said), self.admitted()) {
-                        aside((answers, admitted), move |(answers, admitted)| {
-                            answers.cloud_task_returned(&admitted, &job);
+                (SidecarInbound::CloudRunAdmitted(said), Some(_)) => {
+                    if let Some(answers) = self.admitted() {
+                        aside(answers, move |(answers, admitted)| {
+                            answers.cloud_task_answered(&admitted, generation, &said);
                         })
                         .ok();
                     }
@@ -1254,11 +1219,20 @@ impl SidecarHost for EngineDesk {
                     (EngineReload::Packages { .. }, ReloadOutcome::Waiting) | (EngineReload::Credentials { .. }, _) => {
                     }
                 },
-                (SidecarInbound::LaunchChanged(snapshot), Some(engine)) => engine.launches.changed(*snapshot),
+                (SidecarInbound::LaunchChanged(snapshot), Some(engine)) => {
+                    if engine.launches.changed(&snapshot) {
+                        aside(engine, move |engine| engine.launches.look_into(&snapshot.identity)).ok();
+                    }
+                }
                 (SidecarInbound::LaunchEnded { holding, identity }, Some(engine)) => {
                     engine.launches.ended(holding, &identity);
                 }
                 (SidecarInbound::PinnedFileCancelled { request }, Some(engine)) => engine.launches.cancelled(request),
+                (SidecarInbound::DocumentCancelled { request }, Some(engine)) => {
+                    if let Some(documents) = &engine.documents {
+                        documents.pages().take_back(request);
+                    }
+                }
                 (SidecarInbound::Connectors(news), _) => {
                     if let Some(answers) = self.answers.get() {
                         answers.connectors_told(generation, *news);
@@ -1299,6 +1273,12 @@ impl SidecarHost for EngineDesk {
                 }
                 return;
             }
+        }
+        if let (SidecarInbound::Document(DocumentRequest::RenderPage { .. }), Some(documents), Some(_)) =
+            (&message, &documents, &answers)
+        {
+            // Here, so that nothing that takes it back is read before it.
+            documents.pages().awaits(reply.request());
         }
         if let (SidecarInbound::PinnedFile(_), Some(engine)) = (&message, &engine) {
             // Here, so that nothing that takes it back is read before it.
@@ -1389,6 +1369,8 @@ pub struct ManagedEngineActivator {
     reach: Arc<LocalReach>,
     /// The folders its engines make documents in now.
     documents: Arc<InUse>,
+    /// What draws pages of HTML for them, once the composition handed it over.
+    page_drawer: PageDrawer,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
     /// The one its supervisor tells the time by.
@@ -1849,6 +1831,7 @@ impl ManagedEngineActivator {
             computer: Self::computer(&config, &layout, None, None),
             reach: LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), PathBuf::new())),
             documents: Arc::default(),
+            page_drawer: Arc::default(),
             layout,
             config,
             homebrew: HOMEBREW.map(PathBuf::from).to_vec(),
@@ -1948,9 +1931,21 @@ impl ManagedEngineActivator {
     /// engine would take up the one it has and call that a success.
     fn have_loaded(&self, engine: &KnownEngine, change: u64, handed: &Result<HandOver, StartFailure>) {
         match handed {
-            Ok(_) => engine.load_packages(change),
+            Ok(_) => {
+                if let Some((process, _)) = engine.running.get() {
+                    let tell = |revision, ways| drop(process.notify(&HostNotice::ConnectorWays { revision, ways }));
+                    engine.launches.ways_to(|| self.connector_addresses(), tell);
+                }
+                engine.load_packages(change);
+            }
             Err(_) => self.desk.not_loaded(engine, change),
         }
+    }
+
+    /// Where the connectors are reached that are on in the configuration the engines read.
+    fn connector_addresses(&self) -> Option<BTreeMap<String, WrittenAddress>> {
+        let Ok(RawReadOutcome::Bytes(read)) = read_raw(self.user_config.last_good_path()) else { return None };
+        connector_addresses(std::str::from_utf8(&read).ok()?).ok()
     }
 
     /// Writes the platform's models and the direct providers as the engine of `generation` gets to know them.
@@ -2117,7 +2112,8 @@ impl ManagedEngineActivator {
             services.and_then(|own| Services::of(own, &self.files, &prepared.data_root, &prepared.home, tools.clone()));
         let documents = services.as_ref().and_then(|services| {
             let kit = DocumentKit::of(services, &self.files, &prepared.data_root, &prepared.home)?;
-            Some(Arc::new(Documents::new(kit, account.clone(), start.generation, Arc::clone(&self.documents))))
+            let (in_use, drawer) = (Arc::clone(&self.documents), Arc::clone(&self.page_drawer));
+            Some(Arc::new(Documents::new(kit, account.clone(), start.generation, in_use, drawer)))
         });
         bootstrap.documents = documents.as_ref().map(|documents| documents.bootstrap());
         let fence_of = ProxyFence { account_epoch: start.account_epoch, engine_generation: start.generation };
@@ -2158,7 +2154,8 @@ impl ManagedEngineActivator {
             egress: self.egress.get().and_then(|egress| egress.desk()),
             opened: Mutex::default(),
             languages: Mutex::default(),
-            came_back: Mutex::default(),
+            openings: Mutex::default(),
+            unattended: Mutex::default(),
             endpoint: given.platform.clone(),
             provider_keys,
             handed: Mutex::new(Handed { loads: given.connectors, last: given, revision: 0, receipt: None }),
@@ -2184,6 +2181,8 @@ impl ManagedEngineActivator {
             bootstrap,
             egress_credential: way_out.map(|way_out| way_out.credential),
             package_manager_environment: tools,
+            // They are known once its configuration is handed over.
+            connector_ways: ConnectorWays::default(),
             credentials,
             fence_required: true,
             seatbelt_profile,
@@ -2341,8 +2340,7 @@ impl EngineLivePort for LiveConnection {
         self.known.vouch();
         let published = self.process.publish_unattended(sessions);
         if published.is_ok() {
-            lock(&self.known.came_back).unattended = ids;
-            self.known.go_on_with_tasks();
+            *lock(&self.known.unattended) = ids;
         }
         published.map_or(UnattendedDelivery::NotDelivered, |published| published.wait(limit))
     }
@@ -2390,12 +2388,25 @@ impl EngineLivePort for LiveConnection {
         self.process.notify(&HostNotice::PackageLanguageOpen(open)).is_ok()
     }
 
-    fn tasks_came_back(&self, back: &[RunReturn], of_runs: &BTreeSet<SessionId>) {
-        let mut came_back = lock(&self.known.came_back);
-        came_back.tasks.extend(back.iter().map(|back| (back.clone(), false)));
-        came_back.of_runs.extend(of_runs.iter().cloned());
-        drop(came_back);
-        self.known.go_on_with_tasks();
+    fn openings(&self, folder: &CanonicalDirectory) -> u32 {
+        let named = self.connection.directories().to_engine(folder);
+        named.ok().and_then(|named| lock(&self.known.openings).get(&named).copied()).unwrap_or_default()
+    }
+
+    fn is_told_unattended(&self, session: &SessionId) -> bool {
+        lock(&self.known.unattended).contains(session)
+    }
+
+    fn gives_task(&self, back: &RunReturn) -> bool {
+        let Ok(directory) = self.connection.directories().to_engine(&back.folder) else { return false };
+        let run = CloudRunReady {
+            dir: format!("{directory}/{}", back.saved_in().join("/")),
+            directory,
+            session_id: back.session.as_str().to_owned(),
+            run_id: back.job.as_str().to_owned(),
+            files: back.files.clone(),
+        };
+        self.process.notify(&HostNotice::CloudRunReady(run)).is_ok()
     }
 }
 
@@ -2495,8 +2506,8 @@ impl PromptReconcilePort for WatchedPrompts {
         self.connection.probe_queued(session, message)
     }
 
-    fn made_in_queue(&self, session: &SessionId) -> Option<Vec<(MessageId, bool)>> {
-        self.connection.made_in_queue(session)
+    fn in_queue(&self, session: &SessionId) -> Option<Vec<WaitsThere>> {
+        self.connection.in_queue(session)
     }
 
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
@@ -2545,12 +2556,13 @@ impl ManagedEngineActivator {
         if self.desk.ownership.end_left_behind(self.config.limits.drain) != EndState::Ended {
             return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
         }
-        let Plan { spec, mut known, fence } = self.plan(start)?;
+        let Plan { mut spec, mut known, fence } = self.plan(start)?;
         known.loaded = AtomicU64::new(changes);
         let listed = live_packages(&self.layout);
         let is_unlisted = listed.is_err();
         let packages = listed.unwrap_or_default();
         self.hand_over_user_config(packages.skill_folders(), builtin)?;
+        known.launches.ways_to(|| self.connector_addresses(), |_, ways| spec.connector_ways = ways);
         self.write_instructions(SessionCapabilities {
             web_search_killed: spec.bootstrap.web_search_kill_switch,
             cloud_ready: self.desk.cloud_ready(&known.asking()),
@@ -2742,6 +2754,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.desk.credentials.account.set(account).ok();
     }
 
+    fn draw_pages_with(&self, drawer: Arc<dyn PagePort>) {
+        self.page_drawer.set(drawer).ok();
+    }
+
     fn hand_over_configuration(&self, builtin: Map<String, Value>) -> HandOver {
         if lock(&self.desk.engines).is_empty() {
             return HandOver::NoneRuns;
@@ -2829,6 +2845,18 @@ impl EngineActivatorPort for ManagedEngineActivator {
         Some(Arc::new(PinnedRuntimes::of(&self.files, resources, &self.layout)))
     }
 
+    fn code_tools(&self) -> Option<Arc<dyn CodeTools>> {
+        let (install, files) = (self.config.install.clone(), Arc::clone(&self.files));
+        let (root, home) = (self.layout.root().to_path_buf(), self.home()?);
+        // The npm of the installation is read through before it runs.
+        let runners = move || {
+            let root = prepare_engine_directory(&root).ok()?;
+            Services::of(install.services()?, &files, &root, &home, PackageManagerEnvironment::default())?
+                .addon_runners()
+        };
+        Some(SystemCodeTools::new(runners, |content| parse_jsonc(content).ok()))
+    }
+
     fn slide_kit(&self) -> Option<SlideKit> {
         Some(SlideKit::of(&self.files, self.config.install.entry.parent()?, &self.layout))
     }
@@ -2846,6 +2874,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn contains(&self, instance: EngineInstanceId, folder: &str, connector: &str) -> bool {
         lock(&self.running).get(&instance).is_some_and(|engine| engine.known.launches.contains(folder, connector))
+    }
+
+    fn starts(&self, instance: EngineInstanceId) -> Arc<Starts> {
+        lock(&self.running).get(&instance).map(|engine| engine.known.launches.starts()).unwrap_or_default()
     }
 }
 
@@ -2903,7 +2935,8 @@ pub(crate) mod tests {
             egress: None,
             opened: Mutex::default(),
             languages: Mutex::default(),
-            came_back: Mutex::default(),
+            openings: Mutex::default(),
+            unattended: Mutex::default(),
             endpoint: None,
             provider_keys: Sha256Digest::from_bytes([0; 32]),
             handed: Mutex::new(Handed {

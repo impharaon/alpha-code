@@ -68,6 +68,14 @@ fn media_is_classified_by_extension_then_mime_and_typescript_stays_code() {
     assert_eq!(classify_attachment("报告.pdf", "application/pdf"), AttachmentClass::Document);
 }
 
+/// A drawing is text to the model, and a picture to whoever looks at it.
+#[test]
+fn a_file_is_seen_when_it_is_a_picture_to_whoever_looks_at_it() {
+    let is_seen = |name: &str| classify_attachment(name, "").is_seen();
+    assert!(is_seen("截图.png") && is_seen("架构图.svg"));
+    assert!(!["talk.mp4", "talk.mp3", "source.ts", "报告.pdf", "unknown"].into_iter().any(is_seen));
+}
+
 #[test]
 fn attaching_media_starts_one_prefetch_per_content_across_drafts() {
     let mut sessions = SessionService::new();

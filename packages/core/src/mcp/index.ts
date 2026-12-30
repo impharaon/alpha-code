@@ -46,7 +46,7 @@ import { Integration } from "../integration.js"
 import { KV } from "../kv.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { Location } from "../location.js"
-import { InActivation } from "../plugin/codepuppy-activation.js"
+import { activationIn, InActivation } from "../plugin/codepuppy-activation.js"
 import { Hash } from "@opencode/util/hash"
 import { isRecord } from "@opencode/util/record"
 import { waitForAbort } from "@opencode/util/process"
@@ -182,6 +182,9 @@ type ServerEntry = {
   reconnect?: Fiber.Fiber<void>
   // codepuppy(I-01): the scope a 403 insufficient_scope asked for; the next login requests it (codepuppy-step-up.ts).
   stepUpScope?: string
+  // codepuppy(I-01): whether the service confirmed that it took back what the last explicit disconnect logged out of, or
+  // what the last login replaced (alpha-work#366).
+  takenBack?: boolean
   // codepuppy(#2000 F9): a local process that waits for its first use (codepuppy-first-use.ts); `demanded` once a use asked for it.
   firstUse?: boolean
   demanded?: boolean
@@ -570,6 +573,7 @@ export const layer = (options?: Options) =>
       const pool = yield* McpPool.Service
       // codepuppy(#1886): present wherever `node` builds this layer (Permission.node is a dep); without it App calls are refused.
       const permission = Option.getOrUndefined(yield* Effect.serviceOption(Permission.Service))
+      const activated = yield* activationIn(location) // codepuppy(#366)
       const kv = yield* KV.Service
       const root = yield* Effect.scope
       const fork = yield* FiberSet.makeRuntime<never, void, never>()
@@ -781,7 +785,7 @@ export const layer = (options?: Options) =>
                 : {
                     integrationID,
                     method: { id: methodID, type: "oauth", label: name },
-                    authorize: () =>
+                    authorize: (answer = {}) =>
                       Effect.gen(function* () {
                         const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
                         // codepuppy(I-01): a login after a step-up challenge asks for the scope the challenge needed.
@@ -790,6 +794,8 @@ export const layer = (options?: Options) =>
                           target: withStepUpScope(target, entry.stepUpScope),
                           integrationID,
                           methodID,
+                          anew: answer["codepuppy.anew"] === true, // codepuppy(alpha-work#366): see `McpOAuth.authorize`
+                          tookBack: (confirmed) => void ((entries.get(name) ?? entry).takenBack = confirmed),
                         }).pipe(
                           Effect.provideService(Credential.Service, credentials),
                           Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch(name, target.config.url, fetch)),
@@ -2227,12 +2233,13 @@ export const layer = (options?: Options) =>
               entry.stepUpScope = undefined
               const remote = remoteTarget(entry)
               const credential = entry.identity ? undefined : yield* currentCredential(entry)
+              entry.takenBack = credential?.value.type !== "oauth"
               if (remote && credential?.value.type === "oauth") {
                 const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
-                yield* McpOAuth.revoke({ name, target: remote, credential: credential.value }).pipe(
+                yield* credentials.remove(credential.id)
+                entry.takenBack = yield* McpOAuth.revoke({ name, target: remote, credential: credential.value }).pipe(
                   Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch(name, remote.config.url, fetch)),
                 )
-                yield* credentials.remove(credential.id)
               }
               yield* bus.publish(McpEvent.StatusChanged, { server: name })
             }).pipe(locks.withLock(name)),
@@ -2591,6 +2598,7 @@ export const layer = (options?: Options) =>
       // codepuppy ── end
       const unpublishRuntime = publishMcpRuntime({
         directory: location.directory,
+        isTakenBack: (server) => Promise.resolve(entries.get(ServerName.make(server))?.takenBack ?? false),
         tasks: {
           list: (sessionID) => tasks.list({ sessionID }).then((items) => items.map(McpTasks.viewOf)),
           cancel: (owner) => tasks.cancel(owner),
@@ -2650,21 +2658,28 @@ export const layer = (options?: Options) =>
             ),
           // §4.5: an App call is bound to its view's server and goes through the same permission path as the model's call
           // of that tool, in the view's session; a denial never reaches the server.
+          // codepuppy(#366): and it waits for the plugins of the folder, as the model's does. Judged before they are active, the
+          // chat's assistant may be missing, which refuses the call, or a rule that asks, which lets it run: the user is asked
+          // in neither case. The server is looked up after that, since the activation may replace it.
           callTool: (owner, name, args, signal) => {
             // codepuppy(#1775) ── DESIGN-v033-plugins-preview-office §4.8: the App call carries its view's session and a trusted
             // preparation of its own; there is no Tool.Context to report progress to, and cancellation is the bridge's signal.
             const appCallID = ToolSchema.CallID.make("mcp-app:" + owner.toolCallID + ":" + randomUUID())
             return runPromise(
-              keyed(owner.serverKey, (server) =>
-                authorizeApp({
-                  sessionID: owner.sessionID as Session.ID,
-                  action: effectiveName({ name, options: { namespace: normalizedName({ name: server }) } }),
-                  resources: ["*"],
-                  save: ["*"],
-                  metadata: { input: args, codepuppyMcpApp: { toolCallID: owner.toolCallID } },
-                }).pipe(
-                  Effect.andThen(
-                    service.callTool({ server, name, args, sessionID: owner.sessionID as Session.ID }, undefined, { callID: appCallID, report: async () => {} }),
+              activated.pipe(
+                Effect.andThen(
+                  keyed(owner.serverKey, (server) =>
+                    authorizeApp({
+                      sessionID: owner.sessionID as Session.ID,
+                      action: effectiveName({ name, options: { namespace: normalizedName({ name: server }) } }),
+                      resources: ["*"],
+                      save: ["*"],
+                      metadata: { input: args, codepuppyMcpApp: { toolCallID: owner.toolCallID } },
+                    }).pipe(
+                      Effect.andThen(
+                        service.callTool({ server, name, args, sessionID: owner.sessionID as Session.ID }, undefined, { callID: appCallID, report: async () => {} }),
+                      ),
+                    ),
                   ),
                 ),
               ),

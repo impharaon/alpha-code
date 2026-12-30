@@ -1,13 +1,12 @@
 //! When the tasks of an account are looked after, and what a look at them means.
 
-use codepuppy_contracts::entities::{CanonicalDirectory, CloudJobId, EngineGeneration, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, CloudJobId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use serde_json::{Value, json};
 
 use super::{Harness, account, epoch, job};
 use crate::activity::{JobPhase, Stopping};
-use crate::delivery::Attempt;
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService};
 use crate::limits::CheckedLimits;
 use crate::tasks::TaskOrder;
@@ -24,7 +23,7 @@ fn started(h: &Harness, service: &CloudJobService, id: &str, is_ordered: bool) -
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job(id) }));
     let folder = CanonicalDirectory::new("/work/notes").unwrap();
     let call = CloudToolCall {
-        order: is_ordered.then_some(TaskOrder { kind: None, folder, session: None }),
+        order: is_ordered.then_some(TaskOrder { kind: None, folder, session: None, run: None }),
         ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, json!({ "kind": id }).to_string().into_bytes())
     };
     asks(|planner| service.dispatch(&call, planner, &h.ctx())).unwrap();
@@ -73,7 +72,7 @@ fn a_stop_does_not_wait_for_the_next_look_and_one_during_a_look_is_told_right_af
     follower.looked(h.clock.monotonic(), &Heard::default());
     follower.stop_asked(wished.clone());
     assert!(follower.is_stop_asked(&wished) && look(&follower).is_none(), "it is told once it is on record");
-    service.want_stop(&wished, &account(1), h.storage.as_ref()).unwrap();
+    service.want_stop(&wished, &account(1)).unwrap();
     follower.stop_recorded(&wished);
     assert_eq!((look(&follower), follower.is_stop_asked(&wished)), (Some(1), false), "at once, ordered or not");
 
@@ -92,7 +91,7 @@ fn a_stop_does_not_wait_for_the_next_look_and_one_during_a_look_is_told_right_af
     follower.stop_lost(&wished);
     assert!(!follower.is_stop_asked(&wished), "the user may ask again");
     // One that ended before its wish came to the record is no failure.
-    assert_eq!(service.want_stop(&job("job_gone"), &account(1), h.storage.as_ref()), Ok(()));
+    assert_eq!(service.want_stop(&job("job_gone"), &account(1)), Ok(()));
 }
 
 #[test]
@@ -107,7 +106,7 @@ fn of_the_files_and_of_the_images_one_is_fetched_at_a_time() {
     h.transport.answer(Ok(CloudAnswer::Body(b"{}".to_vec())));
     let folder = CanonicalDirectory::new("/work/notes").unwrap();
     let mut image = CloudToolCall::new(FirstPartyCloudTool::ImageGenerate, b"{}".to_vec());
-    image.order = Some(TaskOrder { kind: None, folder, session: None });
+    image.order = Some(TaskOrder { kind: None, folder, session: None, run: None });
     drop(asks(|planner| service.call(&image, crate::Hearer::Engine, planner, &h.ctx())).unwrap());
 
     let now = h.clock.monotonic();
@@ -130,7 +129,7 @@ fn a_look_stops_what_is_to_end_and_asks_about_the_rest_except_what_the_cloud_doe
     let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     let ids = ["job_stop", "job_done", "job_gone", "job_silent"];
     let jobs = ids.map(|id| started(&h, &service, id, true));
-    service.want_stop(&jobs[0], &account(1), h.storage.as_ref()).unwrap();
+    service.want_stop(&jobs[0], &account(1)).unwrap();
     h.transport.answer(status(ids[0], "cancelling"));
     h.transport.answer(status(ids[1], "completed"));
     h.transport.answer(Err(MutationFailure::definite(CloudFailure::NotFound)));
@@ -173,7 +172,7 @@ fn a_run_given_up_ends_its_jobs_once_and_other_accounts_keep_theirs() {
     let given_up = [first.clone(), job("job_never_seen")];
     assert_eq!(service.given_up(&account(1), &given_up), std::slice::from_ref(&first));
     assert!(service.given_up(&account(2), &given_up).is_empty());
-    service.want_stop(&first, &account(1), h.storage.as_ref()).unwrap();
+    service.want_stop(&first, &account(1)).unwrap();
     assert!(service.given_up(&account(1), &given_up).is_empty(), "it has been said");
     assert_eq!(service.given_up(&account(1), std::slice::from_ref(&second)), std::slice::from_ref(&second));
     let waiting = |who: Option<u64>| service.waiting_for_others(who.map(account).as_ref());
@@ -207,36 +206,4 @@ fn an_answer_about_another_task_is_none() {
     let stop = about(FirstPartyCloudTool::Cancel, &asked);
     asks(|planner| service.call(&stop, Hearer::Engine, planner, &h.ctx())).unwrap();
     assert_eq!(service.runs().iter().filter_map(PendingRun::job).collect::<Vec<_>>(), [&job("job_b")]);
-}
-
-/// An engine is told once of each task that is back, the next engine again, and none of what belongs to another account.
-#[test]
-fn an_engine_is_told_once_of_each_task_that_is_back_for_a_chat() {
-    let h = Harness::new(1);
-    let (service, mut follower) = (CloudJobService::load(h.storage.as_ref()).unwrap(), TaskFollower::default());
-    let comes_back = |id: &str| {
-        h.transport.answer(Ok(CloudAnswer::Accepted { job: job(id) }));
-        let folder = CanonicalDirectory::new("/work/notes").unwrap();
-        let session = Some(SessionId::new("ses_1").unwrap());
-        let call = CloudToolCall {
-            order: Some(TaskOrder { kind: None, folder, session }),
-            ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, json!({ "kind": id }).to_string().into_bytes())
-        };
-        asks(|planner| service.dispatch(&call, planner, &h.ctx())).unwrap();
-        let Ok(CloudAnswer::Body(ended)) = status(id, "completed") else { panic!("a status is a body") };
-        service.record_status(&ended, &h.ctx()).unwrap();
-        let now = h.clock.monotonic();
-        service.attempted(&job(id), epoch(1), Attempt::Saved, now, h.account.as_ref(), h.storage.as_ref()).unwrap();
-    };
-    let mut told = |of: u64, generation: u64| -> Vec<String> {
-        let back = follower.back(&service, &account(of), EngineGeneration::new(generation));
-        back.into_iter().map(|back| back.job.as_str().to_owned()).collect()
-    };
-    comes_back("job_1");
-    assert_eq!((told(2, 1), told(1, 1), told(1, 1)), (vec![], vec![String::from("job_1")], vec![]));
-    comes_back("job_2");
-    assert_eq!((told(1, 1), told(1, 1)), (vec![String::from("job_2")], vec![]));
-    assert_eq!(told(1, 2), ["job_1", "job_2"], "the one before it may have gone without a word");
-    service.returned(&job("job_1"), h.storage.as_ref());
-    assert_eq!((told(1, 2), told(1, 3)), (vec![], vec![String::from("job_2")]));
 }

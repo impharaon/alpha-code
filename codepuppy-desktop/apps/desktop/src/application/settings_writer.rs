@@ -26,16 +26,16 @@ use codepuppy_engine::configuration::InEffect;
 use codepuppy_engine::{ConfigDiagnostic, retired_spellings};
 use codepuppy_settings::{
     CapabilityDocument, CapabilityDraft, CapabilityEditError, CapabilityEditService, DomainError as SettingsError,
-    Written,
+    KnownEntries,
 };
 use codepuppy_storage::CapabilityConfigFileStore;
 use codepuppy_ui::I18nCatalog;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
 use super::HostError;
-use super::memory_worker::MemorySyncOutcome;
+use super::memory_worker::{MemorySyncOutcome, sync_outcome};
 use crate::bindings::settings::{
-    DesktopSettings, SettingsEffect, apply, capability_view, configuration_fault, set_new_chat_model,
+    DesktopSettings, SettingsEffect, apply, capability_view, not_loaded, parts_ignored, set_new_chat_model,
 };
 use crate::composition::local::MemoryContext;
 use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane, TaskSubmitError, WriteGate};
@@ -124,10 +124,8 @@ impl WriterState {
             SettingsEffect::Read => self.service.shared_snapshot().ui.is_some(),
             SettingsEffect::Refused(_) => false,
         };
-        let memory_sync = self.context.as_ref().filter(|_| carries && can_sync).map(|context| {
-            let (seq, res) = context.refresh_numbered();
-            MemorySyncOutcome { seq, result: res.map_err(|failure| SettingsError::Unwritten(failure).into()) }
-        });
+        let context = self.context.as_ref().filter(|_| carries && can_sync);
+        let memory_sync = context.map(|context| sync_outcome(context.refresh()));
         WriteOutcome { effect, memory_sync }
     }
 
@@ -161,8 +159,8 @@ pub struct CapabilityDesk {
     stored: Option<Result<CapabilityDocument, CapabilityEditError>>,
     /// What the engine is not given of it.
     ignored: Vec<ConfigDiagnostic>,
-    /// The connectors and agents of the last one that had an effect, by which the engines go on.
-    written: Written,
+    /// The connectors and agents the user has in it.
+    written: KnownEntries,
     /// The texts on their way to the disk.
     saving: Vec<(WindowId, String)>,
 }
@@ -187,19 +185,19 @@ impl CapabilityDesk {
     /// Why what was last read has no effect, or not all of it: the engine goes on with the last one it could use, or
     /// without the parts it does not know.
     pub fn fault(&self, catalog: &I18nCatalog) -> Option<String> {
-        configuration_fault(self.stored.as_ref()?, &self.ignored, catalog)
+        self.written
+            .why_not()
+            .map_or_else(|| parts_ignored(&self.ignored, catalog), |why| Some(not_loaded(why, catalog)))
     }
 
     /// The document was read again.
     pub fn read(&mut self, found: Result<CapabilityDocument, CapabilityEditError>) {
         self.ignored = found.as_ref().map(|document| retired_spellings(&document.text)).unwrap_or_default();
-        if let Some(usable) = found.as_ref().ok().filter(|document| document.is_usable) {
-            self.written.clone_from(&usable.written);
-        }
+        self.written.read(&found);
         self.stored = Some(found);
     }
 
-    pub const fn written(&self) -> &Written {
+    pub const fn written(&self) -> &KnownEntries {
         &self.written
     }
 

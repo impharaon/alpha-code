@@ -23,8 +23,9 @@ mod validate;
 
 pub use capability::{
     CapabilityClash, CapabilityConfigPorts, CapabilityConfigView, CapabilityDocument, CapabilityDraft, CapabilityEdit,
-    CapabilityEditError, CapabilityEditService, CapabilityEditSuccess, CapabilityKey, ClashingPlace, Written,
-    WrittenAgent, WrittenChange, WrittenConnector, WrittenEffect, WrittenKind, WrittenMode, WrittenRef, WrittenRule,
+    CapabilityEditError, CapabilityEditService, CapabilityEditSuccess, CapabilityKey, ClashingPlace, KnownEntries,
+    Moved, NoEffect, Written, WrittenAddress, WrittenAgent, WrittenChange, WrittenConnector, WrittenEffect,
+    WrittenKind, WrittenMode, WrittenRef, WrittenRule, connector_addresses,
 };
 
 pub use document::{
@@ -48,7 +49,8 @@ pub enum DocumentState {
     Missing,
     Valid,
     /// The document parses but its `ui` section is invalid; other sections stay editable and
-    /// the original `ui` bytes are preserved until the user repairs them explicitly.
+    /// the original `ui` bytes are preserved until the user has them repaired, or changes what
+    /// is shown in their place.
     UiInvalid,
     /// The document cannot be parsed at all.
     Corrupt,

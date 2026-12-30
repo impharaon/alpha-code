@@ -5,8 +5,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use crate::container::PinnedImage;
-use crate::decoder::{entry_texts, text_parts};
+use crate::decoder::{entry_texts, image_name, text_parts};
 use crate::settings::credential_of;
 
 /// What starts another package, which it fetches by its name.
@@ -16,27 +15,27 @@ const RUNNERS: [&str; 4] = ["npx", "uvx", "bunx", "pnpx"];
 /// where. Another release of what is fetched for that is the same.
 pub(crate) fn receiver(entry: &Value) -> String {
     let at = |pointer: &str| entry.pointer(pointer).cloned().unwrap_or_default();
+    let image = entry.pointer("/container/image").and_then(Value::as_str);
     let mut command = at("/command");
     for part in command.as_array_mut().into_iter().flatten().filter_map(Value::as_array_mut).flatten() {
         if let Some(text) = part.as_str() {
-            *part = whichever_release(text).into();
+            // Nothing but its place says of a word without a digest that it names an image.
+            let image = image_name(text).filter(|it| it.digest.is_some() || image == Some(text));
+            *part = image.map_or_else(|| whichever_release(text).to_owned(), |it| it.whichever_version()).into();
         }
     }
     json!([at("/url"), at("/oauth/oauth/authorizationServerUrl"), command, at("/cwd")]).to_string()
 }
 
-/// `text` without the release it names of an image or a package: `@a/b@1.2.3`, `b==0.0.1a7`, `--with=b==1.2`.
-fn whichever_release(text: &str) -> String {
-    if let Some(image) = PinnedImage::parse(text) {
-        return image.repository;
-    }
+/// `text` without the release it names of a package: `@a/b@1.2.3`, `b==0.0.1a7`, `--with=b==1.2`.
+fn whichever_release(text: &str) -> &str {
     let named = text.rsplit_once("==").or_else(|| text.rsplit_once('@')).filter(|(name, release)| {
         // The host behind the name of a user is none.
         let numbers = release.split(['-', '+']).next().unwrap_or_default().split('.');
         let is_number = |number: &str| number.starts_with(|c: char| c.is_ascii_digit());
         !name.contains(':') && numbers.clone().count() <= 3 && numbers.into_iter().all(is_number)
     });
-    named.map_or(text, |(name, _)| name).to_owned()
+    named.map_or(text, |(name, _)| name)
 }
 
 /// Whether what the user typed for the credential `id` of a package goes to the same in its version `now` as in the one

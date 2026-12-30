@@ -79,7 +79,7 @@ last_reviewed: 2026-12-24
 
 <!-- journey: prove-candidates.ts --records -->
 
-`t22-evidence.json`：`status` 为 `passed`，桌面进程（`desktopProcesses`）2 个，引擎进程（`engineProcesses`）2 个，退出后残留子进程 0，用时 31.5 秒，其中 7 步有审批。
+`t22-evidence.json`：`status` 为 `passed`，桌面进程（`desktopProcesses`）2 个，引擎进程（`engineProcesses`）2 个，退出后残留子进程 0，用时 45.3 秒，其中 7 步有审批。
 
 <!-- /journey -->
 
@@ -121,16 +121,16 @@ last_reviewed: 2026-12-24
 
 | 插件 | 启动 | 冷首帧 | 热首帧 | 可输入 | 受理 | 权限上下文 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | 冷 | 888.3 | — | 893.5 | 37.5 | 0 |
-| 0 | 热 | — | 15.1 | 17.3 | 33.7 | 0 |
-| 10 | 冷 | 872.3 | — | 876.2 | 34.7 | 0 |
-| 10 | 热 | — | 15 | 17.2 | 34.4 | 0 |
-| 50 | 冷 | 876.8 | — | 882.2 | 49.8 | 0 |
-| 50 | 热 | — | 14.9 | 16.9 | 47.8 | 0 |
-| 100 | 冷 | 877.6 | — | 881.5 | 60.7 | 0 |
-| 100 | 热 | — | 15.2 | 17.4 | 60 | 0 |
-| 100 + 30 连接器 + 20 供应商 | 冷 | 838.1 | — | 843.8 | 66.7 | 0.1 |
-| 100 + 30 连接器 + 20 供应商 | 热 | — | 14.8 | 17.1 | 66.2 | 0.1 |
+| 0 | 冷 | 1510.6 | — | 1516.9 | 70.4 | — |
+| 0 | 热 | — | 45.3 | 48.6 | 73.6 | — |
+| 10 | 冷 | 1512.6 | — | 1518.7 | 77.6 | — |
+| 10 | 热 | — | 46.9 | 50.4 | 73.9 | — |
+| 50 | 冷 | 1554.9 | — | 1561 | 97.7 | — |
+| 50 | 热 | — | 45.8 | 49.2 | 93.7 | — |
+| 100 | 冷 | 1565.6 | — | 1571.2 | 119.4 | — |
+| 100 | 热 | — | 46.8 | 50.2 | 119.3 | — |
+| 100 + 30 连接器 + 20 供应商 | 冷 | 2008.9 | — | 2032.1 | 152.8 | — |
+| 100 + 30 连接器 + 20 供应商 | 热 | — | 47.5 | 63.7 | 154 | — |
 
 <!-- /milestones -->
 
@@ -140,16 +140,16 @@ last_reviewed: 2026-12-24
 
 | 插件 | 启动 | 按下发送 → 模型服务器读到请求 | 首次：模型请求 → 命令起跑 | 首次：命令起跑 → 下一次模型请求 | 再次：模型请求 → 命令起跑 | 再次：命令起跑 → 下一次模型请求 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | 冷 | 71.1 | 65.2 | 24 | 37.5 | 17.7 |
-| 0 | 热 | 64 | 59.6 | 22.8 | 36.8 | 18.7 |
-| 10 | 冷 | 71.1 | 56.1 | 26.4 | 36.3 | 19.4 |
-| 10 | 热 | 63.3 | 54.3 | 25.2 | 35.6 | 18.9 |
-| 50 | 冷 | 86.6 | 53.7 | 33.8 | 36.2 | 26.4 |
-| 50 | 热 | 83.7 | 53.1 | 32.9 | 36.5 | 26.6 |
-| 100 | 冷 | 105.8 | 56.8 | 46.9 | 40.9 | 39.2 |
-| 100 | 热 | 102.1 | 58.9 | 47.3 | 41.4 | 39.4 |
-| 100 + 30 连接器 + 20 供应商 | 冷 | 153.8 | 63.1 | 54.1 | 44.7 | 46.9 |
-| 100 + 30 连接器 + 20 供应商 | 热 | 148.6 | 61.5 | 54.1 | 44.5 | 46.8 |
+| 0 | 冷 | 111.9 | 99.1 | 35.3 | 73.9 | 31.3 |
+| 0 | 热 | 114.6 | 100.9 | 36.9 | 71.2 | 31.7 |
+| 10 | 冷 | 122 | 101.5 | 38.7 | 73.7 | 34.5 |
+| 10 | 热 | 116.6 | 103.2 | 38.9 | 77.9 | 34.7 |
+| 50 | 冷 | 147.9 | 103 | 51.3 | 80.1 | 46.6 |
+| 50 | 热 | 143.6 | 102.6 | 50.2 | 76.3 | 46.8 |
+| 100 | 冷 | 182.5 | 108.4 | 68.2 | 81.5 | 63.9 |
+| 100 | 热 | 179.2 | 105.4 | 68.4 | 81 | 63.4 |
+| 100 + 30 连接器 + 20 供应商 | 冷 | 225.8 | 130.7 | 83.7 | 100.4 | 81.8 |
+| 100 + 30 连接器 + 20 供应商 | 热 | 223.7 | 129.8 | 84.2 | 102.4 | 82.4 |
 
 <!-- /observed -->
 
@@ -183,17 +183,17 @@ last_reviewed: 2026-12-24
 
 <!-- parity: prove-candidates.ts --records -->
 
-95 条删项或改坏的反例全部被查出。
+301 条删项或改坏的反例全部被查出。
 
 | 旧端清单 | 条目 | 已核对 | 有缺口 | 说明了不需要 | 其中到⑥或⑦ |
 | --- | --- | --- | --- | --- | --- |
-| 界面 | 19 | 3 | 14 | 2 | 7 |
-| IPC 能力 | 36 | 2 | 34 | 0 | 18 |
-| 菜单与快捷键 | 28 | 8 | 18 | 2 | 1 |
+| 界面 | 19 | 5 | 13 | 1 | 6 |
+| IPC 能力 | 36 | 3 | 33 | 0 | 18 |
+| 菜单与快捷键 | 28 | 17 | 9 | 2 | 1 |
 | 系统回调 | 12 | 3 | 8 | 1 | 1 |
 | 上游组件 | 11 | 5 | 6 | 0 | 8 |
 
-在原生完全没有对应的条目：`ipc.feedback`、`ipc.cli`、`logs.export`、`cli-installer`、`feedback-report`。
+在原生完全没有对应的条目：`feedback-report`。
 
 <!-- /parity -->
 
@@ -253,37 +253,46 @@ last_reviewed: 2026-12-24
 
 <!-- decisions: prove-candidates.ts --records -->
 
-登记的 88 项决定共 107 个证明文件，上次全部核对是在引擎 2.2.5 的候选包上：`6692a3b5fa` 全部通过，`a0cf8108e1` 重跑了受影响的 21 个。本候选包没有重跑这一组，换到 2.6.7 时各包跑过的用例见 [T06](../2026-12-23-t06-opencode-267-port/README.md)。
+登记的 88 项决定共 107 个证明文件、375 条用例，都在本候选包的源码上跑过，375 条通过。逐条结果见 [t24-cases.json](t24-cases.json)。
 
-88 项里，76 项由随包引擎执行，10 项的原有代码属于旧端、不在候选包里，2 项是构建与测试脚本。上一版把 `execution-fence-scope` 的 `execution-host.ts` 算作旧端代码，不对：它打包在 `sidecar.js` 里，随候选包运行。
+这些证明文件里另有 10 条 OpenCode 自带的用例不通过。这是既定决定的结果，不是缺陷：我们在 `packages/core/src/permission.ts` 里的改动取代了它们期待的行为。它们不计入上面的条数，也不证明任何决定：
 
-36 项有原生用例，其中⑦ 1 项、⑥ 16 项、⑤ 4 项、④ 2 项、③ 10 项、② 3 项（只在内存里核对规则）。其余 52 项也在②：证明用例运行在 TypeScript 一侧，说明引擎仍守着这些决定，没有原生用例断言它。有原生用例但仍有缺口的 24 项：
+| 文件 | 取代它的决定 | 为什么 | 用例 |
+| --- | --- | --- | --- |
+| `packages/core/test/tool-shell.test.ts` | `engine-db-records-not-honoured` | 引擎判定权限时不采用库里已存的批准；这些用例先存一条批准，再期待它放行 | pipeline redirect keeps the redirect target visible to exact approval and denial；zsh: for value ($(printf a)) do printf %s "$value"; done；bash: printf %s "$(probe() case value in (value) printf hello;; esac; probe)"；bash: heredoc substitution reuses existing approvals；bash: function and case reuses existing approvals；bash: arithmetic statement reuses existing approvals；zsh: heredoc substitution reuses existing approvals；zsh: function and case reuses existing approvals；zsh: arithmetic statement reuses existing approvals |
+| `packages/core/test/tool-shell.test.ts` | `permission-session-grant` | 「始终允许」不写成项目级的已存批准；这条用例期待它写进去 | declarations reuse approvals while substitutions retain reject/once/always behavior |
+
+88 项里，81 项由随包引擎执行（其中 5 项打包在 `sidecar.js` 里），5 项的原有代码属于旧端、不在候选包里，2 项是构建与测试脚本。
+
+37 项有原生用例，其中⑦ 1 项、⑥ 16 项、⑤ 7 项、④ 4 项、③ 7 项、② 2 项（②只在内存里核对规则）。其余 51 项也在②：证明用例运行在 TypeScript 一侧，说明引擎仍守着这些决定，没有原生用例断言它。有原生用例但仍有缺口的 26 项：
 
 | 决定 | 属主 | 级别 | 缺口 |
 | --- | --- | --- | --- |
-| `engine-data-config-sovereignty` | `codepuppy-engine` | ⑦ | 没有核对模型请求里带着这些说明。 |
 | `tool-policy-execution-gate` | `codepuppy-permissions` | ⑥ | 候选包上，只读档的 `write` 和 `shell` 都没有执行，也没有询问。「先于其他钩子」只有引擎侧用例。 |
-| `tool-policy-settings-api` | `codepuppy-permissions` | ③ | 没有按工具改策略的页面，用户只能在卡片上选「始终允许」、收回规则或改配置原文。 |
+| `tool-policy-three-state-ask` | `codepuppy-permissions` | ⑥ | 询问会等用户，批准前不运行。「别的插件不能把询问改成允许」只有引擎侧用例。 |
+| `tool-policy-document` | `codepuppy-permissions` | ⑤ | 桌面按同一格式写整份文档，拒绝重复和坏记录；真实引擎读它，从下一次调用起照它执行，重启后也一样。候选包上没有走过。 |
+| `tool-policy-settings-api` | `codepuppy-permissions` | ⑤ | 候选包上没有走过按工具改策略。 |
+| `adr041-display-snapshot` | `codepuppy-permissions` | ② | 桌面读取快照并核对来源。快照由引擎侧生成，只有引擎侧用例证明它不可变。 |
+| `adr033-receipt-premises` | `codepuppy-permissions` | ⑥ | 候选包上核对过：换一条命令要重新询问，写进引擎库的批准不算数。指纹过期后拒绝执行只有领域用例。 |
 | `adr033-decision-receipt` | `codepuppy-permissions` | ⑥ | 结果未知时重放原决定只在测试引擎上走过。 |
-| `provider-allowlist` | `codepuppy-models` | ⑥ | 候选包上三类允许的来源都能选、能回答。不在名单里的供应商会被挡下，只有引擎侧用例。 |
-| `runtime-plugin-admission` | `codepuppy-extensions` | ③ | 用户授权绑定到来源，崩溃后隔离。求值前的检查点和保留身份保护只有引擎侧用例。 |
-| `chat-install-main-owned` | `codepuppy-extensions` | ⑥ | 候选包上由模型发起，用户在扩展页确认后才写入账本。桌面不应答 `codepuppy.hub.request.request`，所以模型只得到「已提交」。 |
-| `package-disable-pending-mcp-requests` | `codepuppy-extensions` | ③ | 引擎由测试提供，没有在真实引擎上走过。 |
-| `mcp-elicitation-reaches-user` | `codepuppy-extensions` | ⑥ | 候选包上由本机连接器提问，用户在对话里作答。远程连接器和插件钩子的提问没有走过。 |
+| `engine-db-records-not-honoured` | `codepuppy-permissions` | ⑥ | 库里的其他记录只有引擎侧用例。 |
+| `plan-directory-in-engine-data` | `codepuppy-session` | ⑥ | 计划由自动档的对话写出。桌面没有页面能选引擎自带的 plan 代理。 |
 | `adr041-history-display-conversion` | `codepuppy-session` | ② | 原生没有这项转换。以后如果决定迁移旧版历史，要另行实现。 |
 | `l1r-review-turn-supply` | `codepuppy-session` | ③ | 引擎由测试提供，没有在真实引擎上审查过。 |
-| `execution-fence-scope` | `codepuppy-platform` | ⑥ | 候选包上走过批准单个项目外文件夹和 `FullUnsandboxed`。一次批准多个文件夹时全部放行或全部拒绝，只有模块用例。Windows 和 Linux 没有系统级围栏。 |
-| `tool-policy-three-state-ask` | `codepuppy-permissions` | ⑥ | 询问会等用户，批准前不运行。「别的插件不能把询问改成允许」只有引擎侧用例。 |
-| `tool-policy-document` | `codepuppy-permissions` | ③ | 桌面按同一格式写整份文档，拒绝重复和坏记录。没有让真实引擎读过桌面写的文档。 |
-| `adr041-display-snapshot` | `codepuppy-permissions` | ② | 桌面读取快照并核对来源。快照由引擎侧生成，只有引擎侧用例证明它不可变。 |
-| `project-agent-permissions` | `codepuppy-permissions` | ② | 未信任项目的定义不会交给引擎。已信任项目的只读代理不能改文件，只有引擎侧用例。 |
-| `adr033-receipt-premises` | `codepuppy-permissions` | ⑥ | 候选包上核对过：换一条命令要重新询问，写进引擎库的批准不算数。指纹过期后拒绝执行只有领域用例。 |
-| `engine-db-records-not-honoured` | `codepuppy-permissions` | ⑥ | 库里的其他记录只有引擎侧用例。 |
-| `plugin-hook-elicitation` | `codepuppy-extensions` | ③ | 没有由插件钩子发起提问的原生用例。 |
-| `mcp-2026-skills-and-tasks` | `codepuppy-extensions` | ③ | MCP 任务没有原生界面，不能查看或取消。 |
-| `plugin-language-services` | `codepuppy-extensions` | ④ | 用例核对发出的消息，没有让真实语言服务返回过诊断。 |
-| `plan-directory-in-engine-data` | `codepuppy-session` | ⑥ | 计划由自动档的对话写出。桌面没有页面能选引擎自带的 plan 代理。 |
+| `chat-install-main-owned` | `codepuppy-extensions` | ⑥ | 候选包上走过的是改动之前的做法（在扩展页再确认一次），这一版还没有在候选包上走过。 |
 | `project-file-change-events` | `codepuppy-engine` | ③ | 事件由测试引擎发出，没有在真实引擎上走过。 |
+| `project-agent-permissions` | `codepuppy-permissions` | ④ | 项目里代理自定的权限、模型和模式会逐项列给用户，允许后才写进引擎读的信任记录，引擎按项目文件夹认得这条记录。已信任项目的只读代理不能改文件，只有引擎侧用例。 |
+| `provider-allowlist` | `codepuppy-models` | ⑥ | 候选包上三类允许的来源都能选、能回答。不在名单里的供应商会被挡下，只有引擎侧用例。 |
+| `project-opencode-config-trust` | `codepuppy-permissions` | ④ | 项目的连接器在允许后运行、插件在单独确认后运行，已用真实引擎验证。拒绝、读不出配置和重启后不再问，引擎由测试提供。 |
+| `package-disable-pending-mcp-requests` | `codepuppy-extensions` | ③ | 引擎由测试提供，没有在真实引擎上停用过包。 |
+| `plugin-hook-elicitation` | `codepuppy-extensions` | ③ | 没有由插件钩子发起提问的原生用例。 |
+| `plugin-language-services` | `codepuppy-extensions` | ④ | 用例核对发出的消息，没有让真实语言服务返回过诊断。 |
+| `mcp-elicitation-reaches-user` | `codepuppy-extensions` | ⑥ | 候选包上由本机连接器提问，用户在对话里作答。远程连接器和插件钩子的提问没有走过。 |
+| `mcp-oauth-client-and-revocation` | `codepuppy-extensions` | ⑤ | 登录、切换账户和退出都在真实引擎上对着测试服务走过：登记的名字是 Code Puppy，换账户另外登记一次，登好才收回原来的钥匙，退出时先删掉本机的钥匙再请服务收回，服务没有确认时连接器那一行会说明。取消过的登录页回到下一次登录，只有引擎侧用例。没有连过真实的 OAuth 服务，候选包上没有走过。 |
+| `engine-data-config-sovereignty` | `codepuppy-engine` | ⑦ | 没有核对模型请求里带着这些说明。 |
+| `execution-fence-scope` | `codepuppy-platform` | ⑥ | 候选包上走过批准单个项目外文件夹和 `FullUnsandboxed`。一次批准多个文件夹时全部放行或全部拒绝，在候选包的引擎上走过；这一条不在候选验收里，要另外跑。Windows 和 Linux 没有系统级围栏。 |
+| `runtime-plugin-admission` | `codepuppy-extensions` | ③ | 用户授权绑定到来源，崩溃后隔离。求值前的检查点和保留身份保护只有引擎侧用例。 |
+| `mcp-2026-skills-and-tasks` | `codepuppy-extensions` | ③ | MCP 任务只连过测试用的连接器。 |
 | `location-viewed-not-idle` | `codepuppy-engine` | ③ | 引擎由测试提供。没有核对真实引擎因此不回收该目录。 |
 
 <!-- /decisions -->

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::chosen_files;
 use crate::envelope;
 use crate::limits::CheckedLimits;
-use crate::tasks::TaskOrder;
+use crate::tasks::{PreparedTask, TaskOrder};
 use crate::video_archive::{ClipRequest, VideoSource};
 use crate::{DomainError, limits::PayloadRejection};
 
@@ -330,6 +330,16 @@ impl UploadConsentLedger {
     /// Records that the user agreed to dispatch tasks of `project` under `epoch`.
     pub fn grant_project(&mut self, epoch: AccountEpoch, project: ProjectId) {
         self.projects.insert((epoch, project));
+    }
+
+    /// The user sends `task`. What it has of a project they chose with the folder of that project, and with that press they
+    /// agreed for the project, under the account the task is of. Nobody asks them beside it. Returns all they agreed to by
+    /// then, which is what the task is sent with.
+    pub fn agree(&mut self, task: &PreparedTask) -> Self {
+        if let Some(project) = task.project() {
+            self.grant_project(task.epoch(), project.clone());
+        }
+        self.clone()
     }
 
     /// Forgets every consent given under another epoch.

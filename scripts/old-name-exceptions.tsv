@@ -956,3 +956,5 @@ scripts/native-package/verify-candidate.ts	code-puppy	1	user-content	用户默�
 scripts/native-package/verify-coexistence.ts	ALPHA_ENV:	1	external-anchor	旧端自己的构建入口(packages/ui-mac/scripts/main-build-contract.ts)只认这个变量名,并存验证按它的原名传入。
 scripts/native-package/verify-coexistence.ts	Support/alpha-code-state/env	1	historical	机主电脑上已装旧端写下的状态目录;并存验证只读它,用来证明没有被改动。
 scripts/native-package/verify-coexistence.ts	alpha.jsonc	1	historical	机主电脑上已装旧端写下的配置文件名;并存验证只读它,用来证明没有被改动。
+packages/ext/src/plugin-fanout.ts	alpha-work	2	external-anchor	alpha-work#366 是真实的外部工单号；两处注释说明为什么接住项目插件的抛错，改写会指错工单。
+scripts/native-sdk-probe/live/packaged.ts	packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json	1	external-anchor	alpha-work#366: vendored 契约包的真实路径，目录名是上游仓库名；改写会读不到平台模型清单样本。

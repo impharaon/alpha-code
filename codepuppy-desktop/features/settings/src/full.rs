@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{CodePuppySettings, MemorySettings};
 use codepuppy_ui::components::{Banner, Button, InlineNotice, PageScaffold, Picture, SaveStatus, SettingRow, Stack};
@@ -17,8 +18,9 @@ use codepuppy_ui::{
 use crate::allowed::{AllowedView, SitesView};
 use crate::sections::{
     AlertKind, ComponentId, ComponentView, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_INJECT_KEY,
-    MEMORY_LIMIT_KEY, MEMORY_MAX_ITEMS, OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording, StartedView, StorageView,
-    TABS_KEY, VersionView, listed_commands, saving_rows, shortcut_field_key,
+    MEMORY_LIMIT_KEY, MEMORY_MAX_ITEMS, MemoryScopeView, MemoryView, OPEN_FILES_WITH_KEY, ProblemView,
+    ShortcutRecording, StartedView, StorageView, TABS_KEY, VersionView, listed_commands, saving_rows,
+    shortcut_field_key,
 };
 use crate::tool_rules::{ToolsAction, ToolsView};
 use crate::{DocumentHealth, SettingsSectionTab};
@@ -31,73 +33,33 @@ const RELOAD: &str = "settings.reload";
 /// focus; what is typed stays the window's own draft until it is saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SettingsTextField {
-    /// The memory projection; its draft belongs to the memory editor, not to this page.
-    Memory,
+    /// The title and the text of the memory in the dialog.
+    MemoryTitle,
+    MemoryBody,
     /// The user capability document (`config.jsonc`), edited as the text it is.
     Capability,
 }
 
 impl SettingsTextField {
-    pub const ALL: [SettingsTextField; 2] = [SettingsTextField::Memory, SettingsTextField::Capability];
+    pub const ALL: [SettingsTextField; 3] = [Self::MemoryTitle, Self::MemoryBody, Self::Capability];
 
     /// Key of the field's text box.
     pub const fn key(self) -> &'static str {
         match self {
-            Self::Memory => "settings/memory-text",
+            Self::MemoryTitle => "settings/memory-title",
+            Self::MemoryBody => "settings/memory-body",
             Self::Capability => "settings/capability-text",
         }
+    }
+
+    /// Whether Return starts a new line in it.
+    pub const fn is_multiline(self) -> bool {
+        !matches!(self, Self::MemoryTitle)
     }
 
     /// The field whose text box is keyed `key`.
     pub fn from_key(key: &str) -> Option<SettingsTextField> {
         Self::ALL.into_iter().find(|field| field.key() == key)
-    }
-}
-
-/// Whether the memory projection shown matches what conversations receive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MemoryProjectionStatus {
-    Synced,
-    /// An edit is being written.
-    Pending,
-    /// The memory changed elsewhere since it was shown; saving would overwrite that change.
-    Conflict,
-    /// The last edit was not written, for this reason. The text is still the window's.
-    NotSaved(Message),
-    /// It cannot be read, for this reason.
-    Unavailable(Message),
-}
-
-/// An agent-proposed memory waiting for the user (never part of the editable text).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MemoryCandidateView {
-    /// The entry's identity in the memory file.
-    pub id: String,
-    pub text: String,
-}
-
-/// The memory projection as the memory domain publishes it, with the window's draft of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MemoryProjectionView {
-    pub status: MemoryProjectionStatus,
-    /// The text shown and edited (the window's draft once the user types).
-    pub text: String,
-    /// Candidates the user may confirm or dismiss, in stored order.
-    pub candidates: Vec<MemoryCandidateView>,
-}
-
-impl MemoryProjectionView {
-    pub(crate) const fn message(&self) -> Message {
-        match self.status {
-            MemoryProjectionStatus::Synced => Message::SettingsMemorySynced,
-            MemoryProjectionStatus::Pending => Message::SettingsMemoryPending,
-            MemoryProjectionStatus::Conflict => Message::SettingsMemoryConflict,
-            MemoryProjectionStatus::NotSaved(reason) | MemoryProjectionStatus::Unavailable(reason) => reason,
-        }
-    }
-
-    pub(crate) const fn can_save(&self) -> bool {
-        matches!(self.status, MemoryProjectionStatus::Synced | MemoryProjectionStatus::NotSaved(_))
     }
 }
 
@@ -205,7 +167,7 @@ pub struct ViewProps {
     pub language: Locale,
     /// The editors of this computer, and after them the one that is chosen when it is not there any more.
     pub editors: Vec<EditorChoice>,
-    pub memory: MemoryProjectionView,
+    pub memory: MemoryView,
     /// The capability document; `None` until it was read, or where no editor of it is connected.
     pub capability: Option<CapabilityDocumentView>,
     /// Every tool with its rule.
@@ -247,7 +209,8 @@ impl ViewProps {
     /// The text `field` shows: the window's draft, else what is stored.
     pub fn field_text(&self, field: SettingsTextField) -> Option<String> {
         match field {
-            SettingsTextField::Memory => Some(self.memory.text.clone()),
+            SettingsTextField::MemoryTitle => self.memory.draft.as_ref().map(|draft| draft.title.clone()),
+            SettingsTextField::MemoryBody => self.memory.draft.as_ref().map(|draft| draft.body.clone()),
             SettingsTextField::Capability => self.capability.as_ref().map(|document| document.text.clone()),
         }
     }
@@ -255,7 +218,9 @@ impl ViewProps {
     /// Whether `field` takes typing now.
     pub fn editable(&self, field: SettingsTextField) -> bool {
         match field {
-            SettingsTextField::Memory => !matches!(self.memory.status, MemoryProjectionStatus::Unavailable(_)),
+            SettingsTextField::MemoryTitle | SettingsTextField::MemoryBody => {
+                self.memory.draft.as_ref().is_some_and(|draft| !draft.is_saving)
+            }
             // What is being written is what the window shows until the write lands.
             SettingsTextField::Capability => self.capability.as_ref().is_some_and(|document| {
                 matches!(document.status, CapabilityDocumentStatus::Stored | CapabilityDocumentStatus::Edited)
@@ -295,14 +260,32 @@ pub enum FeatureAction {
     ResetKeybinds,
     SetMemoryInject(bool),
     SetMemoryMaxItems(u32),
-    /// Write the shown memory text.
-    SaveMemory(String),
-    /// Throw away the draft and show the memory as it is now.
-    ReloadMemory,
-    /// The user confirms the candidate with this identity: it enters conversations from now on.
-    ConfirmMemoryCandidate(String),
-    /// The user dismisses the candidate with this identity: it is deleted (ADR-025#workspace).
-    DismissMemoryCandidate(String),
+    /// Opens the folder the files of the memories are in.
+    OpenMemoryFolder,
+    /// Goes to the first memory that waits for the user.
+    ReviewMemories,
+    /// Lists only what the chats of the project use, or everything.
+    ListMemories {
+        of_project: bool,
+    },
+    AddMemory,
+    /// Opens the memory in this file to be changed.
+    EditMemory(String),
+    /// Which chats use the memory in the dialog.
+    GiveMemoryTo(MemoryScopeView),
+    SaveMemory,
+    /// Leaves the memory in the dialog as it is stored.
+    CloseMemory,
+    /// The user confirms a proposal as it was shown: chats use it from now on.
+    ConfirmMemory {
+        file: String,
+        shown: RevisionToken,
+    },
+    /// The user deletes a memory as it was shown.
+    DeleteMemory {
+        file: String,
+        shown: RevisionToken,
+    },
     SetNotification(AlertKind, bool),
     SetSoundEnabled(AlertKind, bool),
     SetSound(AlertKind, String),
@@ -359,10 +342,16 @@ impl FeatureAction {
             | Self::ResetKeybinds
             | Self::SetMemoryInject(_)
             | Self::SetMemoryMaxItems(_)
-            | Self::SaveMemory(_)
-            | Self::ReloadMemory
-            | Self::ConfirmMemoryCandidate(_)
-            | Self::DismissMemoryCandidate(_)
+            | Self::OpenMemoryFolder
+            | Self::ReviewMemories
+            | Self::ListMemories { .. }
+            | Self::AddMemory
+            | Self::EditMemory(_)
+            | Self::GiveMemoryTo(_)
+            | Self::SaveMemory
+            | Self::CloseMemory
+            | Self::ConfirmMemory { .. }
+            | Self::DeleteMemory { .. }
             | Self::SetNotification(..)
             | Self::SetSoundEnabled(..)
             | Self::SetSound(..)
@@ -460,10 +449,16 @@ impl FeatureAction {
             | Self::RecordShortcut(_)
             | Self::TrySound(_)
             | Self::SetMemoryMaxItems(_)
-            | Self::SaveMemory(_)
-            | Self::ReloadMemory
-            | Self::ConfirmMemoryCandidate(_)
-            | Self::DismissMemoryCandidate(_)
+            | Self::OpenMemoryFolder
+            | Self::ReviewMemories
+            | Self::ListMemories { .. }
+            | Self::AddMemory
+            | Self::EditMemory(_)
+            | Self::GiveMemoryTo(_)
+            | Self::SaveMemory
+            | Self::CloseMemory
+            | Self::ConfirmMemory { .. }
+            | Self::DeleteMemory { .. }
             | Self::SaveCapability(_)
             | Self::Tools(_)
             | Self::OpenCapabilityFile

@@ -1,0 +1,221 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "checkedAt": "2026-12-30T01:22:20.360Z",
+  "machine": {
+    "platform": "macOS-arm64",
+    "model": "Mac16,11",
+    "chip": "Apple M4 Pro",
+    "cores": 14,
+    "memoryBytes": 51539607552,
+    "macOS": "26.3.1",
+    "kernel": "25.3.0",
+    "power": "AC Power",
+    "loadAverage": [
+      4.03,
+      3.41,
+      3.09
+    ]
+  },
+  "candidate": {
+    "schemaVersion": 1,
+    "platform": "macOS-arm64",
+    "channel": "prod",
+    "version": "0.4.0",
+    "buildId": "native267",
+    "sdkMode": "ts",
+    "bundleId": "com.tide.codepuppy",
+    "sourceCommit": "d50925792018cf75a2d7de13389661e208b31524",
+    "modified": [],
+    "node": "24.24.0",
+    "engine": "2.6.7",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "bun": "1.4.4",
+    "desktopBytes": 83859792,
+    "bundleBytes": 647683642,
+    "files": 7281,
+    "bundleSha256": "46198a41fb890d98c042f221f6f3b536fc876e36afa59d4ebff0f101d6074179",
+    "sbom": {
+      "components": 7720,
+      "sha256": "90bb7609f463e6a6a9755cded378c01c2e8382a2bb8d4b74e9dc7a0ae4ce73a5"
+    },
+    "manifest": {
+      "keyId": "a647f6be0ce3421513c04e8b4df9bee3629409b6e9db7eafcfe46cf7be1d8289",
+      "testKey": true
+    },
+    "macSigning": {
+      "signed": false,
+      "identity": null,
+      "teamId": null,
+      "notarized": false,
+      "stapled": false
+    },
+    "productTrees": {
+      "codepuppy-desktop": "c0d3cb1f9eb7df5fc610afd64f1f9677aa5aa362",
+      "packages": "ce50da93c1579768a11270a3142ae0b32e3359bc",
+      "patches": "f4325199588b3f8154322ba91f9ea45298ebd25e",
+      "scripts/native-package": "e71847175c04f33eef7560da213960faf3bb3798",
+      "scripts/native-architecture/baseline": "383457731bb2a2612d67ca8de945008b5e9ed1b6",
+      "scripts/north-star-guard.sh": "e085be3d097f762970d8a657382d00efbae83d69",
+      "scripts/test-isolation": "c3c62109c45158aa96467fe192c74bb00167152e",
+      "bun.lock": "72f8fefb6e1457d7e9916954ee1651a8d5340148",
+      "package.json": "cb7a9c688166f8270df40856582edaf5373bc7fd"
+    },
+    "changedInputs": []
+  },
+  "cases": {
+    "codepuppy-desktop/tests/scenarios/packaged_services.rs::a_connector_of_the_catalogue_starts_without_any_tool_of_the_computer": "ok",
+    "codepuppy-desktop/tests/scenarios/packaged_services.rs::the_code_of_a_plugin_runs_with_the_packages_it_asks_npm_for": "ok",
+    "codepuppy-desktop/tests/scenarios/packaged_services.rs::an_installation_an_extension_declares_runs_on_the_programs_of_the_application": "ok",
+    "codepuppy-desktop/tests/scenarios/packaged_services.rs::a_connector_in_a_container_is_used_whenever_docker_is_there": "ok",
+    "codepuppy-desktop/tests/scenarios/packaged_services.rs::a_connector_of_an_application_reaches_it_wherever_it_listens": "ok",
+    "codepuppy-desktop/tests/scenarios/packaged_services.rs::the_connectors_of_the_application_run_once_they_are_used": "ok",
+    "codepuppy-desktop/tests/scenarios/packaged_services.rs::documents_are_read_and_changed_in_a_chat": "ok",
+    "codepuppy-desktop/tests/scenarios/packaged_services.rs::a_document_is_made_drawn_and_looked_at_in_a_chat": "ok",
+    "codepuppy-desktop/tests/scenarios/packaged_services.rs::a_video_is_understood_on_this_computer": "ok",
+    "codepuppy-desktop/tests/scenarios/packaged_services.rs::the_computer_driver_says_what_it_lacks_and_asks_nobody": "ok"
+  },
+  "shown": {
+    "a_connector_of_the_catalogue_starts_without_any_tool_of_the_computer": "npx and uvx each fetch a connector of the catalogue and start it with the Node of the application and the Python it brings",
+    "the_code_of_a_plugin_runs_with_the_packages_it_asks_npm_for": "a plugin from a folder whose code needs a package of npm, and that one another, is installed on the page and its code runs in the engine",
+    "an_installation_an_extension_declares_runs_on_the_programs_of_the_application": "an installation that an extension declares with npx or uvx runs outside the fence, on the same Node and a Python of its own",
+    "a_connector_in_a_container_is_used_whenever_docker_is_there": "a connector that is an image is made in a container outside the fence, used, ended when it is switched off, and comes back by itself once Docker is there again",
+    "a_connector_of_an_application_reaches_it_wherever_it_listens": "a connector of an application of this computer is let to where that application listens now and to no other program, also after the application was opened again somewhere else",
+    "the_connectors_of_the_application_run_once_they_are_used": "all six connectors of the application can be used while none of them runs, and a call to one starts that one alone",
+    "documents_are_read_and_changed_in_a_chat": "a Word document is read, and a workbook is changed and read again",
+    "a_document_is_made_drawn_and_looked_at_in_a_chat": "a Word document is made with what the application brings, drawn by LibreOffice inside the fence and checked in the same chat once that is ready; a workbook is calculated",
+    "a_video_is_understood_on_this_computer": "what two people say in a video is written down, and what one of its pictures says is read",
+    "the_computer_driver_says_what_it_lacks_and_asks_nobody": "the driver starts when it is used, says that macOS does not allow it anything, and macOS asks nothing"
+  },
+  "pinnedFiles": [
+    {
+      "id": "speech-model/any/whisper-tiny-lid",
+      "sha256": "c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1"
+    },
+    {
+      "id": "speech-model/any/silero-vad",
+      "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+    },
+    {
+      "id": "speech-model/any/sensevoice-2024-07-17-int8",
+      "sha256": "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e"
+    },
+    {
+      "id": "speech-model/any/pyannote-segmentation-3-0",
+      "sha256": "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488"
+    },
+    {
+      "id": "speech-model/any/3dspeaker-eres2net-base",
+      "sha256": "f1ee61be04000b50392a63442e5dd9feaea7e81dddd494d3647cf1c3d88a1498"
+    },
+    {
+      "id": "ffmpeg/darwin-arm64/9.1-openh264-2.7.0-dav1d-1.5.3",
+      "sha256": "f3b4b956ccd84f0415f1e1cece5b18cc336e95fa345507f92b14fa345bdf4288"
+    },
+    {
+      "id": "python/darwin-arm64/3.12.16-20261124",
+      "sha256": "9d6d9d0d85feda3f9cb4eb3e048f0fed21ed280feda087927eaa4fbc7124826f"
+    },
+    {
+      "id": "libreoffice/darwin-arm64/26.8.3",
+      "sha256": "de943203795e5057785f65515063e2db5eb60b0bb6d8e2534fec59e5cc5fb988"
+    }
+  ],
+  "scenes": {
+    "test": "codepuppy-desktop/tests/scenarios/packaged_services.rs",
+    "testProgramSha256": "4a1d3272af165d211a65c3b25ed1e880bb69791843a8a451bc2ee9ae47e43808",
+    "exit": 0,
+    "seconds": 199.8,
+    "environment": [
+      "CFFIXED_USER_HOME",
+      "CODEPUPPY_CANDIDATE_APP",
+      "CODEPUPPY_PINNED_FILES",
+      "HOME",
+      "PATH",
+      "TMPDIR"
+    ],
+    "programs": [
+      "(python3.12)",
+      "/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/connector-launchers/uv/uv",
+      "/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/cua-driver/cua-driver",
+      "/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/node/bin/node",
+      "/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/office-runtime/bin/python3",
+      "/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/office-runtime/bin/python3.11",
+      "/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/video-mcp/helpers/vision",
+      "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild",
+      "/System/Library/PrivateFrameworks/DiskImages.framework/Resources/diskimages-helper",
+      "/bin/sh",
+      "/runner/packaged_services",
+      "/tmp/cp-t05-49819-3-launchers/data/package-managers/uv/python/cpython-3.12.16-macos-aarch64-none/bin/python3.12",
+      "/tmp/cp-t05-49819-3-launchers/data/runtimes/connector-runtime/prepared/1be5a0fa948439b3d326b90b577458d54a3f483b5aa3fbc865ff5f5a725dabda/uv/tools/mcp-server-fetch/bin/python",
+      "/tmp/cp-t05-49819-4-document/data/runtimes/document-runtime/libreoffice/.staging-b62bf36bdcebdcad9a19e2e547862b17/LibreOffice/Contents/MacOS/soffice",
+      "/tmp/cp-t05-49819-4-document/data/runtimes/document-runtime/libreoffice/darwin-arm64/26.8.3/LibreOffice/Contents/MacOS/soffice",
+      "/tmp/cp-t05-49819-5-video/data/runtimes/connector-runtime/assets/ffmpeg/darwin-arm64/9.1-openh264-2.7.0-dav1d-1.5.3/122a053e911f79ac43cf9207a8ac86c64c31450c616d1a2001f5657345a2bd57/ffmpeg/bin/ffmpeg",
+      "/tmp/cp-t05-49819-5-video/data/runtimes/connector-runtime/assets/ffmpeg/darwin-arm64/9.1-openh264-2.7.0-dav1d-1.5.3/122a053e911f79ac43cf9207a8ac86c64c31450c616d1a2001f5657345a2bd57/ffmpeg/bin/ffprobe",
+      "/tmp/cp-t05-49819-5-video/home/code-puppy/../made/ffmpeg/bin/ffmpeg",
+      "/tmp/cp-t05-49819-6-addon-runners/own/python/cpython-3.12.16-macos-aarch64-none/bin/python3.12",
+      "/usr/bin/cc",
+      "/usr/bin/ditto",
+      "/usr/bin/env",
+      "/usr/bin/hdiutil",
+      "/usr/bin/open",
+      "/usr/bin/openssl",
+      "/usr/bin/tar",
+      "install_name_tool",
+      "npm",
+      "npm exec sketchpad-addon install /tmp/cp-t05-49819-6-addon-runners/home/Sketchpad/My Add-ons/npx",
+      "npm install @modelcontextprotocol/server-filesystem@2026.1.14"
+    ],
+    "samples": 1488,
+    "openedFiles": 1173,
+    "openedOutsideItsOwnFolder": [
+      "/",
+      "/Applications/Xcode.app/Contents",
+      "/Library/Preferences/Logging",
+      "/System/Library/AssetsV2",
+      "/System/Library/CoreServices",
+      "/System/Library/Extensions",
+      "/System/Library/Fonts",
+      "/System/Library/Frameworks",
+      "/System/Library/Keyboard Layouts",
+      "/System/Library/PrivateFrameworks",
+      "/Users/Shared/cp-t05-49819-1-docker",
+      "/bin/sh",
+      "/dev/null",
+      "/private/tmp/cp-cua-7c489720e14c23df",
+      "/private/var/db",
+      "/private/var/folders",
+      "/tmp/OSL_PIPE_501_SingleOfficeIPC_84c5fd1edbca228a832b3bebe571c47",
+      "/tmp/OSL_PIPE_501_SingleOfficeIPC_b86df858bacd2508018865fe03f2f76",
+      "/tmp/OSL_PIPE_501_SingleOfficeIPC_d4e9fab6c9c04ddbcd7f2aeacbfcae",
+      "/tmp/codepuppy-501/589b8146940220bc580bc1f04e9a4f5b.sock",
+      "/tmp/codepuppy-501/74f6627541b21f3783c4c222b4316aeb.sock",
+      "/tmp/codepuppy-501/9764bfa5735d4af0f9269eea9cef47a7.sock",
+      "/tmp/codepuppy-501/a239c1cef3c53276c2a69fc5114172fa.sock",
+      "/tmp/codepuppy-501/cba8879a5604b77788f82b1e5ab6fed5.sock",
+      "/tmp/codepuppy-501/cc1b9f1a6163f8c1cf03dc37f7d58136.sock",
+      "/tmp/codepuppy-501/ec2857a8ceb91705a561a52794256f74.sock",
+      "/tmp/codepuppy-501/eeec3c9cfc53d8d6c8d7393e5871fda8.sock",
+      "/tmp/codepuppy-501/f74e1a3555f4dda8f8d3fc2e90ecb1c0.sock",
+      "/usr/bin/bsdtar",
+      "/usr/bin/ditto",
+      "/usr/bin/env",
+      "/usr/bin/hdiutil",
+      "/usr/lib/dyld",
+      "/usr/lib/libobjc-trampolines.dylib",
+      "/usr/share/icu",
+      "/usr/share/langid",
+      "/usr/share/locale",
+      "/usr/share/tokenizer"
+    ],
+    "developerFiles": 0,
+    "electronFiles": 0,
+    "ownedChildrenAfterExit": 0
+  },
+  "notShown": [
+    "a registry of connectors or of packages itself: a server on this computer stands for npm and PyPI and hands out what was made for the run",
+    "a real Docker and an application of the user: a socket of the run plays Docker, and the application is a small one made for it",
+    "that a pinned file is downloaded: it lies in the data root before the first use",
+    "a press or a key of the driver of the computer: macOS has not allowed it to look or to press, and is not asked"
+  ]
+}

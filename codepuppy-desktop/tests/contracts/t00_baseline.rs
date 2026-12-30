@@ -217,7 +217,6 @@ fn baseline_layout_has_68_keys_matching_policy_typescript_and_storage() {
         "cloudState",
         "drafts",
         "fileCommits",
-        "memory",
         "signedOut",
         "unsavedFiles",
     ]);

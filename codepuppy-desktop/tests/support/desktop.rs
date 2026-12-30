@@ -2,7 +2,7 @@
 //! ports, catalog facts and headless Rune helpers. Each test binary uses part of it.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,7 +30,7 @@ use codepuppy_models::{
 };
 use codepuppy_permissions::directory_fence::{DirectoryTargets, ProtectedRoots};
 use codepuppy_platform::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
-use codepuppy_session::{PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome};
+use codepuppy_session::{PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome, WaitsThere};
 use codepuppy_ui::components::Component;
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
@@ -153,6 +153,15 @@ pub fn write(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
+/// Puts the memory `id` of the user into `folder`, their own one, as 0.3.10 writes it, and returns its file. `scope` is
+/// `user-private`, `project:<directory>` or `unassigned`; `state` is `active` or `candidate`.
+pub fn write_memory(folder: &Path, id: &str, title: &str, [scope, state]: [&str; 2], body: &str) -> PathBuf {
+    let file = folder.join("Memory").join(format!("{id}.md"));
+    let head = format!("---\nid: {id}\ntitle: {title}\nscope: {scope}\nstate: {state}\n---\n");
+    write(&file, format!("{head}{body}\n").as_bytes());
+    file
+}
+
 /// Leaves `models` in the data root of `composition` as what an engine registered. For a host without an
 /// engine of its own, which does not ask what it registered them for. The application leaves its own.
 pub fn write_engine_models(composition: &Composition, models: &[(&str, &str)]) {
@@ -251,6 +260,8 @@ pub struct ScriptedTransport {
     pub queued_probes: Mutex<VecDeque<QueuedProbe>>,
     pub submitted: Mutex<Vec<PromptSubmissionSnapshot>>,
     pub probed: Mutex<Vec<(SessionId, MessageId)>>,
+    /// What it answered that it let go of. It has nothing of that where no answer is scripted.
+    pub let_go: Mutex<BTreeSet<MessageId>>,
     /// While set, every submission waits its turn here before it is answered.
     pub gate: Mutex<Option<Arc<StepGate>>>,
     /// While set, every probe waits its turn here before it is answered.
@@ -298,6 +309,7 @@ pub fn ambiguous(cause: AmbiguousCause) -> PromptAdmission {
 impl PromptTransportPort for ScriptedTransport {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
         self.submitted.lock().unwrap().push(submission.clone());
+        self.let_go.lock().unwrap().remove(&submission.message_id);
         let gate = self.gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.pass();
@@ -315,7 +327,9 @@ impl PromptReconcilePort for ScriptedTransport {
         if let Some(gate) = gate {
             gate.pass();
         }
-        self.probes.lock().unwrap().pop_front().unwrap_or(ReconcileOutcome::StillUnknown)
+        let is_out = self.let_go.lock().unwrap().contains(message);
+        let unscripted = if is_out { ReconcileOutcome::Absent } else { ReconcileOutcome::StillUnknown };
+        self.probes.lock().unwrap().pop_front().unwrap_or(unscripted)
     }
 
     fn probe_queued(&self, session: &SessionId, message: &MessageId) -> QueuedProbe {
@@ -333,6 +347,10 @@ impl PromptReconcilePort for ScriptedTransport {
             ReconcileOutcome::Accepted => QueuedProbe::Delivered,
             ReconcileOutcome::StillUnknown => QueuedProbe::StillUnknown,
         }
+    }
+
+    fn in_queue(&self, _: &SessionId) -> Option<Vec<WaitsThere>> {
+        Some(Vec::new())
     }
 }
 

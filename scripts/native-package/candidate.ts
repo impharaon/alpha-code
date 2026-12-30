@@ -71,6 +71,8 @@ export const SERVICE_PROGRAMS = {
 } as const
 /** The text that names whose work is carried, where an application shows it. */
 export const NOTICE_FILE = "NOTICE.txt"
+/** The heading of the part of it about the desktop program, which `notices.ts` adds to what this repository says of the rest. */
+export const PROGRAM_NOTICES = "The desktop program and the Rust crates it is made of"
 
 /** The one native module the Rust AI SDK comes in, by its place in a packaged engine: its loader opens it beside `engine.mjs`. */
 export const RUST_SDK_MODULE = `assets/${classes.engineNative.candidatePackage}.node`
@@ -241,6 +243,10 @@ export function identityProblems(channel: Channel, bundle: string, plist: string
 
 /** The version as an `Info.plist` gives it, which takes numbers only. */
 export const bundleVersion = (version: string) => version.split("-")[0]!
+
+/** Why the text `notice` of an application does not say what its program is made of. */
+export const noticeProblems = (notice: string) =>
+  notice.includes(`\n${PROGRAM_NOTICES}\n`) ? [] : [`Contents/Resources/${NOTICE_FILE}: names no crate of the program`]
 
 /** Everything that says which version a candidate is. */
 export interface SaidVersions {

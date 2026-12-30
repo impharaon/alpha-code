@@ -258,8 +258,10 @@ fn a_task_is_listed_while_it_goes_on_and_ten_minutes_after() {
         task("fetching", JobPhase::Completed, Some(Delivery::Fetching), 0, Some(now - 20 * minute)),
         task("failed", JobPhase::Failed, None, 0, Some(now - minute)),
     ];
-    let left: Vec<_> =
-        listed(runs, at(now)).into_iter().map(|(run, it)| (run.request_id.as_str().to_owned(), it)).collect();
+    let left: Vec<_> = listed(runs, at(now), |_| false)
+        .into_iter()
+        .map(|(run, it)| (run.request_id.as_str().to_owned(), it))
+        .collect();
     let right = [
         ("fetching", Standing::Running),
         ("later", Standing::Running),
@@ -267,6 +269,27 @@ fn a_task_is_listed_while_it_goes_on_and_ten_minutes_after() {
         ("done", Standing::Done),
     ];
     assert_eq!(left, right.map(|(id, standing)| (id.to_owned(), standing)));
+}
+
+/// Whoever told the cloud to stop a task sees at once that it was heard here, and cannot tell it a second time.
+#[test]
+fn a_task_that_was_told_to_stop_waits_for_that_in_the_list() {
+    use codepuppy_contracts::primitives::UtcTimestamp;
+
+    let now = UtcTimestamp::from_epoch_millis(0);
+    let stands = |phase, asked: &str| {
+        let listed = listed(vec![a_run(phase)], now, |job| job.as_str() == asked);
+        listed.iter().map(|(run, standing)| (*standing, run.may_be_stopped())).collect::<Vec<_>>()
+    };
+    for (phase, before, after) in [
+        (JobPhase::Queued, Standing::Waiting, Standing::Waiting),
+        (JobPhase::Running, Standing::Running, Standing::Waiting),
+        (JobPhase::Blocked, Standing::Blocked, Standing::Waiting),
+    ] {
+        assert_eq!(stands(RunPhase::Job(phase), "job_2"), [(before, true)], "{phase:?}");
+        assert_eq!(stands(RunPhase::Job(phase), "job_1"), [(after, false)], "{phase:?}");
+    }
+    assert_eq!(stands(RunPhase::Job(JobPhase::Cancelled), "job_1"), [(Standing::Cancelled, false)]);
 }
 
 /// Each state of a job and of its files means one thing to the user (`cloudRunActivity`), and only what the cloud still
@@ -296,7 +319,7 @@ fn how_a_run_stands_is_read_off_its_job_and_its_files() {
     }
 }
 
-fn a_run(phase: RunPhase) -> RunActivity {
+pub(super) fn a_run(phase: RunPhase) -> RunActivity {
     use codepuppy_contracts::entities::RequestId;
     use codepuppy_contracts::primitives::UtcTimestamp;
 

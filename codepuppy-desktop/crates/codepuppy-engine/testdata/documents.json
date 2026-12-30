@@ -355,6 +355,58 @@
         "detail": "the page changed"
       }
     },
+    "changed-meanwhile": {
+      "type": "codepuppy.document.host.reply",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "ok": true,
+      "value": {
+        "status": "failed",
+        "code": "source-changed",
+        "detail": "the page changed",
+        "artifact": {
+          "checkId": "chk_1",
+          "kind": "design",
+          "sourcePath": "/u/repo/poster.html",
+          "sourceSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "artifactPath": "/u/repo/poster.png",
+          "artifactSha256": "2222222222222222222222222222222222222222222222222222222222222222"
+        }
+      }
+    },
+    "rendered": {
+      "type": "codepuppy.document.host.reply",
+      "id": 7,
+      "sidecarGeneration": 1,
+      "ok": true,
+      "value": {
+        "status": "rendered",
+        "receipt": {
+          "checkId": "chk_1",
+          "kind": "design",
+          "sourcePath": "/u/repo/poster.html",
+          "sourceSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "artifactPath": "/u/repo/poster.png",
+          "artifactSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "id": "job",
+          "revision": 0,
+          "renderer": "webkit",
+          "rendererVersion": "621.1",
+          "pages": [
+            {
+              "number": 1,
+              "path": "/u/repo/.document-output/chk_1/0/job/1.png",
+              "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+              "width": 320,
+              "height": 200
+            }
+          ],
+          "pageCount": 1,
+          "template": null,
+          "diagnostics": ["external reference blocked: https:"]
+        }
+      }
+    },
     "refused": {
       "type": "codepuppy.document.host.reply",
       "id": 7,

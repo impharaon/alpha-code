@@ -660,15 +660,17 @@ impl PreviewPaneView {
         self.file.as_ref().filter(|_| matches!(self.state, Gone | NoPermission | NotConverted | Failed))
     }
 
-    /// Whether it shows a picture that can be copied.
+    /// Whether a picture is seen in it, which can be copied then: one that is drawn here, or in the native view.
     const fn has_picture(&self) -> bool {
-        matches!(
-            &self.state,
-            PreviewPaneState::Ready {
-                body: PreviewBodyView::Image(ImageView { picture: PictureView::Drawn { .. }, .. }),
-                ..
+        match &self.state {
+            PreviewPaneState::Ready { body: PreviewBodyView::Image(shown), .. } => {
+                matches!(shown.picture, PictureView::Drawn { .. })
             }
-        )
+            PreviewPaneState::Ready { format: PreviewFormat::Image, body: PreviewBodyView::NativeSurface, .. } => {
+                !self.laying_out
+            }
+            _ => false,
+        }
     }
 
     /// The step `command` asks for, when there is one from here.
@@ -871,6 +873,11 @@ pub struct ViewProps {
     /// The Finder shows the files of this computer.
     pub has_finder: bool,
     pub preview: PreviewPaneView,
+    /// Where the versions of a conflict lie that did not go into the file the preview shows.
+    pub beside: Vec<String>,
+    /// What is said of each version a save took the place of while another program could still write into it, with where
+    /// it lies.
+    pub still_open: Vec<String>,
     /// A text in Markdown is shown as it is written.
     pub shows_source: bool,
     pub edit: FileEdit,
@@ -907,6 +914,8 @@ impl ViewProps {
             folders: Vec::new(),
             has_finder: false,
             preview: PreviewPaneView::default(),
+            beside: Vec::new(),
+            still_open: Vec::new(),
             shows_source: false,
             edit: FileEdit::default(),
             draft: None,

@@ -21,6 +21,10 @@ export type McpTaskView = {
     artifacts?: { name: string; uri: string }[]
   }
   inputError?: string
+  /** The server has no such task any more; what became of it is not known. Its status is `failed`. */
+  lost?: true
+  /** How often the server refused to cancel the task although it has it. The task goes on; it can be asked for again. */
+  cancelRefusals?: number
 }
 /** The view an App request comes from: the card that opened it, in its session (§4.5). */
 export type McpAppCallOwner = { serverKey: string; sessionID: string; toolCallID: string }
@@ -36,6 +40,8 @@ export type McpUiResourceRead = {
 /** One Location's MCP surface for the desktop host. Every call is bound to a connection this Location owns. */
 export interface McpLocationRuntime {
   readonly directory: string
+  /** Whether the service of this server confirmed that it took back what the last sign-out logged out of. */
+  isTakenBack(server: string): Promise<boolean>
   readonly tasks: {
     list(sessionID: string): Promise<McpTaskView[]>
     /** Accepted is not ended: the card keeps following the task until the server reports its terminal status. */

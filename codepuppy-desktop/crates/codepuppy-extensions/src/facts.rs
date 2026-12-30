@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::admission::{self, LedgerEntryKind};
 use crate::connector_tools::{self, DeclaredTool, OfferedTool, ToolPresentation, ToolTexts};
 use crate::conversion::frontmatter::frontmatter;
+use crate::programs::needs_document_runtime;
 use crate::provenance::Provenance;
 
 /// How far the publisher stands behind a package.
@@ -112,6 +113,8 @@ pub struct PackageFacts {
     pub licence: String,
     /// The programs it needs on this computer.
     pub programs: Vec<String>,
+    /// It works with the document runtime this app comes with.
+    pub needs_document_runtime: bool,
     /// The tools it says it brings; which it really has shows once it is connected.
     pub tools: Vec<String>,
     tool_texts: ToolTexts,
@@ -260,6 +263,7 @@ impl PackageFacts {
             category: string(of("/presentation/category")),
             licence: string(of("/presentation/license")),
             programs: programs.split([',', ' ']).filter(|name| !name.is_empty()).map(str::to_owned).collect(),
+            needs_document_runtime: needs_document_runtime(value),
             tools: strings(of("/presentation/tools")),
             tool_texts: connector_tools::texts(value),
             keys: list(of("/secrets")).map(|need| string(need.get("label"))).collect(),
@@ -274,6 +278,12 @@ impl PackageFacts {
         let connector = self.components.iter().find(|own| own.id == part);
         let declared = connector.and_then(|own| own.tools.iter().find(|tool| tool.name == offered.name));
         offered.presented(declared, self.tool_texts.get(language).and_then(|texts| texts.get(offered.name)))
+    }
+
+    /// What the skill is called that an agent of it names as `name`.
+    pub fn skill_title<'a>(&'a self, name: &'a str) -> &'a str {
+        let is_named = |part: &&ComponentFacts| part.kind == LedgerEntryKind::Skill && part.name == name;
+        self.components.iter().find(is_named).and_then(|skill| skill.title.as_deref()).unwrap_or(name)
     }
 
     /// Whether a part of it is a service somewhere else than on this computer; `None` for a package without parts.
@@ -311,6 +321,13 @@ mod tests {
         let files = PackageFacts::of(&definition).files;
         assert_eq!(files, PackageDefinition::read(&definition).unwrap().file_digests());
         assert_eq!(files.len(), 24);
+    }
+
+    #[test]
+    fn only_a_package_the_document_runtime_starts_needs_it() {
+        let needs = |id| PackageFacts::of(&published(id)).needs_document_runtime;
+        assert!(needs("package:office"));
+        assert_eq!(["mcp:git", "package:computer-use", "package:core-skills", "package:video"].map(needs), [false; 4]);
     }
 
     #[test]
@@ -394,6 +411,15 @@ mod tests {
             (memory.as_deref(), *turns, skills.as_slice()),
             (Some("project"), Some(12), &[String::from("style")][..])
         );
+    }
+
+    /// Of the same shape: no skill of the catalog has a title of its own.
+    #[test]
+    fn a_skill_an_agent_names_is_called_by_its_title_where_it_has_one() {
+        let skill = |name: &str, title: Option<&str>| json!({ "kind": "skill", "id": format!("skill:{name}"), "sourceName": name, "display": { "displayName": title } });
+        let facts = PackageFacts::of(&json!({ "entries": [skill("style", Some("写作风格")), skill("plain", None)] }));
+        let called = ["style", "plain", "elsewhere"].map(|name| facts.skill_title(name));
+        assert_eq!(called, ["写作风格", "plain", "elsewhere"]);
     }
 
     #[test]

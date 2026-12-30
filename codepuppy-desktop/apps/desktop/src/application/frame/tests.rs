@@ -134,7 +134,7 @@ fn shell_call(message: usize, call: &str) -> TimelineEvent {
     TimelineEvent::PartUpserted {
         message_id: MessageId::new(format!("msg_{message:06}")).unwrap(),
         part_id: PartId::new(call).unwrap(),
-        part: PartPayload::ToolCall(ReportedToolCall {
+        part: PartPayload::ToolCall(Box::new(ReportedToolCall {
             canonical_id: CanonicalToolId::new("builtin:opencode:shell").unwrap(),
             origin: ToolOrigin::Builtin,
             claimed_authority: ToolAuthority::NotAsserted,
@@ -144,7 +144,7 @@ fn shell_call(message: usize, call: &str) -> TimelineEvent {
             title: String::from("运行命令"),
             summary: String::from("bun test"),
             facts: CallFacts::default(),
-        }),
+        })),
     }
 }
 

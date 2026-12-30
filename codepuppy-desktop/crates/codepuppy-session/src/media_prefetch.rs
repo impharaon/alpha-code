@@ -57,6 +57,11 @@ impl AttachmentClass {
             Self::Image | Self::Drawing | Self::Code | Self::Document => None,
         }
     }
+
+    /// Whether there is something to see of it.
+    pub const fn is_seen(self) -> bool {
+        matches!(self, Self::Image | Self::Drawing)
+    }
 }
 
 fn extension_of(name: &str) -> Option<String> {

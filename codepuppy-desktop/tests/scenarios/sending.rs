@@ -13,6 +13,8 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,11 +31,14 @@ use codepuppy_contracts::primitives::{LeaseOwner, Redacted};
 use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_contracts::session::PromptPartSnapshotV1;
 use codepuppy_desktop::composition::engine::EngineDemand;
-use codepuppy_desktop::{ComposedHost, CompositionProfile, DesktopHost, HostConfig, Place, Surface, WindowShell};
+use codepuppy_desktop::{
+    ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostError, Place, Surface, WindowShell,
+};
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
 use codepuppy_session::{AttachmentRef, LastModel, ReconcileOutcome, UnsentTexts};
+use codepuppy_ui::components::ComposerNotice;
 use codepuppy_ui::host::{Ime, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
@@ -469,42 +474,70 @@ fn a_message_goes_to_no_engine_that_came_up_without_its_model() {
 }
 
 /// What could not be written down is not sent: the application may end with it on its way, and nobody would know of
-/// it then. It waits where the user sees it, however often that is tried, and keeps no engine from making room for the
-/// next one. Once it is written down it goes out, once.
+/// it then. That is so whether the disk refuses it or nobody can say what is kept there already. It waits where the user
+/// sees it, however often that is tried, and keeps no engine from making room for the next one. Once it is written down
+/// it goes out, once.
 #[test]
 fn a_message_goes_out_only_once_it_is_on_the_disk_and_holds_no_engine_until_then() {
-    let root = TempRoot::new("send-unwritten", BuildChannel::Dev);
-    let outside = computer(&[CHAT]);
-    run_with_a_key(&outside, &root);
-    let kept = root.compose().unsent_texts.path().to_path_buf();
-    let starts = outside.engine.hold_starts();
-    let run = begin_held(&outside, &root, Surface::Conversation);
-    run.pick(CHAT);
-    // Something else stands where the texts are kept.
-    std::fs::remove_file(&kept).ok();
-    std::fs::create_dir_all(kept.join("in the way")).unwrap();
-    press_send(&run.host, run.window, "once it is written");
-    starts.open();
-    let passes = || {
-        run.host.flush_background();
+    for is_unlisted in [false, true] {
+        let root = TempRoot::new(if is_unlisted { "send-unlisted" } else { "send-unwritten" }, BuildChannel::Dev);
+        let outside = computer(&[CHAT]);
+        run_with_a_key(&outside, &root);
+        let kept = root.compose().unsent_texts.path().to_path_buf();
+        let allow = |mode| std::fs::set_permissions(kept.parent().unwrap(), Permissions::from_mode(mode)).unwrap();
+        if is_unlisted {
+            // From the start on nobody can say which texts are kept there, so nothing is written over them.
+            allow(0o300);
+        }
+        let starts = outside.engine.hold_starts();
+        let run = begin_held(&outside, &root, Surface::Conversation);
+        run.pick(CHAT);
+        if !is_unlisted {
+            // Something else stands where the texts are kept.
+            std::fs::remove_file(&kept).ok();
+            std::fs::create_dir_all(kept.join("in the way")).unwrap();
+        }
+        press_send(&run.host, run.window, "once it is written");
+        starts.open();
+        let passes = || {
+            run.host.flush_background();
+            outside.clock.advance_millis(31_000);
+            run.host.poll_background();
+        };
+        (0..4).for_each(|_| passes());
+        let says_why = || {
+            let page = run.host.page(run.window).unwrap();
+            let said = page.component::<ComposerNotice>(HELD).map(|notice| notice.words.clone());
+            said == Some(Message::CommonSaveFailed.into())
+        };
+        assert_eq!((outside.engine.prompts.submitted().len(), says_why()), (0, true), "it is written nowhere");
+
+        let before = outside.engine.start_count();
+        outside.engine.take_folder_back();
+        (0..4).for_each(|_| passes());
+        assert_eq!(outside.engine.start_count(), before + 1, "the engine made room for the next one meanwhile");
+        assert_eq!((outside.engine.prompts.submitted().len(), says_why()), (0, true));
+
+        match is_unlisted {
+            true => allow(0o700),
+            false => std::fs::remove_dir_all(&kept).unwrap(),
+        }
         outside.clock.advance_millis(31_000);
-        run.host.poll_background();
-    };
-    (0..4).for_each(|_| passes());
-    assert_eq!((outside.engine.prompts.submitted().len(), run.shows(HELD)), (0, true), "it is written nowhere");
-
-    let before = outside.engine.start_count();
-    outside.engine.take_folder_back();
-    (0..4).for_each(|_| passes());
-    assert_eq!(outside.engine.start_count(), before + 1, "the engine made room for the next one meanwhile");
-    assert_eq!((outside.engine.prompts.submitted().len(), run.shows(HELD)), (0, true));
-
-    std::fs::remove_dir_all(&kept).unwrap();
-    outside.clock.advance_millis(31_000);
-    run.has_sent(&outside, &["once it is written"]);
-    let went_to = outside.engine.submitted_by_generation.lock().unwrap()[0].0;
-    assert_eq!(went_to, outside.engine.starts.lock().unwrap().last().unwrap().generation);
-    run.ends();
+        poll_until(&run.host, "the message", |_| !outside.engine.prompts.submitted().is_empty());
+        run.host.flush_background();
+        let sent: Vec<_> = outside.engine.prompts.submitted().into_iter().map(|prompt| prompt.text).collect();
+        assert_eq!(sent, ["once it is written"]);
+        // The window is kept in the same folder, and says of itself that it could not be.
+        let told = run.host.job_error(run.window);
+        assert_eq!(
+            (told.is_some(), matches!(told, Some(HostError::AppState(_)))),
+            (is_unlisted, is_unlisted),
+            "{told:?}"
+        );
+        let went_to = outside.engine.submitted_by_generation.lock().unwrap()[0].0;
+        assert_eq!(went_to, outside.engine.starts.lock().unwrap().last().unwrap().generation);
+        run.ends();
+    }
 }
 
 /// The application ended while the message was handed over, so the next run asks for it. Somebody else signs in before
@@ -1058,6 +1091,7 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
             item: QueuedPrompt {
                 id: item_a.clone(),
                 text: String::from("queued for a"),
+                files: Vec::new(),
                 delivery: PromptDelivery::Queue,
             },
         }),
@@ -1070,6 +1104,7 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
             item: QueuedPrompt {
                 id: item_ext.clone(),
                 text: String::from("from another client"),
+                files: Vec::new(),
                 delivery: PromptDelivery::Queue,
             },
         }),
@@ -1082,6 +1117,7 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
             item: QueuedPrompt {
                 id: item_b.clone(),
                 text: String::from("queued for b"),
+                files: Vec::new(),
                 delivery: PromptDelivery::Queue,
             },
         }),
@@ -1311,6 +1347,7 @@ impl RetiringSetup {
                 item: QueuedPrompt {
                     id: item_a.clone(),
                     text: String::from("queued for a"),
+                    files: Vec::new(),
                     delivery: PromptDelivery::Queue,
                 },
             }),
@@ -1323,6 +1360,7 @@ impl RetiringSetup {
                 item: QueuedPrompt {
                     id: item_b.clone(),
                     text: String::from("queued for b"),
+                    files: Vec::new(),
                     delivery: PromptDelivery::Queue,
                 },
             }),

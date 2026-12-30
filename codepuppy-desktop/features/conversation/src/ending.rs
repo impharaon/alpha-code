@@ -23,7 +23,7 @@ impl<'a> Ending<'a> {
     /// made up for by that.
     pub(crate) fn of(rows: &'a [TimelineRowView], facts: &TurnView, course: &Course) -> Option<Self> {
         if course.is_cut_off {
-            return Some(Self::Stopped { key: CUT_OFF.to_owned(), by_user: false });
+            return Some(Self::Stopped { key: CUT_OFF.to_owned(), by_user: facts.is_stopped_by_user });
         }
         let done = || rows.iter().filter(|row| !row.is_users);
         let last = done().next_back().map(|row| &row.message);

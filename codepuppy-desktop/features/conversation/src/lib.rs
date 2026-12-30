@@ -94,6 +94,8 @@ const GIVEN: &str = "conversation/given";
 const OPENS: &str = "conversation/opens";
 /// The buttons on the card of an extension.
 const INSTALLS: &str = "conversation/installs";
+/// The buttons that sign in to the connector a step could not use.
+const SIGN_INS: &str = "conversation/sign-ins";
 /// The messages that wait for the running answer.
 pub const QUEUE: &str = "conversation/queue";
 /// The card of the approval that waits.
@@ -209,6 +211,9 @@ pub enum SubmissionState {
     /// The message waits for the sign-in, which could not be read, and goes out by itself once that is. It is taken back
     /// and followed like one that is held.
     AwaitsAccount,
+    /// The message waits for the disk, which did not take it, and goes out by itself once it does. It is taken back and
+    /// followed like one that is held.
+    AwaitsDisk,
     /// The message waits for the user, and nothing goes on with it by itself: it goes out with the next one. It is taken
     /// back while there is nothing else to send.
     Rests,
@@ -346,11 +351,13 @@ pub enum TaskStateView {
     Done,
     Failed,
     Cancelled,
+    /// Nobody has it any more, so what became of it is not known.
+    Lost,
 }
 
 impl TaskStateView {
     const fn is_over(self) -> bool {
-        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled | Self::Lost)
     }
 }
 
@@ -378,6 +385,15 @@ pub struct StepProgress {
     pub does: Message,
     /// `3.5 MB / 12 MB`; empty when there is nothing to count.
     pub amount: String,
+}
+
+/// A connector the user has to sign in to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepSignIn {
+    /// The one with the id `part` in an installed extension.
+    Package { package: PackageId, scope: InstallScope, part: String },
+    /// The one they wrote into the configuration under this name.
+    Written(String),
 }
 
 /// One call of a tool.
@@ -408,6 +424,8 @@ pub struct ToolCardView {
     pub picture: Option<Box<MadePictureView>>,
     /// How far it is, for one that tells it.
     pub progress: Option<Box<StepProgress>>,
+    /// The connector it could not use, for as long as the user has to sign in to that.
+    pub sign_in: Option<Box<StepSignIn>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
@@ -526,6 +544,8 @@ pub struct TurnView {
     pub kept: Option<u64>,
     /// Whether the last answer is whole.
     pub is_whole: bool,
+    /// Whether the user stopped it, also where its engine was gone before it said so.
+    pub is_stopped_by_user: bool,
     /// The files it left.
     pub files: Vec<TurnFileView>,
 }
@@ -575,6 +595,8 @@ pub struct QueuedPromptView {
     pub delivery: PromptDelivery,
     /// How many review comments go along with this queued message.
     pub comments: usize,
+    /// What the files are called that go along with it. One nobody named has an empty name.
+    pub files: Vec<String>,
     /// The tier this message will run in when different from the chat's current tier.
     pub tier: Option<PermissionTier>,
     /// Still on its way to the engine (not yet taken into the engine's inbox).
@@ -905,10 +927,11 @@ impl ViewProps {
         }
     }
 
-    /// Whatever became of the last message the next one can be sent, but not while that is just going out.
+    /// Whatever became of the last message the next one can be sent, but not while that is just going out. A file or a
+    /// comment alone is one as well.
     fn can_send(&self) -> bool {
         let is_free = self.submission != SubmissionState::Sending;
-        is_free && (!self.draft.trim().is_empty() || !self.comments.is_empty())
+        is_free && (!self.draft.trim().is_empty() || !self.attachments.is_empty() || !self.comments.is_empty())
     }
 
     /// Whether there is a running answer or a subagent to end, or a message that waits to take back.
@@ -919,7 +942,13 @@ impl ViewProps {
 
     /// Whether a message waits to be sent, and goes out by itself.
     const fn waits(&self) -> bool {
-        matches!(self.submission, SubmissionState::Held | SubmissionState::Follows | SubmissionState::AwaitsAccount)
+        matches!(
+            self.submission,
+            SubmissionState::Held
+                | SubmissionState::Follows
+                | SubmissionState::AwaitsAccount
+                | SubmissionState::AwaitsDisk
+        )
     }
 
     const fn running(&self) -> bool {
@@ -1177,6 +1206,8 @@ pub enum PageAction {
         package: PackageId,
         scope: InstallScope,
     },
+    /// Sign in to the connector a step could not use.
+    SignInConnector(StepSignIn),
     /// Read what was said in the chat again.
     ReadAgain,
     /// Take back every message that waits.
@@ -1211,6 +1242,7 @@ impl PageAction {
             | Self::Write
             | Self::ShowPackage { .. }
             | Self::SolvePackage { .. }
+            | Self::SignInConnector(_)
             | Self::ReadAgain
             | Self::NameMissing
             | Self::OpenConfiguration
@@ -1518,6 +1550,10 @@ fn page_action(props: &ViewProps, intent: UiIntent) -> Option<PageAction> {
         UiIntent::Command(RESTART_ENGINE_COMMAND) => {
             props.late.is_some_and(|late| late.is_stuck).then_some(PageAction::RestartEngine)
         }
+        UiIntent::Choose { listbox: SIGN_INS, index } => match &props.pressed(index)?.0.item {
+            TimelineItemView::ToolCard(card) => card.sign_in.as_deref().cloned().map(PageAction::SignInConnector),
+            _ => None,
+        },
         UiIntent::Choose { listbox: INSTALLS, index } => match props.pressed(index)? {
             (TimelineRowView { item: TimelineItemView::ToolCard(call), .. }, number) => {
                 call.install.as_ref()?.pressed(number)

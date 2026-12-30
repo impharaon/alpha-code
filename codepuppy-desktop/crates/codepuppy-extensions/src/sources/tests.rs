@@ -9,18 +9,39 @@ use super::market::Place;
 use super::*;
 use crate::encoding::encode_base64;
 
-const CLAUDE: &[u8] = include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/claude-selection.tar.gz");
-const CODEX: &[u8] = include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/codex/selection.tar.gz");
-const HUB: &[u8] = include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/opencode/npm/package.tgz");
-const HUB_SAYS: &[u8] =
+pub(super) const CLAUDE: &[u8] =
+    include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/claude-selection.tar.gz");
+pub(super) const CODEX: &[u8] =
+    include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/codex/selection.tar.gz");
+pub(super) const HUB: &[u8] =
+    include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/opencode/npm/package.tgz");
+pub(super) const HUB_SAYS: &[u8] =
     include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/opencode/npm/metadata.json");
 const CLAUDE_COMMIT: &str = "b5b01ac4f889fec0c4c6bb89f27ca7c8574473f6";
-const CLAUDE_PAGE: &str = "https://github.com/anthropics/claude-plugins-official";
-const RELAY: &str = "https://relay.example.com";
+pub(super) const CLAUDE_PAGE: &str = "https://github.com/anthropics/claude-plugins-official";
+pub(super) const RELAY: &str = "https://relay.example.com";
+/// The package of npm that was recorded, and the plugin of the marketplace that a command finds.
+pub(crate) const HUB_ID: &str = "npm:opencode-skills-hub@0.0.5";
+pub(crate) const XCODE_ID: &str = "marketplace:claude:anthropics/claude-plugins-official#xcode";
+/// The plugin of [`Web::lists_week`].
+pub(crate) const WEEK_ID: &str = "marketplace:claude:anthropics/claude-plugins-official#week";
+/// A server of the registry that Docker runs, and where its image says what it holds.
+pub(crate) const SPOTDB_ID: &str = "mcp-registry:ai.aliengiraffe/spotdb@0.1.0";
+pub(crate) const SPOTDB_IMAGE: &str = "https://registry-1.docker.io/v2/aliengiraffe/spotdb/manifests/0.1.0";
+const SPOTDB: &[u8] =
+    include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/registry/spotdb-registry-version.json");
+/// One that is a program of this computer.
+pub(crate) const FIGMA_ID: &str = "mcp-registry:io.github.GLips/Figma-Context-MCP@0.13.2";
+const FIGMA: &[u8] = include_bytes!(
+    "../../../../../packages/ext/test-fixtures/plugin-helper/registry/figma-context-registry-version.json"
+);
 
 /// The network and the disk as a test wants them. What nobody put there is not there.
-pub(super) struct Web {
+pub(crate) struct Web {
+    pub kept: Kept,
     answers: RefCell<BTreeMap<String, Result<Vec<u8>, FetchFault>>>,
+    /// What a server says to whoever shows this pass.
+    servers: RefCell<BTreeMap<(String, Option<String>), Answer>>,
     folders: RefCell<BTreeMap<String, Tree>>,
     /// What was asked, in its order, with the seconds that were given for it.
     pub asked: RefCell<Vec<(String, u64)>>,
@@ -32,7 +53,9 @@ pub(super) struct Web {
 impl Default for Web {
     fn default() -> Self {
         Self {
+            kept: Kept::default(),
             answers: RefCell::default(),
+            servers: RefCell::default(),
             folders: RefCell::default(),
             asked: RefCell::default(),
             now: Cell::default(),
@@ -42,12 +65,55 @@ impl Default for Web {
 }
 
 impl Web {
+    /// Where our own host has `path`.
+    pub fn here(path: &str) -> String {
+        format!("{RELAY}/{path}")
+    }
+
+    /// The marketplace for Claude, a package of npm and two servers of the registry, as they answered.
+    pub fn recorded() -> Self {
+        let (web, list) = (Self::default(), ".claude-plugin/marketplace.json");
+        let Unpacked { mut tree, .. } = unpack(CLAUDE, LARGEST_FOLDER).unwrap();
+        let Some(Node::File { content, .. }) = tree.remove(list) else { panic!("no list") };
+        let official = "anthropics/claude-plugins-official";
+        web.put(&Self::here(&format!("raw/{official}/main/{list}")), &content);
+        web.put(&Self::here(&format!("codeload/{official}/tar.gz/refs/heads/main")), CLAUDE);
+        web.put(&Self::here("npmjs/opencode-skills-hub/0.0.5"), HUB_SAYS);
+        web.put(&Self::here("npmjs/opencode-skills-hub/-/opencode-skills-hub-0.0.5.tgz"), HUB);
+        let registry = |server: &str| Self::here(&format!("mcp-registry/v0.1/servers/{server}"));
+        web.put(&registry("ai.aliengiraffe%2Fspotdb/versions/0.1.0"), SPOTDB);
+        web.put(&registry("io.github.GLips%2FFigma-Context-MCP/versions/0.13.2"), FIGMA);
+        web
+    }
+
+    /// The marketplace for Claude lists nothing but `week`, in `version`.
+    pub fn lists_week(&self, version: &str) {
+        self.put(
+            &Self::here("raw/anthropics/claude-plugins-official/main/.claude-plugin/marketplace.json"),
+            &week(version),
+        );
+    }
+
+    /// Its repository lists the same, with `files` as the plugin.
+    pub fn has_week(&self, version: &str, files: &[(&str, String)]) {
+        let mut members = vec![pax(b'g', "comment", CLAUDE_COMMIT)];
+        members.push(file("root/.claude-plugin/marketplace.json", &week(version)));
+        members.extend(files.iter().map(|(path, says)| file(&format!("root/plugins/week/{path}"), says.as_bytes())));
+        self.put(&Self::here("codeload/anthropics/claude-plugins-official/tar.gz/refs/heads/main"), &tar(&members));
+    }
+
     pub fn put(&self, url: &str, content: &[u8]) {
         self.answers.borrow_mut().insert(url.to_owned(), Ok(content.to_vec()));
     }
 
     pub fn fail(&self, url: &str, fault: FetchFault) {
         self.answers.borrow_mut().insert(url.to_owned(), Err(fault));
+    }
+
+    pub fn answers(&self, url: &str, pass: Option<&str>, status: u16, headers: &[(&str, &str)], body: &[u8]) {
+        let headers = headers.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
+        let answer = Answer { status, headers, body: body.to_vec() };
+        self.servers.borrow_mut().insert((url.to_owned(), pass.map(str::to_owned)), answer);
     }
 
     pub fn folder(&self, path: &str, files: &[(&str, &str)]) {
@@ -59,6 +125,17 @@ impl Web {
     pub fn urls(&self) -> Vec<String> {
         self.asked.borrow_mut().drain(..).map(|(url, _)| url).collect()
     }
+
+    /// How much time went by.
+    pub fn went_by(&self) -> Duration {
+        self.now.get()
+    }
+}
+
+/// The list with only the plugin `week` in it. Its form is that of `security-guidance` in the recorded one.
+fn week(version: &str) -> Vec<u8> {
+    let entry = json!({ "name": "week", "description": "Notes", "version": version, "source": "./plugins/week" });
+    json!({ "name": "claude-plugins-official", "plugins": [entry] }).to_string().into_bytes()
 }
 
 /// In place of a SHA-512, which nothing here works out: the one npm names of the recorded package, and of anything else
@@ -70,7 +147,8 @@ fn digest(content: &[u8]) -> Vec<u8> {
 }
 
 impl SourcePorts for Web {
-    fn fetch(&self, url: &str, time: Duration) -> Result<Vec<u8>, FetchFault> {
+    fn fetch(&self, url: &str, time: Duration, waiter: &Waiter) -> Result<Vec<u8>, FetchFault> {
+        assert!(!waiter.is_gone(), "nobody waits for {url}");
         self.asked.borrow_mut().push((url.to_owned(), time.as_secs()));
         let answer = self.answers.borrow().get(url).cloned().unwrap_or(Err(FetchFault::Network));
         if answer.is_err() {
@@ -79,12 +157,26 @@ impl SourcePorts for Web {
         answer
     }
 
+    fn ask(&self, question: &Question<'_>) -> Result<Answer, FetchFault> {
+        self.asked.borrow_mut().push((question.url.to_owned(), question.time.as_secs()));
+        let pass = question.pass.map(|pass| pass.expose_secret().clone());
+        self.servers.borrow().get(&(question.url.to_owned(), pass)).cloned().ok_or(FetchFault::Network)
+    }
+
+    fn pause(&self, time: Duration) {
+        self.now.set(self.now.get() + time);
+    }
+
     fn relay(&self) -> &str {
         RELAY.trim_start_matches("https://")
     }
 
     fn now(&self) -> MonotonicInstant {
         MonotonicInstant::from_nanos(u64::try_from(self.now.get().as_nanos()).unwrap())
+    }
+
+    fn kept(&self) -> &Kept {
+        &self.kept
     }
 
     fn clone_repository(&self, url: &str) -> Result<(Tree, String), String> {
@@ -100,10 +192,9 @@ impl SourcePorts for Web {
         tree.map(|tree| (path, tree)).ok_or_else(|| String::from("No such file or directory"))
     }
 
-    fn locate(&self, command: &str, time: Duration) -> Result<(String, Vec<u8>), String> {
+    fn locate(&self, command: &str, time: Duration) -> Result<Vec<u8>, String> {
         self.asked.borrow_mut().push((format!("run {command}"), time.as_secs()));
-        let packed = file("plugin/skills/one/SKILL.md", b"---\nname: one\n---\n");
-        Ok((String::from("/opt/plugin"), packed))
+        Ok(file("plugin/skills/one/SKILL.md", b"---\nname: one\n---\n"))
     }
 
     fn has_program(&self, name: &str) -> bool {
@@ -165,11 +256,11 @@ fn member(kind: u8, path: &str, mode: &str, link: &str, content: &[u8]) -> Vec<u
     header
 }
 
-fn file(path: &str, content: &[u8]) -> Vec<u8> {
+pub(super) fn file(path: &str, content: &[u8]) -> Vec<u8> {
     member(b'0', path, "0000644", "", content)
 }
 
-fn pax(kind: u8, name: &str, value: &str) -> Vec<u8> {
+pub(super) fn pax(kind: u8, name: &str, value: &str) -> Vec<u8> {
     let rest = name.len() + value.len() + 3;
     let length = (1..).find(|digits| (rest + digits).to_string().len() == *digits).unwrap() + rest;
     member(kind, "pax_global_header", "0000666", "", format!("{length} {name}={value}\n").as_bytes())
@@ -190,7 +281,7 @@ fn gzip(content: &[u8]) -> Vec<u8> {
     packed
 }
 
-fn tar(members: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn tar(members: &[Vec<u8>]) -> Vec<u8> {
     gzip(&[members.concat(), vec![0; 1024]].concat())
 }
 
@@ -432,6 +523,8 @@ fn an_entry_that_is_elsewhere_is_fetched_from_there_in_the_state_the_list_names(
     let source = &made.plugin.definition["source"];
     assert_eq!((&source["kind"], &source["commit"]), (&"marketplace".into(), &sha.as_str().into()));
     assert_eq!((&source["pluginPath"], &source["entryName"]), (&"plugins/far".into(), &"far".into()));
+    // Where it is listed, and what it is of.
+    assert_eq!((&source["locator"], &source["repository"]), (&"/me".into(), &"https://github.com/me/kit".into()));
     // Another commit than the list names is not what was shown.
     web.put(&archive, &packed(&"0b".repeat(20)));
     assert_eq!(market.take(0, &web).unwrap_err(), SourceRefusal::Changed);
@@ -456,7 +549,7 @@ fn an_entry_that_is_elsewhere_is_fetched_from_there_in_the_state_the_list_names(
     assert_eq!(
         made.plugin.definition["source"],
         json!({
-            "kind": "marketplace", "locator": page, "repository": page, "commit": "1.2.3", "version": "1.2.3",
+            "kind": "marketplace", "locator": "/me", "repository": page, "commit": "1.2.3", "version": "1.2.3",
             "integrity": integrity, "ecosystem": "claude", "entryName": "hub",
         })
     );
@@ -475,7 +568,7 @@ fn an_entry_that_is_elsewhere_is_fetched_from_there_in_the_state_the_list_names(
     accepted(&made);
     assert!(is_offered(&made, 2));
     assert_eq!(*web.asked.borrow(), [(String::from("run xcrun where"), 5)]);
-    assert_eq!(made.plugin.definition["source"]["locator"], "/opt/plugin");
+    assert_eq!(made.plugin.definition["source"]["locator"], "/me");
 }
 
 // ── Addresses and folders ────────────────────────────────────────────────────────────────────

@@ -275,7 +275,8 @@ impl NumberStepper {
         let ink = if is_usable { palette.text_primary } else { palette.text_disabled };
         let shown = typed.clone().unwrap_or_else(|| self.value.to_string());
         let digits = draw.label(shown, TextSize::Label, Weight::Regular, ink).font_features([(*b"tnum", 1)]);
-        let caret = typed.is_some().then(|| el().w(1.0).h(15.0).fill(palette.text_primary.color()));
+        let caret = (typed.is_some() && draw.theme.has_keyboard)
+            .then(|| el().w(1.0).h(15.0).fill(palette.text_primary.color()));
         let after =
             unit.clone().map(|unit| draw.label(unit, TextSize::Label, Weight::Regular, palette.text_muted).ml(2.0));
         let cell = row()
@@ -304,7 +305,7 @@ impl NumberStepper {
         let limit = Rc::clone(&give);
         // As a text field it shows the ring however the focus came.
         ringed(cell, palette)
-            .focus_ring(focus::WIDTH, -focus::WIDTH, palette.focus_ring.color())
+            .focus_ring(focus::WIDTH, -focus::WIDTH, draw.theme.of_keyboard(palette.focus_ring))
             .focus_ring_always()
             .cursor(rune::Cursor::Text)
             .on_key_handler(KeyHandler::from_erased(move |state, event, tx| {

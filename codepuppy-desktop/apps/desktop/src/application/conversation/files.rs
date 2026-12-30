@@ -17,10 +17,6 @@ use crate::composition::local::protected_for_user;
 pub(super) struct FileCheck(Arc<dyn Fn() -> ProtectedRoots + Send + Sync>);
 
 impl HostCore {
-    pub(super) fn file_check(&self) -> FileCheck {
-        FileCheck(Arc::clone(self.approvals.protected()))
-    }
-
     /// What is in the files of `id`, which was just sent, is read off the frame, as far as nobody knows it. One that
     /// changes before or since does not go along.
     pub(super) fn note_files(&mut self, id: &MessageId) {
@@ -39,6 +35,10 @@ impl HostCore {
 }
 
 impl FileCheck {
+    pub(super) fn of(protected: &Arc<dyn Fn() -> ProtectedRoots + Send + Sync>) -> Self {
+        Self(Arc::clone(protected))
+    }
+
     /// Whether what is at `path` goes along, a folder by the names in it. A link is what it leads to. One that is
     /// taken `whole` may not be larger than the engine takes.
     pub(super) fn look_at(&self, path: &Path, whole: bool) -> Result<(), FileRefusal> {

@@ -59,6 +59,14 @@ impl HostCore {
         self.finish_awaited(|_| true);
     }
 
+    /// Ends what the closing of a dialog began in `window`, which says so when that did not go.
+    pub(super) fn end_with(&mut self, window: WindowId, done: Result<(), HostError>) {
+        if let Err(error) = done {
+            self.windows.tell(window, error);
+        }
+        self.kernel.redraw();
+    }
+
     /// Waits for every prompt on its way in a lane that is `awaited`, then for every other queued job and for what
     /// the start still restores. Engine events use [`Self::finish_jobs`], so a slow prompt never holds them up.
     fn finish_awaited(&mut self, awaited: fn(&LaneName) -> bool) {
@@ -82,7 +90,7 @@ impl HostCore {
         self.show_answered();
         self.kept_is_due();
         // The cloud lane, what a job that ended handed to another lane, and what a message waited for.
-        let awaited = || LaneName::ALL.into_iter().filter(awaited);
+        let awaited = || LaneName::all().filter(awaited);
         while self.finish_waiting_sends()
             || self.store_kept()
             || awaited().any(|lane| self.kernel.lane(lane).pending() > 0)
@@ -165,7 +173,7 @@ impl DesktopHost {
             }
         }
         let mut changed = core.absorb_settings();
-        if LaneName::ALL.into_iter().fold(false, |d, l| {
+        if LaneName::all().fold(false, |d, l| {
             let jobs = core.kernel.lane(l).drain();
             d | core.absorb_jobs(jobs)
         }) {
@@ -184,7 +192,7 @@ impl DesktopHost {
             core.follow_plugin_code();
         }
         changed |= core.show_answered();
-        changed |= core.follow_connector_apps();
+        changed |= core.workspace.follow_connector_apps();
         changed |= core.forget_copied();
         changed |= core.follow_cloud_tasks();
         changed |= core.follow_engine();
@@ -262,7 +270,7 @@ impl DesktopHost {
     /// what it reported that no lane took yet.
     pub fn pending_background_jobs(&self) -> usize {
         let mut core = self.core.borrow_mut();
-        let queued: usize = LaneName::ALL.into_iter().map(|lane| core.kernel.lane(lane).pending()).sum();
+        let queued: usize = LaneName::all().map(|lane| core.kernel.lane(lane).pending()).sum();
         let starting = core.conversation.waiting() + usize::from(core.start.is_warming_up());
         queued + core.kernel.look_ups.waiting() + starting + core.server.waiting()
     }

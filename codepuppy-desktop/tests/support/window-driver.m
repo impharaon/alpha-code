@@ -13,7 +13,9 @@
 #import <Security/Security.h>
 #import <UserNotifications/UserNotifications.h>
 #import <dlfcn.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
+#import <spawn.h>
 #import <sys/socket.h>
 #import <sys/un.h>
 
@@ -21,6 +23,12 @@ static NSMutableArray<NSString *> *asked;
 static NSUInteger activations;
 /// Set for a program that is to reach no other computer, nor this one: `CODEPUPPY_WINDOW_OFFLINE`.
 static BOOL offline;
+/// Set for a whole application, which starts programs of the system by itself: the port of this computer where the test
+/// stands in for its services, `CODEPUPPY_WINDOW_STANDS_IN`. It reaches no other computer.
+static const char *stands_in;
+/// The programs it started by their names, and the pages it wanted the browser to open.
+static NSCountedSet<NSString *> *started;
+static NSMutableArray<NSString *> *pages;
 
 // ── what must not reach the operating system ────────────────────────────────────────────────
 
@@ -54,10 +62,63 @@ static Boolean refuse_trust(CFDictionaryRef options) {
   note(@"AXIsProcessTrustedWithOptions");
   return false;
 }
+static BOOL is_this_computer(const struct sockaddr *to) {
+  if (to->sa_family == AF_INET) return ntohl(((const struct sockaddr_in *)to)->sin_addr.s_addr) >> 24 == 127;
+  return to->sa_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)to)->sin6_addr);
+}
 static int refuse_connect(int from, const struct sockaddr *to, socklen_t length) {
-  if (!offline || to->sa_family == AF_UNIX) return connect(from, to, length);
+  BOOL may = !(offline || stands_in) || to->sa_family == AF_UNIX || (!offline && is_this_computer(to));
+  if (may) return connect(from, to, length);
   errno = ENETUNREACH;
   return -1;
+}
+
+/// What starts in place of `path` for a whole application. The browser of whoever works here opens nothing, no other
+/// computer is asked (`curl`), nothing is heard (`afplay`), the key store is the one of the home of the test or none, and the fence of the engine
+/// has one more port: that of the test, which stands where the platform is. `words` may be others then.
+static const char *in_place_of(const char *path, char *const **words, char *const *variables) {
+  if (!stands_in) return path;
+  @autoreleasepool {
+    char *const *given = *words;
+    int count = 0;
+    while (given[count]) count++;
+    @synchronized(asked) {
+      [started addObject:@(path)];
+      if (strcmp(path, "/usr/bin/open") == 0) [pages addObject:@(count > 1 ? given[count - 1] : "")];
+    }
+    if (strcmp(path, "/usr/bin/open") == 0 || strcmp(path, "/usr/bin/afplay") == 0) return "/usr/bin/true";
+    if (strcmp(path, "/usr/bin/curl") == 0) return "/usr/bin/false";
+    if (strcmp(path, "/usr/bin/security") == 0) {
+      // The program finds the key store of the home it is told, which the test made and looked at before.
+      const char *home = getenv("CFFIXED_USER_HOME");
+      for (char *const *one = variables; home && one && *one; one++)
+        if (strncmp(*one, "HOME=", 5) == 0 && strcmp(*one + 5, home) == 0) return path;
+      note(@"security in another home");
+      return "/usr/bin/false";
+    }
+    if (strcmp(path, "/usr/bin/sandbox-exec") == 0 && count > 2 && strcmp(given[1], "-p") == 0) {
+      char **others = calloc(count + 1, sizeof *others);
+      memcpy(others, given, count * sizeof *others);
+      asprintf(&others[2], "%s\n(allow network-outbound (remote ip \"localhost:%s\"))\n", given[2], stands_in);
+      *words = others;
+    }
+    return path;
+  }
+}
+static int spawn_instead(pid_t *process, const char *path, const posix_spawn_file_actions_t *actions,
+                         const posix_spawnattr_t *how, char *const words[], char *const variables[]) {
+  path = in_place_of(path, &words, variables);
+  return posix_spawn(process, path, actions, how, words, variables);
+}
+static int find_instead(pid_t *process, const char *path, const posix_spawn_file_actions_t *actions,
+                        const posix_spawnattr_t *how, char *const words[], char *const variables[]) {
+  path = in_place_of(path, &words, variables);
+  return posix_spawnp(process, path, actions, how, words, variables);
+}
+static int become_instead(const char *path, char *const words[]) {
+  extern char **environ;
+  path = in_place_of(path, &words, environ);
+  return execvp(path, words);
 }
 
 typedef struct {
@@ -73,8 +134,12 @@ __attribute__((used, section("__DATA,__interpose"))) static const Refusal refusa
     {(const void *)refuse_capture, (const void *)CGRequestScreenCaptureAccess},
     {(const void *)refuse_trust, (const void *)AXIsProcessTrustedWithOptions},
 };
-__attribute__((used, section("__DATA,__interpose"))) static const Refusal connection = {(const void *)refuse_connect,
-                                                                                        (const void *)connect};
+__attribute__((used, section("__DATA,__interpose"))) static const Refusal beside[] = {
+    {(const void *)refuse_connect, (const void *)connect},
+    {(const void *)spawn_instead, (const void *)posix_spawn},
+    {(const void *)find_instead, (const void *)posix_spawnp},
+    {(const void *)become_instead, (const void *)execvp},
+};
 
 /// Whether the loader put the refusals in place: it answers with them when it is asked for those names.
 static BOOL refuses(void) {
@@ -84,6 +149,29 @@ static BOOL refuses(void) {
     if (dlsym(RTLD_DEFAULT, names[at]) != refusals[at].replacement) return NO;
   }
   return YES;
+}
+/// The same of what stands between a whole application and the computer it runs on.
+static BOOL is_guarded(void) {
+  const char *names[] = {"connect", "posix_spawn", "posix_spawnp", "execvp"};
+  for (size_t at = 0; at < sizeof names / sizeof *names; at++) {
+    if (dlsym(RTLD_DEFAULT, names[at]) != beside[at].replacement) return NO;
+  }
+  return stands_in != NULL;
+}
+
+/// Nobody is asked whether a whole application may show notices.
+static void refuse_notices(id center, SEL name, UNAuthorizationOptions what, void (^then)(BOOL, NSError *)) {
+  note(@"requestAuthorizationWithOptions");
+  then(NO, nil);
+}
+
+/// The clipboard of the test in place of the one of whoever works here, always while nobody is to see anything of it.
+/// `CODEPUPPY_WINDOW_CLIPBOARD` names one that is known to the test as well.
+static NSPasteboard *clipboard;
+static NSPasteboard *own_clipboard(Class board, SEL name) { return clipboard; }
+static void has_its_own_clipboard(const char *name) {
+  clipboard = name ? [NSPasteboard pasteboardWithName:@(name)] : [NSPasteboard pasteboardWithUniqueName];
+  method_setImplementation(class_getClassMethod(NSPasteboard.class, @selector(generalPasteboard)), (IMP)own_clipboard);
 }
 
 // ── what the system has of this program ─────────────────────────────────────────────────────
@@ -223,6 +311,39 @@ static void post_mouse(NSWindow *window, NSEventType type, NSPoint at, NSInteger
   [NSApp postEvent:event atStart:NO];
 }
 
+/// A file over a window as the system tells of it, for a run in which nobody drags one: it ends at once.
+@interface Dragged : NSObject
+@property(strong) NSWindow *draggingDestinationWindow;
+@property NSPoint draggingLocation;
+@property(strong) NSPasteboard *draggingPasteboard;
+@end
+@implementation Dragged
+- (NSDragOperation)draggingSourceOperationMask {
+  return NSDragOperationCopy;
+}
+- (NSInteger)draggingSequenceNumber {
+  return 1;
+}
+- (id)draggingSource {
+  return nil;
+}
+@end
+
+static id drop(NSWindow *window, NSPoint at, NSString *file) {
+  Dragged *drag = [Dragged new];
+  drag.draggingDestinationWindow = window;
+  drag.draggingLocation = at;
+  drag.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
+  [drag.draggingPasteboard writeObjects:@[ [NSURL fileURLWithPath:file] ]];
+  NSView<NSDraggingDestination> *view = (NSView<NSDraggingDestination> *)window.contentView;
+  id<NSDraggingInfo> info = (id<NSDraggingInfo>)drag;
+  BOOL takes = [view draggingEntered:info] != NSDragOperationNone && [view draggingUpdated:info] != NSDragOperationNone;
+  if (takes) takes = [view prepareForDragOperation:info] && [view performDragOperation:info];
+  if (!takes) [view draggingExited:info];
+  [drag.draggingPasteboard releaseGlobally];
+  return @(takes);
+}
+
 // ── what a window presented ─────────────────────────────────────────────────────────────────
 
 static id<CAMetalDrawable> (*next_drawable)(CAMetalLayer *, SEL);
@@ -263,6 +384,20 @@ static void ordered_by(NSWindow *window, SEL name, id sender) { behind(window); 
 static void ordered_regardless(NSWindow *window, SEL name) { behind(window); }
 static void leveled(NSWindow *window, SEL name, NSInteger level) {}
 
+/// Nor does the program come forward, whatever makes it want to: whoever works here goes on typing where they type.
+static void stays_back(id application, SEL name) {}
+static void stays_back_although(id application, SEL name, BOOL others) {}
+static BOOL is_left_back(id application, SEL name, NSUInteger how) { return NO; }
+static BOOL (*real_policy)(NSApplication *, SEL, NSApplicationActivationPolicy);
+/// It has no place in the Dock either.
+static BOOL is_accessory(NSApplication *application, SEL name, NSApplicationActivationPolicy policy) {
+  return real_policy(application, name, MAX(policy, NSApplicationActivationPolicyAccessory));
+}
+
+/// The window that was told it has the keyboard (`focus`). What a key of the menu does goes to it as to the one in front.
+static __weak NSWindow *told_key;
+static NSWindow *key_window(NSApplication *application, SEL name) { return told_key; }
+
 static void *instead(SEL name, void *does) {
   return (void *)method_setImplementation(class_getInstanceMethod(NSWindow.class, name), (IMP)does);
 }
@@ -274,6 +409,12 @@ static void stay_unseen(void) {
   for (NSString *name in @[ @"orderFront:", @"orderBack:", @"makeKeyAndOrderFront:" ])
     instead(NSSelectorFromString(name), ordered_by);
   instead(@selector(orderFrontRegardless), ordered_regardless);
+  Method (*of)(Class, SEL) = class_getInstanceMethod;
+  method_setImplementation(of(NSApplication.class, @selector(activateIgnoringOtherApps:)), (IMP)stays_back_although);
+  method_setImplementation(of(NSApplication.class, NSSelectorFromString(@"activate")), (IMP)stays_back);
+  method_setImplementation(of(NSApplication.class, @selector(keyWindow)), (IMP)key_window);
+  method_setImplementation(of(NSRunningApplication.class, @selector(activateWithOptions:)), (IMP)is_left_back);
+  real_policy = (void *)method_setImplementation(of(NSApplication.class, @selector(setActivationPolicy:)), (IMP)is_accessory);
   setenv("CODEPUPPY_WINDOW_IS_BEHIND", @(getpid()).stringValue.UTF8String, 1);
 }
 
@@ -337,6 +478,54 @@ static NSDictionary *picture(NSWindow *window, NSDictionary *ask) {
   return @{@"width" : @(texture.width), @"height" : @(texture.height), @"scale" : @(window.backingScaleFactor)};
 }
 
+// ── what a screen reader is told ────────────────────────────────────────────────────────────
+
+/// What the last look found, in the order it was said.
+static NSMutableArray *found;
+
+/// Everything on the page as this program tells it to the system, in the words of `outside.m`. While the screen is locked
+/// the system hands no other program what this one says, so a run that is only tried out asks here.
+static NSArray *tree(void) {
+  NSDictionary<NSString *, NSString *> *fields = @{
+    @"role" : @"accessibilityRole", @"subrole" : @"accessibilitySubrole", @"title" : @"accessibilityTitle",
+    @"description" : @"accessibilityLabel", @"value" : @"accessibilityValue", @"identifier" : @"accessibilityIdentifier",
+  };
+  found = [NSMutableArray array];
+  CGFloat height = CGDisplayBounds(CGMainDisplayID()).size.height;
+  NSMutableArray *said = [NSMutableArray array], *left = [NSMutableArray array];
+  for (NSWindow *window in NSApp.windows) [left addObject:@[ window, @(-1) ]];
+  while (left.count && found.count < 5000) {
+    NSArray *next = left.firstObject;
+    [left removeObjectAtIndex:0];
+    id<NSAccessibility> element = next[0];
+    NSMutableDictionary *one = [NSMutableDictionary dictionaryWithObject:next[1] forKey:@"in"];
+    for (NSString *field in fields) {
+      SEL ask = NSSelectorFromString(fields[field]);
+      if (![element respondsToSelector:ask]) continue;
+      id value = ((id(*)(id, SEL))objc_msgSend)(element, ask);
+      if ([value isKindOfClass:NSString.class] || [value isKindOfClass:NSNumber.class]) one[field] = value;
+    }
+    if ([element respondsToSelector:@selector(isAccessibilityEnabled)]) one[@"enabled"] = @(element.isAccessibilityEnabled);
+    if ([element respondsToSelector:@selector(isAccessibilityFocused)]) one[@"focused"] = @(element.isAccessibilityFocused);
+    if ([element respondsToSelector:@selector(accessibilityFrame)]) {
+      NSRect rect = element.accessibilityFrame;
+      one[@"rect"] = @[ @(rect.origin.x), @(height - NSMaxY(rect)), @(rect.size.width), @(rect.size.height) ];
+    }
+    NSNumber *here = @(found.count);
+    [found addObject:element];
+    [said addObject:one];
+    if (![element respondsToSelector:@selector(accessibilityChildren)]) continue;
+    for (id child in element.accessibilityChildren) [left addObject:@[ child, here ]];
+  }
+  return said;
+}
+
+static id<NSAccessibility> found_at(NSDictionary *ask) {
+  NSUInteger at = [ask[@"at"] unsignedIntegerValue];
+  if (at >= found.count) [NSException raise:@"NoElement" format:@"nothing was found at %@", ask[@"at"]];
+  return found[at];
+}
+
 static id<NSTextInputClient> writer(NSDictionary *ask) {
   NSResponder *first = window_of(ask).firstResponder;
   if (![first conformsToProtocol:@protocol(NSTextInputClient)]) {
@@ -348,9 +537,12 @@ static id<NSTextInputClient> writer(NSDictionary *ask) {
 static id perform(NSDictionary *ask) {
   NSString *what = ask[@"do"];
   if ([what isEqual:@"facts"]) {
-    NSArray *calls;
+    NSArray *calls, *wanted;
+    NSMutableDictionary *programs = [NSMutableDictionary dictionary];
     @synchronized(asked) {
       calls = [asked copy];
+      wanted = [pages copy];
+      for (NSString *program in started) programs[program] = @([started countForObject:program]);
     }
     return @{
       @"process" : @(getpid()),
@@ -362,6 +554,10 @@ static id perform(NSDictionary *ask) {
       @"refuses" : @(refuses()),
       @"asked" : calls,
       @"activations" : @(activations),
+      @"guarded" : @(is_guarded()),
+      @"started" : programs,
+      @"pages" : wanted,
+      @"active" : @(NSApp.isActive),
     };
   }
   if ([what isEqual:@"windows"]) {
@@ -406,6 +602,18 @@ static id perform(NSDictionary *ask) {
     [window.contentView scrollWheel:event];
     return @YES;
   }
+  if ([what isEqual:@"drop"]) return drop(window_of(ask), place(window_of(ask), ask), ask[@"file"]);
+  if ([what isEqual:@"on screen"]) {
+    // Where a point of the content is on the screen, counted from the upper left corner of the first display.
+    NSWindow *window = window_of(ask);
+    NSPoint at = [window convertPointToScreen:place(window, ask)];
+    return @[ @(at.x), @(CGDisplayBounds(CGMainDisplayID()).size.height - at.y) ];
+  }
+  if ([what isEqual:@"leave"]) {
+    // The keyboard goes back to the program that had it.
+    [NSApp deactivate];
+    return @YES;
+  }
   if ([what isEqual:@"click notice"]) return click_notice(ask[@"id"]);
   if ([what isEqual:@"menu"]) {
     // Chooses the entry of the menu bar with that title. No, if there is none that can be chosen.
@@ -427,6 +635,7 @@ static id perform(NSDictionary *ask) {
   }
   if ([what isEqual:@"focus"]) {
     // The window behaves as one with the keyboard, which stays where it is on this computer.
+    told_key = [ask[@"has"] boolValue] ? window_of(ask) : nil;
     NSNotificationName said = [ask[@"has"] boolValue] ? NSWindowDidBecomeKeyNotification : NSWindowDidResignKeyNotification;
     [NSNotificationCenter.defaultCenter postNotificationName:said object:window_of(ask)];
     return @YES;
@@ -451,6 +660,12 @@ static id perform(NSDictionary *ask) {
                                          keyCode:[ask[@"code"] unsignedShortValue]];
       [NSApp postEvent:event atStart:NO];
     }
+    return @YES;
+  }
+  if ([what isEqual:@"tree"]) return tree();
+  if ([what isEqual:@"press"]) return @([found_at(ask) accessibilityPerformPress]);
+  if ([what isEqual:@"reach"]) {
+    [found_at(ask) setAccessibilityFocused:YES];
     return @YES;
   }
   if ([what isEqual:@"mark"]) {
@@ -524,7 +739,16 @@ static void serve(int client) {
 
 __attribute__((constructor)) static void start(void) {
   asked = [NSMutableArray array];
+  started = [NSCountedSet set];
+  pages = [NSMutableArray array];
   offline = getenv("CODEPUPPY_WINDOW_OFFLINE") != NULL;
+  stands_in = getenv("CODEPUPPY_WINDOW_STANDS_IN");
+  if (stands_in) {
+    SEL asks = @selector(requestAuthorizationWithOptions:completionHandler:);
+    method_setImplementation(class_getInstanceMethod(UNUserNotificationCenter.class, asks), (IMP)refuse_notices);
+  }
+  const char *board = getenv("CODEPUPPY_WINDOW_CLIPBOARD");
+  if (board || getenv("CODEPUPPY_WINDOW_UNSEEN")) has_its_own_clipboard(board);
   // Only this program is driven, none that it starts.
   unsetenv("DYLD_INSERT_LIBRARIES");
   if (getenv("CODEPUPPY_WINDOW_UNSEEN")) stay_unseen();

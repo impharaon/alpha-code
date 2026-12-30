@@ -35,8 +35,8 @@ pub use draft::CapabilityDraft;
 pub use merge::ClashingPlace;
 use merge::Merged;
 pub use written::{
-    Written, WrittenAgent, WrittenChange, WrittenConnector, WrittenEffect, WrittenKind, WrittenMode, WrittenRef,
-    WrittenRule,
+    KnownEntries, Moved, NoEffect, Written, WrittenAddress, WrittenAgent, WrittenChange, WrittenConnector,
+    WrittenEffect, WrittenKind, WrittenMode, WrittenRef, WrittenRule, connector_addresses,
 };
 
 /// The top-level capability members an edit may touch, spelled as OpenCode 2 reads them. The
@@ -375,6 +375,17 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
         let next = written::changed(&loaded.text, of, change);
         let next = next.map_err(|error| refused(error, of.kind.key(), &loaded.revision))?;
         if next == loaded.text { Ok(()) } else { self.commit(next).map(|_| ()) }
+    }
+
+    /// Has the connector `name` work in `to` from now on, where the document says at all where it works. That was `from`
+    /// ([`Written::works_in`]) as the user was asked for another folder: what somebody wrote there since stands.
+    pub fn move_connector(&self, name: &str, from: Option<&str>, to: &str) -> Result<Moved, CapabilityEditError> {
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let loaded = self.load()?;
+        view_of(&loaded)?;
+        let moved = written::moved(&loaded.text, name, (from, to));
+        let (moved, next) = moved.map_err(|error| refused(error, CapabilityKey::Mcp, &loaded.revision))?;
+        next.map_or(Ok(moved), |next| self.commit(next).map(|_| moved))
     }
 
     /// Writes `text` and reads it back; anything but exactly those bytes on disk is a failure.
@@ -773,10 +784,79 @@ mod tests {
         assert!(matches!(failed, CapabilityEditError::WriteFailed { .. }), "{failed:?}");
         let broken = "{ \"mcp\": { \"servers\": { \"docs\": {} }";
         let service = CapabilityEditService::new(Memory::with(broken));
-        assert_eq!(service.read_document().unwrap().written, Written::default());
         let refused = service.change_written(&docs, WrittenChange::Remove).unwrap_err();
         assert!(matches!(refused, CapabilityEditError::Malformed { .. }), "{refused:?}");
         assert_eq!((service.ports.text().as_deref(), service.ports.commits()), (Some(broken), 0));
+    }
+
+    #[test]
+    fn a_connector_is_moved_in_the_document_as_it_is_stored_by_then() {
+        let own = |place: &str| {
+            format!("{{ \"mcp\": {{ \"servers\": {{ \"notes\": {{ \"command\": [\"notes\"]{place} }} }} }} }}")
+        };
+        let service = CapabilityEditService::new(Memory::with(&own(", \"cwd\": \"/gone\"")));
+        assert_eq!(service.move_connector("notes", Some("/gone"), "/there").unwrap(), Moved::Now);
+        assert_eq!(service.ports.text().unwrap(), own(", \"cwd\": \"/there\""));
+        assert_eq!(service.move_connector("notes", Some("/there"), "/there").unwrap(), Moved::Before);
+        assert_eq!(service.ports.commits(), 1, "it works there already");
+        let anywhere = CapabilityEditService::new(Memory::with(&own("")));
+        assert_eq!(anywhere.move_connector("notes", None, "/there").unwrap(), Moved::Anywhere);
+        assert_eq!((anywhere.ports.text(), anywhere.ports.commits()), (Some(own("")), 0));
+        *service.ports.fault.lock().unwrap() = Some("definite");
+        let failed = service.move_connector("notes", Some("/there"), "/elsewhere").unwrap_err();
+        assert!(matches!(failed, CapabilityEditError::WriteFailed { .. }), "{failed:?}");
+    }
+
+    /// The user is asked for a folder, mends the place in an editor and chooses in the dialog that is open still.
+    #[test]
+    fn a_place_somebody_wrote_since_the_dialog_opened_stands_as_they_wrote_it() {
+        let own = |place: &str| {
+            format!("{{ \"mcp\": {{ \"servers\": {{ \"notes\": {{ \"command\": [\"notes\"]{place} }} }} }} }}")
+        };
+        let gone = own(", \"cwd\": \"/gone\"");
+        for (before, since) in [
+            (gone.clone(), own(", \"cwd\": \"/mended\"")),
+            (gone.clone(), own("")),
+            (own(""), own(", \"cwd\": \"/mended\"")),
+            // Somebody else chose the same.
+            (gone, own(", \"cwd\": \"/there\"")),
+        ] {
+            let service = CapabilityEditService::new(Memory::with(&before));
+            let from = service.read_document().unwrap().written.works_in("notes").map(str::to_owned);
+            *service.ports.file.lock().unwrap() = Some(since.clone().into_bytes());
+            let moved = service.move_connector("notes", from.as_deref(), "/there").unwrap();
+            assert_eq!((service.ports.text(), service.ports.commits()), (Some(since), 0), "{before}");
+            assert_eq!(moved, Moved::Elsewhere, "{before}");
+        }
+    }
+
+    /// "None" and "nobody knows" are two answers, and what counted last is kept with either reason.
+    #[test]
+    fn what_the_user_has_is_known_from_the_last_document_that_had_an_effect() {
+        let service = CapabilityEditService::new(Memory::with("{ \"agents\": "));
+        let has = |text: &str| *service.ports.file.lock().unwrap() = Some(text.as_bytes().to_vec());
+        let mut known = KnownEntries::default();
+        let told = |known: &KnownEntries| {
+            let names: Vec<String> = known.entries().connectors.iter().map(|own| own.name.clone()).collect();
+            (names, known.is_known(), known.why_not().cloned())
+        };
+        assert_eq!(told(&known), (Vec::new(), false, None), "nobody looked yet");
+        known.read(&service.read_document());
+        assert_eq!(told(&known), (Vec::new(), false, Some(NoEffect::Broken)));
+        has(USER_DOC);
+        known.read(&service.read_document());
+        assert_eq!(told(&known), (vec![String::from("docs")], true, None));
+        for broken in ["[]", "{ \"mcp\": "] {
+            has(broken);
+            known.read(&service.read_document());
+            assert_eq!(told(&known), (vec![String::from("docs")], true, Some(NoEffect::Broken)), "{broken}");
+        }
+        let unread = CapabilityEditError::ReadFailed(StorageFailure::PermissionDenied);
+        known.read(&Err(unread.clone()));
+        assert_eq!(told(&known), (vec![String::from("docs")], true, Some(NoEffect::Unread(unread))));
+        has("{}");
+        known.read(&service.read_document());
+        assert_eq!(told(&known), (Vec::new(), true, None), "they took all of it out");
     }
 
     #[test]

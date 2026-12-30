@@ -20,6 +20,8 @@ use serde_json::{Map, Value};
 use crate::io::read_raw;
 use crate::packages_db::TrustDecision;
 
+mod facts;
+
 /// `v` of every snapshot this build writes.
 pub const RUNTIME_SNAPSHOT_VERSION: u8 = 1;
 

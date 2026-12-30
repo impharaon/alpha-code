@@ -9,7 +9,7 @@ use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptDelivery};
 
 use super::timeline::{generation, live, mid, pid};
-use super::{ScriptedEngine, account, ambiguous, definite, dir, key, session};
+use super::{ScriptedEngine, account, ambiguous, definite, dir, key, session, signs_in};
 use crate::composer::mentioned_in;
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::prompt::PromptOrigin;
@@ -826,7 +826,7 @@ fn revert_waiting_wish_is_dropped_and_reported_when_chat_account_or_engine_chang
         assert!(sessions.edit_message(&chat_key, &mid("msg_3"), address).is_some());
         answered(&mut sessions, Err(ControlFailure::Busy));
 
-        sessions.apply(Command::AccountChanged(account("b"))).unwrap();
+        signs_in(&mut sessions, account("b"));
         assert!(sessions.snapshot().moving.is_empty());
         assert_eq!(
             sessions.take_checkpoint_notices(),
@@ -960,7 +960,12 @@ fn a_message_pressed_while_a_chat_goes_back_ends_the_wish() {
         let mut sessions = begin(None);
         let (here, there) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
         event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
-        let queued = QueuedPrompt { id: item.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+        let queued = QueuedPrompt {
+            id: item.clone(),
+            text: String::from("waits"),
+            files: Vec::new(),
+            delivery: PromptDelivery::Queue,
+        };
         event(&mut sessions, 12, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued.clone() }));
         assert!(sessions.edit_message(&here, &mid("msg_3"), address).is_some());
         let presses = |sessions: &mut SessionService| {

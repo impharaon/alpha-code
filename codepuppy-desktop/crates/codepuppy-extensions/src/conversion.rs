@@ -23,6 +23,7 @@ use crate::provenance::NotRunning;
 pub(crate) mod frontmatter;
 pub mod local;
 pub mod plugin;
+pub mod registry;
 
 /// What a converter hands over: the package definition and the content of every file it lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -76,8 +77,8 @@ fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
 }
 
 /// An import carries where it came from (ADR-028#source): the kind of source, its locator and,
-/// for a repository or a registry, the exact version.
-fn check_source(definition: &Value) -> Result<(), ConversionRefusal> {
+/// for a repository or a registry, the exact version. `is_own` says that this app made it for the user.
+fn check_source(definition: &Value, is_own: bool) -> Result<(), ConversionRefusal> {
     let missing = ConversionRefusal::SourceMissing;
     let kind = text(definition, "/source/kind").ok_or(missing("kind"))?;
     text(definition, "/source/locator").ok_or(missing("locator"))?;
@@ -89,6 +90,7 @@ fn check_source(definition: &Value) -> Result<(), ConversionRefusal> {
             .ok_or(missing("integrity")),
         // A marketplace read from a local folder has no commit to name.
         "folder" | "marketplace" | "mcp-registry" => Ok(()),
+        "created" if is_own => Ok(()),
         // `listing` and `created` name this app's own catalog and the user's own packages.
         _ => Err(ConversionRefusal::ClaimsStanding("source")),
     }
@@ -125,9 +127,18 @@ impl ConvertedPlugin {
     /// Accepts the converter's output when its definition reads, claims only what an import may and
     /// lists exactly the files that came with it.
     pub fn accept(self) -> Result<AcceptedConversion, ConversionRefusal> {
+        self.judged(false)
+    }
+
+    /// The same for one this app made of what the assistant wrote for the user, and that says so of its source.
+    pub fn accept_own(self) -> Result<AcceptedConversion, ConversionRefusal> {
+        self.judged(true)
+    }
+
+    fn judged(self, is_own: bool) -> Result<AcceptedConversion, ConversionRefusal> {
         let Self { definition: value, files } = self;
         let definition = PackageDefinition::read(&value).map_err(ConversionRefusal::Definition)?;
-        check_source(&value)?;
+        check_source(&value, is_own)?;
         check_standing(&value)?;
         verify_files(&definition, &files)?;
         let notices = value
@@ -169,6 +180,16 @@ pub fn verify_files(
     Err(ConversionRefusal::UnlistedFile(extra.cloned().unwrap_or_default()))
 }
 
+/// The files `definition` lists, when `read` has every one of them as it lists it.
+pub fn files_there(
+    definition: &PackageDefinition,
+    read: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Option<BTreeMap<String, Vec<u8>>> {
+    let listed = definition.tree.iter().filter(|entry| matches!(entry.node, ArchiveNode::File { .. }));
+    let files = listed.map(|entry| Some((entry.path.clone(), read(&entry.path)?))).collect::<Option<_>>()?;
+    verify_files(definition, &files).is_ok().then_some(files)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests;
+pub(crate) mod tests;

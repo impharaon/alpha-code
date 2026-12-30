@@ -68,11 +68,11 @@ struct Applications {
 
 impl Applications {
     /// Each is a file of the workspace and handed over as one, so that nothing else in its place goes along;
-    /// but for the configuration, which is the application's own.
+    /// but for the configuration, which is the application's own, and the folder of the memories, the user's own.
     fn take(&self, handed: Handed<'_>, by: &str) -> Result<(), SystemFailure> {
         let file = match handed {
             Handed::OfWorkspace { workspace, file } => workspace.join(file),
-            Handed::Own(path) if path.ends_with("config.jsonc") => path.to_owned(),
+            Handed::Own(path) if path.ends_with("config.jsonc") || path.ends_with("Memory") => path.to_owned(),
             Handed::Own(_) => panic!("{handed:?} goes to {by}"),
         };
         self.given.lock().unwrap().push((file, by.to_owned()));
@@ -178,8 +178,9 @@ fn label(choice: &codepuppy_ui::Choice) -> String {
     codepuppy_ui::render::choice_text(choice, &codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::EnUs))
 }
 
-/// The user broke the configuration by hand: home says that it has no effect and why, and opens it there and in the
-/// settings with their editor. It also names the parts the engine does not take. Mended, home is quiet again.
+/// The user broke the configuration by hand: home says that it has no effect and why, and so does the page that lists
+/// what they have in it, in the same words. It opens there and in the settings with their editor. Home also names the
+/// parts the engine does not take. Mended, both are quiet again.
 #[test]
 fn a_configuration_without_effect_is_named_on_home_and_opened() {
     use feature_conversation::CONFIGURATION;
@@ -194,8 +195,8 @@ fn a_configuration_without_effect_is_named_on_home_and_opened() {
         rt.elements().iter().any(|info| info.text.as_ref().is_some_and(|text| text.contains(words)))
     };
     let catalog = codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::EnUs);
-    let why = catalog.text(Message::ConfigurationMalformed);
-    assert!(says(&rt, &catalog.filled(Message::ConfigurationNotLoaded, why)), "{why}");
+    let why = catalog.filled(Message::ConfigurationNotLoaded, catalog.text(Message::ConfigurationMalformed));
+    assert!(says(&rt, &why), "{why}");
     let opened = |rt: &mut Runtime<WindowShell>, button: &str, by: &[&str]| {
         press(rt, button);
         rt.state.host().flush_background();
@@ -212,6 +213,10 @@ fn a_configuration_without_effect_is_named_on_home_and_opened() {
     press(&mut rt, "settings/tab-tools");
     until(&mut rt, "the page", |rt| element(rt, "settings/capability-open").is_some());
     opened(&mut rt, "settings/capability-open", &["the default one"]);
+    let is_told = |rt: &Runtime<WindowShell>| element(rt, feature_customization::UNREAD_KEY).is_some();
+    go(&mut rt, Surface::Customization);
+    until(&mut rt, "the line on the page of the extensions", |rt| is_told(rt) && says(rt, &why));
+    opened(&mut rt, "customization/configuration-open", &["the default one"]);
 
     fs::write(&path, r#"{"agent":{"old":{}},"mcp":{"servers":{},"docs":{"url":"https://mcp.example.test"}}}"#).unwrap();
     go(&mut rt, Surface::Conversation);
@@ -220,10 +225,28 @@ fn a_configuration_without_effect_is_named_on_home_and_opened() {
     until(&mut rt, "the parts that have no effect", |rt| is_named(rt) && says(rt, &ignored));
     opened(&mut rt, "home/configuration-open", &["the default one"]);
 
-    fs::write(&path, r#"{"mcp":{}}"#).unwrap();
+    fs::write(&path, r#"{"mcp":{"servers":{"docs":{"type":"local","command":["docs"],"disabled":true}}}}"#).unwrap();
     go(&mut rt, Surface::Models);
     go(&mut rt, Surface::Conversation);
     until(&mut rt, "a quiet home", |rt| !is_named(rt));
+    go(&mut rt, Surface::Customization);
+    let docs = feature_customization::written_key(&feature_customization::Written::Connector(String::from("docs")));
+    until(&mut rt, "their own connector", |rt| element(rt, &docs).is_some() && !is_told(rt));
+}
+
+/// The memories are files in the folder of the user. The button opens it, also before there is a memory.
+#[test]
+fn the_folder_of_the_memories_is_opened_from_the_settings() {
+    let desktop = Desktop::new("files-memories");
+    let folder = desktop.default_folder().join("Memory");
+    let (_host, mut rt) = desktop.start(false, Surface::Settings);
+    press(&mut rt, "settings/tab-memory");
+    until(&mut rt, "the page", |rt| element(rt, "settings/memory-empty").is_some());
+    assert!(!folder.exists(), "nothing is made before it is needed");
+    press(&mut rt, "settings/memory-folder");
+    rt.state.host().flush_background();
+    assert_eq!(desktop.applications.given(), [(folder.clone(), String::from("the default one"))]);
+    assert_eq!((error(&rt), folder.is_dir()), (None, true));
 }
 
 /// The key that opens a project asks the system for the folder, a new chat begins in the one that was

@@ -1,6 +1,6 @@
 //! What a task made stays on record until it is saved where it was ordered for.
 
-use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, SessionId};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};
@@ -11,18 +11,18 @@ use super::{Harness, account, epoch, job};
 use crate::activity::{JobPhase, RunPhase};
 use crate::delivery::{
     Attempt, Delivery, DeliveryOrder, DiskFailure, FileBytes, FileDeliveryAction, FileDeliveryState, FileSpec,
-    FileStep, FolderStep, LocalIoFailure, ObservedFile, RunDelivery, RunFolderPort, RunOpenError, RunReturn,
-    TrackedFile, decide_file_delivery, deliver_answer, deliver_file,
+    FileStep, FolderStep, LocalIoFailure, ObservedFile, RunDelivery, RunFolderPort, RunOpenError, TrackedFile,
+    decide_file_delivery, deliver_answer, deliver_file,
 };
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome};
 use crate::limits::CheckedLimits;
 use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, FirstPartyCloudTool, UploadConsentLedger};
-use crate::{CloudContext, DomainError, Hearer};
+use crate::{CloudContext, DomainError, Hearer, RunReturn};
 
 fn order() -> TaskOrder {
     let folder = CanonicalDirectory::new("/work/notes").unwrap();
-    TaskOrder { kind: Some(String::from("research")), folder, session: None }
+    TaskOrder { kind: Some(String::from("research")), folder, session: None, run: None }
 }
 
 fn status(phase: &str, result: &Value) -> Vec<u8> {
@@ -104,7 +104,8 @@ fn a_task_of_a_chat_waits_for_it_once_its_files_are_here_also_over_a_restart() {
     assert_eq!(back.files, ["status.json"]);
     assert_eq!(service.returns(&account(2)), []);
 
-    service.returned(&job("job_1"), h.storage.as_ref());
+    let engine = EngineGeneration::new(1);
+    service.back_answered(&job("job_1"), engine, true, h.clock.monotonic(), h.storage.as_ref());
     assert_eq!(service.returns(&account(1)), []);
     assert_eq!(CloudJobService::load(h.storage.as_ref()).unwrap().returns(&account(1)), []);
 }

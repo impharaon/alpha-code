@@ -89,6 +89,8 @@ export interface PolicyRegistration {
   readonly stagedAttachments: ReturnType<typeof createSessionStagedAttachments>
   /** Last statement of the extension's `setup`: registers the parts that must see every earlier registration. */
   readonly seal: () => Promise<void>
+  /** After an activation: the rules that ask stand last again (catalog.ts). */
+  readonly rulesLast: () => Promise<void>
   /**
    * BR-10: Code Puppy's own install tools ask from inside their call, after recording what they install (the timeline
    * card names it while the approval waits and after a decline). Resolves when allowed; a decline is rethrown as the
@@ -261,6 +263,14 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     tools: allFacts,
     snapshot: () => store.snapshot(),
     transform: (callback) => context.agent.transform(callback as never),
+    // An agent the engine does not know has no rules to end; the engine refuses its calls.
+    agents: async (agent) =>
+      agent === undefined
+        ? ((await context.agent.list()).data as never)
+        : context.agent.get({ agentID: agent } as never).then(
+            (found) => [found.data] as never,
+            () => [],
+          ),
     reload: () => context.agent.reload(),
     log: (message) => console.info(`[codepuppy-policy] ${message}`),
   })
@@ -277,6 +287,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
   /** The agent's configured rules and the session row's denies: the part of `ruleset` that does not depend on the call. */
   const sessionRules = async (sessionID: string, agent: string, selected?: UnattendedProfile): Promise<readonly PermissionRule[]> => {
+    // #366: every judgement of the gate reads the rules here, before it asks. An activation may have loaded the configured ones
+    // behind Code Puppy's, and as long as they stand there the engine asks for nothing (catalog.ts).
+    await catalog.settle(agent)
     const configured =
       catalog.configured(agent) ??
       (await context.agent.get({ agentID: agent } as never)).data.permissions ?? []
@@ -494,7 +507,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   // after every configured rule, including the ones OpenCode's post-activation config plugin appends.
   await context.session.hook("prompt", async (event) => {
     unattended.preparePrompt(event)
-    await catalog.ensureTail()
+    await catalog.settle()
   })
 
   // Every model request that carries tools (agent loop, compaction, generation; core session/model-request.ts) drops the
@@ -676,6 +689,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     ruleset: async () => catalog.configured("build") ?? [],
     changed: async () => {
       await catalog.refresh()
+      if (catalog.tailActive()) await catalog.settle()
     },
   }) as never)
 
@@ -735,6 +749,10 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
     factsFor,
     stagedAttachments,
+    // The first time is a prompt's, a request's or a call's: an activation may still be under way before.
+    rulesLast: async () => {
+      if (catalog.tailActive()) await catalog.place()
+    },
     askInstall: async (call) => {
       const key = toolCallKey(call)
       const prepared = installAsks.get(key)

@@ -21,15 +21,14 @@ use codepuppy_platform::{
 use codepuppy_ui::components::MarkdownFile;
 use codepuppy_workspace::{
     ChangesFound, CommandOutcome, DomainError, DraftKey, FileDraft, FileError, FileSave, FileVersion, FolderChange,
-    FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, TreeFound, TreeLimits, WindowWork, typed_directory,
-    ways_to,
+    FolderDisk, FolderNews, IdentityError, KeptBeside, ParkedPage, SaveOutcome, TreeFound, TreeLimits, WindowWork,
+    typed_directory, ways_to,
 };
 use feature_workspace::{
     ChangeAction, ChangesState, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, ProducedScope,
     RailState, ReviewShown, TextLaid, WorkspaceTab,
 };
 
-use super::connector_apps::{ConnectorAppsPort, has_view};
 use super::receipts::{Scope, nothing};
 use super::*;
 use crate::composition::local::protected_for_user;
@@ -39,12 +38,15 @@ use crate::runtime::LeaseBook;
 mod answers;
 mod chat_reads;
 mod comments;
+mod connector_apps;
 mod pictures;
 mod produced;
 mod review;
 mod terminals;
 mod unsaved;
 mod user_files;
+pub use connector_apps::ConnectorAppsPort;
+use connector_apps::has_view;
 pub use user_files::UserFiles;
 
 use crate::shell::{DropInbox, DropTarget, DroppedPaths};
@@ -72,6 +74,8 @@ pub struct WorkspaceFacts {
     pub hunks: std::collections::BTreeMap<String, Vec<feature_workspace::UnifiedDiffHunkView>>,
     /// Lines omitted at the end of a cut diff for each changed path.
     pub hunks_omitted: std::collections::BTreeMap<String, usize>,
+    /// What lies beside the file it belongs to since that was saved, and why.
+    pub beside: KeptBeside,
 }
 
 /// The workspace scope (`LifecycleScope::Workspace`): the open workspaces, their canonical roots,
@@ -98,7 +102,7 @@ pub(super) struct WorkspaceScope {
     folders: user_files::UserFolders,
     previews: PreviewScope,
     /// The blocks of answers that are open in them.
-    answers: answers::AnswerBlocks,
+    answers: codepuppy_preview::AnswerBlocks,
     reviews: review::TurnReviews,
     produced: produced::ProducedFiles,
     turn_files: codepuppy_workspace::TurnFiles,
@@ -213,7 +217,7 @@ impl WorkspacePart {
 }
 
 /// The folder a window was attached to, or why it was not.
-type FolderFound = Result<(WorkspaceId, CanonicalDirectory), HostError>;
+pub(super) type FolderFound = Result<(WorkspaceId, CanonicalDirectory), HostError>;
 
 /// What the workspaces and the previews do for others, and for their own receipts.
 pub(super) enum WorkspaceEffect {
@@ -302,21 +306,28 @@ enum LookAt {
     },
 }
 
-/// What a look found; a part that could not be read leaves what the page already shows, but not that there is nothing.
-enum Found {
+/// What a look found, with what lies beside the files because another program wrote it.
+struct Found {
+    beside: KeptBeside,
+    part: FoundPart,
+}
+
+/// A part that could not be read leaves what the page already shows, but not that there is nothing.
+enum FoundPart {
     Tree(BTreeSet<String>, Result<TreeFound, DomainError>),
     Changes(Result<ChangesFound, DomainError>),
 }
 
 impl Look {
     fn run(self, root: &CanonicalDirectory) -> Found {
-        match self.at {
+        let part = match self.at {
             LookAt::Tree { folders, limits, protected } => {
                 let found = self.disk.tree(root, &folders, &limits, &closes(&protected));
-                Found::Tree(folders, found)
+                FoundPart::Tree(folders, found)
             }
-            LookAt::Changes { selected } => Found::Changes(self.disk.changes(root, &selected)),
-        }
+            LookAt::Changes { selected } => FoundPart::Changes(self.disk.changes(root, &selected)),
+        };
+        Found { beside: self.disk.beside(root), part }
     }
 }
 
@@ -324,6 +335,19 @@ impl WorkspaceScope {
     /// Who asks the connectors of the engine, if anything here can.
     pub(super) const fn connector_apps(&self) -> Option<&Arc<dyn ConnectorAppsPort>> {
         self.previews.apps.as_ref()
+    }
+
+    /// The view of a connector the preview of `window` is on, and the room it has there.
+    pub(super) fn connector_view_in(
+        &self,
+        window: WindowId,
+    ) -> Option<(McpAppViewId, Option<codepuppy_preview::NativeBounds>)> {
+        let pane = self.previews.service.pane(window)?;
+        let is_there = matches!(pane.status, codepuppy_preview::PreviewStatus::Ready(_));
+        let PreviewResourceRef::McpAppView { view_id } = &pane.current().filter(|_| is_there)?.resource else {
+            return None;
+        };
+        Some((view_id.clone(), pane.native.placement.map(|placed| placed.bounds)))
     }
 
     /// What hands files to other applications, if anything here can.
@@ -402,7 +426,7 @@ impl WorkspaceScope {
                 drawings,
                 had_views: false,
             },
-            answers: answers::AnswerBlocks::default(),
+            answers: codepuppy_preview::AnswerBlocks::default(),
             reviews: review::TurnReviews::default(),
             produced: produced::ProducedFiles::default(),
             turn_files: codepuppy_workspace::TurnFiles::default(),
@@ -428,6 +452,21 @@ impl WorkspaceScope {
     /// Where whoever is in no project is.
     pub(super) const fn default_folder(&self) -> Option<&CanonicalDirectory> {
         self.folders.default_folder()
+    }
+
+    /// What leads to the folder of `next` and looks at the disk for that. The assistant is asked where it happened when
+    /// that is in a project of the user, and else where whoever is in no project is.
+    fn way_to(
+        &self,
+        next: &Opening,
+    ) -> impl FnOnce(CanonicalDirectory) -> Result<CanonicalDirectory, HostError> + Send + use<> {
+        let projects = matches!(next, Opening::Question { .. }).then(|| self.projects.clone());
+        let (make, default) = (self.folders.maker(), self.default_folder().cloned());
+        move |folder| {
+            let is_in_none = projects.is_some_and(|projects| !projects.holds(&folder));
+            let folder = default.filter(|_| is_in_none).unwrap_or(folder);
+            make(folder.as_str()).map(|()| folder)
+        }
     }
 
     /// Where a new window starts, and whether the user named that.
@@ -613,15 +652,16 @@ impl Own<'_, WorkspaceScope> {
             return None;
         }
         let facts = self.facts.entry(workspace.clone()).or_default();
-        match found {
-            Found::Tree(asked, Ok(TreeFound { rows, protected })) => {
+        facts.beside = found.beside;
+        match found.part {
+            FoundPart::Tree(asked, Ok(TreeFound { rows, protected })) => {
                 let (files, folders) = workspace_binding::tree_items(rows, &protected, asked);
                 // Another look into those that are asked for only now is on its way.
                 facts.folders.retain(|folder, look| *look == FolderLook::Asked && !folders.contains_key(folder));
                 facts.folders.extend(folders);
                 facts.files = files;
             }
-            Found::Changes(Ok(ChangesFound { changes, shown })) => {
+            FoundPart::Changes(Ok(ChangesFound { changes, shown })) => {
                 facts.changes = workspace_binding::change_items(changes);
                 // A diff kept for a file that changed since would show what is no longer there.
                 facts.hunks.clear();
@@ -634,7 +674,7 @@ impl Own<'_, WorkspaceScope> {
                     }
                 }
             }
-            Found::Tree(asked, Err(error)) => {
+            FoundPart::Tree(asked, Err(error)) => {
                 for (folder, look) in &mut facts.folders {
                     if *look == FolderLook::Asked && asked.contains(folder) {
                         *look = FolderLook::Unreadable;
@@ -642,7 +682,7 @@ impl Own<'_, WorkspaceScope> {
                 }
                 return Some(error.into());
             }
-            Found::Changes(Err(error)) => {
+            FoundPart::Changes(Err(error)) => {
                 facts.changes.not_read(workspace_binding::error_message(&error));
                 return Some(error.into());
             }
@@ -817,8 +857,9 @@ impl HostCore {
         window: WindowId,
         by_user: bool,
     ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
-        let make = self.workspace.folders.maker(directory.as_str());
-        let attached = make().and_then(|()| attach_window(&self.workspace.service, directory.as_str(), window));
+        let make = self.workspace.folders.maker();
+        let attached = make(directory.as_str());
+        let attached = attached.and_then(|()| attach_window(&self.workspace.service, directory.as_str(), window));
         let attached = opened(attached, by_user.then_some(&self.workspace.projects));
         self.workspace.sync_roots();
         if let Ok((_, folder)) = &attached {
@@ -964,6 +1005,7 @@ impl HostCore {
         {
             let Some(next) = state.opening.front() else { return };
             let projects = next.is_by_user().then(|| self.workspace.projects.clone());
+            let way = self.workspace.way_to(next);
             let Some(directory) = next.folder().filter(|_| staged) else {
                 match state.opening.pop_front() {
                     Some(Opening::Link { route, by_user }) => {
@@ -973,14 +1015,17 @@ impl HostCore {
                         let found = self.attach(&folder, window, true);
                         self.file_folder_found(window, path, found);
                     }
+                    Some(Opening::Question { folder, question }) => {
+                        let found = way(folder).and_then(|folder| self.attach(&folder, window, false));
+                        self.ask_assistant(window, question, found);
+                    }
                     Some(Opening::Folder { .. }) | None => {}
                 }
                 continue;
             };
             let service = Arc::clone(&self.workspace.service);
-            let make = self.workspace.folders.maker(directory.as_str());
             let lookup = move || -> Settle<WorkspaceScope> {
-                let found = make().and_then(|()| attach_window(&service, directory.as_str(), window));
+                let found = way(directory).and_then(|folder| attach_window(&service, folder.as_str(), window));
                 let found = opened(found, projects.as_ref());
                 Box::new(move |_, _, effects| {
                     effects.look_again(WorkspaceEffect::FolderFound { window, found });
@@ -1023,6 +1068,7 @@ impl HostCore {
                 self.arrive(window, &route, Some(folder));
             }
             (Some(Opening::File { path, .. }), found) => self.file_folder_found(window, path, found),
+            (Some(Opening::Question { question, .. }), found) => self.ask_assistant(window, question, found),
             // Nothing was waiting for the answer of a link any more, so the window says it.
             (Some(Opening::Link { .. }), Err(error)) => {
                 self.windows.tell(window, error);
@@ -1278,14 +1324,15 @@ impl HostCore {
         let facts = chat.and_then(|chat| self.workspace.facts.get(&chat.workspace));
         let terminals = chat.map(|chat| self.workspace.terminals_of(window, &chat.workspace)).unwrap_or_default();
         let pane = self.workspace.previews.service.pane(window);
-        let sources = WorkspaceSources { facts, terminals: self.workspace.terminal_tabs(terminals) };
+        let (terminals, locale) = (self.workspace.terminal_tabs(terminals), state.summary.locale);
+        let sources = WorkspaceSources { facts, terminals, locale };
         let mut props = workspace_binding::page_props(directory.as_ref(), &part.view, sources, pane.as_ref());
         if let PreviewPaneState::Ready { body: PreviewBodyView::Text { text, laid, .. }, .. } = &mut props.preview.state
             && let Some((_, page)) = part.page.as_ref().filter(|(read, _)| Arc::ptr_eq(read, text))
         {
             *laid = TextLaid::Page(page.clone());
         }
-        if let Some(view) = self.connector_view(window) {
+        if let Some(view) = self.workspace.connector_view(window) {
             workspace_binding::show_connector_view(&mut props.preview, &view);
         }
         let shown = pane.as_ref().and_then(codepuppy_preview::PaneSnapshot::current);
@@ -1400,28 +1447,6 @@ impl HostCore {
         self.file_shown_in(window).filter(|_| is_there).is_some_and(|file| self.is_edited(window, &file))
     }
 
-    /// The views of connectors that open by themselves in `window`.
-    pub(super) fn with_new_views<T>(
-        &mut self,
-        window: WindowId,
-        act: impl FnOnce(&mut codepuppy_preview::NewViews) -> T,
-    ) -> Option<T> {
-        self.own::<WorkspaceScope>().window(window).map(|part| act(&mut part.new_views))
-    }
-
-    /// The view of a connector the preview of `window` is on, and the room it has there.
-    pub(super) fn connector_view_in(
-        &self,
-        window: WindowId,
-    ) -> Option<(McpAppViewId, Option<codepuppy_preview::NativeBounds>)> {
-        let pane = self.workspace.previews.service.pane(window)?;
-        let is_there = matches!(pane.status, codepuppy_preview::PreviewStatus::Ready(_));
-        let PreviewResourceRef::McpAppView { view_id } = &pane.current().filter(|_| is_there)?.resource else {
-            return None;
-        };
-        Some((view_id.clone(), pane.native.placement.map(|placed| placed.bounds)))
-    }
-
     /// Brings the native view of every window to what its preview pane says now. A view that could not be
     /// opened is tried again at the next poll.
     pub(super) fn follow_preview_views(&mut self) {
@@ -1478,7 +1503,7 @@ impl HostCore {
     /// The user took the folder `directory` for `window`. A new chat goes there with everything that is written in
     /// it.
     fn take_folder(&mut self, window: WindowId, workspace: WorkspaceId, directory: CanonicalDirectory) {
-        self.move_new_chat(window, &workspace);
+        self.own::<ConversationScope>().move_new_chat(window, &workspace);
         self.enter_chat(window, workspace, directory, None);
     }
 
@@ -1506,7 +1531,7 @@ impl HostCore {
                 // What was played beside the chat ends with it; its file is there again with the next poll.
                 self.preview(codepuppy_preview::Command::ShowPage { window, shown: false }).ok();
             }
-            self.show_unsent(window);
+            self.own::<ConversationScope>().show_unsent(window);
             return;
         }
         let previewed = self.file_shown_in(window).map(|key| key.path);
@@ -1517,7 +1542,7 @@ impl HostCore {
         let Some(state) = self.windows.get_mut(&window) else { return };
         let directory_entered = directory.clone();
         state.chat = Some(ChatSlot { workspace: workspace.clone(), directory, session });
-        self.show_unsent(window);
+        self.own::<ConversationScope>().show_unsent(window);
         // What was opened, selected and typed is of the folder it was done in, and is there again when
         // the window is.
         let mut own = self.own::<WorkspaceScope>();
@@ -1540,7 +1565,7 @@ impl HostCore {
             // Whoever comes back looks at the folder as it is then.
             self.workspace.facts.remove(&left.workspace);
         }
-        if self.engine_reachable() {
+        if self.server.is_reachable() {
             self.look_for_chats(window).ok();
         }
         // What the pane shows is authorised again in the workspace the window is in now; a file
@@ -1622,9 +1647,9 @@ impl HostCore {
         let (service, projects) = (Arc::clone(&self.workspace.service), self.workspace.projects.clone());
         let home = codepuppy_platform::user_home().ok();
         let path = typed_directory(&typed, home.as_deref()).map_err(DomainError::Identity)?;
-        let make = self.workspace.folders.maker(&path);
+        let make = self.workspace.folders.maker();
         let lookup = move || -> Settle<WorkspaceScope> {
-            let found = make().and_then(|()| attach_window(&service, &path, window));
+            let found = make(&path).and_then(|()| attach_window(&service, &path, window));
             let found = opened(found, Some(&projects));
             Box::new(move |_, _, effects| {
                 effects.look_again(WorkspaceEffect::DirectoryFound { window, found, then });
@@ -1874,7 +1899,7 @@ impl HostCore {
 
     /// Opens `resource` on the page of the rail that shows it, wherever the window is now.
     pub(super) fn show_preview(&mut self, window: WindowId, resource: PreviewResourceRef) -> Result<(), HostError> {
-        let resource = self.own_view(window, resource);
+        let resource = self.own::<WorkspaceScope>().own_view(window, resource);
         self.preview(codepuppy_preview::Command::Open { window, resource })?;
         self.show_preview_page(window)
     }
@@ -2094,7 +2119,7 @@ struct MessageTexts<'a> {
     granted: &'a dyn codepuppy_preview::Ports,
     session: &'a codepuppy_session::Snapshot,
     reports: &'a AutomationScope,
-    answers: &'a answers::AnswerBlocks,
+    answers: &'a codepuppy_preview::AnswerBlocks,
 }
 
 impl codepuppy_preview::Ports for MessageTexts<'_> {
@@ -2173,13 +2198,16 @@ impl Opening {
         match self {
             Self::Folder { by_user, .. } | Self::Link { by_user, .. } => *by_user,
             Self::File { .. } => true,
+            Self::Question { .. } => false,
         }
     }
 
     /// The folder that has to be looked up before this can be opened.
     pub(super) fn folder(&self) -> Option<CanonicalDirectory> {
         match self {
-            Self::Folder { directory, .. } | Self::File { folder: directory, .. } => Some(directory.clone()),
+            Self::Folder { directory: folder, .. } | Self::File { folder, .. } | Self::Question { folder, .. } => {
+                Some(folder.clone())
+            }
             Self::Link { route: DeepLinkRoute::OpenChat { directory, .. }, .. } => {
                 CanonicalDirectory::new(directory.as_deref()?).ok()
             }
@@ -2341,11 +2369,11 @@ impl DesktopHost {
                 view.selected_terminal = Some(lease);
             }
             WorkspaceAction::NewTerminal => core.new_terminal(window)?,
-            WorkspaceAction::CloseTerminal { lease } => core.close_terminal(window, &lease)?,
+            WorkspaceAction::CloseTerminal { lease } => core.own::<WorkspaceScope>().close_terminal(window, &lease)?,
             // Its lane shows what became of it.
             WorkspaceAction::ActOnTerminal { lease, act } => return core.act_on_terminal(window, &lease, act),
             WorkspaceAction::ClosePreview => core.close_preview(window)?,
-            WorkspaceAction::KnowViewBlocked => core.know_view_blocked(window),
+            WorkspaceAction::KnowViewBlocked => core.workspace.know_view_blocked(window),
             WorkspaceAction::PreviewBack => {
                 core.preview(codepuppy_preview::Command::Back { window })?;
             }
@@ -2403,7 +2431,8 @@ mod tests {
     use codepuppy_ui::Message;
     use codepuppy_ui::host::{Ime, Mods, Runtime};
     use codepuppy_workspace::{
-        FOLDER_ENTRIES, FileFailure, FileReplacePort, FolderFilesPort, GitError, TREE_ROWS, TreeRow, TreeRowKind,
+        FOLDER_ENTRIES, FileFailure, FileReplacePort, FolderFilesPort, GitError, KeptAs, KeptVersion, TREE_ROWS,
+        TreeRow, TreeRowKind,
     };
     use feature_workspace::{FOLDER_INPUT_KEY, IntegrityBadge, PreviewBodyView, PreviewPaneState};
 
@@ -3828,6 +3857,8 @@ mod tests {
         /// How the next write goes wrong.
         write: Mutex<Option<Fault>>,
         unreadable: AtomicBool,
+        /// What lies beside its files.
+        beside: Mutex<KeptBeside>,
     }
 
     #[derive(Clone, Copy)]
@@ -3842,10 +3873,10 @@ mod tests {
 
     impl Faulty {
         fn new() -> Arc<Self> {
-            let (writes, write, unreadable) = Default::default();
+            let (writes, write, unreadable, beside) = Default::default();
             let records = Folder::new("faulty-commits", &[]);
             let disk = crate::composition::test_system_disk(records.0.join("file-commits.json"));
-            Arc::new(Self { _records: records, disk, writes, write, unreadable })
+            Arc::new(Self { _records: records, disk, writes, write, unreadable, beside })
         }
 
         fn disk(self: &Arc<Self>) -> FolderDisk {
@@ -3882,6 +3913,10 @@ mod tests {
     }
 
     impl FileReplacePort for Faulty {
+        fn beside(&self, _: &CanonicalDirectory) -> KeptBeside {
+            self.beside.lock().unwrap().clone()
+        }
+
         fn replace(
             &self,
             root: &CanonicalDirectory,
@@ -4020,6 +4055,57 @@ mod tests {
         page.stays_for(changed, FAILED);
         page.press("workspace/file-discard");
         page.holds("b.txt", "theirs\n");
+    }
+
+    /// What another program wrote while a save was cut off or taken back lies beside the file. Its page says where from
+    /// the first look on, and that of another file does not. After a save that went in while a program had the file open
+    /// it says that it was saved, and where what that writes from then on is.
+    #[test]
+    fn the_page_of_a_file_says_where_a_version_of_somebody_else_lies() {
+        let folder = Folder::new("beside", &[("a.txt", "one\n"), ("b.txt", "b\n")]);
+        let faulty = Faulty::new();
+        let lie = |places: &[&str]| {
+            let version = |place: &&str| KeptVersion { place: (*place).to_owned(), as_what: KeptAs::Conflict };
+            let places = places.iter().map(version).collect();
+            *faulty.beside.lock().unwrap() = KeptBeside::from([(String::from("a.txt"), places)]);
+        };
+        lie(&[".codepuppy-stage-1"]);
+        let mut page = Editing::new(&folder, Some(faulty.disk()));
+        page.open("a.txt");
+        assert_eq!(props(&page.host, page.window).beside, [".codepuppy-stage-1"]);
+        let mut other = Editing::beside(&page);
+        other.open("b.txt");
+        assert_eq!(props(&other.host, other.window).beside, [""; 0]);
+
+        // Others were first once more, and the save leaves another one.
+        page.press_entry(Message::WorkspaceFileEdit);
+        type_text(&mut page.rt, " mine");
+        faulty.next_write(Fault::Refused(FileFailure::Changed));
+        lie(&[".codepuppy-stage-1", ".codepuppy-stage-2"]);
+        page.press("workspace/file-save");
+        let shown = props(&page.host, page.window);
+        assert_eq!(shown.beside, [".codepuppy-stage-1", ".codepuppy-stage-2"]);
+        assert_eq!(shown.draft.unwrap().problem.unwrap().message, Message::WorkspaceFileChangedOutside);
+        assert_eq!(said(&page.host, page.window), [""; 0], "it is said once, with the places");
+
+        // The disk of this computer, whose system knows which program has a file open.
+        let folder = Folder::new("still-open", &[("a.txt", "one\n")]);
+        let waits = "exec 3>>a.txt && echo open && read -r more && echo \"$more\" >&3 && echo written";
+        let mut program = ManagedChild::spawn(&ProcessSpec::new("/bin/sh", &folder.0).arg("-c").arg(waits)).unwrap();
+        let (mut asks, says) = (program.take_stdin().unwrap(), program.take_stdout().unwrap());
+        let mut says = std::io::BufRead::lines(std::io::BufReader::new(says));
+        assert_eq!(says.next().unwrap().unwrap(), "open");
+        let mut page = Editing::new(&folder, None);
+        page.edit("a.txt");
+        page.press("workspace/file-save");
+        page.holds("a.txt", "one mine\n");
+        std::io::Write::write_all(&mut asks, b"more\n").unwrap();
+        assert_eq!(says.next().unwrap().unwrap(), "written");
+        let shown = props(&page.host, page.window);
+        let [words] = shown.still_open.as_slice() else { panic!("{:?}", shown.still_open) };
+        let sentence = codepuppy_ui::I18nCatalog::new(Locale::default()).text(Message::WorkspaceFileStillOpen);
+        let place = words.strip_prefix(sentence.strip_suffix("{}").unwrap()).unwrap();
+        assert_eq!((folder.read(place).as_str(), shown.beside.len()), ("one\nmore\n", 0));
     }
 
     /// Whoever saves over somebody else's version has seen all that goes with it, however far below what they typed.
@@ -5371,7 +5457,7 @@ mod tests {
             says(TimelineEvent::PartUpserted {
                 message_id: message_id.clone(),
                 part_id: PartId::new(format!("tool:{call}")).unwrap(),
-                part: PartPayload::ToolCall(ReportedToolCall {
+                part: PartPayload::ToolCall(Box::new(ReportedToolCall {
                     canonical_id: CanonicalToolId::new("mcp:standin:chart").unwrap(),
                     origin: ToolOrigin::Mcp,
                     claimed_authority: ToolAuthority::NotAsserted,
@@ -5381,7 +5467,7 @@ mod tests {
                     title: String::from("chart"),
                     summary: String::new(),
                     facts,
-                }),
+                })),
             });
         };
 

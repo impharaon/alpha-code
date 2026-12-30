@@ -78,7 +78,8 @@ const connectProvider = (config: typeof ConfigMCP.Remote.Type, store: ReturnType
   )
 
 // Serves authorization server metadata with the given capabilities and records DCR + token requests.
-const authorizationServer = (metadata: Record<string, unknown>) => {
+/** `refused` are the tokens it does not take back. */
+const authorizationServer = (metadata: Record<string, unknown>, refused: ReadonlyArray<string> = []) => {
   const registrations: unknown[] = []
   const tokenRequests: URLSearchParams[] = []
   const revocations: URLSearchParams[] = []
@@ -105,8 +106,9 @@ const authorizationServer = (metadata: Record<string, unknown>) => {
         return Response.json({ access_token: "access", token_type: "Bearer" })
       }
       if (request.method === "POST" && url.pathname === "/revoke") {
-        revocations.push(new URLSearchParams(await request.text()))
-        return new Response(null, { status: 200 })
+        const revocation = new URLSearchParams(await request.text())
+        revocations.push(revocation)
+        return new Response(null, { status: refused.includes(revocation.get("token") ?? "") ? 503 : 200 })
       }
       return new Response(null, { status: 404 })
     },
@@ -118,6 +120,8 @@ const start = (
   server: ReturnType<typeof Bun.serve>,
   oauth?: ConfigMCP.OAuth,
   store: ReturnType<typeof memoryCredentials> = memoryCredentials([]),
+  anew = false,
+  tookBack?: (confirmed: boolean) => void,
 ) =>
   Effect.gen(function* () {
     const authorization = yield* McpOAuth.authorize({
@@ -125,6 +129,8 @@ const start = (
       target: target(new ConfigMCP.Remote({ type: "remote", url: server.url.href, ...(oauth ? { oauth } : {}) })),
       integrationID,
       methodID,
+      anew,
+      ...(tookBack ? { tookBack } : {}),
     })
     return { authorization, url: new URL(authorization.url) }
   }).pipe(Effect.provideService(Credential.Service, store.service))
@@ -161,6 +167,49 @@ describe("Code Puppy MCP OAuth", () => {
     expect(exit._tag).toBe("Failure")
     const message = Exit.isFailure(exit) ? String(Cause.squash(exit.cause) instanceof Error ? (Cause.squash(exit.cause) as Error).message : "") : ""
     expect(parseFailureCode(message)?.code).toBe(code)
+  })
+
+  const freePort = () => {
+    const probe = Bun.serve({ port: 0, fetch: () => new Response(null) })
+    const { port } = probe
+    probe.stop(true)
+    return port
+  }
+
+  // The browser comes back from the page of a sign-in.
+  const comesBack = (page: URL, answer: Record<string, string>) => {
+    const back = new URL(page.searchParams.get("redirect_uri")!)
+    for (const [name, value] of Object.entries({ ...answer, state: page.searchParams.get("state")! })) back.searchParams.set(name, value)
+    return Effect.promise(() => fetch(back))
+  }
+
+  // alpha-work#366: the next sign-in listens on the port of the one the user cancelled, whose page is still open.
+  test.each([
+    ["a code", { code: "of-the-cancelled-one" }],
+    ["a denial", { error: "access_denied", error_description: "user said no" }],
+  ])("a page of a cancelled sign-in that comes back with %s ends nothing of the next one, whose own page counts once", async (_, answer) => {
+    const { server, tokenRequests } = authorizationServer({})
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const oauth = { client_id: "client", callback_port: freePort() }
+        const cancelled = yield* Effect.scoped(start(server, oauth))
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { authorization, url } = yield* start(server, oauth)
+            expect(url.searchParams.get("redirect_uri")).toBe(cancelled.url.searchParams.get("redirect_uri"))
+            const late = yield* comesBack(cancelled.url, answer)
+            expect(late.status).toBe(400)
+            const page = yield* Effect.promise(() => late.text())
+            expect(page).toContain("This URL belongs to a different sign-in")
+            expect(page).not.toContain("user said no")
+            expect((yield* comesBack(url, { code: "accepted" })).status).toBe(200)
+            expect((yield* authorization.callback).access).toBe("access")
+            expect((yield* comesBack(url, { code: "once-more" })).status).toBe(409)
+          }),
+        )
+      }),
+    ).finally(() => server.stop(true))
+    expect(tokenRequests.map((body) => body.get("code"))).toEqual(["accepted"])
   })
 
   test("a rejected token exchange carries the invalid_client code and no secret", async () => {
@@ -275,6 +324,34 @@ describe("Code Puppy MCP OAuth", () => {
     expect(row?.type === "oauth" && [(row.metadata?.client as { client_id?: string } | undefined)?.client_id, row.refresh]).toEqual(["kept", "r"])
   })
 
+  // alpha-work#366: a service that knows the client may let the same account in without a question.
+  test("a change of account registers a fresh client: given up it leaves the sign-in there is in use, complete it takes its place", async () => {
+    const { server, registrations, revocations } = authorizationServer({})
+    const free = freePort()
+    const client = { client_id: "kept", issuer: server.url.origin, redirect_uris: ["127.0.0.1", "localhost"].map((host) => `http://${host}:${free}/callback`) }
+    const { value, ...row } = credential({ access: "old", refresh: "old-refresh", expires: Date.now() + 3_600_000, url: server.url.href })
+    const signedIn = new Credential.Info({ ...row, value: { ...value, metadata: { ...value.metadata, client } } })
+    const store = memoryCredentials([signedIn])
+    try {
+      const { url } = await Effect.runPromise(Effect.scoped(start(server, undefined, store, true)))
+      expect([url.searchParams.get("client_id"), registrations.length]).toEqual(["registered", 1])
+      expect([Array.from(store.rows.values()), revocations]).toEqual([[signedIn], []])
+      const provider = await connectProvider(new ConfigMCP.Remote({ type: "remote", url: server.url.href }), store)
+      expect(await provider.token()).toBe("old")
+
+      const next = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const { authorization, url } = yield* start(server, undefined, store, true)
+        yield* comesBack(url, { code: "of-another-account" })
+        return yield* authorization.callback
+      })))
+      expect([next.access, (next.metadata?.client as { client_id?: string } | undefined)?.client_id]).toEqual(["access", "registered"])
+      expect(store.rows.size).toBe(0)
+      expect(revocations.map((body) => [body.get("token"), body.get("client_id")])).toEqual([["old-refresh", "kept"], ["old", "kept"]])
+    } finally {
+      server.stop(true)
+    }
+  })
+
   test("a client still refused after registering again ends the sign-in at once with the concrete reason", async () => {
     const { server, registrations } = supabaseLike(() => false)
     const exit = await Effect.runPromise(Effect.scoped(start(server)).pipe(Effect.exit)).finally(() => server.stop(true))
@@ -328,6 +405,31 @@ describe("Code Puppy MCP OAuth", () => {
     ])
   })
 
+  // alpha-work#366: the user is told of a key the service may still take, as after an explicit sign-out.
+  test.each([
+    ["nothing", undefined, [], true],
+    ["a sign-in the service takes back", "old-refresh", [], true],
+    ["a sign-in the service keeps", "old-refresh", ["old-refresh"], false],
+  ] as const)("a completed login that replaces %s says whether that was confirmed, and one given up says nothing", async (_, refresh, refused, confirmed) => {
+    const { server } = authorizationServer({}, refused)
+    const store = memoryCredentials(refresh ? [credential({ access: "old-access", refresh, url: server.url.href })] : [])
+    const told: boolean[] = []
+    const begin = () => start(server, { client_id: "client" }, store, true, (value) => void told.push(value))
+    try {
+      await Effect.runPromise(Effect.scoped(begin()))
+      expect(told).toEqual([])
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const { authorization, url } = yield* begin()
+        yield* comesBack(url, { code: "accepted" })
+        return yield* authorization.callback
+      })))
+      expect(told).toEqual([confirmed])
+      expect(store.rows.size).toBe(0)
+    } finally {
+      server.stop(true)
+    }
+  })
+
   test.each(["client_secret_basic", "client_secret_post", "none"] as const)("revocation uses the advertised %s client authentication", async (method) => {
     const { server, revocations } = authorizationServer({ revocation_endpoint_auth_methods_supported: [method] })
     const headers: Headers[] = []
@@ -335,21 +437,31 @@ describe("Code Puppy MCP OAuth", () => {
       if (new URL(String(input)).pathname === "/revoke") headers.push(new Headers(init?.headers))
       return fetch(input, init)
     }, { preconnect: fetch.preconnect })
-    await Effect.runPromise(McpOAuth.revoke({
+    const confirmed = await Effect.runPromise(McpOAuth.revoke({
       name: "test", target: target(new ConfigMCP.Remote({ type: "remote", url: server.url.href, oauth: { client_id: "client", ...(method === "none" ? {} : { client_secret: "s+e:cret" }) } })),
       credential: credential({ access: "access-only", refresh: "", url: server.url.href }).value as Credential.OAuth,
     }).pipe(Effect.provideService(FetchHttpClient.Fetch, send))).finally(() => server.stop(true))
+    expect(confirmed).toBe(true)
     expect(revocations).toHaveLength(1)
     expect(revocations[0]?.get("token_type_hint")).toBe("access_token")
     expect(headers[0]?.get("authorization")).toBe(method === "client_secret_basic" ? `Basic ${Buffer.from("client:s%2Be%3Acret").toString("base64")}` : null)
     expect(revocations[0]?.get("client_secret")).toBe(method === "client_secret_post" ? "s+e:cret" : null)
   })
 
-  test.each(["unadvertised", "unreachable"] as const)("an %s revocation endpoint does not fail logout", async (mode) => {
+  // Everything there is counts: one key the service keeps is still the user's access there.
+  test.each([[[], true], [["r"], false], [["a"], false], [["a", "r"], false]] as const)("a service that refuses to take back %j has confirmed: %p", async (refused, confirmed) => {
+    const { server, revocations } = authorizationServer({}, refused)
+    const answer = await Effect.runPromise(McpOAuth.revoke({ name: "test", target: target(remote(server.url.href)), credential: credential({ access: "a", refresh: "r", url: server.url.href }).value as Credential.OAuth }))
+      .finally(() => server.stop(true))
+    expect(answer).toBe(confirmed)
+    expect(revocations.map((body) => body.get("token"))).toEqual(["r", "a"])
+  })
+
+  test.each(["unadvertised", "unreachable"] as const)("an %s revocation endpoint does not fail logout and confirms nothing", async (mode) => {
     const { server, revocations } = authorizationServer({ revocation_endpoint: mode === "unreachable" ? "http://127.0.0.1:1/revoke" : undefined })
     const exit = await Effect.runPromise(McpOAuth.revoke({ name: "test", target: target(remote(server.url.href)), credential: credential({ access: "a", refresh: "r", url: server.url.href }).value as Credential.OAuth }).pipe(Effect.exit))
       .finally(() => server.stop(true))
-    expect(Exit.isSuccess(exit)).toBe(true)
+    expect(exit).toEqual(Exit.succeed(false))
     expect(revocations).toHaveLength(0)
   })
 

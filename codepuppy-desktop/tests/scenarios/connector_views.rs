@@ -49,12 +49,14 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::fs;
     use std::process::Command;
     use std::time::{Instant, SystemTime};
 
+    use codepuppy_contracts::entities::WindowId;
     use codepuppy_contracts::permissions::PermissionTier;
     use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
-    use codepuppy_desktop::{Surface, WindowShell};
+    use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
     use codepuppy_preview::NativeBounds;
     use codepuppy_ui::Message;
     use codepuppy_ui::components::{TurnStep, close_key};
@@ -95,8 +97,63 @@ mod macos {
         app.run();
     }
 
+    /// How far a view came, which no screen shows: said when the wait it is made for fails.
+    struct HowFar<'a> {
+        machine: &'a Machine,
+        host: DesktopHost,
+        window: WindowId,
+        /// How much the connector had heard before.
+        before: usize,
+    }
+
+    impl<'a> HowFar<'a> {
+        fn of(run: &Run<'a>) -> Self {
+            let host = host_of(&run.chat).clone();
+            let mut here = Self { machine: run.machine, host, window: id_of(&run.chat), before: 0 };
+            here.before = here.heard().len();
+            here
+        }
+
+        /// What the connector was sent, each with the tool or the resource it is about.
+        fn heard(&self) -> Vec<String> {
+            let heard = fs::read_to_string(self.machine.world.root.path.join("stand-in/heard.jsonl"));
+            let heard = heard.unwrap_or_default();
+            let heard = heard.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+            heard
+                .map(|sent| format!("{} {} {}", sent["method"], sent["params"]["name"], sent["params"]["uri"]))
+                .collect()
+        }
+
+        /// What the engines wrote of connectors and of what they asked.
+        fn written(&self) -> String {
+            let logs = fs::read_dir(self.machine.world.root.path.join("opencode/data/opencode/log"));
+            let logs = logs.into_iter().flatten().flatten().filter_map(|log| fs::read_to_string(log.path()).ok());
+            let is_of_it = |line: &&str| line.contains("mcp") || line.contains("permission");
+            logs.flat_map(|log| log.lines().filter(is_of_it).map(|line| format!("  {line}\n")).collect::<Vec<_>>())
+                .collect()
+        }
+    }
+
+    impl Drop for HowFar<'_> {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                return;
+            }
+            let page = self.host.page(self.window);
+            let keys = ["workspace/view-loading", "workspace/view-failed", "workspace/preview-blocked"];
+            let shown = keys.map(|key| (key, page.as_ref().is_some_and(|page| page.find(key).is_some())));
+            let status = self.host.preview_pane(self.window).map(|pane| pane.status);
+            let waiting: Vec<_> = self.host.pending_approvals().into_iter().map(|card| card.title).collect();
+            eprintln!("the connector heard since: {:?}", &self.heard()[self.before..]);
+            eprintln!("beside the chat: {shown:?} {status:?}; the user is asked: {waiting:?}");
+            eprintln!("the engine wrote:\n{}", self.written());
+        }
+    }
+
     /// Goes on until `is_there`. The chat has room for a preview meanwhile, as the layout of a window says it.
+    #[track_caller]
     fn until_seen(run: &mut Run<'_>, what: &str, is_there: impl Fn(&Runtime<WindowShell>) -> bool) {
+        let _how_far = HowFar::of(run);
         until_within(&mut run.chat, ENGINE_PATIENCE, what, |rt| {
             host_of(rt).place_preview(id_of(rt), ROOM);
             is_there(rt)

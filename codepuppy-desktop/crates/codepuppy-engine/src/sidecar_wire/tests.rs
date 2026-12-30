@@ -11,6 +11,7 @@ mod connectors;
 mod documents;
 mod execution;
 mod hub;
+mod listing;
 mod packages;
 
 const G1: EngineGeneration = EngineGeneration::new(1);
@@ -171,6 +172,7 @@ fn launch(fence_runtime: Option<FenceRuntime>) -> EngineLaunch {
     EngineLaunch {
         bootstrap: CodePuppyBootstrap::new(bootstrap_input()).unwrap(),
         package_manager_environment: PackageManagerEnvironment::new(environment).unwrap(),
+        connector_ways: ConnectorWays::default(),
         fence_runtime,
     }
 }
@@ -179,6 +181,23 @@ fn fence_runtime() -> FenceRuntime {
     let proxies =
         std::collections::BTreeMap::from([("HTTPS_PROXY".to_owned(), Redacted::new("http://proxy.corp:3128".into()))]);
     FenceRuntime::new("/app/Resources/native/codepuppy-fence.node", proxies).unwrap()
+}
+
+/// What the engine shows the proxy on the way to a connector on this computer.
+pub(crate) const PASS: &str = "Bearer bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// The way to such a connector, by its name.
+pub(crate) fn connector_ways() -> ConnectorWays {
+    let way = ConnectorWay {
+        package_id: "written".into(),
+        entry_id: "design".into(),
+        generation: "1".into(),
+        definition_digest: format!("sha256:{HEX}"),
+        server_url: Redacted::new("http://localhost:3845/mcp?key=mine".into()),
+        proxy_url: "http://127.0.0.1:47011".into(),
+        proxy_authorization: Redacted::new(PASS.into()),
+    };
+    ConnectorWays::from([("design".to_owned(), [way])])
 }
 
 /// The body a launched macOS start carries: the `StartCommand` of `sidecar-protocol.ts`.
@@ -247,6 +266,7 @@ fn launched_start_golden() -> Value {
             "sidecarGeneration": 1,
             "modelTimeouts": { "headersMs": 30_000, "chunkMs": 60_000 },
             "memory": { "injectDisabled": true },
+            "ownConnectors": { "inUserConfig": true },
         },
         "packageManagerEnvironment": { "GOCACHE": "/u/U/cache/go-build" },
         "credentials": {},
@@ -271,6 +291,49 @@ fn a_launched_start_is_the_sidecar_protocol_start_command() {
     let mut expected = launched_start_golden();
     expected.as_object_mut().unwrap().remove("fence");
     assert_eq!(sent, expected);
+}
+
+/// The engine is told of the ways to the connectors on this computer as it starts, and of all of them again once they
+/// are others. The module that sends to them takes both as they come, and the pass is kept out of what the engine prints.
+#[test]
+fn the_ways_to_the_connectors_on_this_computer_are_as_the_engine_takes_them() {
+    let start = StartCommand::build(start_input(HostTarget::MacOs, true, Some("(version 1)(deny default)"))).unwrap();
+    let launch = EngineLaunch { connector_ways: connector_ways(), ..launch(Some(fence_runtime())) };
+    let start = start.with_launch(launch).unwrap();
+    let mut mux = mux();
+    let started = ts_body(&start.encode(&mut mux).unwrap());
+    let way = json!({
+        "packageId": "written", "entryId": "design", "generation": "1", "definitionDigest": format!("sha256:{HEX}"),
+        "serverUrl": "http://localhost:3845/mcp?key=mine", "proxyUrl": "http://127.0.0.1:47011",
+        "proxyAuthorization": PASS,
+    });
+    assert_eq!(started["pluginMcpProxies"], json!({ "design": [way] }));
+    assert!(!format!("{start:?}").contains(PASS) && !format!("{start:?}").contains("key=mine"));
+    assert!(start.secrets().any(|secret| secret.expose_secret() == PASS));
+
+    // A message that does not say what it is the pipe calls by the kind of its frame (`assets/pipe-parent-port.mjs`).
+    let mut notice = |revision, ways| {
+        let frame = HostNotice::ConnectorWays { revision, ways }.encode(&mut mux).unwrap();
+        let mut told = ts_body(&frame);
+        assert_eq!(told.get("type"), None);
+        told["type"] = body(&frame)["kind"].clone();
+        told
+    };
+    let told = notice(2, connector_ways());
+    assert_eq!(told, json!({ "type": "plugin-mcp-proxies", "revision": 2, "bindings": { "design": [way] } }));
+    let gone = notice(3, ConnectorWays::new());
+    let parsed = parsed_by_the_sidecar(&json!([told, gone]));
+    assert_eq!(parsed, [&told, &gone].map(|sent| json!({ "kind": "command", "command": sent })));
+
+    let script = "import { pluginMcpFetch, publishPluginMcpProxies } from '@opencode/util/codepuppy-plugin-mcp'\n\
+                  const [started, told, gone] = input\n\
+                  const goes = (bindings) => {\n\
+                    publishPluginMcpProxies(bindings)\n\
+                    return pluginMcpFetch('design', 'http://localhost:3845/mcp?key=mine', fetch) !== fetch\n\
+                  }\n\
+                  console.log(JSON.stringify([started, told, gone].map(goes)))";
+    let went = in_typescript(script, &json!([started["pluginMcpProxies"], told["bindings"], gone["bindings"]]));
+    assert_eq!(went, [json!(true), json!(true), json!(false)]);
 }
 
 /// What a script of `packages/ext` prints as JSON; it reads `input` as `input`.

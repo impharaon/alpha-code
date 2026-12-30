@@ -7,7 +7,7 @@ import { afterEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { EVIDENCE_FILE, SUMMARY_FILE, diagnoseScenes, verdict } from "./verify-scenes"
+import { EVIDENCE_FILE, OUTSIDE, SUMMARY_FILE, diagnoseScenes, testsOf, verdict } from "./verify-scenes"
 
 const scratchFolders: string[] = []
 afterEach(() => {
@@ -180,4 +180,45 @@ test("one selected test can only prove its diagnosis and needs the real runner s
   expect(log.join("\n")).not.toContain("(accepted)")
   const bad = await run("")
   expect(bad.status).not.toBe("passed")
+})
+
+test("a scene that asks somebody outside is played only when it is told whom, and hears it then", async () => {
+  const dir = tempDir("scenes-outside-")
+  const evidence = join(dir, "evidence")
+  const [[outside, variable]] = Object.entries(OUTSIDE) as [[string, string]]
+  expect(testsOf("packaged_models")).toContain(outside)
+  let built = 0
+  const play = async (given: Record<string, string>, test?: string) => {
+    const says = [
+      'echo "asked: $*" >&2',
+      `echo "told: $${variable}" >&2`,
+      `echo "test ${test ?? "own_scene"} ... ok"`,
+      'echo; echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out"',
+    ]
+    const summary = await diagnoseScenes({
+      evidence,
+      only: "models",
+      test,
+      given,
+      machine: { platform: "darwin" },
+      candidate: { channel: "dev" },
+      testsOfProgram: () => ["own_scene", outside],
+      prepareApp: async () => ({ folder: dir, app: join(dir, "Fake.app"), cleanup: () => {} }),
+      buildProgram: async () => {
+        built += 1
+        return writeProgram(dir, "fake-models.sh", says.join("\n"))
+      },
+      watchSuite: false,
+      say: () => {},
+    })
+    return JSON.parse(readFileSync(join(evidence, summary.receipts[0]!.receipt), "utf8"))
+  }
+
+  const ordinary = await play({})
+  expect([ordinary.status, ordinary.expectedChecks, ordinary.stderr.includes(outside)]).toEqual(["passed", 1, false])
+  const untold = await play({}, outside)
+  expect([untold.status, built]).toEqual(["invalid", 1])
+  expect(untold.problems).toEqual([`${outside} asks somebody outside of this computer, and ${variable} does not say whom`])
+  const told = await play({ [variable]: "the relays" }, outside)
+  expect([told.status, told.stderr.includes("told: the relays")]).toEqual(["passed", true])
 })

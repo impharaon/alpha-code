@@ -38,11 +38,11 @@ const MALFORMED: Record<string, { sha256: string; skipped: boolean }> = {
   "an engine plugin on a floating npm version": { sha256: "02beab025bceeb6987351567d0a6319c7e6ff69622a7d7e4321b625b0cc1ef15", skipped: true },
 }
 const named = (skipped: boolean) => Object.keys(MALFORMED).filter((name) => MALFORMED[name]!.skipped === skipped)
-const NAMED_DIFFERENCES = 8
+const NAMED_DIFFERENCES = 7
 /** What the page says outside its conclusion, and the receipt beside what is compared here, as it was last read. A new text is read again. */
 const READ_AS = {
-  "README.md": "a0336cf31392d573384ba2de23db125b4ed1777a4f5de57dd0f3d625d98856ba",
-  "t08-evidence.json": "88591e65324d3b1cea330483e961edcf1cd73350f50a400302f72366a05f43d4",
+  "README.md": "49aaac69f01d793a9e412ed8f07f2affd696bd3df0cf9a95ed57dc8d961dbeae",
+  "t08-evidence.json": "f338a38b856161e13edc917231f3c74ab19a1268d441509dbf8a834392262d14",
 }
 
 /** One definition of the corpus. `kernel` is its answer, `native` that of the desktop where it is another one. */

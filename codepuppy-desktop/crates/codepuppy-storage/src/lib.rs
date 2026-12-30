@@ -50,7 +50,7 @@ pub use engine_paths::{EngineStorageError, EngineStorageInput, resolve_engine_st
 pub use io::{FileMark, WriteHardening, classify, read_files, read_raw, write_durable, written_at};
 pub use kept::{Found, Kept, Look, UnsavedFilesStore, UnsentTextsFileStore, WholeStore, Write, WritePace};
 pub use layout::{cloud_state_path, is_retired_in_native, relative_path, resolve_data_layout, writable_path};
-pub use memory_store::{MemoryFileStore, data_root_memory_dir, user_memory_dir};
+pub use memory_store::{MemoryContextStore, MemoryFileStore};
 pub use packages_db::{
     AfterCommit, Cleanup, CommittedTx, EntryKey, LedgerCommit, PACKAGES_TABLES, PackagesDb, PackagesDbError,
     PreparedTx, RecoveryReport, RuntimeSnapshotInputs, TxId, TxOp,

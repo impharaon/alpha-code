@@ -11,9 +11,11 @@ pub use codepuppy_platform::PackageStop as PackageManagerCancelReason;
 use codepuppy_platform::package_managers::{Called, Destination, Landed};
 use codepuppy_platform::{PackageLease, PlannedCommand};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use super::{
-    CloudCallContext, CreatedPluginDraft, InstallSubjectScope, JsonDocument, WireError, kind, scrub_diagnostic_line,
+    AskedInstall, CloudCallContext, CreatedPluginDraft, InstallSubjectScope, JsonDocument, WireError, kind, listed,
+    made, scrub_diagnostic_line,
 };
 
 /// Bytes in a message, which is JSON: two hexadecimal digits each.
@@ -63,6 +65,25 @@ pub struct ConnectorDeclaration {
     pub app_endpoints: Option<JsonDocument>,
 }
 
+impl ConnectorDeclaration {
+    const MEMBERS: [&str; 3] = ["loopbackPorts", "setup", "appEndpoints"];
+
+    /// What the call of a tool with `input` says of it.
+    pub(super) fn of_call(input: &Value) -> Option<Self> {
+        let said = Self::MEMBERS.iter().filter_map(|member| Some(((*member).to_owned(), input.get(*member)?.clone())));
+        let said: Map<String, Value> = said.collect();
+        if said.is_empty() { None } else { Self::deserialize(Value::Object(said)).ok() }
+    }
+
+    /// The same as a definition has it.
+    pub(super) fn members(&self) -> Map<String, Value> {
+        let document = |document: &Option<JsonDocument>| document.as_ref().map(|document| document.0.clone());
+        let said =
+            [self.loopback_ports.as_deref().map(Value::from), document(&self.setup), document(&self.app_endpoints)];
+        Self::MEMBERS.iter().zip(said).filter_map(|(member, said)| Some(((*member).to_owned(), said?))).collect()
+    }
+}
+
 /// Installs what an approval card showed (`HubInstallRequest`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +105,13 @@ pub struct HubInstallRequest {
 }
 
 impl HubInstallRequest {
+    pub fn asked(&self) -> AskedInstall<'_> {
+        match &self.subject {
+            HubInstallRef::Id { id } => listed(id, self.connector.as_ref()),
+            HubInstallRef::Created { draft } => made(draft, self.connector.as_ref()),
+        }
+    }
+
     /// The folder of the project it is for; `None` for all of them.
     pub fn project(&self) -> Result<Option<CanonicalDirectory>, HubInstallRefusal> {
         match self.scope {

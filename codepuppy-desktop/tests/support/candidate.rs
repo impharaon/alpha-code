@@ -219,6 +219,9 @@ impl HeldAnswer {
 
 // ── the one port ────────────────────────────────────────────────────────────────────────────
 
+/// What a service of somebody else answers, where it is asked for something of its own.
+type Service = Arc<dyn Fn(&Asked) -> Option<Reply> + Send + Sync>;
+
 /// What stands behind the port an engine reaches in its fence, in the process that serves it.
 struct Serving {
     port: u16,
@@ -232,6 +235,8 @@ struct Serving {
     /// Where the application's proxy of the engine started last listens.
     proxy: Mutex<Option<u16>>,
     platform: Arc<Mutex<PlatformState>>,
+    /// A service of somebody else that has the port besides.
+    beside: Mutex<Option<Service>>,
     /// What servers at the far end of a tunnel have, by their name and the path.
     stock: Mutex<HashMap<String, (&'static str, Vec<u8>)>>,
     /// The keys nobody takes any more, each with what its service says then.
@@ -270,6 +275,13 @@ impl Reach {
 /// How a request begins that has a package manager run outside of the fence.
 const PACKAGE_MANAGER: &[u8] = b"POST /codepuppy/package-manager/process ";
 
+/// Whether a request that begins like this is one for the proxy: a tunnel, a package manager, or a request with the
+/// whole address of a connector on this computer.
+fn is_for_the_proxy(head: &[u8]) -> bool {
+    let asked = head.split(|byte| *byte == b' ').nth(1);
+    head.starts_with(b"CONNECT") || head == PACKAGE_MANAGER || asked.is_some_and(|asked| asked.starts_with(b"http://"))
+}
+
 /// The port an engine reaches in its fence.
 pub struct Gateway {
     port: u16,
@@ -296,7 +308,7 @@ impl Serving {
         // The application's helper writes the head of its request at once, as every client here does.
         let mut head = [0; PACKAGE_MANAGER.len()];
         let known = stream.peek(&mut head)?;
-        if !head[..known].starts_with(b"CONNECT") && head[..known] != *PACKAGE_MANAGER {
+        if !is_for_the_proxy(&head[..known]) {
             return exchange(stream, &|asked| self.answer(asked));
         }
         self.tunnels.fetch_add(1, Ordering::SeqCst);
@@ -319,6 +331,10 @@ impl Serving {
 
     fn answer(&self, asked: &Asked) -> Reply {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        let beside = self.beside.lock().unwrap().clone();
+        if let Some(reply) = beside.and_then(|answers| answers(asked)) {
+            return reply;
+        }
         if asked.line != "POST /v1/chat/completions" {
             let (host, path) = (asked.headers.get("host"), asked.line.split_once(' ').unwrap().1);
             let kept = host.and_then(|host| self.stock.lock().unwrap().get(&format!("{host}{path}")).cloned());
@@ -446,6 +462,7 @@ impl Gateway {
             title: Mutex::new(TITLE.to_owned()),
             proxy: Mutex::default(),
             platform: Arc::clone(&platform.state),
+            beside: Mutex::default(),
             stock: Mutex::default(),
             refused: Mutex::default(),
             accepted: AtomicU64::default(),
@@ -500,6 +517,12 @@ impl Gateway {
     pub fn stocks(&self, address: &str, kind: &'static str, bytes: Vec<u8>) {
         let Reach::Here(serving) = &self.reach else { panic!("another process serves it") };
         serving.stock.lock().unwrap().insert(address.to_owned(), (kind, bytes));
+    }
+
+    /// Has a service of somebody else at the port as well, as the fence leaves an engine no other of this computer.
+    pub fn serves_beside(&self, answers: impl Fn(&Asked) -> Option<Reply> + Send + Sync + 'static) {
+        let Reach::Here(serving) = &self.reach else { panic!("another process serves it") };
+        *serving.beside.lock().unwrap() = Some(Arc::new(answers));
     }
 
     /// Whoever asks with `key` from now on is turned away with `status`, and told `why`.
@@ -866,6 +889,23 @@ impl Machine {
             let module = std::fs::read(sources.join("src/policy/index.ts")).unwrap();
             list["moduleSha256"] = json!(Sha256Digest::hash_bytes(&module).to_hex());
             write(&self.install.ext_plugin.as_ref().unwrap().join(OWN_TOOLS), list.to_string().as_bytes());
+        }
+        self
+    }
+
+    /// The computer with an installation that carries the launchers of connectors, as every packaged application does. Only
+    /// then the engine tells how the start of a connector goes. Whether they are whole is looked at before one of them runs,
+    /// which takes a connector that is started by them.
+    pub fn with_launchers(self) -> Self {
+        if self.source == "repository" {
+            let engine = self.install.entry.parent().unwrap();
+            let own = engine.parent().unwrap();
+            let packed =
+                json!({ "schemaVersion": 1, "platform": "darwin-arm64", "pinSet": "0".repeat(64), "files": {} });
+            write(&own.join("connector-launchers/runtime.json"), packed.to_string().as_bytes());
+            write(&own.join("office-mcp/tools.json"), json!({ "formats": {} }).to_string().as_bytes());
+            let pinned = std::fs::read(repo().join("packages/ext/resources/pinned-files.json")).unwrap();
+            write(&engine.join("pinned-files.json"), &pinned);
         }
         self
     }

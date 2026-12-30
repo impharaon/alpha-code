@@ -3,7 +3,7 @@
 //! back in, whatever is written there. What only the engine knows, like what a command left in its queue, is a message of
 //! this application first: so nothing of it is lost on the way, whatever becomes of the engine or of this run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::ports::TimestampedIdMint;
@@ -11,9 +11,11 @@ use codepuppy_contracts::session::PromptSubmissionSnapshot;
 
 use super::{DraftId, KeptDraft, PersistedOutgoing, Written};
 use crate::comments::said_with_lines;
+use crate::composer::mention_parts;
 use crate::left_by_another::left_by;
 use crate::on_its_way::Repeated;
 use crate::outgoing::{OutgoingPlace, OutgoingRecord, OutgoingWish};
+use crate::prompt::address_in;
 use crate::service::PreparedPrompt;
 use crate::{Draft, DraftKey, Press, QueuedPrompt, SessionService, Snapshot, SubmissionRecord};
 
@@ -65,14 +67,20 @@ impl SessionService {
     }
 
     /// The message `id` that waits in the queue of the chat of `key` and that nobody here sent: as the user typed it where a
-    /// command left it there, and else as the engine has it.
+    /// command left it there, and else as the engine has it. One that was sent from here may be known better later.
     fn as_it_waits(&mut self, key: &DraftKey, id: &MessageId, directory: CanonicalDirectory) -> Option<OutgoingRecord> {
         let session = self.snapshot.session_of(key)?;
         let mut queue = self.snapshot.timeline(&session)?.dock().queue().iter();
         let queued = queue.find(|queued| queued.id.as_str() == id.as_str())?.clone();
         let of = match self.snapshot.typed_for(&session, id) {
             Some(typed) => typed.into_record(),
-            None => self.as_the_engine_has_it(key, id, queued, directory),
+            None => {
+                let mut of = self.as_the_engine_has_it(key, id, queued, directory);
+                if self.snapshot.engines.unread.is_some() && TimestampedIdMint::is_formed_here(id.as_str()) {
+                    self.is_given_back(&session, &mut of);
+                }
+                of
+            }
         };
         let engine = self.snapshot.engines.last().unwrap_or_else(|| EngineGeneration::new(1));
         let mut rec = OutgoingRecord {
@@ -90,22 +98,25 @@ impl SessionService {
         Some(rec)
     }
 
-    fn as_the_engine_has_it(
+    pub(crate) fn as_the_engine_has_it(
         &mut self,
         key: &DraftKey,
         id: &MessageId,
-        QueuedPrompt { text, delivery, .. }: QueuedPrompt,
+        QueuedPrompt { text, files, delivery, .. }: QueuedPrompt,
         directory: CanonicalDirectory,
     ) -> OutgoingRecord {
         let (said, lines) = said_with_lines(&text, id);
         let comments = self.claims_again(lines);
+        let files: Vec<_> = files.iter().collect();
+        let confirmed = Draft::of_message(said.to_owned(), &files, |path| address_in(&directory, path));
+        let of_files = confirmed.parts().into_iter().chain(mention_parts(said, &confirmed.mentions));
         let submission = PromptSubmissionSnapshot {
             message_id: id.clone(),
             session_id: None,
             directory,
             delivery,
             text: said.to_owned(),
-            parts: comments.part().into_iter().collect(),
+            parts: of_files.chain(comments.part()).collect(),
             agent: None,
             tier: None,
             model: None,
@@ -114,14 +125,16 @@ impl SessionService {
         OutgoingRecord::from_prepared(&PreparedPrompt {
             key: key.clone(),
             pressed: Press::default(),
+            whose: self.whose_is_pressed_now(),
             submission,
-            confirmed: Draft { text: said.to_owned(), ..Draft::default() },
+            confirmed,
             starts_chat: false,
             commands: BTreeMap::new(),
             ends_edit: false,
             comments,
             repeats: Vec::new(),
             unclear: Vec::new(),
+            there: BTreeSet::new(),
             is_unclear: false,
         })
     }
@@ -164,7 +177,6 @@ impl SessionService {
         self.comments_come_back(key, comments, true);
         self.back.entry(key.clone()).or_default().splice(..0, back.into_iter().map(Repeated::from));
         self.back.retain(|_, back| !back.is_empty());
-        let Draft { text, attachments, mentions, revisions, .. } = draft;
-        self.edit_draft(key.clone(), |now| now.put_before(&text, attachments, mentions, revisions));
+        self.edit_draft(key.clone(), |now| now.put_before(draft));
     }
 }

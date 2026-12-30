@@ -467,9 +467,9 @@ pub fn plain(chosen: usize, is_on: bool) -> Vec<Node> {
                     children: vec![
                         Node::TextInput {
                             key: "gallery/plain-input",
-                            label_message: Message::SettingsMemoryText.key(),
+                            label_message: Message::SettingsMemoryItems.key(),
                             value: "偏好简洁的中文回答".to_owned(),
-                            placeholder_message: Message::SettingsMemoryTextPlaceholder.key(),
+                            placeholder_message: Message::SettingsMemoryEmpty.key(),
                             editable: true,
                         },
                         Node::Button {
@@ -502,10 +502,10 @@ pub fn plain(chosen: usize, is_on: bool) -> Vec<Node> {
                 },
                 Node::ActionList {
                     key: "gallery/plain-actions",
-                    label_message: Message::SettingsMemoryCandidates.key(),
+                    label_message: Message::SettingsMemoryItems.key(),
                     buttons: vec![
-                        ActionListButton { part: "confirm", message: Message::SettingsMemoryCandidateConfirm.key() },
-                        ActionListButton { part: "dismiss", message: Message::SettingsMemoryCandidateDismiss.key() },
+                        ActionListButton { part: "confirm", message: Message::SettingsMemoryConfirm.key() },
+                        ActionListButton { part: "dismiss", message: Message::ModelsCustomRemove.key() },
                     ],
                     entries: vec!["用两个空格缩进".to_owned(), "提交前先跑测试".to_owned()],
                     enabled: true,

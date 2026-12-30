@@ -33,7 +33,7 @@ use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindin
 use crate::{AttachmentRef, LastAgent, LastModel};
 
 pub use facts::{MessageFacts, SaidAs, Span, TokenCount, TurnFacts, TurnPhase};
-pub use given::given_part;
+pub use given::{FileSource, StoredFile, given_part};
 pub use reading::{FileReading, FileState, ReaderState, ReadingFault, ReadingOutcome};
 pub use rows::TimelineRow;
 
@@ -101,6 +101,11 @@ impl AttachmentPart {
         Some(self.url.as_str()).filter(|url| url.starts_with("data:"))
     }
 
+    /// Whether somebody knows where it is, so that it can go out once more.
+    pub const fn may_go_again(&self) -> bool {
+        !self.url.is_empty()
+    }
+
     /// The attachment that sends it once more. `address` is the address of a file by its path in the folder of the
     /// chat. `None` when nobody knows where it is.
     pub fn again(&self, address: impl Fn(&str) -> String) -> Option<AttachmentRef> {
@@ -125,7 +130,8 @@ pub struct TurnErrorPart {
 /// The answer was stopped before it was whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoppedPart {
-    /// Whether by the user, as far as this process knows: the engine stores only that it was.
+    /// Whether by the user, as its engine said when that happened: it stores only that it was. What was said to an earlier
+    /// run is known to [`crate::Snapshot::is_stopped_by_user`].
     pub by_user: bool,
 }
 
@@ -134,7 +140,7 @@ pub struct StoppedPart {
 pub enum PartContent {
     Text(TextPart),
     Reasoning(ReasoningPart),
-    ToolCall(ToolCallPart),
+    ToolCall(Box<ToolCallPart>),
     Attachment(AttachmentPart),
     CompactionSummary(CompactionSummaryPart),
     TurnError(TurnErrorPart),
@@ -148,7 +154,7 @@ pub enum PartContent {
 pub enum PartPayload {
     Text(TextPart),
     Reasoning(ReasoningPart),
-    ToolCall(ReportedToolCall),
+    ToolCall(Box<ReportedToolCall>),
     Attachment(AttachmentPart),
     CompactionSummary(CompactionSummaryPart),
     TurnError(TurnErrorPart),
@@ -161,9 +167,9 @@ impl PartPayload {
         match self {
             Self::Text(part) => PartContent::Text(part),
             Self::Reasoning(part) => PartContent::Reasoning(part),
-            Self::ToolCall(report) => {
-                PartContent::ToolCall(ToolCallPart { display: ToolDisplaySnapshotV1::from_report(report, trusted) })
-            }
+            Self::ToolCall(report) => PartContent::ToolCall(Box::new(ToolCallPart {
+                display: ToolDisplaySnapshotV1::from_report(*report, trusted),
+            })),
             Self::Attachment(part) => PartContent::Attachment(part),
             Self::CompactionSummary(part) => PartContent::CompactionSummary(part),
             Self::TurnError(part) => PartContent::TurnError(part),
@@ -494,6 +500,18 @@ impl SessionTimeline {
         self.messages.get(id)
     }
 
+    /// The calls whose connectors show their result in a view of their own, in order, each with when its step ended.
+    pub fn viewed_calls(&self) -> impl Iterator<Item = (&str, Option<UtcTimestamp>)> {
+        let facts = self.messages().iter().flat_map(|message| &message.parts).filter_map(|part| match &part.content {
+            PartContent::ToolCall(step) => Some(&step.display.facts),
+            _ => None,
+        });
+        let calls = facts.flat_map(|facts| {
+            facts.connector_calls.iter().flat_map(|calls| calls.iter()).map(|call| (call, facts.time.ended))
+        });
+        calls.filter(|(call, _)| call.view.is_some()).map(|(call, ended)| (call.call_id.as_str(), ended))
+    }
+
     pub const fn status(&self) -> &ExecutionStatus {
         &self.status
     }
@@ -610,6 +628,11 @@ impl SessionTimeline {
 
     pub const fn awaiting_snapshot(&self) -> bool {
         self.awaiting_snapshot
+    }
+
+    /// Whether a history of it was read.
+    pub(crate) const fn is_read(&self) -> bool {
+        self.floor.is_some()
     }
 
     pub fn buffered(&self) -> usize {

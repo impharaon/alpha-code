@@ -32,9 +32,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase, extract_answered_text};
 use crate::artifact::{ArtifactRef, GeneratedImage, ImageSaveFailure, SavedImage};
-use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, RunReturn, SOON, Tries};
+use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, SOON, Tries};
 use crate::envelope;
 use crate::outcome::CloudCallFailure;
+use crate::returns::RunReturn;
 use crate::tasks::TaskOrder;
 use crate::tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, IdempotencyKey,
@@ -431,7 +432,7 @@ impl Drop for OperationWaiterGuard {
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
     pub(crate) document: PendingRunsDocument,
-    unsaved: bool,
+    pub(crate) unsaved: bool,
     /// Requests a caller is sending or looking up right now.
     pub(crate) busy: BTreeSet<RequestId>,
     /// The last phase the cloud reported for a job that still runs.
@@ -2297,27 +2298,18 @@ impl CloudJobService {
             .collect()
     }
 
-    /// `account` wants `job` to end, which is on record before the cloud is told: until that has said what
-    /// became of it, [`Self::unwanted`] has it, also after a restart. One that is not on record has ended meanwhile, or
-    /// only the cloud knows it: there is nothing to put down then.
-    pub fn want_stop(
-        &self,
-        job: &CloudJobId,
-        account: &AccountId,
-        storage: &dyn CloudStoragePorts,
-    ) -> Result<(), DomainError> {
-        self.want_no_more(job, |_| true, account, storage)
+    /// `account` wants `job` to end. That counts from now on, whatever the cloud says about it next: what it made is
+    /// kept, and nobody goes on with that. Until the cloud has said what became of it, [`Self::unwanted`] has it. It is
+    /// written with [`Self::flush`], which the cloud is not told before ([`Self::stop`]), and after a restart it is known
+    /// from there. Of one that is not on record there is nothing to put down.
+    pub fn want_stop(&self, job: &CloudJobId, account: &AccountId) -> Result<(), DomainError> {
+        self.want_no_more(job, |_| true, account)
     }
 
     /// [`Self::want_stop`] of the application alone, which asked for itself. A tool call that asked the same goes on
     /// waiting, and the job with it.
-    pub fn leave(
-        &self,
-        job: &CloudJobId,
-        account: &AccountId,
-        storage: &dyn CloudStoragePorts,
-    ) -> Result<(), DomainError> {
-        self.want_no_more(job, |ask| ask.caller.is_none(), account, storage)
+    pub fn leave(&self, job: &CloudJobId, account: &AccountId) -> Result<(), DomainError> {
+        self.want_no_more(job, |ask| ask.caller.is_none(), account)
     }
 
     fn want_no_more(
@@ -2325,25 +2317,21 @@ impl CloudJobService {
         job: &CloudJobId,
         leaves: impl Fn(&VideoAsk) -> bool,
         account: &AccountId,
-        storage: &dyn CloudStoragePorts,
     ) -> Result<(), DomainError> {
-        {
-            let mut ledger = self.ledger();
-            let runs = &mut ledger.document.runs;
-            let Some(run) = runs.iter_mut().find(|run| run.job() == Some(job)) else { return Ok(()) };
-            if run.account != *account {
-                return Err(DomainError::StaleEpoch);
-            }
-            let was_unwanted = run.is_unwanted();
-            run.stop_wanted = run.asked_by.is_empty();
-            run.asked_by.iter_mut().filter(|ask| leaves(ask)).for_each(|ask| ask.gave_up = true);
-            ledger.kept_on.remove(job);
-            if was_unwanted && !ledger.unsaved {
-                return Ok(());
-            }
+        let mut ledger = self.ledger();
+        let Some(run) = ledger.document.runs.iter_mut().find(|run| run.job() == Some(job)) else {
+            ledger.comes_back_no_more(job, account);
+            return Ok(());
+        };
+        if run.account != *account {
+            return Err(DomainError::StaleEpoch);
         }
-        // What cannot be written now counts all the same, and is written with the next change.
-        self.persist_best_effort(storage);
+        let before = run.clone();
+        run.stop_wanted = run.asked_by.is_empty();
+        run.asked_by.iter_mut().filter(|ask| leaves(ask)).for_each(|ask| ask.gave_up = true);
+        let is_news = *run != before;
+        ledger.unsaved |= is_news;
+        ledger.kept_on.remove(job);
         Ok(())
     }
 
@@ -2483,7 +2471,9 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
         if let Some(account) = ctx.account.current().id {
-            self.want_stop(job, &account, ctx.storage)?;
+            self.want_stop(job, &account)?;
+            // What cannot be written now counts all the same, and is written with the next change.
+            self.flush(ctx.storage).ok();
         }
         let about = |tool| CloudToolCall { job: Some(job.clone()), ..CloudToolCall::new(tool, Vec::new()) };
         let stopped = self.dispatch(&about(FirstPartyCloudTool::Cancel), planner, ctx);
@@ -2569,10 +2559,12 @@ impl CloudJobService {
         Ok(SettledRun { request_id: run.request_id, tool: run.tool, job: job.clone(), video: run.video })
     }
 
-    /// Writes an unsaved ledger again.
+    /// Writes what is not saved yet. Once it returns, what was changed before is on record or this says why not, also
+    /// where another one was writing it.
     pub fn flush(&self, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {
+        let _writer = held(&self.shared.writer);
         let unsaved = self.ledger().unsaved;
-        if unsaved { self.persist(storage) } else { Ok(()) }
+        if unsaved { self.write(storage) } else { Ok(()) }
     }
 
     /// Opportunistically heals an unsaved ledger on disk without failing the current read/hit.
@@ -2756,10 +2748,20 @@ impl CloudJobService {
 
     pub(crate) fn persist(&self, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {
         let _writer = held(&self.shared.writer);
-        let bytes =
-            serde_json::to_vec_pretty(&self.ledger().document).map_err(|_| DomainError::ContractIncompatible)?;
+        self.write(storage)
+    }
+
+    /// Writes the ledger as it is. One at a time does that (`Shared::writer`).
+    fn write(&self, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {
+        let bytes = {
+            let mut ledger = self.ledger();
+            let bytes = serde_json::to_vec_pretty(&ledger.document).map_err(|_| DomainError::ContractIncompatible)?;
+            // What changes while this is written is not in it.
+            ledger.unsaved = false;
+            bytes
+        };
         let written = storage.write(CloudStateFile::PendingRuns, &bytes);
-        self.ledger().unsaved = written.is_err();
+        self.ledger().unsaved |= written.is_err();
         Ok(written?)
     }
 

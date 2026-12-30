@@ -1,6 +1,7 @@
 //! Unit tests of the session domain on deterministic id ports and a scripted engine.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod asked;
 mod attended;
 mod called;
 mod chats;
@@ -10,8 +11,10 @@ mod composer;
 mod dock;
 mod elicitation;
 mod facts;
+mod files;
 mod helpers;
 mod identity;
+mod kept_whole;
 mod left_by_another;
 mod media_prefetch;
 mod model;
@@ -24,6 +27,7 @@ mod record;
 mod recovery;
 mod rows;
 mod service;
+mod stopped;
 mod taken_back;
 mod tier;
 mod timeline;
@@ -35,11 +39,14 @@ mod unsent;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use codepuppy_contracts::entities::{AccountId, CanonicalDirectory, MessageId, SessionId, WindowId, WorkspaceId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, AccountId, CanonicalDirectory, MessageId, SessionId, WindowId, WorkspaceId,
+};
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 
-use crate::{DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use crate::left_by_another::{AccountSeen, SignedIn};
+use crate::{Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SessionService};
 
 pub(crate) fn dir() -> CanonicalDirectory {
     CanonicalDirectory::new("/Users/a/project").unwrap()
@@ -51,6 +58,20 @@ pub(crate) fn session(value: &str) -> SessionId {
 
 pub(crate) fn account(value: &str) -> Option<AccountId> {
     Some(AccountId::new(value).unwrap())
+}
+
+/// `account` is there since `epoch`.
+pub(crate) fn here(epoch: u64, account: Option<AccountId>) -> SignedIn {
+    SignedIn { epoch: AccountEpoch::new(epoch), account }
+}
+
+/// `account` signs in, or nobody is signed in any more, and that is announced.
+pub(crate) fn signs_in(sessions: &mut SessionService, account: Option<AccountId>) {
+    let epoch = match &sessions.account_seen {
+        AccountSeen::Known(seen) => seen.epoch.next(),
+        AccountSeen::NotYet | AccountSeen::Unread => AccountEpoch::new(1),
+    };
+    sessions.apply(Command::AccountChanged(SignedIn { epoch, account })).unwrap();
 }
 
 pub(crate) fn key(window: u64, session_id: Option<&str>) -> DraftKey {

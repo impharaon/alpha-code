@@ -14,6 +14,7 @@ use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::archive::ArchiveRefusal;
 use codepuppy_extensions::catalog_trust::CatalogTrustError;
 use codepuppy_extensions::connection::AuthorizationFailure;
+use codepuppy_extensions::host_code::HostCodeRefusal;
 use codepuppy_extensions::settings::SettingRefusal;
 use codepuppy_extensions::supervisor::SupervisorError;
 use codepuppy_models::DomainError as ModelsError;
@@ -28,12 +29,15 @@ use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
 use codepuppy_ui::components::{InlineNotice, Toast, ToastLook, Toasts};
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
-use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
+use codepuppy_workspace::{
+    ClearAbortReason, ClearError, DeepLinkError, MemoryEnd, MemoryError, MemoryPress, MemoryUnread,
+};
 
 use crate::application::approval_desk::ApprovalError;
 use crate::application::automation_host::AutomationError;
 use crate::application::extensions_host::CustomizationError;
 use crate::application::{ClearPart, ClearWriterKind, HostError};
+use crate::bindings::connector_sign_in::fault_words;
 use crate::bindings::workspace;
 use crate::runtime::TaskSubmitError;
 
@@ -50,9 +54,9 @@ pub fn view(failure: &HostError, catalog: &I18nCatalog) -> Node {
 
 /// [`window_error`] with the name it is about, when it is about one.
 pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> ChoiceLabel {
-    let sep = match catalog.locale() {
-        codepuppy_ui::Locale::ZhCn => "、",
-        codepuppy_ui::Locale::EnUs => ", ",
+    let (sep, gap) = match catalog.locale() {
+        codepuppy_ui::Locale::ZhCn => ("、", "；"),
+        codepuppy_ui::Locale::EnUs => (", ", " "),
     };
     if let HostError::ClearNotStopped(writers) = failure
         && !writers.is_empty()
@@ -75,10 +79,6 @@ pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> Choic
                     ChoiceLabel::Text(text) => text,
                 }
             });
-        let gap = match catalog.locale() {
-            codepuppy_ui::Locale::ZhCn => "；",
-            codepuppy_ui::Locale::EnUs => " ",
-        };
         return ChoiceLabel::Text(said.join(gap));
     }
     let message = window_error(failure);
@@ -148,13 +148,8 @@ pub(crate) fn window_error(error: &HostError) -> Message {
     use codepuppy_settings::DomainError as SettingsError;
     match error {
         HostError::OperationRefused(message) => *message,
-        HostError::ClearNotStopped(writers) => {
-            if writers.is_empty() {
-                Message::SettingsClearNotStarted
-            } else {
-                Message::SettingsClearWritersRunning
-            }
-        }
+        HostError::ClearNotStopped(writers) if writers.is_empty() => Message::SettingsClearNotStarted,
+        HostError::ClearNotStopped(_) => Message::SettingsClearWritersRunning,
         HostError::ClearStayed(_) => Message::SettingsClearPartsStay,
         HostError::ClearStayedAfter(why, _) => window_error(why),
         HostError::FileRefused(file) => file_refused(file.why),
@@ -192,7 +187,6 @@ pub(crate) fn window_error(error: &HostError) -> Message {
         HostError::Workspace(error) => workspace::error_message(error),
         HostError::NoChatSession => Message::ConversationNoChat,
         HostError::PromptRefused(error) => Message::send_rejected(*error),
-        HostError::MemoryUnavailable => Message::SettingsMemoryUnavailable,
         HostError::Memory(error) => memory_error(error),
         HostError::Preview(error) => preview_error(error),
         HostError::Account(error) => account_error(error),
@@ -242,16 +236,46 @@ pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
 
 const fn memory_error(error: &MemoryError) -> Message {
     match error {
-        MemoryError::ReadFailed(StorageFailure::PermissionDenied) => Message::WorkspaceFileNoPermission,
-        MemoryError::ReadFailed(StorageFailure::NotAFile | StorageFailure::OutsideDataRoot) => Message::AppDataBlocked,
-        MemoryError::ReadFailed(_) => Message::SettingsMemoryUnavailable,
-        MemoryError::Unreadable { .. } => Message::SettingsMemoryNoText,
-        MemoryError::RevisionConflict { .. } => Message::SettingsMemoryConflict,
-        MemoryError::InvalidInput => Message::SettingsErrorInvalidInput,
+        MemoryError::ReadFailed(failure) => memory_unread(&MemoryUnread::Failed(*failure)),
+        MemoryError::Changed => Message::SettingsMemoryChanged,
+        MemoryError::InvalidInput => Message::SettingsMemoryNameFirst,
         MemoryError::NotFound | MemoryError::NotACandidate => Message::AppItemChanged,
         MemoryError::WriteFailed(Some(failure)) => write_error(failure),
         MemoryError::WriteFailed(None) => Message::SettingsErrorWriteFailed,
     }
+}
+
+/// Why nobody knows what a memory file says, or whether there is one.
+pub(crate) const fn memory_unread(why: &MemoryUnread) -> Message {
+    match why {
+        MemoryUnread::NoText => Message::SettingsMemoryNoText,
+        MemoryUnread::Failed(StorageFailure::PermissionDenied) => Message::WorkspaceFileNoPermission,
+        MemoryUnread::Failed(StorageFailure::NotAFile | StorageFailure::OutsideDataRoot) => Message::AppDataBlocked,
+        MemoryUnread::Failed(_) => Message::SettingsMemoryUnavailable,
+    }
+}
+
+/// What a window says of the end of a press about the memories.
+pub fn memory_ended(end: &MemoryEnd<HostError>, catalog: &I18nCatalog) -> Toast {
+    let (press, error) = match end {
+        MemoryEnd::Deleted(title) => {
+            let words = catalog.filled(Message::SettingsMemoryDeleted, title);
+            return Toast::new(TOAST_KEY, ToastLook::Success, words);
+        }
+        MemoryEnd::NotDone(press, error) => (press, error),
+    };
+    let is_changed = *error == HostError::Memory(MemoryError::Changed);
+    let not_done = match press {
+        MemoryPress::Save if is_changed => Message::SettingsMemoryChanged,
+        MemoryPress::Confirm if is_changed => Message::SettingsMemoryChangedWaits,
+        MemoryPress::Delete if is_changed => Message::SettingsMemoryChangedKept,
+        MemoryPress::Open => Message::SettingsMemoryNotOpened,
+        MemoryPress::Save => Message::SettingsMemoryNotSaved,
+        MemoryPress::Confirm => Message::SettingsMemoryNotConfirmed,
+        MemoryPress::Delete => Message::SettingsMemoryNotDeleted,
+    };
+    let toast = Toast::new(TOAST_KEY, ToastLook::Error, not_done);
+    if is_changed { toast } else { toast.detail(window_error(error)) }
 }
 
 const fn preview_error(error: &PreviewError) -> Message {
@@ -388,22 +412,25 @@ const fn customization_error(error: &CustomizationError) -> Message {
         CustomizationError::CatalogUntrusted(_) | CustomizationError::CatalogUnreadable(_) => {
             Message::CustomizationCatalogUntrusted
         }
+        CustomizationError::HostCode(HostCodeRefusal::Unready(_)) => Message::CustomizationCodeUnready,
+        CustomizationError::HostCode(HostCodeRefusal::Unsupported { .. }) => Message::CustomizationCodeUnsupported,
+        CustomizationError::HostCode(HostCodeRefusal::LeadsOut { .. }) => Message::CustomizationCodeLeadsOut,
+        CustomizationError::HostCode(HostCodeRefusal::MissingTarget { .. }) => Message::CustomizationCodeMissing,
+        CustomizationError::WrongSize
+        | CustomizationError::WrongContent
+        | CustomizationError::HostCode(HostCodeRefusal::Changed { .. }) => Message::CustomizationNotVerified,
         CustomizationError::Refused(_)
-        | CustomizationError::HostCode(_)
+        | CustomizationError::HostCode(HostCodeRefusal::SourceUnknown | HostCodeRefusal::TooLarge)
         | CustomizationError::Archive(ArchiveRefusal::Unsupported) => Message::CustomizationCannotRun,
-        CustomizationError::WrongSize | CustomizationError::WrongContent | CustomizationError::Archive(_) => {
-            Message::CustomizationNotVerified
+        CustomizationError::Archive(_) => Message::CustomizationNotVerified,
+        CustomizationError::AddressRefused | CustomizationError::Unreachable(_) | CustomizationError::Answered(_) => {
+            Message::CustomizationConnectorFailed
         }
-        CustomizationError::AddressRefused
-        | CustomizationError::Unreachable(_)
-        | CustomizationError::Answered(_)
-        | CustomizationError::Authorization(AuthorizationFailure::Unreachable) => Message::CustomizationConnectorFailed,
-        CustomizationError::Authorization(AuthorizationFailure::BrowserFailed) => Message::AccountBrowserFailed,
+        CustomizationError::Authorization(AuthorizationFailure::Failed(failure)) => fault_words(failure.fault),
+        CustomizationError::NotSignedOut => Message::ConnectorAccountNotLeft,
         CustomizationError::SecretsMissing
         | CustomizationError::AwaitsAuthorization
-        | CustomizationError::Authorization(AuthorizationFailure::Cancelled | AuthorizationFailure::Refused) => {
-            Message::CustomizationNeedsAuth
-        }
+        | CustomizationError::Authorization(AuthorizationFailure::Cancelled) => Message::CustomizationNeedsAuth,
         CustomizationError::Setting(SettingRefusal::Invalid(_)) => Message::SettingsErrorInvalidInput,
         CustomizationError::ImportUnread(PreviewReadError::NotFound) | CustomizationError::PluginGone => {
             Message::WorkspaceFileGone
@@ -411,9 +438,10 @@ const fn customization_error(error: &CustomizationError) -> Message {
         CustomizationError::ProjectUnread => Message::WorkspaceFilesFailed,
         CustomizationError::CodeNotAllowed => Message::CustomizationCodeNotAllowed,
         CustomizationError::ImportUnread(PreviewReadError::NoPermission) => Message::WorkspaceFileNoPermission,
-        CustomizationError::ImportUnread(_) | CustomizationError::Import(_) | CustomizationError::ImportUnfit(_) => {
-            Message::CustomizationImportFailed
-        }
+        CustomizationError::ImportUnread(_)
+        | CustomizationError::Import(_)
+        | CustomizationError::Place(_)
+        | CustomizationError::ImportUnfit(_) => Message::CustomizationImportFailed,
         CustomizationError::Untestable => Message::CustomizationCannotTest,
         CustomizationError::NotConnected(_) => Message::AppServiceMissing,
         CustomizationError::ConnectionRecord(_) | CustomizationError::Domain(ExtensionsError::HostCodeSupervised) => {
@@ -575,6 +603,7 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
 mod tests {
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::settings::SettingsWriteError;
+    use codepuppy_extensions::sign_in::SignInFault;
     use codepuppy_session::RefusedFile;
     use codepuppy_settings::DomainError as SettingsError;
 
@@ -704,8 +733,9 @@ mod tests {
                 CustomizationError::Archive(ArchiveRefusal::Unsupported).into(),
                 CustomizationError::WrongContent.into(),
                 CustomizationError::AddressRefused.into(),
-                CustomizationError::Authorization(AuthorizationFailure::BrowserFailed).into(),
-                CustomizationError::Authorization(AuthorizationFailure::Refused).into(),
+                CustomizationError::Authorization(AuthorizationFailure::Cancelled).into(),
+                CustomizationError::Authorization(SignInFault::StillWanted.into()).into(),
+                CustomizationError::NotSignedOut.into(),
                 CustomizationError::ImportUnread(PreviewReadError::Io).into(),
                 CustomizationError::ImportUnread(PreviewReadError::NotFound).into(),
                 CustomizationError::Untestable.into(),
@@ -784,6 +814,23 @@ mod tests {
                 failures.iter().map(|failure| window_error(failure).key()).collect();
             assert_eq!(words.len(), failures.len(), "{failures:?}: {words:?}");
             assert!(!words.contains(Message::AutomationRunFailed.key()), "{failures:?}");
+        }
+    }
+
+    /// A memory that was changed since the user saw it: one sentence says so, and what was not done.
+    #[test]
+    fn a_press_on_a_memory_that_was_changed_meanwhile_says_what_stayed() {
+        use codepuppy_workspace::MemoryError;
+        let ended = |press| {
+            let end = MemoryEnd::NotDone(press, HostError::Memory(MemoryError::Changed));
+            memory_ended(&end, &I18nCatalog::new(codepuppy_ui::Locale::ZhCn))
+        };
+        for (press, words) in [
+            (MemoryPress::Save, Message::SettingsMemoryChanged),
+            (MemoryPress::Confirm, Message::SettingsMemoryChangedWaits),
+            (MemoryPress::Delete, Message::SettingsMemoryChangedKept),
+        ] {
+            assert_eq!(ended(press), Toast::new(TOAST_KEY, ToastLook::Error, words), "{press:?}");
         }
     }
 

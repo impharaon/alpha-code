@@ -95,6 +95,9 @@ impl Snapshot {
             let status = self.timelines.get_mut(helper).map(|timeline| timeline.status_mut());
             is_asked |= status.is_some_and(|status| matches!(request_stop(helper, status), Ok(Some(_))));
         }
+        if let Ok(Some(DockEffect::Interrupt { turn_id: Some(turn), .. })) = &own {
+            self.user_stops(chat, turn.clone());
+        }
         let whole = is_asked.then(|| DockEffect::Interrupt { session: chat.clone(), turn_id: None });
         Ok(own.ok().flatten().or(whole))
     }

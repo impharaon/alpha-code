@@ -95,7 +95,7 @@ fn a_page_has_its_own_documents_and_no_file_beside_them() {
     let answer = |url: &str| Answer { url: url.to_owned(), headers: Vec::new(), body: Arc::from(url.as_bytes()) };
     let answers = vec![answer("codepuppy-mcp-app://shell-a1/"), answer("codepuppy-mcp-app://app-a1")];
     let (capture, loaded) = Default::default();
-    let page = Page { url: String::new(), answers, format: None, cookie: None, capture, loaded };
+    let page = Page { url: String::new(), answers, format: None, cookie: None, capture, loaded, beside: None };
     let body = |url: &str| page.answer(url).map(|answer| answer.body.to_vec());
     assert_eq!(body("codepuppy-mcp-app://shell-a1/#x"), Some(b"codepuppy-mcp-app://shell-a1/".to_vec()));
     assert_eq!(body("codepuppy-mcp-app://app-a1/"), Some(b"codepuppy-mcp-app://app-a1".to_vec()));
@@ -115,4 +115,32 @@ fn a_partition_has_the_same_storage_in_every_run_and_shares_it_with_no_other() {
     // What tells the storages of one data root from those of another.
     assert!(id.starts_with(&store_family(root)));
     assert!(!store_id(other, "wallet-epoch-1-aa").starts_with(&store_family(root)));
+}
+
+/// The rule of the released client (`packages/ui-mac/src/main/preview-isolation.ts`, `previewAppShortcut`).
+#[test]
+fn a_key_that_may_be_a_shortcut_is_for_the_window_too_whatever_page_has_the_keyboard() {
+    use HandedOn::{ToNobody, ToTheWindow, WhenUnused};
+    const PLAIN: PagePress =
+        PagePress { typed: "k", with_command: false, with_option: false, is_repeated: false, is_in_menu: false };
+    const CHORD: PagePress = PagePress { with_command: true, ..PLAIN };
+    const WITH_OPTION: PagePress = PagePress { with_option: true, ..PLAIN };
+    assert_eq!([CHORD, WITH_OPTION].map(handed_on), [ToTheWindow; 2]);
+    assert_eq!(handed_on(PLAIN), WhenUnused, "what is typed into a page is for the page");
+    let held = [CHORD, WITH_OPTION].map(|press| handed_on(PagePress { is_repeated: true, ..press }));
+    assert_eq!(held, [ToNobody; 2], "one press is one command");
+    assert_eq!(handed_on(PagePress { is_repeated: true, ..PLAIN }), WhenUnused);
+    for is_repeated in [false, true] {
+        assert_eq!(handed_on(PagePress { is_in_menu: true, is_repeated, ..CHORD }), WhenUnused, "the menu runs it");
+    }
+    for typed in ["c", "v", "x", "a", "z", "y", "Z"] {
+        assert_eq!(handed_on(PagePress { typed, ..CHORD }), WhenUnused, "{typed} edits the text of the page");
+        assert_eq!(handed_on(PagePress { typed, ..WITH_OPTION }), ToTheWindow, "{typed} edits nothing with ⌥");
+    }
+    for typed in ["\r", "\u{3}"] {
+        assert_eq!(handed_on(PagePress { typed, ..CHORD }), ToNobody, "the draft of the chat is not meant");
+    }
+    for typed in ["1", ",", ".", "=", "\u{f702}", ""] {
+        assert_eq!(handed_on(PagePress { typed, ..CHORD }), ToTheWindow, "{typed:?}");
+    }
 }

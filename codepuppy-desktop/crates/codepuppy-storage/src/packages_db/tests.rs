@@ -12,11 +12,14 @@ use codepuppy_account::{
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, EngineGeneration, HostCodeAttemptId};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_extensions::definition::PackageDefinition;
+use codepuppy_extensions::host_code::HostCodeRuntime;
 use codepuppy_settings::storage::{StorageFound, StorageStep};
+use serde_json::Value;
 
 use super::*;
 use crate::CredentialFileStore;
-use crate::test_support::{Counting, Root, root};
+use crate::test_support::{Counting, Root, out_of_reach, repo, root};
 
 /// A reversible test stand-in for the key store, tagged by key id so sealers with different keys
 /// cannot open each other's envelopes.
@@ -157,6 +160,69 @@ fn installed(db: &PackagesDb, id: &str, scope: &LedgerScope) -> PreparedTx {
 
 /// The `PACKAGES_SCHEMA` text of the published store.
 const PUBLISHED_SCHEMA: &str = include_str!("../../../../tests/samples/packages-schema.v1.sql");
+
+#[test]
+fn a_package_goes_into_a_project_only_while_that_is_open() {
+    let at = |project: &str, path: &str| (ProjectId::new(project).unwrap(), CanonicalDirectory::new(path).unwrap());
+    let (own, other) = (at("project-7f", "/Users/a/project"), at("project-80", "/Users/a/other"));
+    let of_project = project().install_scope();
+    let open_at = |scope: &InstallScope, here: Option<&(ProjectId, CanonicalDirectory)>| {
+        LedgerScope::open_at(scope.clone(), here.cloned())
+    };
+    for here in [None, Some(&own)] {
+        assert_eq!(open_at(&InstallScope::Global, here), Some(LedgerScope::Global));
+    }
+    assert_eq!(open_at(&of_project, Some(&own)), Some(project()));
+    assert_eq!([open_at(&of_project, None), open_at(&of_project, Some(&other))], [None, None]);
+    let open = [other, own.clone()];
+    let open_in = |folder: Option<&str>| {
+        let folder = folder.map(|folder| CanonicalDirectory::new(folder).unwrap());
+        LedgerScope::open_in(folder.as_ref(), open.clone())
+    };
+    assert_eq!(open_in(None), Some(LedgerScope::Global));
+    assert_eq!([open_in(Some("/Users/a/project")), open_in(Some("/Users/a"))], [Some(project()), None]);
+}
+
+#[test]
+fn a_package_is_on_with_any_of_its_parts_and_counts_where_it_is_installed_for() {
+    let (_root, _layout, _hardening, db) = open("package-counts");
+    for scope in [LedgerScope::Global, project()] {
+        installed(&db, "a:kit", &scope);
+    }
+    let rows = db.installed_packages().unwrap();
+    let row = |scope: &LedgerScope| rows.iter().find(|row| row.key == key("a:kit", scope)).unwrap().clone();
+    let (global, own) = (row(&LedgerScope::Global), row(&project()));
+    let folders = ["/Users/a/project", "/Users/a/project/inside", "/Users/a", "not a folder"];
+    assert_eq!(folders.map(|folder| global.counts_at(folder)), [true; 4]);
+    assert_eq!(folders.map(|folder| own.counts_at(folder)), [true, false, false, false]);
+    let with = |is_on: bool, parts: &[bool]| {
+        let part = |(own, is_on): (&LedgerComponent, &bool)| LedgerComponent { enabled: *is_on, ..own.clone() };
+        let components = global.components.iter().zip(parts).map(part).collect();
+        LedgerPackage { enabled: is_on, components, ..global.clone() }.is_on()
+    };
+    assert_eq!([with(true, &[true, false]), with(true, &[]), with(true, &[false, false])], [true, true, false]);
+    assert!(!with(false, &[true, true]));
+}
+
+#[test]
+fn the_parts_of_a_package_are_installed_under_their_names_with_the_code_of_those_that_run_any() {
+    const RECORDED: &str = "docs/verification/2026-12-23-t08-shared-package-parity/corpus/definitions.json";
+    let recorded: Value = serde_json::from_slice(&std::fs::read(repo().join(RECORDED)).unwrap()).unwrap();
+    let parts = |base: &str, names: &[&str]| {
+        let definition = PackageDefinition::read(&recorded["bases"][base]).unwrap();
+        let runtime = HostCodeRuntime { digest: ContentDigest::new(digest(7)), files: BTreeMap::new() };
+        let names = names.iter().map(ToString::to_string).collect();
+        let parts = ComponentRecord::all_of(&definition, names, Some(&runtime));
+        assert!(parts.iter().all(|part| part.enabled && part.component_digest == definition.digest));
+        parts.into_iter().map(|part| (part.entry_id, part.name, part.runtime.is_some())).collect::<Vec<_>>()
+    };
+    let part = |id: &str, name: &str, has_code| (id.to_owned(), name.to_owned(), has_code);
+    assert_eq!(parts("host-code", &[]), [part("plugin:plugin/guard.js", "guard", true)]);
+    let bundle = parts("bundle", &["my-notes"]);
+    assert_eq!(bundle[0], part("skill:skills/notes/SKILL.md", "my-notes", false));
+    assert_eq!(bundle[1], part("agent:agents/reviewer.md", "reviewer", false), "nobody named it");
+    assert_eq!(bundle.len(), 9);
+}
 
 #[test]
 fn the_schema_is_the_published_store_schema_verbatim() {
@@ -361,6 +427,8 @@ fn a_component_is_switched_and_its_package_as_it_is_told() {
     let package = key("pkg.alpha", &LedgerScope::Global);
     let read = |db: &PackagesDb| {
         let row = db.installed_packages().unwrap().remove(0);
+        assert!(row.components.iter().all(|part| row.has_on(&part.entry_id) == part.enabled));
+        assert!(!row.has_on("skill:absent") && !row.runs_code());
         let parts: Vec<_> = row.components.into_iter().map(|part| (part.entry_id, part.enabled)).collect();
         (row.enabled, parts)
     };
@@ -380,6 +448,30 @@ fn a_component_is_switched_and_its_package_as_it_is_told() {
     assert_eq!(read(&db), (true, all));
     let absent = db.set_component_enabled_tx(&package, "skill:absent", true, false, AT);
     assert_eq!((absent, read(&db).0), (Err(PackagesDbError::NotInstalled), true));
+}
+
+/// All of them get their names, or none, and nothing else of the package changes.
+#[test]
+fn a_component_goes_by_the_name_it_is_given_and_is_otherwise_as_before() {
+    let (_root, _layout, _hardening, db) = open("db-component-rename");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let package = key("pkg.alpha", &LedgerScope::Global);
+    let read = |db: &PackagesDb| db.installed_packages().unwrap().remove(0);
+    let before = read(&db);
+    let entry = before.components[0].entry_id.clone();
+    let named = |entry: &str, name: &str| (entry.to_owned(), name.to_owned());
+
+    let absent = [named(&entry, "another"), named("skill:absent", "none")];
+    assert_eq!(db.rename_components_tx(&package, &absent, AT), Err(PackagesDbError::NotInstalled));
+    assert_eq!(read(&db), before);
+
+    let renamed = db.rename_components_tx(&package, &absent[..1], AT).unwrap();
+    db.finish(renamed, AT).unwrap();
+    let mut after = read(&db);
+    let part = after.components.iter_mut().find(|part| part.entry_id == entry).unwrap();
+    assert_eq!(std::mem::replace(&mut part.name, before.components[0].name.clone()), "another");
+    after.components.sort_by_key(|part| before.components.iter().position(|own| own.entry_id == part.entry_id));
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -596,8 +688,221 @@ fn the_ledger_says_what_became_of_a_look_at_the_contents_and_of_freeing_them() {
     let prepared = db.begin(TxOp::Install, AT).unwrap();
     let store = store(Ok(Some(db)));
     assert_eq!(steps(&store), [StorageFound::Changing; 3]);
-    store.existing().unwrap().unwrap().abort(&prepared, AT).unwrap();
+    let db = store.existing().unwrap().unwrap();
+    db.abort(&prepared, AT).unwrap();
+
+    // Something else it has to know cannot be read: that shows before anything is gone.
+    let renamed = |from: &str, to: &str| {
+        db.with_connection(|connection| {
+            connection.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}")).unwrap();
+        });
+    };
+    renamed("package_secrets", "out_of_reach");
+    assert_eq!(steps(&store), [StorageFound::Unreadable; 3]);
+    renamed("out_of_reach", "package_secrets");
+    let credentials = layout.path(LayoutKey::PackageSecrets);
+    std::fs::create_dir_all(credentials.parent().unwrap()).unwrap();
+    std::fs::write(credentials, b"no folder").unwrap();
+    assert_eq!(steps(&store), [StorageFound::Unreadable; 3]);
+    std::fs::remove_file(credentials).unwrap();
+    assert!(left.exists());
+
     assert_eq!(steps(&store), [counted(1, 1, None), counted(0, 0, Some(1)), counted(0, 0, None)]);
+}
+
+/// Where the list is written while engines come and go. As long as `is_unsure` it takes what is written and cannot say so.
+#[derive(Default)]
+struct BesideEngines {
+    is_unsure: AtomicBool,
+    there: Mutex<Vec<EngineGeneration>>,
+    /// Begins while the next one is written.
+    begins: Mutex<Option<u64>>,
+}
+
+impl WriteHardening for BesideEngines {
+    fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+        self.there.lock().unwrap().extend(self.begins.lock().unwrap().take().map(EngineGeneration::new));
+        Ok(())
+    }
+
+    fn sync_directory(&self, _: &Path) -> io::Result<()> {
+        if self.is_unsure.load(Ordering::SeqCst) { Err(io::Error::from(ErrorKind::Other)) } else { Ok(()) }
+    }
+}
+
+/// One package with code of its own, in the versions a user gets one after the other.
+struct Versions {
+    _root: Root,
+    layout: ResolvedDataLayout,
+    hardening: Arc<Counting>,
+    disk: Arc<BesideEngines>,
+}
+
+impl Versions {
+    fn new(name: &str) -> Self {
+        let (root, layout, hardening) = root(name);
+        PackagesDb::open(&layout, hardening.clone()).unwrap();
+        Self { _root: root, layout, hardening, disk: Arc::default() }
+    }
+
+    fn opens(&self, list: &crate::ExtensionRuntimeSnapshotStore) -> PackagesLedgerStore {
+        let (layout, hardening) = (self.layout.clone(), self.hardening.clone());
+        let mut store = PackagesLedgerStore::open(
+            PackagesDb::open_existing_with_sealer(&layout, hardening.clone(), test_sealer()),
+            Box::new(move || PackagesDb::open_with_sealer(&layout, hardening.clone(), test_sealer())),
+            list.clone(),
+            Some(PathBuf::from("/plugin-data")),
+        );
+        store.recover(AT, true, 1).unwrap();
+        store
+    }
+
+    /// The application starts.
+    fn begins(&self) -> (crate::ExtensionRuntimeSnapshotStore, PackagesLedgerStore) {
+        let list = crate::ExtensionRuntimeSnapshotStore::new(&self.layout, self.disk.clone());
+        let (store, disk) = (self.opens(&list), Arc::clone(&self.disk));
+        store.go_by(move || disk.there.lock().unwrap().clone());
+        (list, store)
+    }
+
+    fn engines(&self, numbers: &[u64]) {
+        *self.disk.there.lock().unwrap() = numbers.iter().copied().map(EngineGeneration::new).collect();
+    }
+
+    /// The folder with the files of `version`, and the one with its code.
+    fn trees(&self, version: u8) -> [PathBuf; 2] {
+        [(LayoutKey::Packages, 100), (LayoutKey::Runtime, 200)]
+            .map(|(key, of)| self.layout.path(key).join(digest(of + version).to_hex()))
+    }
+
+    fn is_there(&self, version: u8) -> [bool; 2] {
+        self.trees(version).map(|tree| tree.join("guard.js").exists())
+    }
+
+    fn installs(&self, store: &PackagesLedgerStore, version: u8) {
+        let entry = serde_json::json!({
+            "kind": "opencode-plugin", "id": "plugin:guard.js", "sourcePath": "guard.js", "sourceName": "guard",
+            "target": { "kind": "file", "entry": "guard.js" },
+        });
+        let definition = serde_json::json!({
+            "id": "pkg.notes", "provider": "acme", "name": "Notes", "entries": [entry], "secrets": [],
+        });
+        let code = ComponentRecord {
+            entry_id: String::from("plugin:guard.js"),
+            policy_resources_json: Some(String::from(r#"["guard.js"]"#)),
+            runtime: Some(ContentDigest::new(digest(200 + version))),
+            ..component(LedgerComponentKind::HostPlugin, "guard", version)
+        };
+        let (source, capability) = (Some(String::from("source:notes")), String::from("host-code"));
+        let package = PackageInstall {
+            manifest_json: definition.to_string(),
+            source_key: source.clone(),
+            components: vec![code],
+            grants: vec![GrantRecord { capability, source_key: source }],
+            ..install("pkg.notes", LedgerScope::Global, version)
+        };
+        let files = BTreeMap::from([(String::from("guard.js"), vec![version])]);
+        let trees = self.trees(version).map(|root| PackageTree { root, files: &files, programs: BTreeSet::new() });
+        let db = store.existing().unwrap().unwrap();
+        db.commit_package_files(&package, &trees, None, |_| Ok(()), AT).unwrap();
+        assert!(db.installed_packages().unwrap().iter().all(LedgerPackage::runs_code));
+    }
+}
+
+fn is_published(store: &mut PackagesLedgerStore) -> bool {
+    let read = store.read_committed(1).unwrap().unwrap();
+    store.publish(&read.snapshot, AT).is_ok()
+}
+
+/// How many folders there are once everything has gone that can, and how many went.
+fn freed(store: &PackagesLedgerStore) -> (usize, usize) {
+    match store.review_content(StorageStep::Free) {
+        StorageFound::Counted { content: KeptContent { all, unneeded: 0 }, freed: Some(freed) } => (all, freed),
+        found => panic!("{found:?}"),
+    }
+}
+
+/// A package is updated while an engine runs, and the list the engines go by cannot be written: what that names stays,
+/// whatever is installed. Once another one is there, what the engine has read of the one before stays until it has ended.
+#[test]
+fn what_an_engine_goes_by_stays_until_it_has_ended_whatever_is_installed_by_then() {
+    let notes = Versions::new("db-held-content");
+    let (_, mut store) = notes.begins();
+    notes.installs(&store, 1);
+    assert!(is_published(&mut store));
+    assert_eq!(freed(&store), (2, 0));
+    notes.engines(&[1]);
+    let folder = notes.layout.path(LayoutKey::RuntimeSnapshot).parent().unwrap();
+    let allowed = fs::metadata(folder).unwrap().permissions();
+    let mut refused = allowed.clone();
+    refused.set_readonly(true);
+    fs::set_permissions(folder, refused).unwrap();
+    notes.installs(&store, 2);
+    let is_told = is_published(&mut store);
+    // As after every install.
+    store.sweep_uncommitted(AT);
+    let left = (notes.is_there(1), freed(&store));
+    drop(store);
+    // The next run finds the same, and its engine begins with the list that is there.
+    notes.engines(&[]);
+    let (list, mut store) = notes.begins();
+    let is_told = [is_told, is_published(&mut store)];
+    notes.engines(&[1]);
+    fs::set_permissions(folder, allowed).unwrap();
+    assert_eq!((is_told, left, notes.is_there(1)), ([false; 2], ([true; 2], (4, 0)), [true; 2]));
+
+    assert!(is_published(&mut store));
+    assert_eq!((freed(&store), notes.is_there(1)), ((4, 0), [true; 2]), "it goes on by the one before");
+    // So it does when the ledger is opened once more, which looks at what the last run left.
+    drop(store);
+    let mut store = notes.opens(&list);
+    assert!(is_published(&mut store));
+    assert_eq!(notes.is_there(1), [true; 2]);
+    notes.engines(&[2]);
+    assert_eq!((freed(&store), notes.is_there(1), notes.is_there(2)), ((2, 2), [false; 2], [true; 2]));
+
+    // The package is removed. This engine has read of it as well.
+    store.existing().unwrap().unwrap().uninstall_package_tx(&key("pkg.notes", &LedgerScope::Global), AT).unwrap();
+    assert!(is_published(&mut store));
+    assert_eq!((notes.is_there(2), freed(&store)), ([true; 2], (2, 0)));
+    notes.engines(&[]);
+    assert_eq!((freed(&store), notes.is_there(2)), ((0, 2), [false; 2]));
+}
+
+/// Nobody can say whether the disk took a list, or what the one says that is there: then an engine may go by either, or by
+/// anything.
+#[test]
+fn where_nobody_can_say_what_an_engine_goes_by_nothing_goes_that_it_may_have() {
+    let notes = Versions::new("db-unsure-content");
+    let (_, mut store) = notes.begins();
+    notes.installs(&store, 1);
+    assert!(is_published(&mut store));
+    // It did take it. And yet an engine that began meanwhile has read the one before.
+    notes.disk.is_unsure.store(true, Ordering::SeqCst);
+    *notes.disk.begins.lock().unwrap() = Some(1);
+    notes.installs(&store, 2);
+    assert!(!is_published(&mut store));
+    assert_eq!((freed(&store), notes.is_there(1)), ((4, 0), [true; 2]));
+    notes.engines(&[]);
+    assert_eq!((freed(&store), notes.is_there(1), notes.is_there(2)), ((2, 2), [false; 2], [true; 2]));
+    notes.disk.is_unsure.store(false, Ordering::SeqCst);
+
+    assert!(is_published(&mut store));
+    notes.engines(&[2]);
+    let back = out_of_reach(notes.layout.path(LayoutKey::RuntimeSnapshot));
+    assert_eq!(freed(&store), (2, 0), "it says what is installed: nobody has to read it");
+    store.existing().unwrap().unwrap().uninstall_package_tx(&key("pkg.notes", &LedgerScope::Global), AT).unwrap();
+    assert!(!is_published(&mut store));
+    let steps = |store: &PackagesLedgerStore| {
+        let found = [StorageStep::Check, StorageStep::Free].map(|step| store.review_content(step));
+        (found, notes.is_there(2))
+    };
+    assert_eq!(steps(&store), ([StorageFound::Unreadable; 2], [true; 2]));
+    back();
+    assert!(is_published(&mut store));
+    assert_eq!(steps(&store), ([StorageFound::Unreadable; 2], [true; 2]), "that engine is there still");
+    notes.engines(&[3]);
+    assert_eq!((freed(&store), notes.is_there(2)), ((0, 2), [false; 2]));
 }
 
 #[test]
@@ -1827,12 +2132,16 @@ fn commit_package_files_writes_trees_row_and_secrets_in_one_order_and_aborts_on_
     // A failing executable hook aborts the prepared tx, sweeps unreferenced trees, and leaves prior rows & secrets intact.
     let pkg_v2 = install("pkg.alpha", LedgerScope::Global, 20);
     let v2_root = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
+    // Of its trees one was there before: an engine may still go by it.
+    let code_root = layout.path(LayoutKey::Runtime).join(digest(201).to_hex());
+    let code = PackageTree { root: code_root.clone(), files: &files, programs: BTreeSet::new() };
+    write_tree(&code, &Counting::default(), |_| Ok(())).unwrap();
     let tree_v2 = PackageTree { root: v2_root.clone(), files: &files, programs: BTreeSet::from(["bin/tool"]) };
     let cfg_v2 = config(&[], &[("token", "FAKE-v2-fail")]);
     let err = db
         .commit_package_files(
             &pkg_v2,
-            &[tree_v2],
+            &[code, tree_v2],
             Some(&cfg_v2),
             |_| Err(io::Error::from(ErrorKind::PermissionDenied)),
             AT,
@@ -1840,6 +2149,7 @@ fn commit_package_files_writes_trees_row_and_secrets_in_one_order_and_aborts_on_
         .unwrap_err();
     assert!(matches!(err, PackageCommitError::FilesUnwritten(_)));
     assert!(!v2_root.exists(), "failed commit must sweep the unreferenced content tree");
+    assert!(code_root.join("bin/tool").exists(), "it takes back what it wrote and no more");
     let (prepared_rows, aborted_rows): (i64, i64) = db.with_connection(|c| {
         (
             c.query_row("SELECT COUNT(*) FROM tx_log WHERE state = 'prepared'", [], |r| r.get(0)).unwrap(),

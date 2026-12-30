@@ -75,7 +75,7 @@ export type DocumentArtifactRecord = { checkId: string; kind: DocumentKind; sour
 export type RenderTemplateSource =
   | { source: "bundled"; id: string; version: string; path: string; sha256: string }
   | { source: "user"; path: string; sha256: string; supplied: { via: "attachment" | "message-path"; messageID: import("../../schema/src/session-message.js").SessionMessage.ID } }
-export type RenderReceipt = DocumentArtifactRecord & { id: string; revision: 0 | 1; renderer: "libreoffice-pdfium" | "pdfium" | "chromium"; rendererVersion: string; pages: RenderPage[]; pageCount: number; template: RenderTemplateSource | null; diagnostics: string[] }
+export type RenderReceipt = DocumentArtifactRecord & { id: string; revision: 0 | 1; renderer: "libreoffice-pdfium" | "pdfium" | "chromium" | "webkit"; rendererVersion: string; pages: RenderPage[]; pageCount: number; template: RenderTemplateSource | null; diagnostics: string[] }
 export type RenderResult =
   | { status: "rendered"; receipt: RenderReceipt }
   | { status: "pending"; checkId: string; artifact: DocumentArtifactRecord; runtime: DocumentRuntimeState }
@@ -185,7 +185,7 @@ export function isRenderResult(value: unknown): value is RenderResult {
   if (value.status === "failed") return ["invalid-input", "source-missing", "runtime", "conversion", "raster", "disk", "source-changed", "timeout", "structure"].includes(String(value.code)) && typeof value.detail === "string" && (value.artifact === undefined || isDocumentArtifactRecord(value.artifact))
   if (value.status !== "rendered" || !isDocumentArtifactRecord(value.receipt)) return false
   const receipt = value.receipt as DocumentArtifactRecord & Record<string, unknown>
-  return text(receipt.id) && (receipt.revision === 0 || receipt.revision === 1) && ["libreoffice-pdfium", "pdfium", "chromium"].includes(String(receipt.renderer)) && typeof receipt.rendererVersion === "string" && Array.isArray(receipt.pages) && receipt.pages.length > 0 && receipt.pageCount === receipt.pages.length && receipt.pages.every((page, index) => documentRecord(page) && page.number === index + 1 && absolute(page.path) && documentDigest(page.sha256) && count(page.width) && page.width > 0 && count(page.height) && page.height > 0) && Array.isArray(receipt.diagnostics) && receipt.diagnostics.every((item) => typeof item === "string") && (receipt.template === null || isRenderTemplateSource(receipt.template))
+  return text(receipt.id) && (receipt.revision === 0 || receipt.revision === 1) && ["libreoffice-pdfium", "pdfium", "chromium", "webkit"].includes(String(receipt.renderer)) && typeof receipt.rendererVersion === "string" && Array.isArray(receipt.pages) && receipt.pages.length > 0 && receipt.pageCount === receipt.pages.length && receipt.pages.every((page, index) => documentRecord(page) && page.number === index + 1 && absolute(page.path) && documentDigest(page.sha256) && count(page.width) && page.width > 0 && count(page.height) && page.height > 0) && Array.isArray(receipt.diagnostics) && receipt.diagnostics.every((item) => typeof item === "string") && (receipt.template === null || isRenderTemplateSource(receipt.template))
 }
 /**
  * #1964 design §4.12 —— 高保真预览转换:main 经插件 RPC 请 ext 在围栏内把一份 PPTX 转成 PDF。

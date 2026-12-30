@@ -1,7 +1,7 @@
 // Draws one formula or one diagram of an answer, with the libraries of the released client and their settings
-// there (`features/timeline/{math,mermaid}.ts`), and says how large it is; the application takes the picture.
-// This page has no network and no data but the one source it is given, and decides nothing: what is wrong with
-// a source it says in the words of the library.
+// there (`features/timeline/{math,mermaid}.ts`), or a drawing (SVG) that came as a file, and says how large it is;
+// the application takes the picture. This page has no network and no data but the one source it is given, and
+// decides nothing: what is wrong with a source it says in the words of the library.
 "use strict";
 (() => {
   // Nothing moves here, and a page in no window has no frames: what waits for one would wait for ever.
@@ -58,6 +58,16 @@
     if (own) Object.assign(svg.style, { width: `${own}px`, maxWidth: "none", height: "auto" });
   };
 
+  // It is an image, as in the released client: nothing in it runs, and it loads nothing.
+  const picture = async ({ source }) => {
+    const image = new Image();
+    image.src = source;
+    place.append(image);
+    await image.decode();
+    // One that is broken is empty, and no reason to give this page up.
+    if (!image.naturalWidth) throw new Error("it is empty");
+  };
+
   const fonts = async () => {
     // Asked for its size, the page begins to load the fonts it needs.
     place.getBoundingClientRect();
@@ -82,6 +92,8 @@
     return { left, top, width: edge("right", Math.max) - left, ascent: base - top, descent: bottom - base };
   };
 
+  const draws = { line: formula, apart: formula, diagram, picture };
+
   // Answers with the size, with what is wrong with the source, or with neither when nothing came of it.
   globalThis.draw = async (request) => {
     const { kind, dark } = request;
@@ -90,7 +102,7 @@
     place.replaceChildren();
     if (kind === "diagram") await prepared(dark);
     try {
-      await (kind === "diagram" ? diagram(request) : formula(request));
+      await draws[kind](request);
     } catch (error) {
       return JSON.stringify({ refused: String(error?.message ?? error) });
     }
@@ -99,8 +111,10 @@
     if (!found) return "{}";
     // The letters stand on a whole pixel, and the picture ends with one.
     const [width, ascent, descent] = [found.width, found.ascent, found.descent].map((side) => Math.ceil(side - 0.01));
-    place.style.left = `${MARGIN - found.left}px`;
-    place.style.top = `${MARGIN - found.top + ascent - found.ascent}px`;
-    return JSON.stringify({ width, height: ascent + descent, ascent, margin: MARGIN });
+    // An image ends at its edge.
+    const margin = kind === "picture" ? 0 : MARGIN;
+    place.style.left = `${margin - found.left}px`;
+    place.style.top = `${margin - found.top + ascent - found.ascent}px`;
+    return JSON.stringify({ width, height: ascent + descent, ascent, margin });
   };
 })();

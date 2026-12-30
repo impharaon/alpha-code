@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import raw from "./data/cn-mirrors.v1.json"
+import raw from "../../../ext/host/shared/cn-mirrors.v1.json"
 import { CN_MIRROR_ENV, loadCnMirrors } from "./cn-mirrors"
 
 test("one bundled mirror map permits exactly three HTTPS environment keys", () => {

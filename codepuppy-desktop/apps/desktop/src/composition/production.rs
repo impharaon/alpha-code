@@ -23,6 +23,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::{FileRegistrationSource, resolve_engine_storage};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
+use codepuppy_platform::network::UploadShelf;
 use codepuppy_platform::proxy::UserProxyDialer;
 use codepuppy_platform::system::SystemFailure;
 use codepuppy_platform::system::editors::InstalledEditor;
@@ -59,14 +60,13 @@ use super::engine::{EngineActivatorPort, EngineSite, LazyEngine, LazyRegistratio
 use super::local::{SharedRegistration, workspace_file_reader};
 use super::profiles::{ComposedHost, CompositionProfile};
 use super::terminals::{outside_terms, terminals};
-use super::uploads::UploadShelf;
 use super::{
     AccountEpochSink, Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder,
     WalletPagePort, boot_id_mint, compose_with_sealer,
 };
+use crate::application::ConnectorAppsPort;
 use crate::application::approval_desk::EgressDesk;
-use crate::application::connector_apps::ConnectorAppsPort;
-use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
+use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, CustomizationServices};
 use crate::application::system::SystemPorts;
 use crate::application::{PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, environment_keys, process_endpoints};
@@ -939,11 +939,15 @@ pub fn production_ports(
             let verifier = Arc::new(CatalogSignatureVerifier::new(Arc::new(Ed25519Verifier)));
             Some(CatalogSource::published(&origin, verifier)?.shipping(SHIPPED_CATALOG))
         }),
-        authorizer: connectors.clone().map(|connectors| connectors as Arc<dyn ConnectorSignIns>),
+        authorizer: connectors.clone().map(|connectors| connectors as _),
         launcher: connectors
             .map(|connectors| Arc::new(EngineConnectorLauncher(connectors)) as Arc<dyn ConnectorLauncher>),
         preinstalled,
         terms: Some(outside_terms(composition.layout.clone(), Arc::clone(&egress))),
+        // The host says it, which knows the language.
+        mirrors: None,
+        code_tools: engine.as_ref().and_then(|engine| engine.code_tools()),
+        has_document_runtime: engine.as_ref().and_then(|engine| Some(engine.slide_kit()?.has_runtime())),
     };
     let partitions = composition.layout.path(LayoutKey::Partitions).to_path_buf();
     let web_views = PlatformWebSurfaceBackend::new(partitions);
@@ -955,14 +959,17 @@ pub fn production_ports(
     if let Some(libraries) = own_executable().and_then(|own| drawing_libraries(&own)) {
         web_views.draw_with(libraries);
     }
-    let web_surfaces = ManagedWebSurfaceCarrier::new(web_views, wallet, FIRST_EPOCH);
+    let web_surfaces = Arc::new(ManagedWebSurfaceCarrier::new(web_views, wallet, FIRST_EPOCH));
+    if let Some(engine) = &engine {
+        engine.draw_pages_with(web_surfaces.clone());
+    }
     ProductionPorts {
         clock,
         ids,
         secrets,
         process_endpoints,
         diagnostics,
-        web_surfaces: Arc::new(web_surfaces),
+        web_surfaces,
         web_pictures,
         browser,
         catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link), services }),

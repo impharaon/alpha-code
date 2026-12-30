@@ -563,7 +563,7 @@ impl HostCore {
         }
         let persist =
             outcome.keep_platform_bytes.map_or(Ok(()), |b| self.keep_catalog_file(LayoutKey::LiveModels, b, false));
-        if outcome.catalog_trouble_changed && self.account.signed_in().is_some() {
+        if outcome.catalog_trouble_changed {
             self.kernel.redraw();
         } else if outcome.changed {
             self.own::<ModelsScope>().redraw_viewers();
@@ -1404,6 +1404,7 @@ impl HostCore {
                 Some(SendWaits::Before) => Some(SendNotice::Follows),
                 Some(SendWaits::Engine) => Some(SendNotice::Held),
                 Some(SendWaits::Account) => Some(SendNotice::AwaitsAccount),
+                Some(SendWaits::Disk) => Some(SendNotice::AwaitsDisk),
                 Some(SendWaits::User) | None => self.stopped_send(window, models),
             },
         );
@@ -1578,7 +1579,7 @@ impl DesktopHost {
         if !core.windows.contains_key(&window) {
             return Err(HostError::UnknownWindow);
         }
-        core.mark(StartupMilestone::InputReady);
+        core.kernel.mark(StartupMilestone::InputReady);
         core.windows.redraw(window);
         match action {
             ModelsAction::TogglePicker => {
@@ -3038,18 +3039,26 @@ mod tests {
         assert_eq!(read(&root.catalog_path()).unwrap(), v3, "the file is left as it is");
     }
 
-    /// `catalog-problem-watcher.tsx`: it is a problem only as long as there is none at all.
+    /// `catalog-problem-watcher.tsx` and the line under the text of a chat (`codepuppy-composer.tsx`): it is a problem
+    /// only as long as there is none at all.
     #[test]
     fn only_a_platform_without_any_catalog_is_a_problem_and_the_first_that_comes_solves_it() {
         let root = Root::new();
         let engine = Engine::over(&root, &["glm-5.3"]);
         let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
-        let happens = |found: Result<Vec<u8>, CatalogFetchError>| {
-            let mut core = host.core.borrow_mut();
-            let epoch = core.account.epoch();
-            let ticket = core.models.service.ensure_platform_ticket(epoch);
-            core.models_effect(ModelsEffect::CatalogFetched(ticket, found)).unwrap();
-            core.without_catalog()
+        let mut chat = Page::open(&host);
+        host.set_surface(chat.window, Surface::Conversation);
+        let mut happens = |found: Result<Vec<u8>, CatalogFetchError>| {
+            let why = {
+                let mut core = host.core.borrow_mut();
+                let epoch = core.account.epoch();
+                let ticket = core.models.service.ensure_platform_ticket(epoch);
+                core.models_effect(ModelsEffect::CatalogFetched(ticket, found)).unwrap();
+                core.without_catalog()
+            };
+            chat.draw();
+            assert_eq!(chat.shows("conversation/no-platform"), why.is_some(), "{why:?} is told in the chat");
+            why
         };
         assert_eq!(happens(Err(CatalogFetchError::Unreachable)), Some(ListFailure::Network));
         assert_eq!(happens(Ok(b"{}".to_vec())), Some(ListFailure::NeedsUpdate));

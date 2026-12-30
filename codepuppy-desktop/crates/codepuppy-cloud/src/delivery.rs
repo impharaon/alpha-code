@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, CloudJobId, RequestId, SessionId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
@@ -15,6 +15,7 @@ use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase};
 use crate::artifact::ArtifactRef;
 use crate::calls::Hearer;
 use crate::jobs::{CloudContext, CloudFailure, CloudJobService, DispatchOutcome, LedgerExit, PendingRun};
+use crate::returns::RunReturn;
 use crate::schedules::{About, read};
 use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, FirstPartyCloudTool};
@@ -642,6 +643,9 @@ pub struct DueRun {
     /// (not auto-polled) until the user retries (`hurry`) or puts it aside (I-46).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivery_failed: bool,
+    /// The user wanted it to end. What it made is kept, and nobody goes on with that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_wanted: bool,
     pub created_at: UtcTimestamp,
     pub ended_at: UtcTimestamp,
     /// Per-file delivery plans and delivered records, persisted before writing bytes to disk (I-45/I-46).
@@ -651,39 +655,6 @@ pub struct DueRun {
 
 /// What the cloud said of the end of a task, in the folder of its files.
 pub const STATUS_FILE: &str = "status.json";
-
-/// A task of a chat that ended and whose files are here, until that chat goes on with them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RunReturn {
-    /// Whose it is. The chat goes on for nobody else.
-    pub account: AccountId,
-    pub job: CloudJobId,
-    /// The project of the chat.
-    pub folder: CanonicalDirectory,
-    pub session: SessionId,
-    /// What is here now, below [`Self::saved_in`].
-    pub files: Vec<String>,
-}
-
-impl RunReturn {
-    fn of(due: &DueRun) -> Option<Self> {
-        let made = due.files.iter().filter(|file| file.state == FileDeliveryState::Delivered);
-        Some(Self {
-            account: due.account.clone(),
-            job: due.job.clone(),
-            folder: due.order.folder.clone(),
-            session: due.order.session.clone()?,
-            // How it ended is always there, also when it made nothing.
-            files: [STATUS_FILE.to_owned()].into_iter().chain(made.map(|file| file.saved_path.clone())).collect(),
-        })
-    }
-
-    /// Where its files are, from its project on.
-    pub fn saved_in(&self) -> [&str; 3] {
-        [".codepuppy", "runs", self.job.as_str()]
-    }
-}
 
 /// How far the files of a job that ended are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -752,8 +723,8 @@ impl Attempt {
     }
 }
 
-/// The attempts at the files of one job or generated artifact.
-#[derive(Clone, Copy, Debug)]
+/// The attempts at the files of one job or generated artifact, or at giving a task back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tries {
     pub(crate) count: usize,
     pub(crate) at: MonotonicInstant,
@@ -795,6 +766,7 @@ impl DueRun {
             answer: status.answer(),
             local_failure: None,
             delivery_failed: false,
+            stop_wanted: run.is_unwanted(),
             created_at: run.created_at,
             ended_at: now,
             files: Vec::new(),
@@ -1011,32 +983,16 @@ impl CloudJobService {
         Ok(())
     }
 
-    /// The tasks of `account` that are back and whose chat has not gone on with them, oldest first.
-    pub fn returns(&self, account: &AccountId) -> Vec<RunReturn> {
-        self.ledger().document.returns.iter().filter(|back| back.account == *account).cloned().collect()
-    }
-
     /// The jobs whoever started them still waits for, and whose they are: those that go on, and those whose files are on
-    /// their way to a chat that is to go on with them. Files that are not to be had are on no way.
+    /// their way to a chat that is to go on with them. Files that are not to be had are on no way, and with those of a
+    /// task that was to end nobody goes on.
     pub fn not_back(&self) -> Vec<(CloudJobId, AccountId)> {
         let ledger = self.ledger();
         let running = ledger.document.runs.iter().filter_map(|run| Some((run.job()?, &run.account)));
-        let comes = |due: &&DueRun| due.order.session.is_some() && !due.delivery_failed;
+        let comes = |due: &&DueRun| due.order.session.is_some() && !due.delivery_failed && !due.stop_wanted;
         let due = ledger.document.due.iter().filter(comes).map(|due| (&due.job, &due.account));
         let back = ledger.document.returns.iter().map(|back| (&back.job, &back.account));
         running.chain(due).chain(back).map(|(job, account)| (job.clone(), account.clone())).collect()
-    }
-
-    /// The chat of `job` goes on with it, or is gone, or is not to go on with it.
-    pub fn returned(&self, job: &CloudJobId, storage: &dyn CloudStoragePorts) {
-        let mut ledger = self.ledger();
-        let known = ledger.document.returns.len();
-        ledger.document.returns.retain(|back| back.job != *job);
-        let is_news = ledger.document.returns.len() < known;
-        drop(ledger);
-        if is_news {
-            self.persist_best_effort(storage);
-        }
     }
 
     /// What `job` made, each file as the cloud describes it.

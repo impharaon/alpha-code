@@ -24,10 +24,13 @@ pub mod fs_identity;
 pub mod hardening;
 pub mod line_server;
 pub mod login_shell;
+pub mod media_drawer;
 pub mod network;
 pub mod own_files;
 pub mod package_managers;
 pub mod packaging;
+pub mod page_files;
+pub mod plugin_code;
 pub mod plugin_sources;
 pub mod preview_read;
 pub mod process;
@@ -42,7 +45,6 @@ pub mod running_programs;
 pub mod signature;
 pub mod single_instance;
 mod subprocess;
-pub mod svg;
 pub mod system;
 pub mod wake;
 pub mod web_surface;
@@ -93,6 +95,7 @@ pub use packaging::{
     LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, bundle_identifier,
     installed_program, own_executable, packaged_resources,
 };
+pub use page_files::PageRequestFiles;
 pub use preview_read::PlatformPreviewReader;
 pub use process::{
     EndState, ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError,

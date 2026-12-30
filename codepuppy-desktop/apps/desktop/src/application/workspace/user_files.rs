@@ -105,11 +105,11 @@ impl UserFolders {
         self.recent = None;
     }
 
-    /// What makes the default folder when `path` leads to that one. Any other folder is nobody's to make.
-    pub(super) fn maker(&self, path: &str) -> impl FnOnce() -> Result<(), HostError> + use<> {
-        let (path, default) = (path.to_owned(), self.default_folder.clone());
-        move || {
-            let place = real_place(&path);
+    /// What makes the default folder when the path it gets leads to that one. Any other folder is nobody's to make.
+    pub(super) fn maker(&self) -> impl FnOnce(&str) -> Result<(), HostError> + use<> {
+        let default = self.default_folder.clone();
+        move |path| {
+            let place = real_place(path);
             let default = default.filter(|default| place.is_some() && real_place(default.as_str()) == place);
             default.map_or(Ok(()), |default| make_folder(Path::new(default.as_str())).map_err(|_| NOT_CREATED))
         }
@@ -247,6 +247,25 @@ impl HostCore {
         Ok(self.submit(folder_job(hand).asked_in(window))?)
     }
 
+    /// Shows the folder that `make` names, which has files of the user in it that the application writes.
+    pub(in crate::application) fn open_own_folder(
+        &mut self,
+        window: WindowId,
+        make: impl FnOnce() -> Result<PathBuf, HostError> + Send + 'static,
+    ) -> Result<(), HostError> {
+        let system = self.workspace.folders.files.system.clone();
+        let hand = move || -> Settle<WorkspaceScope> {
+            let open = HandOn::Open { editor: None };
+            let done = make().and_then(|folder| {
+                let done = system
+                    .map_or(Err(SystemFailure::Unsupported), |system| open.run(system.as_ref(), Handed::Own(&folder)));
+                done.map_err(|failure| HostError::OperationRefused(open.refusal(failure)))
+            });
+            Box::new(move |_, _, _| done.err())
+        };
+        Ok(self.submit(folder_job(hand).asked_in(window))?)
+    }
+
     pub(super) fn look_at_file(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
         self.hand_on(self.file_in(window, path)?, window, HandOn::Look)
     }
@@ -377,10 +396,7 @@ impl DesktopHost {
                 Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceOpenProjectFailed))
             }
         };
-        if let Err(error) = done {
-            core.windows.tell(window, error);
-        }
-        core.kernel.redraw();
+        core.end_with(window, done);
     }
 
     /// The dialog [`SystemAsk::SaveCopy`] opened in `window` for `file` was closed.
@@ -391,9 +407,6 @@ impl DesktopHost {
             Ok(Some(place)) => core.copy_to(window, file, CopyPlace::chosen_now(place)),
             Err(_) => Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceFileCopyFailed)),
         };
-        if let Err(error) = done {
-            core.windows.tell(window, error);
-        }
-        core.kernel.redraw();
+        core.end_with(window, done);
     }
 }

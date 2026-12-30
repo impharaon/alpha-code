@@ -30,7 +30,7 @@ use self::sending::HostSend;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
 use super::*;
-use crate::bindings::chat_installs;
+use crate::bindings::{chat_installs, connector_sign_in};
 use crate::composition::engine::EngineDemand;
 use crate::shell::{DropTarget, SystemAsk};
 use crate::windows::PageTextField;
@@ -354,7 +354,7 @@ impl ConversationScope {
             // Hearing back cannot fail.
             self.session.apply(answered).ok();
         }
-        self.session.turn_answered(&control);
+        self.session.turn_answered(&control, result);
         self.controls.push((control, result));
     }
 
@@ -403,16 +403,20 @@ impl ConversationScope {
             effects.look_again(ConversationEffect::PumpOutgoing);
         }
         self.keep_control(control, result);
-        let notices = self.session.take_checkpoint_notices();
         if is_revert {
-            for notice in notices {
-                effects.raise(HostEffect::Tell {
-                    window: notice.key.window,
-                    error: checkpoint_notice_error(notice.reason),
-                });
-            }
+            self.tell_of_checkpoints(effects);
+        } else {
+            self.session.take_checkpoint_notices();
         }
         told
+    }
+
+    /// Tells the asking window whenever a waiting go-back wish failed or was dropped.
+    pub(super) fn tell_of_checkpoints(&mut self, effects: &mut Effects) {
+        for notice in self.session.take_checkpoint_notices() {
+            effects
+                .raise(HostEffect::Tell { window: notice.key.window, error: checkpoint_notice_error(notice.reason) });
+        }
     }
 
     /// What became of `reply`. The card says itself that an answer was not taken; that there was no engine
@@ -432,6 +436,69 @@ impl ConversationScope {
         self.session.apply(codepuppy_session::Command::ElicitationReplied { reply, result }).ok();
         let waits = self.session.snapshot().elicitations.contains_key(&id);
         result.err().filter(|failure| waits && *failure == ControlFailure::EngineOffline).map(HostError::from)
+    }
+
+    /// The text of the draft of `key`.
+    pub(super) fn message_written(&self, key: &DraftKey) -> &str {
+        self.snapshot().drafts.get(key).map_or("", |draft| draft.text.as_str())
+    }
+
+    /// Whether the chat of `key` has anything to send: a text, a file or a comment.
+    pub(super) fn has_a_draft(&self, key: &DraftKey) -> bool {
+        let snapshot = self.snapshot();
+        let is_written = snapshot.drafts.get(key).is_some_and(codepuppy_session::Draft::says_something);
+        is_written || !snapshot.comments_of(key).is_empty()
+    }
+
+    /// What a message of the chat of `key` calls while it is on its way.
+    fn call_of(&self, key: &DraftKey) -> Option<&SubmissionRecord> {
+        let snapshot = self.snapshot();
+        snapshot.call_in(&snapshot.session_of(key)?)
+    }
+
+    /// The past chats of the folder of a window that match what it searches for, the one used last first; `None`
+    /// while it lists none.
+    fn past_chats(&self, state: &WindowState) -> Option<Vec<feature_conversation::ChatView>> {
+        let query = state.parts.conversation().chat_search()?;
+        let untitled = codepuppy_ui::I18nCatalog::new(state.summary.locale).text(Message::ConversationUntitled);
+        let listed =
+            |chat: &ChatSlot| conversation_binding::past_chats(self.snapshot(), &chat.directory, query, untitled);
+        Some(state.chat.as_ref().map(listed).unwrap_or_default())
+    }
+
+    /// The question a window in `chat` shows on its conversation page.
+    pub(super) fn elicitation_of(&self, chat: Option<&ChatSlot>) -> Option<&Elicitation> {
+        self.snapshot().elicitation_in(chat.and_then(|chat| chat.session.as_ref()))
+    }
+
+    /// The text field of the question on the page of a window that is keyed `key`, with its text.
+    pub(super) fn elicitation_text(&self, state: &WindowState, key: &str) -> Option<(PageTextField, String)> {
+        let field = feature_conversation::elicitation_field(key).filter(|_| state.shows(Surface::Conversation))?;
+        let asked = self.elicitation_of(state.chat.as_ref()).filter(|asked| asked.is_open())?;
+        let (_, asked_for) = asked.active().into_iter().find(|(index, _)| *index == field)?;
+        Some((PageTextField::Elicitation(field), asked.typed(&asked_for.key).to_owned()))
+    }
+
+    /// The question on the page of a window the field keyed `key` is of.
+    pub(super) fn question_at(&self, state: &WindowState, key: &str) -> Option<ElicitationRequestId> {
+        self.elicitation_text(state, key)?;
+        Some(self.elicitation_of(state.chat.as_ref())?.prompt.id.clone())
+    }
+
+    /// The question a press in a window is about: the one it shows, unless its last frame drew another.
+    fn pressed_elicitation(&self, state: &WindowState) -> Option<ElicitationRequestId> {
+        let shown = self.elicitation_of(state.chat.as_ref())?.prompt.id.clone();
+        let is_pressed = state.presented.is_none() || state.pressed(|drawn| drawn.elicitation.as_ref()) == Some(&shown);
+        is_pressed.then_some(shown)
+    }
+
+    /// The page that the field `field` of the question a press in a window is about points to.
+    fn pressed_page(&self, state: &WindowState, field: usize) -> Option<String> {
+        self.pressed_elicitation(state)?;
+        match &self.elicitation_of(state.chat.as_ref())?.prompt.fields.get(field)?.kind {
+            ElicitationFieldKind::External { url } => Some(url.clone()),
+            _ => None,
+        }
     }
 
     /// Replaces the text of the draft of `key`.
@@ -472,6 +539,11 @@ impl ConversationScope {
 }
 
 impl Own<'_, ConversationScope> {
+    /// The draft of the chat `window` is in.
+    fn draft_key(&self, window: WindowId) -> Option<DraftKey> {
+        Some(self.chat(window)?.draft(window))
+    }
+
     /// The new chat of `slot` is `session` from now on, with what is said of it and composed in it.
     fn chat_became(&mut self, slot: DraftKey, session: SessionId) {
         let key = DraftKey { session: Some(session.clone()), ..slot.clone() };
@@ -576,6 +648,97 @@ impl Own<'_, ConversationScope> {
         }
         true
     }
+
+    /// `window` typed `text` as the path of a file to attach.
+    pub(super) fn type_attachment(&mut self, window: WindowId, text: String) {
+        if let Some(part) = self.window(window) {
+            part.attachment_input = text;
+        }
+    }
+
+    /// `window` typed `text` as its search of the past chats; a list closed since then takes nothing.
+    pub(super) fn type_chat_search(&mut self, window: WindowId, text: String) {
+        if let Some(query) = self.window(window).and_then(|part| part.chat_search.as_mut()) {
+            *query = text;
+        }
+    }
+
+    /// The input method composes `text` in `window`: what is open goes on in its draft, or another composition is
+    /// begun in the draft of now.
+    pub(super) fn compose_draft(&mut self, window: WindowId, text: String) {
+        let now = self.draft_key(window);
+        let is_chat = self.shows(window, Surface::Conversation);
+        let at = if is_chat { feature_conversation::COMPOSER } else { feature_models::DRAFT_KEY };
+        let Some((own, part)) = self.both(window) else { return };
+        if part.composing.as_ref().is_none_or(|open| open.text.is_empty()) && !text.is_empty() {
+            if let Some(old) = part.composing.take().and_then(|open| open.of) {
+                own.session.set_composing(&old, false);
+            }
+            if let Some(key) = &now {
+                own.session.set_composing(key, true);
+            }
+            part.composing = Some(Composition { of: now, at, ..Composition::default() });
+        }
+        if let Some(open) = part.composing.as_mut() {
+            open.text = text;
+        }
+    }
+
+    /// The input method composes for no draft of `window` any more.
+    pub(super) fn drop_composition(&mut self, window: WindowId) {
+        let dropped = self.window(window).and_then(|part| part.composing.take()).and_then(|open| open.of);
+        if let Some(key) = dropped {
+            self.session.set_composing(&key, false);
+        }
+    }
+
+    /// Whether the box `window` composes at is of the draft `now` instead of the one it was begun in. Said once: the
+    /// system is told then to end the composition, and what it had to say before it heard that is of the old draft.
+    pub(super) fn ends_for(&mut self, window: WindowId, now: &DraftKey) -> bool {
+        self.window(window).and_then(|part| part.composing.as_mut()).is_some_and(|open| {
+            let is_other = !open.text.is_empty() && open.of.as_ref().is_some_and(|of| of != now);
+            is_other && !std::mem::replace(&mut open.ends, true)
+        })
+    }
+
+    /// Takes what `window` composes for a draft that the keyboard is not in `now`, with that draft.
+    pub(super) fn leave_draft(&mut self, window: WindowId, now: Option<&DraftKey>) -> Option<(DraftKey, String)> {
+        let is_left = |open: &mut Composition| {
+            !open.text.is_empty() && open.of.as_ref().is_some_and(|of| open.ends || Some(of) != now)
+        };
+        let left = self.window(window)?.composing.take_if(is_left)?;
+        if let Some(key) = &left.of {
+            self.session.set_composing(key, false);
+        }
+        self.redraw(window);
+        Some((left.of?, left.text))
+    }
+
+    /// What the input method had to say of a composition that ended was said.
+    fn settle_composition(&mut self, window: WindowId) {
+        let ended = self.window(window).and_then(|part| part.composing.take_if(|open| open.text.is_empty()));
+        if let Some(key) = ended.and_then(|open| open.of) {
+            self.session.set_composing(&key, false);
+        }
+    }
+
+    /// The chat `window` wants to choose files for, once for every press.
+    pub(super) fn take_choosing(&mut self, window: WindowId) -> Option<DropTarget> {
+        self.window(window)?.chooses_files.take()
+    }
+
+    /// The page `address` is what the user of `window` wants to see.
+    fn show_page(&mut self, window: WindowId, address: String) {
+        if let Some(part) = self.window(window) {
+            part.opens = Some(address);
+        }
+        self.redraw(window);
+    }
+
+    /// The address of the page the user wants to see, once for every press.
+    pub(super) fn take_page(&mut self, window: WindowId) -> Option<String> {
+        self.window(window)?.opens.take()
+    }
 }
 
 impl HostCore {
@@ -584,7 +747,9 @@ impl HostCore {
             ConversationEffect::Admitted => self.prompt_admitted(),
             ConversationEffect::GiveUp(message) => self.give_up(&message),
             ConversationEffect::Drain => drop(self.drain_session_effects(None)),
-            ConversationEffect::Refused { key, error } => self.tell_of_send(key, error),
+            ConversationEffect::Refused { key, error } => {
+                return self.with_own::<ConversationScope, _>(|own, effects| own.tell_of_send(key, error, effects)).1;
+            }
             ConversationEffect::UnsentRead => self.unsent_texts_read(),
             ConversationEffect::LookForFiles(window) => {
                 self.windows.redraw(window);
@@ -599,96 +764,6 @@ impl HostCore {
             }
         }
         Ok(())
-    }
-
-    /// The text of the draft of `key`.
-    pub(super) fn message_written(&self, key: &DraftKey) -> &str {
-        self.conversation.snapshot().drafts.get(key).map_or("", |draft| draft.text.as_str())
-    }
-
-    /// `window` typed `text` as the path of a file to attach.
-    pub(super) fn type_attachment(&mut self, window: WindowId, text: String) {
-        if let Some(part) = self.own::<ConversationScope>().window(window) {
-            part.attachment_input = text;
-        }
-    }
-
-    /// `window` typed `text` as its search of the past chats; a list closed since then takes nothing.
-    pub(super) fn type_chat_search(&mut self, window: WindowId, text: String) {
-        if let Some(query) = self.own::<ConversationScope>().window(window).and_then(|part| part.chat_search.as_mut()) {
-            *query = text;
-        }
-    }
-
-    /// The input method composes `text` in `window`: what is open goes on in its draft, or another composition is
-    /// begun in the draft of now.
-    pub(super) fn compose_draft(&mut self, window: WindowId, text: String) {
-        let now = self.draft_key(window);
-        let is_chat = self.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Conversation);
-        let at = if is_chat { feature_conversation::COMPOSER } else { feature_models::DRAFT_KEY };
-        let (mut replaced, mut begun) = (None, None);
-        if let Some(part) = self.own::<ConversationScope>().window(window) {
-            if part.composing.as_ref().is_none_or(|open| open.text.is_empty()) && !text.is_empty() {
-                replaced = part.composing.take().and_then(|open| open.of);
-                begun.clone_from(&now);
-                part.composing = Some(Composition { of: now, at, ..Composition::default() });
-            }
-            if let Some(open) = part.composing.as_mut() {
-                open.text = text;
-            }
-        }
-        if let Some(old) = replaced {
-            self.conversation.session.set_composing(&old, false);
-        }
-        if let Some(key) = begun {
-            self.conversation.session.set_composing(&key, true);
-        }
-    }
-
-    /// The input method composes for no draft of `window` any more.
-    pub(super) fn drop_composition(&mut self, window: WindowId) {
-        let dropped = self
-            .own::<ConversationScope>()
-            .window(window)
-            .and_then(|part| part.composing.take())
-            .and_then(|open| open.of);
-        if let Some(key) = dropped {
-            self.conversation.session.set_composing(&key, false);
-        }
-    }
-
-    /// Whether the box `window` composes at is of the draft `now` instead of the one it was begun in. Said once: the
-    /// system is told then to end the composition, and what it had to say before it heard that is of the old draft.
-    pub(super) fn ends_for(&mut self, window: WindowId, now: &DraftKey) -> bool {
-        self.own::<ConversationScope>().window(window).and_then(|part| part.composing.as_mut()).is_some_and(|open| {
-            let is_other = !open.text.is_empty() && open.of.as_ref().is_some_and(|of| of != now);
-            is_other && !std::mem::replace(&mut open.ends, true)
-        })
-    }
-
-    /// Takes what `window` composes for a draft that the keyboard is not in `now`, with that draft.
-    pub(super) fn leave_draft(&mut self, window: WindowId, now: Option<&DraftKey>) -> Option<(DraftKey, String)> {
-        let is_left = |open: &mut Composition| {
-            !open.text.is_empty() && open.of.as_ref().is_some_and(|of| open.ends || Some(of) != now)
-        };
-        let left = self.own::<ConversationScope>().window(window)?.composing.take_if(is_left)?;
-        if let Some(key) = &left.of {
-            self.conversation.session.set_composing(key, false);
-        }
-        self.windows.redraw(window);
-        Some((left.of?, left.text))
-    }
-
-    /// What the input method had to say of a composition that ended was said.
-    fn settle_composition(&mut self, window: WindowId) {
-        let ended = self
-            .own::<ConversationScope>()
-            .window(window)
-            .and_then(|part| part.composing.take_if(|open| open.text.is_empty()))
-            .and_then(|open| open.of);
-        if let Some(key) = ended {
-            self.conversation.session.set_composing(&key, false);
-        }
     }
 
     /// Progress of a transcript that is made for a draft.
@@ -710,7 +785,7 @@ impl HostCore {
         if reconnected {
             self.conversation.session.wake_outgoing_backoff();
         }
-        self.drain_checkpoint_notices();
+        self.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
         self.kernel.redraw();
         let timelines = &self.conversation.snapshot().timelines;
         let waiting = timelines.iter().filter(|(_, timeline)| timeline.awaiting_snapshot());
@@ -735,7 +810,7 @@ impl HostCore {
         for window in self.windows.ids() {
             if self.chat_session(window).as_ref() == Some(&session) {
                 self.chat_becomes(window, None);
-                self.show_unsent(window);
+                self.own::<ConversationScope>().show_unsent(window);
             }
         }
         // Nobody can answer what a command of it waits for.
@@ -749,12 +824,14 @@ impl HostCore {
     pub(super) fn unlist_chat(&mut self, session: SessionId, is_deleted: bool) {
         self.kernel.redraw();
         self.conversation.session.apply(codepuppy_session::Command::ChatGone { session, is_deleted }).ok();
-        self.drain_checkpoint_notices();
+        self.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
     }
 
     /// Ends what a message of the chat `window` shows calls, if one is on its way.
     fn stop_call(&mut self, window: WindowId) -> Result<(), HostError> {
-        let session = self.call_of(window).and_then(|call| call.submission.session_id.clone());
+        let key = self.draft_key(window);
+        let call = key.as_ref().and_then(|key| self.conversation.call_of(key));
+        let session = call.and_then(|call| call.submission.session_id.clone());
         let Some(stop) = session.and_then(|session| self.conversation.session.stop_call(&session)) else {
             return Ok(());
         };
@@ -801,7 +878,7 @@ impl HostCore {
         // Only what the timeline took is news: a repeated or late event says nothing about the turn
         // that runs now.
         if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
-            self.follow_turn(&session, turn);
+            self.server.follow_turn(&session, turn);
             // The chat a subagent works for shows that it is at work.
             self.windows.redraw_chat(self.conversation.snapshot().chat_of(&session));
             // It went on just now, which decides where it stands among the others.
@@ -844,9 +921,9 @@ impl HostCore {
         self.show_new_name(&session, name.as_deref());
         let timeline = self.conversation.snapshot().timelines.get(&session);
         match timeline.map(SessionTimeline::status) {
-            Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
+            Some(ExecutionStatus::Running { .. }) => self.server.follow_turn(&session, TurnChange::Started(generation)),
             Some(ExecutionStatus::Idle | ExecutionStatus::CutOff) => {
-                self.follow_turn(&session, TurnChange::Ended(generation));
+                self.server.follow_turn(&session, TurnChange::Ended(generation));
                 self.archive_turns(&session);
             }
             _ => {}
@@ -869,17 +946,10 @@ impl HostCore {
     pub(super) fn drain_session_effects(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
         self.follow_started_chats();
         self.look_for_lost();
-        self.drain_checkpoint_notices();
+        self.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
         let effects = self.conversation.session.take_effects();
         let sent = approval_desk::controls_of(effects).into_iter().map(|control| self.send_control(window, control));
         sent.fold(Ok(()), Result::and)
-    }
-
-    /// Tells the asking window whenever a waiting go-back wish failed or was dropped.
-    pub(super) fn drain_checkpoint_notices(&mut self) {
-        for notice in self.conversation.session.take_checkpoint_notices() {
-            self.windows.tell(notice.key.window, checkpoint_notice_error(notice.reason));
-        }
     }
 
     /// Hands `control` to the engine and keeps its outcome. An engine that starts on demand is asked
@@ -887,10 +957,10 @@ impl HostCore {
     pub(super) fn send_control(&mut self, window: Option<WindowId>, control: EngineControl) -> Result<(), HostError> {
         // No engine makes transcripts: the cloud does, for the host.
         let made_here = match &control {
-            EngineControl::StartTranscript { key, kind, url } if self.makes_transcripts() => {
+            EngineControl::StartTranscript { key, kind, url } if self.server.makes_transcripts() => {
                 Some(self.start_transcript(key, *kind, url))
             }
-            EngineControl::CancelTranscript { key, job } if self.makes_transcripts() => {
+            EngineControl::CancelTranscript { key, job } if self.server.makes_transcripts() => {
                 self.cancel_transcript(key, job.clone());
                 Some(Ok(()))
             }
@@ -916,7 +986,7 @@ impl HostCore {
             _ => None,
         };
         self.conversation.keep_control(control, result);
-        self.drain_checkpoint_notices();
+        self.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
         self.kernel.redraw();
         if matches!(result, Err(ControlFailure::Busy | ControlFailure::Unconfirmed))
             && revert_session.as_ref().is_some_and(|session| self.conversation.snapshot().moving.contains_key(session))
@@ -930,7 +1000,7 @@ impl HostCore {
         // Nothing reached the engine.
         self.submit(job).map_err(|busy| {
             self.conversation.keep_control(control, Err(ControlFailure::EngineOffline));
-            self.drain_checkpoint_notices();
+            self.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
             self.kernel.redraw();
             busy.into()
         })
@@ -955,7 +1025,7 @@ impl HostCore {
     /// Whether the engine can be told to stop a turn now. The session domain asks once per turn, so it is only told
     /// when the question can leave. That finds a place even while the lane is full of others.
     fn stop_ready(&self) -> Result<(), HostError> {
-        if !self.engine_reachable() {
+        if !self.server.is_reachable() {
             return Err(ControlFailure::EngineOffline.into());
         }
         self.server.engine().map(|_| self.kernel.lanes.control.has_kept_room()).transpose()?;
@@ -1007,20 +1077,6 @@ impl HostCore {
         taken
     }
 
-    /// Whether the chat of `window` has anything to send: a text, a file or a comment.
-    pub(super) fn has_a_draft(&self, window: WindowId) -> bool {
-        let Some(key) = self.draft_key(window) else { return false };
-        let snapshot = self.conversation.snapshot();
-        let is_written =
-            |draft: &codepuppy_session::Draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty();
-        snapshot.drafts.get(&key).is_some_and(is_written) || !snapshot.comments_of(&key).is_empty()
-    }
-
-    /// The chat `window` wants to choose files for, once for every press.
-    pub(super) fn take_choosing(&mut self, window: WindowId) -> Option<DropTarget> {
-        self.own::<ConversationScope>().window(window)?.chooses_files.take()
-    }
-
     /// Attaches the picture `png` that was pasted into the composer of `window`.
     pub(super) fn attach_picture(&mut self, window: WindowId, png: &[u8]) -> Result<(), HostError> {
         let key = self.draft_key(window).ok_or(HostError::NoWorkspace)?;
@@ -1061,7 +1117,7 @@ impl HostCore {
         self.kernel.redraw();
         self.conversation.session.apply(codepuppy_session::Command::AttachUnread { key, attachment })?;
 
-        let (asked, unread, check) = (reading.clone(), reading.clone(), self.file_check());
+        let (asked, unread, check) = (reading.clone(), reading.clone(), FileCheck::of(self.approvals.protected()));
         let read = move || -> Settle<ConversationScope> {
             // As it was before it was read: one that is written meanwhile is another one at the press.
             let told = codepuppy_engine::version_now(&asked.url, None).and_then(|now| now.told);
@@ -1105,7 +1161,7 @@ impl HostCore {
     /// Looks at the file at `path` that was just named in `window`. One that does not go along is told at once;
     /// its message is held back all the same as long as it names the file.
     fn look_at_named_file(&mut self, window: WindowId, path: PathBuf) {
-        let check = self.file_check();
+        let check = FileCheck::of(self.approvals.protected());
         let look = move || -> Settle<ConversationScope> {
             let refused = check.look_at(&path, true).err();
             Box::new(move |_, _, effects| {
@@ -1150,11 +1206,13 @@ impl HostCore {
     /// read again.
     pub(super) fn read_for_the_next_account(&mut self) {
         // Forgetting cannot fail.
-        let account = self.account.signed_in();
-        self.conversation.session.apply(codepuppy_session::Command::AccountChanged(account)).ok();
+        self.conversation.session.apply(codepuppy_session::Command::AccountChanged(self.account.here())).ok();
         self.tell_of_returned();
-        self.drain_checkpoint_notices();
-        self.nothing_is_awaited();
+        self.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
+        // Nor does one show that what it waited for could not be read.
+        for (window, told) in self.server.nothing_is_awaited() {
+            self.windows.take_back(window, told);
+        }
         self.trails_begin_here();
         for window in self.windows.ids() {
             let Some(session) = self.chat_session(window) else { continue };
@@ -1175,21 +1233,19 @@ impl HostCore {
         self.read_history(window, session)
     }
 
-    /// Asks for the history of `session` when this host shows nothing of it yet, could not read it before, or
+    /// Asks for the history of `session` when this host does not have all of it yet, could not read it before, or
     /// heard that the chat is gone. The engine holds it: one that does not run is started for it, off the frame.
     /// It has none of a chat that is [yet to begin](ConversationScope::is_yet_to_begin), and that is not gone.
     fn read_history(&mut self, window: WindowId, session: &SessionId) -> Result<(), HostError> {
         let snapshot = self.conversation.session.snapshot();
-        let shown = snapshot.timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot())
-            && !snapshot.is_gone(session)
-            && !self.server.is_awaited(session);
+        let shown = snapshot.has_all_of(session) && !snapshot.is_gone(session) && !self.server.is_awaited(session);
         if shown {
             self.usage_due(session);
         }
         if shown || self.server.engine().is_none() || self.conversation.is_yet_to_begin(session) {
             return Ok(());
         }
-        if self.engine_reachable() {
+        if self.server.is_reachable() {
             self.read_for(window, session.clone());
             return Ok(());
         }
@@ -1238,6 +1294,7 @@ impl HostCore {
             Some(SendWaits::Engine) => props.submission = feature_conversation::SubmissionState::Held,
             Some(SendWaits::User) => props.submission = feature_conversation::SubmissionState::Rests,
             Some(SendWaits::Account) => props.submission = feature_conversation::SubmissionState::AwaitsAccount,
+            Some(SendWaits::Disk) => props.submission = feature_conversation::SubmissionState::AwaitsDisk,
             None => {}
         }
         let bound = key.as_ref().and_then(|key| snapshot.bound_model(key));
@@ -1257,13 +1314,13 @@ impl HostCore {
         }
         props.attachment_input.clone_from(&part.attachment_input);
         props.comments = self.comment_chips(key.as_ref());
-        self.show_record(window, &mut props);
+        self.conversation.show_record(state, &mut props);
         props.offers = self.open_offers(window).map(|open| {
             let tier = props.tier.unwrap_or_default();
             let query = Asked::of(&props.draft).map(|asked| asked.query()).unwrap_or_default();
             conversation_binding::offers_view(&open.groups, open.marked, query, tier, &catalog)
         });
-        props.chats = self.past_chats(state);
+        props.chats = self.conversation.past_chats(state);
         props.chats_loading = self.server.is_listing_chats();
         props.chat_query = part.chat_search.clone().unwrap_or_default();
         // Where this window scrolled in this session: it outlives a switch to another page.
@@ -1290,6 +1347,7 @@ impl HostCore {
                 child_waits: &child_waits,
                 installs: &|call| chat_installs::card(call, &known, &catalog),
                 picture: &picture,
+                sign_in: &|failed| connector_sign_in::of_step(failed, folder?, view),
             };
             conversation_binding::show_rows(&mut props, snapshot, &viewport, calls);
         }
@@ -1300,54 +1358,18 @@ impl HostCore {
     /// waits to be sent.
     pub(super) fn has_to_stop(&self, window: WindowId) -> bool {
         let is_shown = |state: &WindowState| state.summary.surface == Surface::Conversation;
-        let session = self.chat_session(window);
-        let runs = session.is_some_and(|session| self.conversation.snapshot().can_be_stopped(&session));
+        let key = self.draft_key(window);
+        let session = key.as_ref().and_then(|key| key.session.as_ref());
+        let runs = session.is_some_and(|session| self.conversation.snapshot().can_be_stopped(session));
         self.windows.get(&window).is_some_and(is_shown)
             && (self.waiting_send(window).is_some()
                 || runs
-                || self.call_of(window).is_some_and(|call| !call.is_stopped))
-    }
-
-    /// What a message of the chat `window` shows calls while it is on its way.
-    fn call_of(&self, window: WindowId) -> Option<&SubmissionRecord> {
-        let snapshot = self.conversation.snapshot();
-        snapshot.call_in(&snapshot.session_of(&self.draft_key(window)?)?)
+                || key.is_some_and(|key| self.conversation.call_of(&key).is_some_and(|call| !call.is_stopped)))
     }
 
     /// What the first message of the chat `window` shows that waits to be sent waits for. `None` when none waits.
     pub(super) fn waiting_send(&self, window: WindowId) -> Option<SendWaits> {
         self.conversation.snapshot().waits_in(&self.draft_key(window)?, self.kernel.lanes.free_command().is_some())
-    }
-
-    /// The past chats of the folder of a window that match what it searches for, the one used last first; `None`
-    /// while it lists none.
-    pub(super) fn past_chats(&self, state: &WindowState) -> Option<Vec<feature_conversation::ChatView>> {
-        let query = state.parts.conversation().chat_search()?;
-        let untitled = codepuppy_ui::I18nCatalog::new(state.summary.locale).text(Message::ConversationUntitled);
-        let listed = |chat: &ChatSlot| {
-            conversation_binding::past_chats(self.conversation.snapshot(), &chat.directory, query, untitled)
-        };
-        Some(state.chat.as_ref().map(listed).unwrap_or_default())
-    }
-
-    /// The question `window` shows on its conversation page.
-    pub(super) fn elicitation_in(&self, window: WindowId) -> Option<&Elicitation> {
-        self.conversation.snapshot().elicitation_in(self.chat_session(window).as_ref())
-    }
-
-    /// The text field of the question on the page of `window` that is keyed `key`, with its text.
-    pub(super) fn elicitation_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
-        let field = feature_conversation::elicitation_field(key)?;
-        self.windows.get(&window).filter(|state| state.summary.surface == Surface::Conversation)?;
-        let asked = self.elicitation_in(window).filter(|asked| asked.is_open())?;
-        let (_, asked_for) = asked.active().into_iter().find(|(index, _)| *index == field)?;
-        Some((PageTextField::Elicitation(field), asked.typed(&asked_for.key).to_owned()))
-    }
-
-    /// The question on the page of `window` the field keyed `key` is of.
-    pub(super) fn question_at(&self, window: WindowId, key: &str) -> Option<ElicitationRequestId> {
-        self.elicitation_text(window, key)?;
-        Some(self.elicitation_in(window)?.prompt.id.clone())
     }
 
     /// Adds `typed` to the field keyed `key` of the question `id`, whichever chat a window shows.
@@ -1366,42 +1388,18 @@ impl HostCore {
 
     /// Fills in the field at index `field` of the question `window` shows.
     pub(super) fn fill_elicitation(&mut self, window: WindowId, field: usize, edit: ElicitationEdit) {
-        let Some(id) = self.pressed_elicitation(window) else { return };
+        let state = self.windows.get(&window);
+        let Some(id) = state.and_then(|state| self.conversation.pressed_elicitation(state)) else { return };
         // An edit of a question that is over changes nothing.
         self.conversation.session.apply(codepuppy_session::Command::EditElicitation { id, field, edit }).ok();
         self.kernel.redraw();
     }
 
-    /// The page that the field `field` of the question in `window` points to is what the user wants to see.
-    fn open_elicitation_page(&mut self, window: WindowId, field: usize) {
-        if self.pressed_elicitation(window).is_none() {
-            return;
-        }
-        let asked = self.elicitation_in(window).and_then(|asked| asked.prompt.fields.get(field));
-        let Some(ElicitationFieldKind::External { url }) = asked.map(|field| field.kind.clone()) else { return };
-        if let Some(part) = self.own::<ConversationScope>().window(window) {
-            part.opens = Some(url);
-        }
-        self.windows.redraw(window);
-    }
-
-    /// The address of the page the user wants to see, once for every press.
-    pub(super) fn take_page(&mut self, window: WindowId) -> Option<String> {
-        self.own::<ConversationScope>().window(window)?.opens.take()
-    }
-
-    /// The question a press in `window` is about: the one it shows, unless its last frame drew another.
-    fn pressed_elicitation(&self, window: WindowId) -> Option<ElicitationRequestId> {
-        let shown = self.elicitation_in(window)?.prompt.id.clone();
-        let state = self.windows.get(&window)?;
-        let is_pressed = state.presented.is_none() || state.pressed(|drawn| drawn.elicitation.as_ref()) == Some(&shown);
-        is_pressed.then_some(shown)
-    }
-
     /// Tells the engine what the user made of the question `window` shows, once and off this thread. The
     /// card stays until it took that.
     fn settle_elicitation(&mut self, window: WindowId, verdict: ElicitationVerdict) -> Result<(), HostError> {
-        let Some(id) = self.pressed_elicitation(window) else { return Ok(()) };
+        let state = self.windows.get(&window);
+        let Some(id) = state.and_then(|state| self.conversation.pressed_elicitation(state)) else { return Ok(()) };
         let Some(reply) = self.conversation.session.settle_elicitation(&id, verdict) else { return Ok(()) };
         self.kernel.redraw();
         let engine = match (self.server.engine(), self.server.control()) {
@@ -1484,13 +1482,13 @@ fn control_job(
 impl DesktopHost {
     /// `window` is polled: the events before that were handed over together.
     pub(crate) fn settle_composition(&self, window: WindowId) {
-        self.core.borrow_mut().settle_composition(window);
+        self.core.borrow_mut().own::<ConversationScope>().settle_composition(window);
     }
 
     /// The input method writes `text`: into the draft it was composed in, or into the one of now when nothing was.
     pub(super) fn write_composed(&self, window: WindowId, text: &str) {
         let mut core = self.core.borrow_mut();
-        core.mark(StartupMilestone::InputReady);
+        core.kernel.mark(StartupMilestone::InputReady);
         let composed = core.own::<ConversationScope>().window(window).and_then(|part| part.composing.take());
         let composed_of = composed.and_then(|composed| composed.of);
         if let Some(key) = composed_of.clone().or_else(|| core.draft_key(window)) {
@@ -1568,14 +1566,14 @@ impl DesktopHost {
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();
                 let key = core.draft_key(window);
-                let taken = key.map(|key| core.conversation.session.stop_waiting_in(&key)).unwrap_or_default();
+                let taken = key.as_ref().map(|key| core.conversation.session.stop_waiting_in(key)).unwrap_or_default();
                 let is_taken_back = core.were_taken_back(&taken);
                 let running = |session: &SessionId| core.conversation.snapshot().can_be_stopped(session);
                 let session = core.chat_session(window);
                 let is_running = session.as_ref().is_some_and(running);
-                if core.call_of(window).is_some() {
+                if key.is_some_and(|key| core.conversation.call_of(&key).is_some()) {
                     core.stop_ready()?;
-                    core.mark(StartupMilestone::InputReady);
+                    core.kernel.mark(StartupMilestone::InputReady);
                     core.stop_call(window)?;
                     if !is_running {
                         return Ok(());
@@ -1588,7 +1586,7 @@ impl DesktopHost {
                 // Whether or not an engine still answers.
                 core.stop_computer_use();
                 core.stop_ready()?;
-                core.mark(StartupMilestone::InputReady);
+                core.kernel.mark(StartupMilestone::InputReady);
                 core.kernel.redraw();
                 core.conversation.session.apply(codepuppy_session::Command::RequestStop { session })?;
                 return core.drain_session_effects(Some(window));
@@ -1628,8 +1626,11 @@ impl DesktopHost {
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
             ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
-            ConversationAction::CancelTask(id) => return self.core.borrow_mut().end_connector_task(window, &id),
             ConversationAction::Picture { part, press } => return self.picture_action(window, &part, press),
+            ConversationAction::CancelTask(id) => {
+                self.core.borrow().workspace.end_connector_task(&id);
+                return Ok(());
+            }
             ConversationAction::OpenBlock { info, source } => {
                 let mut core = self.core.borrow_mut();
                 return core.open_answer_block(window, info, &source);
@@ -1669,13 +1670,15 @@ impl DesktopHost {
                 return self.core.borrow_mut().remove_attachment(window, url);
             }
             ConversationAction::OpenPicture(id) => return self.core.borrow_mut().open_picture(window, id),
-            ConversationAction::ClosePicture => return self.core.borrow_mut().look_at(window, None),
+            ConversationAction::ClosePicture => {
+                return self.core.borrow_mut().own::<ConversationScope>().look_at(window, None);
+            }
             ConversationAction::AskToRead { message, part } => {
                 return self.core.borrow_mut().ask_to_read(window, &message, &part);
             }
             ConversationAction::ShowComment(id) => return self.show_comment(window, id),
             ConversationAction::RemoveComment(id) => {
-                self.core.borrow_mut().remove_comment(window, id);
+                self.core.borrow_mut().own::<ConversationScope>().remove_comment(window, id);
                 return Ok(());
             }
             ConversationAction::ToggleTiers => {
@@ -1703,7 +1706,11 @@ impl DesktopHost {
                 return Ok(());
             }
             ConversationAction::OpenElicitationPage { field } => {
-                self.core.borrow_mut().open_elicitation_page(window, field);
+                let mut core = self.core.borrow_mut();
+                let state = core.windows.get(&window);
+                if let Some(page) = state.and_then(|state| core.conversation.pressed_page(state, field)) {
+                    core.own::<ConversationScope>().show_page(window, page);
+                }
                 return Ok(());
             }
             ConversationAction::SubmitElicitation => {
@@ -1734,7 +1741,7 @@ impl DesktopHost {
         let folder = core.chat_folder(window).cloned().ok_or(HostError::NoWorkspace)?;
         let address = |path: &str| conversation_binding::address_in(&folder, path);
         let Some(control) = core.conversation.session.edit_message(&key, message, address) else { return Ok(()) };
-        core.drain_checkpoint_notices();
+        core.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
         // What a command would still say has no place after a message that is taken back. Where it cannot be stopped
         // the edit is refused for the same reason.
         core.stop_call(window).ok();
@@ -1750,7 +1757,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
         let Some(control) = core.conversation.session.undo_edit(&key) else { return Ok(()) };
-        core.drain_checkpoint_notices();
+        core.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
         core.kernel.redraw();
         core.send_control(Some(window), control)
     }
@@ -1824,7 +1831,7 @@ impl DesktopHost {
         core.kernel.redraw();
         // Marking the stream down cannot fail.
         core.conversation.session.apply(codepuppy_session::Command::StreamDisconnected).ok();
-        core.drain_checkpoint_notices();
+        core.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
     }
 
     /// The event stream is back under `generation`.
@@ -1837,7 +1844,7 @@ impl DesktopHost {
         core.kernel.redraw();
         core.conversation.session.apply(codepuppy_session::Command::StreamReconnected { generation }).ok();
         core.conversation.session.wake_outgoing_backoff();
-        core.drain_checkpoint_notices();
+        core.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
     }
 
     /// The tool bindings the host verified; only these keep a first-party authority (#587).
@@ -1940,7 +1947,7 @@ mod read_attachment_tests {
             DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.join("data-root")).unwrap() };
         let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
         let host = crate::desktop_host(&composition, None).unwrap();
-        host.core.borrow().file_check()
+        FileCheck::of(host.core.borrow().approvals.protected())
     }
 
     #[test]

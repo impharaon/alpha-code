@@ -24,6 +24,7 @@ mod review_lines;
 mod sha256;
 mod terminal;
 mod terminal_input;
+mod terminal_links;
 mod terminal_rows;
 mod turn_files;
 mod unsaved;
@@ -47,9 +48,9 @@ pub use chat_reads::{ChatEngine, ChatFound, ChatMark, ChatReads, ReadStep};
 pub use commit::{
     COMMIT_ASIDE_PREFIX, COMMIT_PART_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_TEMP_PREFIX, COMMIT_WINBAK_PREFIX,
     CommitJournal, CommitKind, CommitOps, CommitOutcome, CommitRecord, CommitSlot, ExchangeResult, ExpectedTarget,
-    FileVersion, HardLinkResult, MAX_ROLLBACK_SWAPS, MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind,
+    FileVersion, HardLinkResult, KeptAs, MAX_ROLLBACK_SWAPS, MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind,
     PlaceholderResult, RecoveryVerdict, TargetMatch, TargetState, UnknownCommit, UnprovenWindow, commit_target,
-    compare_target, is_own_aside_name, is_own_stage_name, recover_commit,
+    compare_target, is_own_aside_name, is_own_stage_name, recover_commit, remove_target,
 };
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,
@@ -58,22 +59,23 @@ pub use deeplink::{
 pub use files::{
     ChangesFound, Closes, CommitSource, FOLDER_ENTRIES, FileCommitRequest, FileError, FileFailure, FileRecoveryAction,
     FileReplacePort, FileSave, FolderDisk, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind, git_submodule_revision,
-    is_protected_path, uncomparable_git_revision, ways_to,
+    GitLineKind, KeptBeside, KeptVersion, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind,
+    git_submodule_revision, is_protected_path, uncomparable_git_revision, ways_to,
 };
 pub use identity::{
     DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, ServerTarget,
-    WorkspaceFsPorts, WorkspaceLocation, WslLocation, parse_wsl_unc, resolve_location, typed_directory, wsl_unc_path,
+    WorkspaceFsPorts, WorkspaceLocation, WslLocation, parse_wsl_unc, project_of_folder, resolve_location,
+    typed_directory, wsl_unc_path,
 };
 pub use layout::{LayoutChange, SidebarLayoutV1, ZoomStep};
 pub use links::{LinkTarget, link_target};
 pub use memory::{
-    DecodedMemory, InjectedMemory, MAX_MEMORY_ENTRIES, MAX_MEMORY_ENTRY_BYTES, MAX_MEMORY_TEXT_BYTES,
-    MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR, MEMORY_CONTEXT_LIMIT_FILE, MEMORY_INJECTION_MAX_BYTES,
-    MemoryBatchRecord, MemoryCommitError, MemoryContextKey, MemoryDocument, MemoryDoneRecord, MemoryEditOutcome,
-    MemoryEntry, MemoryEntryId, MemoryError, MemoryInjection, MemoryJobRecord, MemoryPorts, MemoryProjection,
-    MemoryRefreshKind, MemoryRequest, MemoryScope, MemoryService, MemorySyncRecord, MemoryWorkerState,
-    SettledMemoryItem, build_injection, decode_memory, encode_memory, memory_context_limit, memory_revision,
+    MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR, MEMORY_CONTEXT_LIMIT_FILE, MEMORY_INJECTION_MAX_BYTES, Memory,
+    MemoryAnswer, MemoryBatchRecord, MemoryCarrier, MemoryCommitError, MemoryContextKey, MemoryContextPorts,
+    MemoryDoneRecord, MemoryDraft, MemoryEnd, MemoryError, MemoryField, MemoryFile, MemoryFilter, MemoryId,
+    MemoryInput, MemoryItem, MemoryJobRecord, MemoryListing, MemoryMark, MemoryPage, MemoryPorts, MemoryPress,
+    MemoryRequest, MemoryScope, MemoryService, MemoryState, MemorySyncRecord, MemoryUnread, MemoryWorkerState,
+    NumberedRefresh, ReadContext, SeenMemory, SettledMemoryItem, carried_into, memory_project,
 };
 pub use produced::{ChatOutput, ChatWrites, FinishedFile, ToolWrite, WriteKind, is_work_file};
 pub use project_output::{

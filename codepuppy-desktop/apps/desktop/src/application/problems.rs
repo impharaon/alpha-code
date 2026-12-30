@@ -2,7 +2,7 @@
 //! off the extensions and the models whenever it is shown, and is gone as soon as they work again.
 
 use codepuppy_extensions::standing::PackageTrouble;
-use feature_customization::ItemRef;
+use feature_customization::{AccountOf, CustomizationChannel, ItemRef};
 
 use super::*;
 use crate::bindings::problems::{self as problems_binding, Problem};
@@ -12,12 +12,10 @@ impl HostCore {
     pub(super) fn problems(&self, state: &WindowState) -> Vec<Problem> {
         let open = self.workspace.snapshot().open;
         let here = state.chat.as_ref().and_then(|chat| open.into_iter().find(|open| open.id == chat.workspace));
-        let project = here.map(|open| open.project);
+        let project = here.map(|open| (open.project, open.directory));
         let language = customization::language(state.summary.locale);
-        let packages = &self.extensions.view().packages;
-        // Whoever is signed in alone has models of the platform.
-        let models = self.without_catalog().filter(|_| self.account.signed_in().is_some());
-        problems_binding::problems(packages, project.as_ref(), language, models)
+        let view = self.extensions.view();
+        problems_binding::problems(&view.packages, &view.written, project.as_ref(), language, self.without_catalog())
     }
 
     /// The same in the words of the window.
@@ -35,7 +33,7 @@ impl DesktopHost {
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             state.pressed(|drawn| drawn.problems.get(index)).map(|problem| problem.key.clone())
         };
-        key.map_or(Ok(()), |key| self.solve_problem(window, &key))
+        key.map_or(Ok(()), |key| self.solve_problem(window, &key, false))
     }
 
     /// Shows the page of the installed extension `item` in `window`.
@@ -44,8 +42,9 @@ impl DesktopHost {
         self.core.borrow_mut().own::<ExtensionsScope>().open_package(window, item);
     }
 
-    /// Does what the button beside the problem `key` in `window` says. One that is gone by now needs nothing.
-    pub(super) fn solve_problem(&self, window: WindowId, key: &str) -> Result<(), HostError> {
+    /// Does what the button beside the problem `key` in `window` says. One that is gone by now needs nothing. Where the
+    /// window `stays` the user signs in without leaving what they are at.
+    pub(super) fn solve_problem(&self, window: WindowId, key: &str, stays: bool) -> Result<(), HostError> {
         let problem = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
@@ -57,16 +56,30 @@ impl DesktopHost {
                 self.core.borrow_mut().ask_for_lists();
                 return Ok(());
             }
+            Some(Problem::Start(of, obstacle)) if obstacle.way_on().is_some() => {
+                return self.core.borrow_mut().help_start(window, &of);
+            }
+            Some(problem @ (Problem::Start(..) | Problem::Connector { .. })) => {
+                self.set_surface(window, Surface::Customization);
+                let channel = Some(CustomizationChannel::Connectors);
+                self.core.borrow_mut().own::<ExtensionsScope>().show_package(window, channel, None);
+                let Problem::Connector { name, wants_sign_in: true } = problem else { return Ok(()) };
+                let of = AccountOf::Written(name);
+                return self.customization_action(window, CustomizationAction::AuthorizeConnector(of));
+            }
             Some(Problem::Package { item, trouble, .. }) => (item, trouble),
         };
         if trouble == PackageTrouble::Paused {
             return self.customization_action(window, CustomizationAction::ResetQuarantine(item));
         }
-        // Its page has the fields of its keys, and says how a sign-in or a connection goes.
-        self.show_package(window, item.clone());
+        // Its page has the fields of its keys, and says how a connection goes.
+        if !(stays && trouble == PackageTrouble::NeedsSignIn) {
+            self.show_package(window, item.clone());
+        }
         match trouble {
             PackageTrouble::NeedsSignIn => {
-                self.customization_action(window, CustomizationAction::AuthorizeConnector { item, part: None })
+                let of = AccountOf::Package { item, part: None };
+                self.customization_action(window, CustomizationAction::AuthorizeConnector(of))
             }
             PackageTrouble::Disconnected => {
                 self.customization_action(window, CustomizationAction::TestConnection { item, part: None })

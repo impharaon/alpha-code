@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId};
 use codepuppy_contracts::models::{PreflightBlockReason, SendBlockReason};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint, TimestampedIdMint};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{ChangeSide, CommentedLine, PromptDelivery, PromptPartSnapshotV1};
 
@@ -16,8 +16,8 @@ use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::media_prefetch::{PrefetchKey, TranscriptPrefetchState};
 use crate::outgoing::{LiveEngine, OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe, StepOutcome};
 use crate::service::{PromptReceipt, SessionService};
-use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, MessageRole, TimelineEvent};
-use crate::{AttachmentRef, Command, Draft, TakenOut, UnsentTexts, plan_outgoing_steps};
+use crate::timeline::{AttachmentPart, EventSeq, HistoryExecution, HistorySnapshot, MessageRole, TimelineEvent};
+use crate::{AttachmentRef, Command, Draft, TakenOut, ToTakeOut, UnsentTexts, WaitsThere, plan_outgoing_steps};
 
 /// The first engine of the chat `ses_1`, and the one after it.
 const ON: EngineGeneration = EngineGeneration::new(1);
@@ -62,7 +62,7 @@ impl Engine {
     fn inbox(&self) -> Vec<QueuedPrompt> {
         let queued = |(id, text): (&String, &String)| {
             let id = InboxItemId::new(id.as_str()).unwrap();
-            QueuedPrompt { id, text: text.clone(), delivery: PromptDelivery::Queue }
+            QueuedPrompt { id, text: text.clone(), files: Vec::new(), delivery: PromptDelivery::Queue }
         };
         self.queue.iter().map(queued).collect()
     }
@@ -71,7 +71,12 @@ impl Engine {
     fn takes_in(&mut self, sessions: &mut SessionService, id: &str, text: &str) -> InboxItemId {
         let item = InboxItemId::new(id).unwrap();
         self.queue.insert(id.to_owned(), text.to_owned());
-        let queued = QueuedPrompt { id: item.clone(), text: text.to_owned(), delivery: PromptDelivery::Queue };
+        let queued = QueuedPrompt {
+            id: item.clone(),
+            text: text.to_owned(),
+            files: Vec::new(),
+            delivery: PromptDelivery::Queue,
+        };
         self.says(sessions, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued }));
         item
     }
@@ -110,7 +115,7 @@ impl Engine {
                     self.let_go.push(item.as_str().to_owned());
                     self.says(sessions, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item.clone() }));
                 }
-                sessions.settle_outgoing_withdraw(id, on, Ok(()));
+                sessions.settle_outgoing_withdraw(id, on, Ok(()), 0);
             }
             OutgoingStep::Ask { id, .. } => {
                 let probe = match (self.queue.contains_key(id.as_str()), self.chat.iter().any(|at| at == id.as_str())) {
@@ -121,12 +126,23 @@ impl Engine {
                 sessions.settle_outgoing_ask(id, on, probe, false, 0);
             }
             OutgoingStep::TakeOut { chat, engine } => {
-                let gone: Vec<_> = sessions.snapshot().left_in(chat).messages.into_iter().collect();
+                let ToTakeOut { messages, looks } = sessions.snapshot().left_in(chat);
+                let gone: Vec<_> = messages.into_iter().collect();
                 let had = gone.iter().filter(|id| self.queue.remove(id.as_str()).is_some());
                 self.let_go.extend(had.map(ToString::to_string));
-                let taken = TakenOut { gone, is_all: true, ..TakenOut::default() };
+                let said = |(id, text): (&String, &String)| QueuedPrompt {
+                    id: InboxItemId::new(id.as_str()).unwrap(),
+                    text: text.clone(),
+                    files: Vec::new(),
+                    delivery: PromptDelivery::Queue,
+                };
+                let waits = self.queue.iter().filter(|_| looks).map(|of| WaitsThere::Said(said(of))).collect();
+                let taken = TakenOut { gone, waits, has_looked: looks, is_all: true, ..TakenOut::default() };
                 let (chat, engine) = (chat.clone(), *engine);
                 sessions.settle_step_outcome(StepOutcome::TakenOut { chat, engine, taken }, 0);
+                sessions.keep_drafts();
+                let kept = sessions.snapshot().unsent.clone();
+                sessions.unsent_is_kept(Some(&kept));
             }
             OutgoingStep::Save { id, for_engine } => sessions.settle_outgoing_save(id, *for_engine, true, 0),
             OutgoingStep::Send { id, .. } => {
@@ -140,7 +156,7 @@ impl Engine {
     }
 
     /// What is written in the composer of `chat` is sent and waits in the queue. Returns it with its text and its files.
-    fn gets(&mut self, sessions: &mut SessionService, ids: &SequentialIdMint, chat: &DraftKey) -> InboxItemId {
+    fn gets(&mut self, sessions: &mut SessionService, ids: &dyn IdMintPort, chat: &DraftKey) -> InboxItemId {
         sends(sessions, ids, chat);
         self.goes_on(sessions);
         let (id, _) = self.told.last().unwrap().clone();
@@ -148,7 +164,7 @@ impl Engine {
     }
 }
 
-fn sends(sessions: &mut SessionService, ids: &SequentialIdMint, chat: &DraftKey) -> MessageId {
+fn sends(sessions: &mut SessionService, ids: &dyn IdMintPort, chat: &DraftKey) -> MessageId {
     sessions.prepare_outgoing_submission(chat, (None, None, true), dir(), PromptDelivery::Queue, ids, &[]).unwrap()
 }
 
@@ -246,6 +262,26 @@ fn a_waiting_message_goes_on_in_the_composer_it_was_taken_back_in() {
         assert_eq!((engine.told.len(), &engine.told[1].1), (2, &text), "{since}");
         assert_ne!(engine.told[1].0, engine.told[0].0, "{since}: it is another message");
         assert_eq!(has(&sessions, &chat), of("", &[], &[]), "{since}");
+    }
+}
+
+/// Neither of the two texts loses a space at its ends: the code in them keeps its indentation. Only where nothing is
+/// written yet does nothing stand before it.
+#[test]
+fn both_texts_stay_as_they_were_written() {
+    let chat = key(1, Some("ses_1"));
+    for (since, whole) in [
+        ("    return x", "    return x\n\n    return y\n"),
+        ("if x:\n    return x\n", "if x:\n    return x\n\n\n    return y\n"),
+        (" \n", "    return y\n"),
+    ] {
+        let (mut sessions, ids, mut engine) = (SessionService::new(), SequentialIdMint::default(), Engine::default());
+        writes(&mut sessions, &chat, "    return y\n");
+        let item = engine.gets(&mut sessions, &ids, &chat);
+        writes(&mut sessions, &chat, since);
+        sessions.take_back_waiting(&chat, &item, dir());
+        engine.goes_on(&mut sessions);
+        assert_eq!(has(&sessions, &chat).0, whole, "{since:?}");
     }
 }
 
@@ -395,7 +431,7 @@ fn what_a_command_left_in_the_queue_comes_back_as_it_was_typed() {
     let chat = key(1, Some("ses_1"));
     for between in ["nothing", "the answer is on its way", "the account changes", "it is quit", "it runs"] {
         let (mut sessions, ids, mut engine) = (SessionService::new(), SequentialIdMint::default(), Engine::default());
-        sessions.apply(Command::AccountIs(account("a"))).unwrap();
+        sessions.apply(Command::AccountIs(here(1, account("a")))).unwrap();
         sessions.apply_live_event(session("ses_1"), live(1, 1, TimelineEvent::ExecutionStarted { turn_id: None }));
         engine.events = 1;
         for (at, text) in ["/note it down", "/review the tests"].into_iter().enumerate() {
@@ -421,11 +457,8 @@ fn what_a_command_left_in_the_queue_comes_back_as_it_was_typed() {
         let typed = of("/review the tests", &["file:///1"], &[]);
         match between {
             "the account changes" => {
-                sessions.apply(Command::AccountChanged(account("b"))).unwrap();
-                let made = engine.queue.keys().map(|id| MessageId::new(id.as_str()).unwrap()).collect::<Vec<_>>();
-                let taken = TakenOut { gone: made.clone(), made, is_all: true, ..TakenOut::default() };
-                sessions.begin_outgoing_step(&OutgoingStep::TakeOut { chat: session("ses_1"), engine: ON });
-                sessions.settle_step_outcome(StepOutcome::TakenOut { chat: session("ses_1"), engine: ON, taken }, 0);
+                signs_in(&mut sessions, account("b"));
+                engine.goes_on(&mut sessions);
                 assert_eq!(
                     (has(&sessions, &chat), aside(&sessions, &chat)),
                     (typed, vec![String::from("/note it down")])
@@ -434,7 +467,7 @@ fn what_a_command_left_in_the_queue_comes_back_as_it_was_typed() {
             }
             "it is quit" => {
                 sessions = next_run(&sessions, &chat);
-                sessions.apply(Command::AccountIs(account("a"))).unwrap();
+                sessions.apply(Command::AccountIs(here(1, account("a")))).unwrap();
             }
             "it runs" => {
                 engine.is_at(&mut sessions, &item);
@@ -458,7 +491,7 @@ fn what_a_command_left_in_the_queue_comes_back_as_it_was_typed() {
     }
 }
 
-/// Somebody else put a message in the queue of the chat. Its words come back with the comments that went along.
+/// Somebody else put a message in the queue of the chat. Its words come back with the files and the comments that went along.
 #[test]
 fn what_nobody_here_sent_comes_back_as_the_engine_has_it() {
     let chat = key(1, Some("ses_1"));
@@ -473,10 +506,47 @@ fn what_nobody_here_sent_comes_back_as_the_engine_has_it() {
     let text = ["said"].into_iter().chain(texts).collect::<Vec<_>>().join("\n");
     let mut sessions = SessionService::new();
     let item = engine.takes_in(&mut sessions, "msg_of_another", &text);
+    // One is where it was, and of the other the message has a copy in the folder of the chat.
+    let file = |url: &str| AttachmentPart { url: url.to_owned(), ..AttachmentPart::default() };
+    let files = vec![file("file:///a.md"), file(".codepuppy/attachments/1/b c.docx")];
+    let queued = QueuedPrompt { id: item.clone(), text, files, delivery: PromptDelivery::Queue };
+    engine.says(&mut sessions, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued }));
     assert!(sessions.snapshot().outgoing.is_empty());
     sessions.take_back_waiting(&chat, &item, dir());
     engine.goes_on(&mut sessions);
-    assert_eq!((has(&sessions, &chat), engine.queue.len()), (of("said", &[], &["here"]), 0));
+    let files = ["file:///a.md", "file:///Users/a/project/.codepuppy/attachments/1/b%20c.docx"];
+    assert_eq!((has(&sessions, &chat), engine.queue.len()), (of("said", &files, &["here"]), 0));
+}
+
+/// An earlier run sent a message with a file, and what it kept cannot be read: only the engine has the message, in its words,
+/// and the user takes it back and may write on. Once the rest can be read the file is in the composer with all that is
+/// written there, and the message is there once and on its way no more.
+#[test]
+fn what_is_taken_back_has_its_file_once_what_was_kept_of_it_is_read() {
+    let (chat, file) = (key(1, Some("ses_1")), "file:///a.md");
+    let mut earlier = SessionService::new();
+    writes(&mut earlier, &chat, "said");
+    attaches(&mut earlier, &chat, file);
+    let item = Engine::default().gets(&mut earlier, &TimestampedIdMint::new(1, 1), &chat);
+    earlier.keep_drafts();
+    let texts = UnsentTexts::decode(&earlier.snapshot().unsent.encode()).unwrap();
+    for (before, back) in [("", "said"), ("before", "before\n\nsaid")] {
+        for more in ["", ", and more"] {
+            let (mut sessions, mut engine) = (SessionService::new(), Engine::default());
+            sessions.apply(Command::UnsentLooked { is_all: false }).unwrap();
+            engine.takes_in(&mut sessions, item.as_str(), "said");
+            writes(&mut sessions, &chat, before);
+            sessions.take_back_waiting(&chat, &item, dir());
+            engine.goes_on(&mut sessions);
+            assert_eq!(has(&sessions, &chat), of(back, &[], &[]));
+            let whole = format!("{back}{more}");
+            writes(&mut sessions, &chat, &whole);
+            sessions.apply(Command::UnsentRead { texts: texts.clone() }).unwrap();
+            sessions.apply(Command::UnsentLooked { is_all: true }).unwrap();
+            assert_eq!(has(&sessions, &chat), of(&whole, &[file], &[]));
+            assert_eq!((aside(&sessions, &chat), sessions.snapshot().outgoing.len()), (Vec::new(), 0), "{whole}");
+        }
+    }
 }
 
 /// No engine runs, and none starts but for a press. What the user takes back is there at once all the same. The next

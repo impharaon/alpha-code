@@ -185,6 +185,13 @@ impl AccountScope {
         self.service().and_then(|service| service.snapshot().account.clone())
     }
 
+    /// The same, and since when.
+    pub(super) fn here(&self) -> codepuppy_session::SignedIn {
+        let is = self.service().map(|service| service.snapshot());
+        let epoch = is.as_ref().map_or(self.published_epoch, |is| is.epoch);
+        codepuppy_session::SignedIn { epoch, account: is.and_then(|is| is.account.clone()) }
+    }
+
     /// Whether nobody is signed in because what is stored of the sign-in could not be read.
     pub(super) fn is_sign_in_unreadable(&self) -> bool {
         self.service().is_some_and(|service| service.is_sign_in_unread())
@@ -669,7 +676,7 @@ impl DesktopHost {
             if !core.windows.contains_key(&window) && !core.account.is_wallet(window) {
                 return Err(HostError::UnknownWindow);
             }
-            core.mark(StartupMilestone::InputReady);
+            core.kernel.mark(StartupMilestone::InputReady);
             let account = core.account.host.as_ref().ok_or(HostError::AccountUnavailable)?;
             let epoch = account.service.current_epoch();
             match action {

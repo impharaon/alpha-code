@@ -30,7 +30,7 @@ use crate::sidecar_wire::{
     CredentialsReply, CredentialsSnapshot, EngineRuntime, FatalStartupError, FenceRevision, HostNotice, HostReply,
     InboundRequestLedger, PermissionStep, PinnedFileProgress, ProcessGroupNotice, ReplyTicket, SidecarInbound,
     SidecarReady, StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError,
-    answer_model_suggestion, decode_inbound, decode_permission_step, decode_process_group, kind, send_progress,
+    answer_model_suggestion, decode_inbound, decode_permission_step, decode_process_group, kind, passes, send_progress,
     send_reply,
 };
 
@@ -672,6 +672,7 @@ impl Link {
         match notice {
             HostNotice::Credentials(snapshot) => self.shared.keep_out(snapshot.credentials.secrets()),
             HostNotice::EgressProxy(proxy) => self.shared.keep_out(proxy.secrets()),
+            HostNotice::ConnectorWays { ways, .. } => self.shared.keep_out(passes(ways)),
             _ => {}
         }
         let mut state = self.shared.state();

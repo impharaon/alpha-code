@@ -902,7 +902,7 @@ fn git_revert_real_exfat_and_rollback_race_through_single_executor() {
         expected: codepuppy_workspace::ExpectedTarget::present_digest(RevisionToken::of_bytes(b"one"), None),
         desired: Some(RevisionToken::of_bytes(b"mine")),
         was_mountpoint: false,
-        is_over: false,
+        over: None,
     }]);
     fs::write(&record_file, journal.encode()).unwrap();
 
@@ -935,7 +935,7 @@ fn git_revert_real_exfat_and_rollback_race_through_single_executor() {
             ),
             desired: Some(RevisionToken::of_bytes(b"mine-pulled")),
             was_mountpoint: false,
-            is_over: false,
+            over: None,
         }])
         .encode(),
     )
@@ -997,7 +997,7 @@ fn git_revert_real_exfat_and_rollback_race_through_single_executor() {
             ),
             desired: Some(RevisionToken::of_bytes(b"mine-root")),
             was_mountpoint: true,
-            is_over: false,
+            over: None,
         }])
         .encode(),
     )

@@ -345,7 +345,7 @@ fn tool_event(origin: ToolOrigin, claim: ToolAuthority, status: ToolCallStatus) 
     TimelineEvent::PartUpserted {
         message_id: mid("msg_a"),
         part_id: pid("call_1"),
-        part: PartPayload::ToolCall(ReportedToolCall { status, ..report_of(CLOUD_SEARCH, origin, claim) }),
+        part: PartPayload::ToolCall(Box::new(ReportedToolCall { status, ..report_of(CLOUD_SEARCH, origin, claim) })),
     }
 }
 
@@ -422,7 +422,10 @@ fn a_call_the_user_was_still_asked_about_never_ran() {
         ("builtin::read", ToolOrigin::Builtin, Completed, [Completed; 2]),
     ];
     let reported = |id: &str, origin, status| {
-        PartPayload::ToolCall(ReportedToolCall { status, ..report_of(id, origin, ToolAuthority::NotAsserted) })
+        PartPayload::ToolCall(Box::new(ReportedToolCall {
+            status,
+            ..report_of(id, origin, ToolAuthority::NotAsserted)
+        }))
     };
     let mut sessions = SessionService::new();
     let stands = |sessions: &SessionService| {

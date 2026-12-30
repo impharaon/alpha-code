@@ -72,6 +72,40 @@ impl<E> Drop for InstallAnswer<E> {
     }
 }
 
+/// Those who wait for an install somebody else began (`W` is what each goes on with once it ends).
+#[derive(Debug)]
+pub struct Joined<W, E>(Vec<(W, AccountEpoch, AwaitedInstall<E>)>);
+
+impl<W, E> Default for Joined<W, E> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<W, E: Clone> Joined<W, E> {
+    /// `who` waits for `install`, for `account`.
+    pub fn join(&mut self, who: W, account: AccountEpoch, install: AwaitedInstall<E>) {
+        self.0.push((who, account, install));
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Those whose install has ended, with how it did for them, in the order they came: whoever waited for an account
+    /// other than `account`, which is here now, hears of no end but that nothing comes of it any more. The others wait on.
+    pub fn ended(&mut self, account: AccountEpoch) -> Vec<(W, InstallEnd<E>)> {
+        let mut ended = Vec::new();
+        for (who, of, install) in std::mem::take(&mut self.0) {
+            match install.end() {
+                None => self.0.push((who, of, install)),
+                Some(end) => ended.push((who, if of == account { end } else { InstallEnd::Dropped })),
+            }
+        }
+        ended
+    }
+}
+
 /// What the user has not answered yet.
 struct Question<T, E> {
     subject: InstallSubject,
@@ -430,6 +464,35 @@ mod tests {
         desk.dismiss(one);
         assert_eq!(desk.agree((one, ALICE), &digest).unwrap().0, "second again");
         assert_eq!(windows(&desk), [(other, "elsewhere")]);
+    }
+
+    #[test]
+    fn whoever_joined_hears_the_end_once_and_only_for_the_account_that_is_here() {
+        let mut joined = Joined::default();
+        let [lost, installed, failed, runs] = [(); 4].map(|()| InstallAnswer::<&'static str>::default());
+        for (who, account, answer) in [
+            ("lost", ALICE, &lost),
+            ("installed", ALICE, &installed),
+            ("of bob", BOB, &installed),
+            ("failed", ALICE, &failed),
+            ("runs", ALICE, &runs),
+        ] {
+            joined.join(who, account, answer.awaited());
+        }
+        assert_eq!(joined.ended(ALICE), [], "nothing has ended");
+        installed.installed();
+        failed.failed("the network");
+        drop(lost);
+        let ended = [
+            ("lost", InstallEnd::Dropped),
+            ("installed", InstallEnd::Installed),
+            ("of bob", InstallEnd::Dropped),
+            ("failed", InstallEnd::Failed("the network")),
+        ];
+        assert_eq!(joined.ended(ALICE), ended);
+        assert_eq!((joined.ended(ALICE), joined.is_empty()), (Vec::new(), false), "one still waits");
+        runs.installed();
+        assert_eq!((joined.ended(ALICE), joined.is_empty()), (vec![("runs", InstallEnd::Installed)], true));
     }
 
     #[test]

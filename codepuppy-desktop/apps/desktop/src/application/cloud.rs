@@ -27,7 +27,7 @@ use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
 use codepuppy_engine::SentFile;
 use codepuppy_engine::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CloudCallCertainty, CloudCallContext, CloudCallReply, CloudCallRequest,
-    CloudCallTool, CloudFailureNext, CloudToolFailure, JsonDocument,
+    CloudCallTool, CloudFailureNext, CloudRunAdmission, CloudRunStanding, CloudToolFailure, JsonDocument,
 };
 
 #[cfg(test)]
@@ -654,24 +654,30 @@ impl CloudHost {
 
     #[cfg(test)]
     fn call_for(&self, by: EngineCall, epoch: AccountEpoch, request: &CloudCallRequest) -> EngineCloudCall {
-        self.answer_call(&self.calls.accept(by, epoch), request, None)
+        self.answer_call(&self.calls.accept(by, epoch), request, None, None)
     }
 
-    /// Runs the cloud tool that the call which is `under_way` asks for. A task it starts comes back to `chat`.
+    /// Runs the cloud tool that the call which is `under_way` asks for. A task it starts comes back to `chat`, for `run`
+    /// where one works in it.
     pub(super) fn answer_call(
         &self,
         under_way: &CallUnderWay,
         request: &CloudCallRequest,
         chat: Option<SessionId>,
+        run: Option<AutomationRunId>,
     ) -> EngineCloudCall {
         let (input, caller) = (request.input.to_json_text(), Some(asking(&request.call)));
-        self.call_tool(under_way, first_party(request.tool), &request.call.directory, chat, &input, caller)
+        // The assistant was told so: what it makes is saved in the project of the chat.
+        let folder = CanonicalDirectory::new(&*request.call.directory).ok();
+        let order = folder.map(|folder| codepuppy_cloud::TaskOrder { kind: None, folder, session: chat, run });
+        self.call_tool(under_way, first_party(request.tool), &request.call.directory, order, &input, caller)
     }
 
-    /// See [`CloudJobService::returned`].
-    pub(super) fn returned(&self, job: &CloudJobId) {
-        if let Some(jobs) = self.read() {
-            jobs.returned(job, self.storage.as_ref());
+    /// See [`CloudJobService::back_answered`].
+    pub(super) fn back_answered(&self, by: EngineGeneration, said: &CloudRunAdmission) {
+        let is_taken = said.status != CloudRunStanding::Elsewhere;
+        if let Some((jobs, job)) = self.read().zip(CloudJobId::new(&*said.run_id).ok()) {
+            jobs.back_answered(&job, by, is_taken, self.clock.monotonic(), self.storage.as_ref());
         }
     }
 
@@ -682,13 +688,13 @@ impl CloudHost {
         }
     }
 
-    /// Runs `tool` with the `input` a model wrote, for its session in `directory`.
+    /// Runs `tool` with the `input` a model wrote, for its session in `directory`. A task is started as `order` says.
     fn call_tool(
         &self,
         under_way: &CallUnderWay,
         tool: FirstPartyCloudTool,
         directory: &str,
-        chat: Option<SessionId>,
+        order: Option<codepuppy_cloud::TaskOrder>,
         input: &str,
         caller: Option<Sha256Digest>,
     ) -> EngineCloudCall {
@@ -706,9 +712,7 @@ impl CloudHost {
         };
         call.caller = caller;
         if tool == FirstPartyCloudTool::Dispatch {
-            // The assistant was told so: what it makes is saved in the project of the chat.
-            let folder = CanonicalDirectory::new(directory).ok();
-            call.order = folder.map(|folder| codepuppy_cloud::TaskOrder { kind: None, folder, session: chat });
+            call.order = order;
         }
         let mut desk = match self.desk(epoch) {
             Ok(desk) => desk,
@@ -735,7 +739,7 @@ impl CloudHost {
         if let Some(ref p) = place
             && let Ok(folder) = p.canonical_directory()
         {
-            call.order = Some(codepuppy_cloud::TaskOrder { kind: None, folder, session: None });
+            call.order = Some(codepuppy_cloud::TaskOrder { kind: None, folder, session: None, run: None });
             call.save_over = p.over();
         }
         let called = desk.run(|jobs, planner, ctx| jobs.call(&call, under_way.hearer(), planner, ctx));
@@ -1161,12 +1165,6 @@ impl HostCore {
         }
     }
 
-    /// Whether this host makes the transcripts of attached files itself. A host whose engine controls
-    /// were given to it leaves them to that engine.
-    pub(super) const fn makes_transcripts(&self) -> bool {
-        self.server.engine().is_some() || self.server.control().is_none()
-    }
-
     /// Starts the transcript `key` of the file at `url`, off the frame. The cloud takes videos, from
     /// somebody who is signed in; any other file is sent as it is. Nothing is uploaded before the user
     /// agreed to that for this very file ([`Self::upload_card`]).
@@ -1221,7 +1219,7 @@ impl HostCore {
         let unwanted = self.cloud.host.held().transcripts.unwanted();
         for job in unwanted {
             // One that cannot be told now is with the next look.
-            self.record_stop(None, job, true).ok();
+            self.record_stop(job, true).ok();
         }
     }
 
@@ -1706,6 +1704,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::PlatformWriteHardening;
+    use crate::application::customization::tests::COMES_WITHIN;
     use crate::application::notices::tests::Center;
 
     const PNG: &[u8] = b"png-bytes-for-test";
@@ -2523,7 +2522,7 @@ pub(super) mod tests {
         };
         let first = starts();
         let folder = CanonicalDirectory::new(project.0.to_str().unwrap()).unwrap();
-        let order = codepuppy_cloud::TaskOrder { kind: Some(String::from("docs")), folder, session: None };
+        let order = codepuppy_cloud::TaskOrder { kind: Some(String::from("docs")), folder, session: None, run: None };
         let task = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"docs"}"#.to_vec());
         first.0.desk(first.1).unwrap().send(&CloudToolCall { order: Some(order), ..task }).unwrap();
         assert_eq!(told("jobs-told-first", first), ["写文档"]);
@@ -2562,7 +2561,7 @@ pub(super) mod tests {
         });
         let (connected, project) = (connected(&cloud), Folder::new("fetched-from-the-page"));
         let folder = CanonicalDirectory::new(project.0.to_str().unwrap()).unwrap();
-        let order = codepuppy_cloud::TaskOrder { kind: None, folder: folder.clone(), session: None };
+        let order = codepuppy_cloud::TaskOrder { kind: None, folder: folder.clone(), session: None, run: None };
         let task = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"docs"}"#.to_vec());
         connected.0.desk(connected.1).unwrap().send(&CloudToolCall { order: Some(order), ..task }).unwrap();
         let (host, _engine) = application("fetched-from-the-page", connected);
@@ -3982,7 +3981,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*arrived;
             let guard = lock.lock().unwrap();
-            let (count, _) = cv.wait_timeout_while(guard, Duration::from_secs(5), |c| *c == 0).unwrap();
+            let (count, _) = cv.wait_timeout_while(guard, COMES_WITHIN, |c| *c == 0).unwrap();
             assert!(*count > 0, "server never received attempt 1");
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -4260,7 +4259,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*arrived;
                 let guard = lock.lock().unwrap();
-                let (count, _) = cv.wait_timeout_while(guard, Duration::from_secs(5), |c| *c == 0).unwrap();
+                let (count, _) = cv.wait_timeout_while(guard, COMES_WITHIN, |c| *c == 0).unwrap();
                 assert!(*count > 0, "server never received attempt 1");
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -4364,7 +4363,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*arrived;
                 let guard = lock.lock().unwrap();
-                let (count, _) = cv.wait_timeout_while(guard, Duration::from_secs(5), |c| *c == 0).unwrap();
+                let (count, _) = cv.wait_timeout_while(guard, COMES_WITHIN, |c| *c == 0).unwrap();
                 assert!(*count > 0, "server never received attempt 1");
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -4441,7 +4440,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*arrived;
                 let guard = lock.lock().unwrap();
-                let (count, _) = cv.wait_timeout_while(guard, Duration::from_secs(5), |c| *c < 1).unwrap();
+                let (count, _) = cv.wait_timeout_while(guard, COMES_WITHIN, |c| *c < 1).unwrap();
                 assert!(*count >= 1, "first attempt never arrived");
             }
             let h2 = std::thread::spawn(move || {
@@ -4501,7 +4500,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "gate never released");
                     (200, br#"{"text":"shared cat","model":"qwen","fallback_used":false}"#.to_vec())
                 } else {
@@ -4538,7 +4537,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*gate;
                 let st = lock.lock().unwrap();
-                let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+                let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
                 assert!(st.0, "leader never hit server");
             }
             let (a2, e2, r2) = (answers.clone(), engine.clone(), req_of("turn2"));
@@ -4585,7 +4584,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "gate never released");
                     (200, br#"{"text":"leader stopped follower lives","model":"qwen","fallback_used":false}"#.to_vec())
                 } else {
@@ -4622,7 +4621,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*gate;
                 let st = lock.lock().unwrap();
-                let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+                let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
                 assert!(st.0, "leader never hit server");
             }
             let (a2, e2, r2) = (answers.clone(), engine.clone(), req_of("turn2"));
@@ -4664,7 +4663,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "gate never released");
                     (200, br#"{"text":"kept on frame cancel","model":"qwen","fallback_used":false}"#.to_vec())
                 } else {
@@ -4698,7 +4697,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*gate;
                 let st = lock.lock().unwrap();
-                let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+                let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
                 assert!(st.0);
             }
             answers.answer_request(&engine, 32, &codepuppy_engine::SidecarInbound::CloudCallCancelled { request: 32 });
@@ -4872,7 +4871,7 @@ pub(super) mod tests {
                 let mut st = lock.lock().unwrap();
                 st.0 = true;
                 cv.notify_all();
-                let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                 assert!(next.1, "gate timed out");
                 (200, br#"{"text":"kept after engine exit","model":"qwen","fallback_used":false}"#.to_vec())
             } else {
@@ -4909,7 +4908,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*gate;
             let st = lock.lock().unwrap();
-            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
             assert!(st.0, "POST never reached server");
         }
         // Engine 1 exits BEFORE the 200 OK arrives -> answer cannot be handed over to Engine 1!
@@ -5005,7 +5004,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*gate;
             let st = lock.lock().unwrap();
-            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
             assert!(st.0, "A never hit server");
         }
         let pending_runs = || match live_store.read(CloudStateFile::PendingRuns).unwrap() {
@@ -5277,7 +5276,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "precommit write gate timed out");
                 }
                 codepuppy_cloud::CloudStoragePorts::write(self.inner.as_ref(), file, bytes)
@@ -5332,7 +5331,7 @@ pub(super) mod tests {
             {
                 let (lock, cv) = &*gate;
                 let st = lock.lock().unwrap();
-                let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+                let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
                 assert!(st.0, "{tool:?}: never entered precommit write");
             }
             // Cancel frame arrives WHILE pre-commit storage write is blocked, BEFORE first send!
@@ -5349,8 +5348,9 @@ pub(super) mod tests {
         }
     }
 
+    #[track_caller]
     fn settle_customization_window(rt: &mut codepuppy_ui::host::Runtime<crate::WindowShell>) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + COMES_WITHIN;
         for _ in 0..2 {
             loop {
                 rt.state.flush_background();
@@ -5635,7 +5635,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "image gate timed out");
                 }
                 (200, generated(&png_digest()))
@@ -5647,7 +5647,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "vision gate timed out");
                 }
                 (200, br#"{"text":"orphaned paid vision answer","model":"qwen","fallback_used":false}"#.to_vec())
@@ -5689,7 +5689,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*img_gate;
             let st = lock.lock().unwrap();
-            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
             assert!(st.0);
         }
         answers1.answer_request(&engine1, 601, &codepuppy_engine::SidecarInbound::CloudCallCancelled { request: 601 });
@@ -5722,7 +5722,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*vis_gate;
             let st = lock.lock().unwrap();
-            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
             assert!(st.0);
         }
         answers1.engine_broke(
@@ -5807,11 +5807,14 @@ pub(super) mod tests {
         assert_eq!(remaining_sync, 0, "putting them aside removes the undelivered paid rows from the ledger");
     }
 
+    /// Lets the window go on until nothing is on its way, or something came `max_absorptions` times: what is tried
+    /// again without end shows by how often it comes, and not by how long it takes.
+    #[track_caller]
     fn settle_window_bounded(
         rt: &mut codepuppy_ui::host::Runtime<crate::WindowShell>,
         max_absorptions: usize,
     ) -> usize {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + COMES_WITHIN;
         let mut absorptions = 0;
         loop {
             rt.invalidate();
@@ -5832,8 +5835,9 @@ pub(super) mod tests {
                     break;
                 }
             }
-            assert!(std::time::Instant::now() < deadline, "bounded window settle timed out");
-            std::thread::yield_now();
+            let pending = rt.state.host().pending_background_jobs();
+            assert!(std::time::Instant::now() < deadline, "{pending} still on their way after {absorptions} came");
+            std::thread::sleep(Duration::from_millis(5));
         }
         absorptions
     }
@@ -6071,7 +6075,7 @@ pub(super) mod tests {
                     let mut st = lock.lock().unwrap();
                     st.0 = true;
                     cv.notify_all();
-                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    let (next, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.1).unwrap();
                     assert!(next.1, "engine artifact download gate timed out");
                 }
                 return (200, PNG.to_vec());
@@ -6104,7 +6108,7 @@ pub(super) mod tests {
         {
             let (lock, cv) = &*dl_gate;
             let st = lock.lock().unwrap();
-            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            let (st, _) = cv.wait_timeout_while(st, COMES_WITHIN, |s| !s.0).unwrap();
             assert!(st.0, "engine never entered artifact download");
         }
 

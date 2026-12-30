@@ -45,6 +45,7 @@ use super::approval_desk::{SidecarWrites, WriteFence};
 use super::cloud::{EngineCloudCall, EngineVideoAnswer};
 use super::customization::ExtensionsRestore;
 use super::extensions_host::{ConnectorLaunch, PackageCredential, PackageCredentials};
+use super::settings_writer::DesktopCapabilities;
 use super::workspace::ConnectorAppsPort;
 use super::*;
 use crate::composition::PlatformWriteHardening;
@@ -426,6 +427,8 @@ pub struct SidecarAnswers {
     delegated: Arc<dyn DelegatedAnswers>,
     /// It keeps the engine, which keeps this.
     connector_apps: Option<Weak<dyn ConnectorAppsPort>>,
+    /// The user's own configuration, where the host has one.
+    configuration: Option<Arc<DesktopCapabilities>>,
 }
 
 impl SidecarAnswers {
@@ -449,10 +452,7 @@ impl SidecarAnswers {
             return None;
         }
         if let Some(host) = self.packages.host.upgrade() {
-            let plan = host.lock().unwrap_or_else(PoisonError::into_inner).plan_secret_opens();
-            if let Some(plan) = plan {
-                host.lock().unwrap_or_else(PoisonError::into_inner).apply_secret_opens(plan.run());
-            }
+            ExtensionsHost::open_secrets(&host);
             let view = host.lock().unwrap_or_else(PoisonError::into_inner).view();
             (!view.is_unreadable && !view.key_store_unavailable).then_some(())?;
         }
@@ -486,6 +486,22 @@ impl SidecarAnswers {
     /// on the UI thread.
     pub fn builtin_config(&self, admitted: &AdmittedAnswer) -> Map<String, Value> {
         self.extensions(admitted, |host| host.builtin().engine_config()).unwrap_or_default()
+    }
+
+    /// Has the packages give up the names the user took in their own configuration since the host read that last. For an
+    /// engine that is about to read it as it starts: it would have a connector of theirs and one of a package by the same
+    /// name. Returns whether it may read it. While a name has yet to change hands it starts with what the others have, and
+    /// hears of the rest with them. Reads the disk, so never on the UI thread.
+    pub fn settle_names(&self, admitted: &AdmittedAnswer) -> bool {
+        let read = self.configuration.as_ref().and_then(|file| file.read_document().ok());
+        let written = read.filter(|read| read.is_usable).map(|read| read.written.connectors_on());
+        let (at, mut is_settled) = (self.clock.now_utc(), true);
+        self.take_in(admitted, |host| {
+            let are_others = written.is_some_and(|written| host.follow_configuration(written, at));
+            is_settled = !host.is_name_due();
+            are_others
+        });
+        is_settled
     }
 
     /// See [`ExtensionsHost::tell_nothing_installed`].
@@ -895,6 +911,7 @@ impl HostCore {
             diagnostics: Arc::clone(&self.kernel.diagnostics),
             delegated: Arc::new(domains),
             connector_apps: self.workspace.connector_apps().map(Arc::downgrade),
+            configuration: self.settings.capabilities(),
         }
     }
 

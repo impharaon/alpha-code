@@ -375,6 +375,7 @@ fn a_sign_out_that_hangs_holds_up_nobody_but_the_one_who_is_to_have_the_name() {
     assert_eq!((theirs(&rt), state(&rt, &key)), ([Some(Works::Loading); 2], stood));
     assert_eq!(in_the_ledger(&desk, std::slice::from_ref(&key)), names(["supabase"]));
     assert!(desk.launcher.is_configured_anew.load(Ordering::SeqCst), "the engine is told of it");
+    assert!(!may_start_with_it(&rt), "one that starts now would have two of that name");
 
     goes_on.send(()).unwrap();
     until(&mut rt, "it keeps the name", |_| in_the_ledger(&desk, std::slice::from_ref(&key)) != names(["supabase"]));
@@ -383,6 +384,35 @@ fn a_sign_out_that_hangs_holds_up_nobody_but_the_one_who_is_to_have_the_name() {
     assert_eq!((error(&rt), state(&rt, &key)), (None, waits));
     assert_eq!(accounts(&desk), [ConnectionState::Disconnected]);
     assert!(!desk.launcher.is_configured_anew.load(Ordering::SeqCst), "the engine has what they wrote");
+    assert!(may_start_with_it(&rt));
+}
+
+/// Whether an engine that starts now may read what the user wrote.
+fn may_start_with_it(rt: &Runtime<WindowShell>) -> bool {
+    let answers = host(rt).sidecar_answers();
+    answers.settle_names(&answers.admit().unwrap())
+}
+
+/// The user is still in the program they wrote a connector with, under the name of the extension's, and an engine starts:
+/// the window has read nothing of that yet. Once the engine reads it, the list of the packages it reads beside it has the
+/// other name already, and the engine that runs is asked to load what they wrote. The page follows by itself.
+#[test]
+fn an_engine_that_starts_finds_it_settled_whose_the_names_are_that_the_user_wrote() {
+    let desk = Desk::new("name-at-a-start");
+    let mut rt = desk.start();
+    let key = brings(&desk, &mut rt, "docs");
+    let extension = std::slice::from_ref(&key);
+    assert!(may_start_with_it(&rt));
+    assert_eq!(called(&desk, extension), [names(["docs"]), names(["docs"]), names(["docs"])], "nobody wrote anything");
+
+    desk.launcher.is_configured_anew.store(true, Ordering::SeqCst);
+    wrote(&desk, &["docs"]);
+    assert!(may_start_with_it(&rt));
+    let [ledger, list, _] = called(&desk, extension);
+    assert!(ledger == list && !ledger.contains("docs"), "{ledger:?} {list:?}");
+    assert!(!desk.launcher.is_configured_anew.load(Ordering::SeqCst), "the engine that runs is handed it");
+    assert_eq!(names([&is_called_otherwise(&desk, &mut rt, &key, "docs")]), ledger);
+    assert_eq!(error(&rt), None);
 }
 
 /// The user signs in to the connector `part` of `key`, past the page.
@@ -466,7 +496,9 @@ fn a_connector_the_user_typed_keeps_its_other_name_and_its_sign_in_as_it_is_save
     let typed = OwnConnector { name, address, is_remote: true, ..OwnConnector::default() };
     let own = typed.package(|_| Ok::<_, ()>(())).unwrap();
     let saves = |rt: &Runtime<WindowShell>| {
-        let add = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.add_own(&own, clock.now_utc());
+        let add = |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+            host.add_own(&own, SealedSecrets::default(), clock.now_utc())
+        };
         assert_eq!(host(rt).core.borrow_mut().extensions_inline(add), Ok(true));
     };
     saves(&rt);

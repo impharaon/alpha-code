@@ -371,7 +371,7 @@ impl HostCore {
             let (is_kept, failed) = kept.map_or_else(|failed| (false, Some(failed)), |is_kept| (is_kept, None));
             let kept = is_kept.then(|| of.question(&host));
             Box::new(move |own: &mut Own<'_, ExtensionsScope>, _, effects: &mut Effects| {
-                own.show(look);
+                own.changed(look, effects);
                 project_answered(own, &of.folder, kept.as_ref());
                 match (kept, said(answer).filter(|_| is_asked)) {
                     (Some(Ok(None)), Some(said)) => effects.raise(ShellEffect::Say(window, said)),

@@ -19,8 +19,8 @@ use serde_json::Value;
 #[cfg(test)]
 use super::CommitHooks;
 use super::{
-    Cleanup, CommittedTx, DesiredState, LedgerScope, Materialization, PackageConfig, PackageInstall, PackagesDb,
-    PackagesDbError, TxOp, remove_tree,
+    Cleanup, CommittedTx, DesiredState, LedgerScope, Materialization, PackageInstall, PackagesDb, PackagesDbError,
+    SealedConfig, TxOp, remove_tree,
 };
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
 use crate::runtime_snapshot::{ExtensionRuntimeSnapshotV1, RuntimeEntry, RuntimeScope};
@@ -300,7 +300,7 @@ impl PackagesDb {
         &self,
         install: &PackageInstall,
         trees: &[PackageTree<'_>],
-        config: Option<&PackageConfig>,
+        config: Option<&SealedConfig>,
         make_executable: impl FnMut(&Path) -> io::Result<()>,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackageCommitError> {
@@ -320,7 +320,7 @@ impl PackagesDb {
         &self,
         install: &PackageInstall,
         trees: &[PackageTree<'_>],
-        config: Option<&PackageConfig>,
+        config: Option<&SealedConfig>,
         make_executable: impl FnMut(&Path) -> io::Result<()>,
         at: UtcTimestamp,
         hooks: CommitHooks<'_>,
@@ -332,7 +332,7 @@ impl PackagesDb {
         &self,
         install: &PackageInstall,
         trees: &[PackageTree<'_>],
-        config: Option<&PackageConfig>,
+        config: Option<&SealedConfig>,
         mut make_executable: impl FnMut(&Path) -> io::Result<()>,
         at: UtcTimestamp,
         #[cfg(test)] hooks: Option<CommitHooks<'_>>,

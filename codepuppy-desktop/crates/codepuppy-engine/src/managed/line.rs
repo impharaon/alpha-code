@@ -1,7 +1,8 @@
 //! What is done for the engines beside whoever reads their pipes, and what their host takes in of what they say.
 //!
 //! Nothing of it is refused because others are at work: it waits its turn, and ends only with its engine or the host. No
-//! more is done at once than there are places, and no more waits than the engines themselves have open.
+//! more is done at once than there are places, and no more waits than the engines themselves have open. What may take
+//! minutes never has all the places: an engine gives up a question within seconds that waits behind that.
 
 use std::collections::{HashSet, VecDeque};
 use std::mem;
@@ -68,6 +69,28 @@ struct Waiting<Q, H> {
     /// The engine it is of; `None` for what is said of all of them.
     of: Option<EngineGeneration>,
     turn: Turn<Q, H>,
+    takes_minutes: bool,
+}
+
+/// What somebody is at, as far as something waits for the end of it.
+#[derive(Clone, Copy, Default)]
+enum Does {
+    /// Nothing, or what is over soon.
+    #[default]
+    Soon,
+    /// What may take minutes.
+    Minutes,
+    /// Takes in a word of this engine, or of all of them.
+    Hears(Option<EngineGeneration>),
+}
+
+/// How many may be at work at once.
+#[derive(Clone, Copy)]
+struct Places {
+    /// At what may take minutes.
+    most: usize,
+    /// Beside those, at anything else.
+    more: usize,
 }
 
 struct State<Q, H> {
@@ -76,26 +99,40 @@ struct State<Q, H> {
     heard: HashSet<Option<EngineGeneration>>,
     /// How many are at it or were called for it.
     at_work: usize,
+    /// How many of them are at what may take minutes.
+    for_minutes: usize,
 }
 
 impl<Q, H> State<Q, H> {
     /// Where the oldest stands whose turn it is.
-    fn next(&self) -> Option<usize> {
-        let is_next = |Waiting { of, turn }: &Waiting<Q, H>| matches!(turn, Turn::Asked(_)) || !self.heard.contains(of);
+    fn next(&self, places: Places) -> Option<usize> {
+        let is_next = |Waiting { of, turn, takes_minutes }: &Waiting<Q, H>| match turn {
+            Turn::Asked(_) => !takes_minutes || self.for_minutes < places.most,
+            Turn::Said(..) => !self.heard.contains(of),
+        };
         self.waiting.iter().position(is_next)
     }
 
     /// Whether somebody is to come, who counts from here on.
-    fn calls(&mut self, most: usize) -> bool {
-        let is_called = self.at_work < most && self.next().is_some();
+    fn calls(&mut self, places: Places) -> bool {
+        let is_called = self.at_work < places.most + places.more && self.next(places).is_some();
         self.at_work += usize::from(is_called);
         is_called
     }
 
-    fn leaves(&mut self, hears: Option<Option<EngineGeneration>>) {
-        if let Some(of) = hears {
-            self.heard.remove(&of);
+    /// What somebody was at is over.
+    fn is_over(&mut self, does: Does) {
+        match does {
+            Does::Soon => {}
+            Does::Minutes => self.for_minutes = self.for_minutes.saturating_sub(1),
+            Does::Hears(of) => {
+                self.heard.remove(&of);
+            }
         }
+    }
+
+    fn leaves(&mut self, does: Does) {
+        self.is_over(does);
         self.at_work = self.at_work.saturating_sub(1);
     }
 }
@@ -105,21 +142,38 @@ impl<Q, H> State<Q, H> {
 /// It begins no thread. Whoever puts something in is told whether somebody is to come for it, which is so unless there are
 /// as many as may be: each of them looks once more before leaving.
 pub struct Line<Q, H> {
-    most: usize,
+    places: Places,
     state: Mutex<State<Q, H>>,
 }
 
 impl<Q, H> Line<Q, H> {
     /// A line for which `most` are at work at once.
     pub fn new(most: usize) -> Self {
-        Self { most, state: Mutex::new(State { waiting: VecDeque::new(), heard: HashSet::new(), at_work: 0 }) }
+        let state = State { waiting: VecDeque::new(), heard: HashSet::new(), at_work: 0, for_minutes: 0 };
+        Self { places: Places { most, more: 0 }, state: Mutex::new(state) }
     }
 
-    /// The engine `by` waits for `asked`. Returns whether somebody is to come ([`Self::serve`]).
+    /// Beside those `more` are at work, but at nothing that [may take minutes](Self::asks_for_minutes).
+    #[must_use]
+    pub fn keeping(self, more: usize) -> Self {
+        Self { places: Places { more, ..self.places }, ..self }
+    }
+
+    /// The engine `by` waits for `asked`, for seconds. Returns whether somebody is to come ([`Self::serve`]).
     pub fn asks(&self, by: EngineGeneration, asked: Q) -> bool {
+        self.waits(by, asked, false)
+    }
+
+    /// The engine `by` waits for `asked` for as long as it takes, which may be minutes. Returns whether somebody is to come
+    /// ([`Self::serve`]).
+    pub fn asks_for_minutes(&self, by: EngineGeneration, asked: Q) -> bool {
+        self.waits(by, asked, true)
+    }
+
+    fn waits(&self, by: EngineGeneration, asked: Q, takes_minutes: bool) -> bool {
         let mut state = lock(&self.state);
-        state.waiting.push_back(Waiting { of: Some(by), turn: Turn::Asked(asked) });
-        state.calls(self.most)
+        state.waiting.push_back(Waiting { of: Some(by), turn: Turn::Asked(asked), takes_minutes });
+        state.calls(self.places)
     }
 
     /// The engine `by` said `word`, or it is said of all of them. What it says anew takes the turn of what was said before.
@@ -134,19 +188,19 @@ impl<Q, H> Line<Q, H> {
             let older = match older {
                 Some(waiting) => Some(mem::replace(&mut waiting.turn, Turn::Said(word, with))),
                 None => {
-                    state.waiting.push_back(Waiting { of: by, turn: Turn::Said(word, with) });
+                    state.waiting.push_back(Waiting { of: by, turn: Turn::Said(word, with), takes_minutes: false });
                     None
                 }
             };
             // Let go of only after the lock was.
-            (state.calls(self.most), older)
+            (state.calls(self.places), older)
         };
         is_called
     }
 
     /// Does what waits, the oldest first, for as long as there is something whose turn it is. For whoever was called.
     pub fn serve(&self, mut does: impl FnMut(Turn<Q, H>)) {
-        let mut place = Place { line: self, hears: None, is_left: false };
+        let mut place = Place { line: self, does: Does::Soon, is_left: false };
         while let Some(turn) = place.next() {
             does(turn);
         }
@@ -154,18 +208,18 @@ impl<Q, H> Line<Q, H> {
 
     /// Whether somebody is to come for what waits. Only where one who was called did not come, or broke off.
     pub fn calls(&self) -> bool {
-        lock(&self.state).calls(self.most)
+        lock(&self.state).calls(self.places)
     }
 
     /// One who was called does not come. What waits goes on waiting for the next.
     pub fn nobody_comes(&self) {
-        lock(&self.state).leaves(None);
+        lock(&self.state).leaves(Does::Soon);
     }
 
     /// The engine `gone` ended: takes out what it waits for and what is about nothing but itself.
     pub fn ended(&self, gone: EngineGeneration) -> Vec<Turn<Q, H>> {
         let mut state = lock(&self.state);
-        let ends = |Waiting { of, turn }: &Waiting<Q, H>| {
+        let ends = |Waiting { of, turn, .. }: &Waiting<Q, H>| {
             *of == Some(gone) && !matches!(turn, Turn::Said(word, _) if !word.ends_with_its_engine())
         };
         let (left, stays): (Vec<_>, Vec<_>) = mem::take(&mut state.waiting).into_iter().partition(ends);
@@ -177,8 +231,7 @@ impl<Q, H> Line<Q, H> {
 /// The place of one who came. It is given up also where what is done there breaks off.
 struct Place<'a, Q, H> {
     line: &'a Line<Q, H>,
-    /// Whose word is being taken in here.
-    hears: Option<Option<EngineGeneration>>,
+    does: Does,
     is_left: bool,
 }
 
@@ -186,17 +239,19 @@ impl<Q, H> Place<'_, Q, H> {
     /// The next one. Without any the place is given up in the same moment, so nothing comes in that nobody looks for.
     fn next(&mut self) -> Option<Turn<Q, H>> {
         let mut state = lock(&self.line.state);
-        if let Some(of) = self.hears.take() {
-            state.heard.remove(&of);
-        }
-        let Some(Waiting { of, turn }) = state.next().and_then(|at| state.waiting.remove(at)) else {
+        state.is_over(mem::take(&mut self.does));
+        let next = state.next(self.line.places).and_then(|at| state.waiting.remove(at));
+        let Some(Waiting { of, turn, takes_minutes }) = next else {
             self.is_left = true;
-            state.leaves(None);
+            state.leaves(Does::Soon);
             return None;
         };
         if matches!(turn, Turn::Said(..)) {
             state.heard.insert(of);
-            self.hears = Some(of);
+            self.does = Does::Hears(of);
+        } else if takes_minutes {
+            state.for_minutes += 1;
+            self.does = Does::Minutes;
         }
         Some(turn)
     }
@@ -205,7 +260,7 @@ impl<Q, H> Place<'_, Q, H> {
 impl<Q, H> Drop for Place<'_, Q, H> {
     fn drop(&mut self) {
         if !self.is_left {
-            lock(&self.line.state).leaves(self.hears.take());
+            lock(&self.line.state).leaves(mem::take(&mut self.does));
         }
     }
 }
@@ -262,6 +317,32 @@ mod tests {
         });
         assert_eq!(done.join(", "), "first, second, third, asked meanwhile");
         assert!(line.asks(ONE, "later") && !line.calls(), "the place is free again, and taken by who was called now");
+    }
+
+    /// Red where what takes minutes takes the last place too: the engine would have given up what it asked for seconds, and a
+    /// yes of the user would be about nothing.
+    #[test]
+    fn what_takes_minutes_keeps_nothing_waiting_that_is_asked_for_seconds() {
+        let line = Asks::new(1).keeping(1);
+        assert!(line.asks_for_minutes(ONE, "an image"));
+        let mut done = Vec::new();
+        line.serve(|turn| {
+            done.push(said(&turn));
+            if done.len() == 1 {
+                assert!(!line.asks_for_minutes(ONE, "a file"), "as many are at that as may be");
+                assert!(line.asks(OTHER, "leave"), "somebody comes for this one, past what waits before it");
+                assert_eq!(self::done(&line), "leave");
+                assert!(line.hears(Some(ONE), EngineWord::ChecksGoOn, ()));
+                assert_eq!(self::done(&line), "checks go on");
+            }
+        });
+        assert_eq!(done.join(", "), "an image, a file");
+
+        // Where one breaks off at that, the next is not one too few.
+        line.asks_for_minutes(ONE, "breaks");
+        assert!(catch_unwind(AssertUnwindSafe(|| line.serve(|turn| panic!("{}", said(&turn))))).is_err());
+        assert!(line.asks_for_minutes(ONE, "another image"));
+        assert_eq!(self::done(&line), "another image");
     }
 
     /// Red where two take in the words of one engine at once: a load that failed would count though the next one went well.

@@ -438,6 +438,14 @@ impl EngineConfigFiles {
         let _turn = lock(&self.turn);
         renew(self, layers)
     }
+
+    /// The same for an engine that starts before that is settled. What the user wrote does not count as written since then:
+    /// no other engine would have more of it in its place, and all of them are handed it once it is.
+    pub fn renew_for_start(&self, layers: &ConfigLayers) -> ProjectionOutcome {
+        let _turn = lock(&self.turn);
+        *lock(&self.projected) = Some(FileMark::of(&self.user_config));
+        renew(self, layers)
+    }
 }
 
 impl fmt::Debug for EngineConfigFiles {

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use codepuppy_contracts::primitives::UtcTimestamp;
 
-use self::line::{CarriedOut, Place, SignInLine};
+use self::line::{Asked, CarriedOut, Place, SignInLine};
 use crate::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal, Connections,
     ConnectorAuthorizerPort, ConnectorOf, SignedIn, signed_out,
@@ -85,7 +85,7 @@ impl ConnectorAccounts {
         let AuthorizationRequest { of, name, .. } = request.clone();
         let asked = AskedSignIn { of, name, turn: by.take_turn(), was_allowed: is_allowed };
         self.sign_ins.asked(asked.clone());
-        let place = self.line.stand((&request.of).into());
+        let place = self.stand(&request, false);
         PendingSignIn { by, place, asked, request }
     }
 
@@ -94,7 +94,11 @@ impl ConnectorAccounts {
         if self.sign_ins.end_those_of(&request.of) {
             by.take_turn();
         }
-        PendingSignOut { by, place: self.line.stand((&request.of).into()), request }
+        PendingSignOut { by, place: self.stand(&request, true), request }
+    }
+
+    fn stand(&self, request: &AuthorizationRequest, is_out: bool) -> Place {
+        self.line.stand(Asked { connector: (&request.of).into(), name: request.name.clone(), is_out })
     }
 
     /// Ends the sign-in that waits for the user as cancelled, and with it any that they finished and nobody booked yet.

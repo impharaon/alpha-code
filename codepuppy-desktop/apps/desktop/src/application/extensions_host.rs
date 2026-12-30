@@ -86,14 +86,14 @@ use codepuppy_extensions::connector_accounts::{
 };
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::local::{ConvertedLocal, FieldMatch, LocalFileRefusal};
-use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin};
+use codepuppy_extensions::conversion::{AcceptedConversion, ConversionNotice, ConversionRefusal, ConvertedPlugin};
 use codepuppy_extensions::definition::{ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, PackageDefinition};
 use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::foreign::{ExistingEntry, StoredToolFilter, inspect_stored_tool_filter};
 use codepuppy_extensions::foreign_import::{
     CommittedForeignPackage, FOREIGN_FINGERPRINT_OPTION, ForeignBatchItem, ForeignFailure, ForeignInstallDecision,
     ForeignInstallErrorKind, ForeignTargetScope, decide_foreign_install, plan_foreign_install_config,
-    project_existing_entries,
+    prepare_foreign_secrets, project_existing_entries,
 };
 use codepuppy_extensions::giving_way::{Named, give_way, names_beside};
 use codepuppy_extensions::governance::{
@@ -115,7 +115,7 @@ use codepuppy_extensions::preinstalled::is_own;
 use codepuppy_extensions::reach::ConnectorService;
 use codepuppy_extensions::recovery::{effective_quarantine, plan_startup_recovery, settle_left_over_attempts};
 pub use codepuppy_extensions::secrets::PackageCredential;
-use codepuppy_extensions::secrets::{CommittedSecrets, PackageSecretView, PackageSecrets, SecretOutcome};
+use codepuppy_extensions::secrets::{CommittedSecrets, PackageSecretView, PackageSecrets, SecretNeed, SecretOutcome};
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
 pub use codepuppy_extensions::skill_consent::AskedSkill;
 use codepuppy_extensions::skill_consent::{
@@ -130,7 +130,7 @@ use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
     TripReason, Unrecorded,
 };
-use codepuppy_extensions::to_install::{Fetched, Files, Here, PackageSource, PlaceRefusal, ToInstall};
+use codepuppy_extensions::to_install::{Fetched, Files, Here, Keys, PackageSource, PlaceRefusal, ToInstall};
 use codepuppy_extensions::written::{WrittenConnectors, WrittenState, WrittenWord};
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
 use codepuppy_platform::plugin_sources::{OutsideTerms, SystemSources};
@@ -144,8 +144,9 @@ pub use codepuppy_storage::packages_db::LedgerRecovery;
 use codepuppy_storage::packages_db::{
     CommittedLedgerRead, ComponentRecord, DesiredState, GrantRecord, HostCodeAttemptRecord, HostCodePhase,
     LedgerComponentKind, LedgerConsents, LedgerMarks, LedgerPackage, LedgerScope, LedgerStoreError, Materialization,
-    PackageCommitError, PackageConfig, PackageInstall, PackageKey, PackageTree, PackagesLedgerStore,
-    ProjectTrustRecord, PublishError, RecoveredLedger, SecretOpenPlan, TrustDecision, content_of, write_tree,
+    PackageCommitError, PackageInstall, PackageKey, PackageTree, PackagesLedgerStore, ProjectTrustRecord, PublishError,
+    RecoveredLedger, SealedConfig, SealedSecrets, SecretOpenPlan, SecretSealPlan, TrustDecision, content_of,
+    write_tree,
 };
 use codepuppy_storage::{
     EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding, PackagesDb,
@@ -165,6 +166,7 @@ mod project_trust;
 
 use self::connectors::LaunchedConnector;
 pub use self::connectors::{ConnectionTest, HeldConnector, TestOutcome};
+pub(super) use self::foreign_plugins::ForeignEntry;
 use crate::composition::PlatformWriteHardening;
 use crate::runtime::resource_registry::{DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
@@ -360,6 +362,8 @@ pub struct RequestedView {
 pub(super) struct ExtensionsLook {
     pub(super) number: u64,
     pub(super) view: ExtensionsView,
+    /// The key store of the system has yet to be asked for something of what is on ([`ExtensionsHost::open_secrets`]).
+    pub(super) is_sealed: bool,
 }
 
 /// A copy of the extensions state for reading: pages read it while a change may be running on the
@@ -873,6 +877,8 @@ pub struct PackageFetch {
     services: CustomizationServices,
     definition: Arc<PackageDefinition>,
     source: PackageSource,
+    /// The keys it is given, if it comes with any.
+    keys: Option<SecretSealPlan>,
     /// Where the trees of the packages and of their code are kept.
     packages: PathBuf,
     runtime: PathBuf,
@@ -883,6 +889,7 @@ pub struct PackageFetch {
 pub struct PackageFiles {
     definition: Arc<PackageDefinition>,
     fetched: Fetched,
+    secrets: SealedSecrets,
     order: InstallOrder,
 }
 
@@ -895,20 +902,25 @@ fn below(root: PathBuf) -> impl Fn(&str) -> Option<Vec<u8>> {
 }
 
 impl PackageFetch {
-    /// Runs off the frame and without the extensions host, however long it takes. Nothing it leaves behind is
-    /// installed: the ledger names it once it is committed, and sweeps it away otherwise.
+    /// Runs off the frame and without the extensions host, however long the service or the key store of the system
+    /// takes. Nothing it leaves behind is installed: the ledger names it once it is committed, and sweeps it away
+    /// otherwise.
     pub fn run(self) -> Result<PackageFiles, CustomizationError> {
-        let Self { services, definition, source, packages, runtime, order } = self;
+        let Self { services, definition, source, keys, packages, runtime, order } = self;
         let here = below(packages.join(definition.content.digest().to_hex()));
         let get = |url: &str, within, most| download(services.http.as_ref(), url, within, most);
-        let fetched = match source.fetch(&definition, here, &get, (services.code_tools.as_deref(), services.mirrors)) {
-            Ok(fetched) => fetched,
+        let fetched = source.fetch(&definition, here, &get, (services.code_tools.as_deref(), services.mirrors));
+        let sealed = |fetched| -> Result<_, CustomizationError> {
+            Ok((fetched, keys.map(SecretSealPlan::run).transpose()?.unwrap_or_default()))
+        };
+        let (fetched, secrets) = match fetched.and_then(sealed) {
+            Ok(package) => package,
             Err(error) => {
                 order.answer.failed(error.clone());
                 return Err(error);
             }
         };
-        let package = PackageFiles { definition, fetched, order };
+        let package = PackageFiles { definition, fetched, secrets, order };
         // The commit finds them there. It puts back what a sweep took meanwhile, and says so if it cannot.
         package
             .trees(&packages, &runtime)
@@ -935,6 +947,40 @@ impl PackageFiles {
         });
         [own].into_iter().chain(code).collect()
     }
+}
+
+/// What the user typed for the settings of a package, as it was read for the version that was installed then.
+pub struct TypedOptions<S> {
+    key: PackageKey,
+    version: Option<Sha256Digest>,
+    options: BTreeMap<String, String>,
+    secrets: S,
+}
+
+impl TypedOptions<SecretSealPlan> {
+    /// Whether none of it is a credential, so that nobody is asked for a key.
+    pub fn is_plain(&self) -> bool {
+        self.secrets.is_empty()
+    }
+
+    /// Seals the credentials among it. The key store of the system may ask the user: never from a frame, nor with the
+    /// extensions host.
+    pub fn seal(self) -> Result<TypedOptions<SealedSecrets>, CustomizationError> {
+        let Self { key, version, options, secrets } = self;
+        Ok(TypedOptions { key, version, options, secrets: secrets.run()? })
+    }
+}
+
+/// What the part `item` of another tool is here, and what it is installed as.
+fn taken_over(
+    item: &ForeignBatchItem,
+) -> Result<(AcceptedConversion, &ForeignTargetScope, PackageKey), ForeignFailure> {
+    let target = item.target_scope.as_ref().map_err(|failure| *failure)?;
+    let plugin = item.plugin.as_ref().map_err(|failure| *failure)?.clone();
+    let accepted = plugin.accept().map_err(|_| ForeignFailure::InvalidDefinition)?;
+    accepted.definition.check_names().map_err(|_| ForeignFailure::InvalidDefinition)?;
+    let key = PackageKey { id: accepted.definition.id.clone(), scope: target.install_scope() };
+    Ok((accepted, target, key))
 }
 
 fn foreign_failure_of(error: CustomizationError) -> ForeignFailure {
@@ -1082,6 +1128,11 @@ pub struct ExtensionsHost {
     searches: Searches,
     /// How often [`Self::look`] was asked.
     looks: u64,
+    /// Held by whoever waits for the key store of the system, which may ask the user: one at a time does.
+    asks: Arc<Mutex<()>>,
+    /// The ledger was opened with something sealed, and nobody has asked for that yet: what comes on with the first
+    /// answer was on from the start.
+    opens_with_start: bool,
 }
 
 /// Committed package rows, the trust decisions of their projects and the runtime snapshot the
@@ -1280,6 +1331,8 @@ impl ExtensionsHost {
             committed: Committed::default(),
             not_preinstalled: Known::default(),
             searches: Searches::default(),
+            asks: Arc::default(),
+            opens_with_start: false,
         };
         if let Some(recovered) = host.store.recover(now, true, TRUST_PROMPT_VERSION) {
             host.apply_recovered(recovered, now, true);
@@ -1318,16 +1371,45 @@ impl ExtensionsHost {
         Ok(Committed { packages, trust, host_code_granted, connections, snapshot: Some(snapshot), secrets, builtin })
     }
 
-    /// Prepares a lock-free batch for any enabled package credentials that still need opening.
-    pub(super) fn plan_secret_opens(&self) -> Option<SecretOpenPlan> {
+    /// Has the key store of the system open what is sealed of the packages that are on. It may ask the user, so `host`
+    /// is nobody's meanwhile, and no two ask at once: whoever comes second finds what the first was told. An answer
+    /// counts for what it was asked about, so what was committed or switched on since is asked for anew. Never from a
+    /// frame, nor from work that others wait for.
+    pub(super) fn open_secrets(host: &Mutex<Self>) {
+        let asks = Arc::clone(&lock(host).asks);
+        let _asks = lock(&asks);
+        let mut due = lock(host).sealed(PackageSecrets::plan);
+        while let Some(plan) = due {
+            let answer = plan.run();
+            let mut host = lock(host);
+            host.take_opened(answer);
+            due = host.sealed(PackageSecrets::plan_unasked);
+        }
+    }
+
+    /// Prepares what is `due` of the sealed credentials for whoever asks for them without this host.
+    fn sealed(&self, due: impl FnOnce(&PackageSecrets) -> Vec<SecretNeed>) -> Option<SecretOpenPlan> {
         let Ok(Some(db)) = self.store.existing() else { return None };
-        let items = self.committed.secrets.plan();
+        let items = due(&self.committed.secrets);
         (!items.is_empty()).then(|| db.secret_open_plan(items))
     }
 
-    /// Applies the results of a [`SecretOpenPlan`] run outside the host lock.
-    pub(super) fn apply_secret_opens(&mut self, outcome: SecretOutcome) {
-        self.committed.secrets.settle(outcome);
+    fn take_opened(&mut self, answer: SecretOutcome) {
+        let untold = self.turns.turned().to_vec();
+        self.committed.secrets.settle(answer);
+        self.note_turned();
+        // What is on from the start is no change, and an engine that comes later goes by what is on then.
+        if std::mem::take(&mut self.opens_with_start) && self.present().is_none() {
+            self.turns.only(&untold);
+        }
+    }
+
+    /// The credentials `given` to the package `key` are open once they are committed: the user entered them just now, so
+    /// nobody asks the key store for them again.
+    fn open_given(&mut self, key: &PackageKey, given: &SealedSecrets) {
+        let Some(package) = self.committed.runtime(key).filter(|_| !given.is_empty()) else { return };
+        let opened = given.opened(&package.secret_refs);
+        self.committed.secrets.settle(opened);
         self.note_turned();
     }
 
@@ -1477,7 +1559,7 @@ impl ExtensionsHost {
         let are_others = self.now_written(written, &starts);
         self.leave_to_the_user(&were_on, &starts);
         self.make_room(at);
-        if self.written.due().is_some() {
+        if self.is_name_due() {
             return are_others;
         }
         // What was noted while one was due. What could not be published yet is loaded once it is.
@@ -1493,10 +1575,14 @@ impl ExtensionsHost {
         are_others
     }
 
-    /// From when the user's own configuration counts as it is stored. While a name in it has yet to change hands no engine
-    /// was handed it.
+    /// Whether a name in what the user wrote has yet to change hands. No engine is handed any of it before.
+    pub const fn is_name_due(&self) -> bool {
+        self.written.due().is_some()
+    }
+
+    /// From when the user's own configuration counts as it is stored.
     const fn in_effect(&self) -> InEffect {
-        if self.written.due().is_some() { InEffect::OnceIdle } else { self.configuration.in_effect() }
+        if self.is_name_due() { InEffect::OnceIdle } else { self.configuration.in_effect() }
     }
 
     /// How far the engine that runs works by the user's own configuration as it is stored: nothing is to be said of that
@@ -1751,9 +1837,7 @@ impl ExtensionsHost {
         let begun = left_attempts.iter().map(HostCodeAttemptRecord::begun).collect();
         let disposition = plan_startup_recovery(startup, quarantined, begun);
         if disposition.publish_snapshot {
-            if let Some(plan) = self.plan_secret_opens() {
-                self.apply_secret_opens(plan.run());
-            }
+            self.opens_with_start = self.sealed(PackageSecrets::plan).is_some();
             self.supervisor = std::mem::take(&mut self.supervisor).with_quarantines(disposition.restore_quarantines);
             self.behind = self.publish(now).err();
         }
@@ -1809,7 +1893,8 @@ impl ExtensionsHost {
     /// another order than they were taken in.
     pub(super) fn look(&mut self) -> ExtensionsLook {
         self.looks += 1;
-        ExtensionsLook { number: self.looks, view: self.view() }
+        let is_sealed = self.sealed(PackageSecrets::plan).is_some();
+        ExtensionsLook { number: self.looks, view: self.view(), is_sealed }
     }
 
     /// A copy of the committed packages and their states for reading.
@@ -1928,7 +2013,7 @@ impl ExtensionsHost {
         &mut self,
         install: &PackageInstall,
         trees: &[PackageTree<'_>],
-        config: Option<&PackageConfig>,
+        config: Option<&SealedConfig>,
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
@@ -1952,7 +2037,9 @@ impl ExtensionsHost {
         )?;
         // The new rows carry no trip: the replaced version's quarantine no longer applies.
         self.supervisor.package_upgraded(&key);
-        self.settle(at)
+        self.settle(at)?;
+        config.iter().for_each(|config| self.open_given(&key, &config.secrets));
+        Ok(())
     }
 
     /// Switches a package on or off. The extensions domain decides the command against the
@@ -1994,31 +2081,57 @@ impl ExtensionsHost {
         self.settle(at)
     }
 
-    /// Saves what the user `typed` for the settings of a package, by the key of each: all of it or, when
-    /// one does not fit, none. A connector of the package starts again with it.
-    pub fn save_options(
+    /// Reads what the user `typed` for the settings of a package, by the key of each: all of it or, when
+    /// one does not fit, none. It is [sealed](TypedOptions::seal) without this host before it is
+    /// [saved](Self::save_options).
+    pub fn read_options(
         &mut self,
         key: &PackageKey,
         typed: &BTreeMap<String, Redacted<String>>,
         at: UtcTimestamp,
-    ) -> Result<(), CustomizationError> {
+    ) -> Result<TypedOptions<SecretSealPlan>, CustomizationError> {
         self.observe(at);
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let offered = settings(package.option_defs.as_ref(), &package.secrets);
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
         let (options, secrets) = entered.saved_over(&package.options);
-        self.save_config(key, &PackageConfig { options, secrets }, at)
+        let version = self.version_of(key);
+        let secrets = self.db(at)?.secret_seal_plan(key.clone(), secrets);
+        Ok(TypedOptions { key: key.clone(), version, options, secrets })
+    }
+
+    /// Saves what was `typed` for a package. A connector of the package starts again with it. Returns `false`, and saves
+    /// nothing, where that is another version by now than it was read for: it is to be read for that one.
+    pub fn save_options(
+        &mut self,
+        typed: TypedOptions<SealedSecrets>,
+        at: UtcTimestamp,
+    ) -> Result<bool, CustomizationError> {
+        self.observe(at);
+        let TypedOptions { key, version, options, secrets } = typed;
+        if self.version_of(&key) != version {
+            return Ok(false);
+        }
+        self.save_config(&key, &SealedConfig { options, secrets }, at)?;
+        Ok(true)
+    }
+
+    /// What is installed as `key`, if anything is.
+    fn version_of(&self, key: &PackageKey) -> Option<Sha256Digest> {
+        self.committed.packages.iter().find(|row| row.key == *key).map(|row| row.manifest_digest)
     }
 
     fn save_config(
         &mut self,
         key: &PackageKey,
-        config: &PackageConfig,
+        config: &SealedConfig,
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.save_loads(at);
-        self.db(at)?.save_package_config(key, config, at)?;
-        self.settle(at)
+        self.db(at)?.save_sealed_config(key, config, at)?;
+        self.settle(at)?;
+        self.open_given(key, &config.secrets);
+        Ok(())
     }
 
     /// Ends every sign-in with a connector that is not recorded yet. Returns the number of this turn of them.
@@ -2140,11 +2253,13 @@ impl ExtensionsHost {
         // Whoever was told of a skill counts on what changes about it after that.
         self.skills = std::mem::take(&mut previous.skills);
         self.credentials = Arc::clone(&previous.credentials);
+        self.asks = Arc::clone(&previous.asks);
         // An engine that began while nothing could be read has nothing of what can be read now, and hears of it as of
         // any change. A start is none: no engine is there before it has read the ledger.
         if previous.is_unreadable() {
             self.turns = std::mem::take(&mut previous.turns);
             self.note_change(&previous.committed);
+            self.opens_with_start = false;
         }
         self.note_turned();
         // What could not be published yet is loaded once it is.
@@ -2363,18 +2478,15 @@ impl ExtensionsHost {
     ) -> Result<InstallStep, CustomizationError> {
         let PendingConsent { package: ToInstall { definition, source, .. }, scope } = agreed;
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
-        if self.decide_now(&definition, scope.project_path(), consent, false)? == InstallDecision::IsThere {
-            // A key that is another one by now changes nothing else about it.
-            if let PackageSource::Import(_, keys) = source
-                && !keys.is_empty()
-            {
-                self.save_config(&key, &PackageConfig { options: BTreeMap::new(), secrets: keys }, self.last_seen)?;
-            }
+        let decision = self.decide_now(&definition, scope.project_path(), consent, false)?;
+        let keys = source.keys();
+        // The keys an import comes with may be others by now: they have yet to be sealed, like those of a new one.
+        if decision == InstallDecision::IsThere && keys.is_empty() {
             answer.installed();
             return Ok(InstallStep::IsThere);
         }
         // The ledger is there before any file is: its next recovery clears what an end in between leaves.
-        self.db(self.last_seen)?;
+        let keys = self.db(self.last_seen)?.secret_seal_plan(key.clone(), keys);
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let removals = self.removals.stamp(&key);
         self.installs.begin(InstallSubject::of(&definition, scope.project_path()), account, &answer);
@@ -2382,6 +2494,7 @@ impl ExtensionsHost {
             services: self.services.clone(),
             definition,
             source,
+            keys: Some(keys),
             packages: roots.packages.clone(),
             runtime: roots.runtime.clone(),
             order: InstallOrder { scope, consent, removals, account: Some(account), answer },
@@ -2567,7 +2680,9 @@ impl ExtensionsHost {
 
     /// Returns whether the package is installed now.
     fn commit_files(&mut self, package: &PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
-        let PackageFiles { definition, fetched: Fetched { set, keys, code, .. }, order } = package;
+        let PackageFiles { definition, fetched: Fetched { set, code, .. }, secrets, order } = package;
+        let config = SealedConfig { options: BTreeMap::new(), secrets: secrets.clone() };
+        let config = Some(&config).filter(|config| !config.secrets.is_empty());
         let InstallOrder { scope, consent, removals, account, .. } = order;
         if account.is_some_and(|owner| !self.installs.is_here(owner)) {
             return Ok(false);
@@ -2583,7 +2698,11 @@ impl ExtensionsHost {
         let removed_since = self.removals.removed_since(&key, *removals);
         // A deny-list may have arrived while the files were on their way.
         match self.decide_now(definition, scope.project_path(), *consent, removed_since)? {
-            InstallDecision::IsThere => return Ok(true),
+            InstallDecision::IsThere => {
+                // A key that is another one by now changes nothing else about it.
+                config.map_or(Ok(()), |config| self.save_config(&key, config, at))?;
+                return Ok(true);
+            }
             InstallDecision::Removed => return Ok(false),
             _ => {}
         }
@@ -2619,8 +2738,7 @@ impl ExtensionsHost {
         };
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let trees = package.trees(&roots.packages, &roots.runtime);
-        let config = PackageConfig { options: BTreeMap::new(), secrets: keys.clone() };
-        self.install_with(&install, &trees, Some(&config).filter(|config| !config.secrets.is_empty()), at)?;
+        self.install_with(&install, &trees, config, at)?;
         Ok(true)
     }
 
@@ -2670,33 +2788,45 @@ impl ExtensionsHost {
         project_existing_entries(&projected)
     }
 
+    fn decide_foreign(
+        &self,
+        item: &ForeignBatchItem,
+        target: &ForeignTargetScope,
+        key: &PackageKey,
+    ) -> ForeignInstallDecision {
+        let existing = self.existing_foreign_entries(target.project_id());
+        let removed_since = self.removals.removed_since(key, item.removal_stamp);
+        decide_foreign_install(&existing, target.foreign_scope(), &key.id, item.content_fingerprint, removed_since)
+    }
+
+    /// The credentials the part `item` of another tool comes with, to be sealed without this host before it is
+    /// [installed](Self::install_foreign). None where it is not to be installed.
+    fn keys_of_foreign(&mut self, item: &ForeignBatchItem, at: UtcTimestamp) -> Result<SecretSealPlan, ForeignFailure> {
+        self.observe(at);
+        let (_, target, key) = taken_over(item)?;
+        let keys = match self.decide_foreign(item, target, &key) {
+            ForeignInstallDecision::Commit => prepare_foreign_secrets(&item.extracted)
+                .map_err(|_| ForeignFailure::from_install_error(ForeignInstallErrorKind::SettingRefusal))?,
+            ForeignInstallDecision::AlreadyCommitted | ForeignInstallDecision::RemovedSinceAsked => Keys::new(),
+        };
+        Ok(self.db(at).map_err(foreign_failure_of)?.secret_seal_plan(key, keys))
+    }
+
     /// Installs (or updates) one converted foreign entry, its sealed credentials, and its package
     /// tool limits (`FOREIGN_TOOL_FILTER_OPTION`) through the single ordinary `install_with`
     /// transaction, delegating desired-state, option/secret planning, and failure classification
-    /// to `codepuppy_extensions::foreign_import`.
+    /// to `codepuppy_extensions::foreign_import`. `secrets` are its [keys](Self::keys_of_foreign).
     pub(super) fn install_foreign(
         &mut self,
         item: &ForeignBatchItem,
+        secrets: SealedSecrets,
         at: UtcTimestamp,
     ) -> Result<bool, ForeignFailure> {
-        let target = item.target_scope.as_ref().map_err(|failure| *failure)?;
-        let plugin = item.plugin.as_ref().map_err(|failure| *failure)?.clone();
         self.observe(at);
-        let accepted = plugin.accept().map_err(|_| ForeignFailure::InvalidDefinition)?;
-        accepted.definition.check_names().map_err(|_| ForeignFailure::InvalidDefinition)?;
-        let definition = &accepted.definition;
-        let key = PackageKey { id: definition.id.clone(), scope: target.install_scope() };
+        let (accepted, target, key) = taken_over(item)?;
         let was_published = self.is_published(&key);
         self.settle(at).ok();
-        let existing = self.existing_foreign_entries(target.project_id());
-        let removed_since = self.removals.removed_since(&key, item.removal_stamp);
-        match decide_foreign_install(
-            &existing,
-            target.foreign_scope(),
-            &key.id,
-            item.content_fingerprint,
-            removed_since,
-        ) {
+        match self.decide_foreign(item, target, &key) {
             ForeignInstallDecision::AlreadyCommitted => return Ok(!was_published),
             ForeignInstallDecision::RemovedSinceAsked => return Err(ForeignFailure::Removed),
             ForeignInstallDecision::Commit => {}
@@ -2713,26 +2843,44 @@ impl ExtensionsHost {
             item.content_fingerprint,
         )
         .map_err(|_| ForeignFailure::from_install_error(ForeignInstallErrorKind::SettingRefusal))?;
-        let config = (!plan.secrets.is_empty() || !plan.options.is_empty())
-            .then_some(PackageConfig { options: plan.options, secrets: plan.secrets });
+        // It was to stay as it is when its keys were asked for, and is another by now.
+        if !plan.secrets.keys().eq(secrets.ids()) {
+            return Err(ForeignFailure::Changed);
+        }
+        let config = (!secrets.is_empty() || !plan.options.is_empty())
+            .then_some(SealedConfig { options: plan.options, secrets });
         let scope = match target {
             ForeignTargetScope::User => LedgerScope::Global,
             ForeignTargetScope::Project { project, path } => {
                 LedgerScope::Project { project: project.clone(), path: path.clone() }
             }
         };
-        self.put(definition, &accepted.files, scope, plan.enabled, config.as_ref(), at).map_err(foreign_failure_of)?;
+        self.put(&accepted.definition, &accepted.files, scope, plan.enabled, config.as_ref(), at)
+            .map_err(foreign_failure_of)?;
         Ok(true)
     }
 
+    /// The keys of the connector the user typed, to be sealed without this host before it is [added](Self::add_own).
+    pub fn keys_of_own(&mut self, own: &OwnPackage, at: UtcTimestamp) -> Result<SecretSealPlan, CustomizationError> {
+        self.observe(at);
+        let key = PackageKey { id: own.definition.id.clone(), scope: InstallScope::Global };
+        Ok(self.db(at)?.secret_seal_plan(key, own.secrets.clone()))
+    }
+
     /// Adds the connector the user typed, for all their projects, in the place of the one they typed under that name
-    /// before. Returns whether it is on: that one may have been switched off.
-    pub fn add_own(&mut self, own: &OwnPackage, at: UtcTimestamp) -> Result<bool, CustomizationError> {
+    /// before. `secrets` are its [keys](Self::keys_of_own). Returns whether it is on: that one may have been switched
+    /// off.
+    pub fn add_own(
+        &mut self,
+        own: &OwnPackage,
+        secrets: SealedSecrets,
+        at: UtcTimestamp,
+    ) -> Result<bool, CustomizationError> {
         self.observe(at);
         self.settle(at).ok();
         let key = PackageKey { id: own.definition.id.clone(), scope: InstallScope::Global };
         let is_on = self.committed.packages.iter().find(|row| row.key == key).is_none_or(|row| row.enabled);
-        let config = PackageConfig { options: BTreeMap::new(), secrets: own.secrets.clone() };
+        let config = SealedConfig { options: BTreeMap::new(), secrets };
         self.put(&own.definition, &own.files, LedgerScope::Global, is_on, Some(&config), at)?;
         Ok(is_on)
     }
@@ -2745,7 +2893,7 @@ impl ExtensionsHost {
         files: &Files,
         scope: LedgerScope,
         is_on: bool,
-        config: Option<&PackageConfig>,
+        config: Option<&SealedConfig>,
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };

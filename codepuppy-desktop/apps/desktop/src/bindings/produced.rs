@@ -1,14 +1,10 @@
 //! What was made in an open folder, as its page in the rail has it.
 
-use std::collections::BTreeSet;
-
-use codepuppy_cloud::RunActivity;
-use codepuppy_cloud::delivery::Delivery;
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_cloud::Trouble;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_session::tool_display::sanitize;
 use codepuppy_ui::{I18nCatalog, Locale, Message};
-use codepuppy_workspace::{ChatFound, ChatOutput, FileState, OwedRun, ProjectFound, SavedFile, SavedRun};
+use codepuppy_workspace::{ChatFound, FileState, FinishedFile, Made, ProjectFound, SavedFile, SavedRun};
 use feature_workspace::{
     ProducedFileView, ProducedScope, ProducedState, RunFileState, RunFileView, RunView, RunsState, TasksView,
 };
@@ -21,12 +17,10 @@ const MAX_NAME: usize = 200;
 
 /// What is known of what was made.
 pub(crate) struct Produced<'a> {
-    pub session: Option<&'a SessionId>,
-    /// What the chat wrote; none without a turn.
-    pub wrote: Option<&'a ChatFound<ChatOutput>>,
+    pub made: Made,
     pub project: &'a ProjectFound,
-    /// The tasks for this folder that the account has in the cloud.
-    pub tasks: &'a [RunActivity],
+    /// Why the files of a task are not all here, though it is over.
+    pub trouble: &'a dyn Fn(&str) -> Option<Trouble>,
 }
 
 /// The clock on the wall, now and at any time.
@@ -35,75 +29,44 @@ pub(crate) struct Clock<'a> {
     pub offset: &'a dyn Fn(UtcTimestamp) -> i16,
 }
 
-/// Why the files of `task` are not here, though it is over.
-fn trouble_of(task: &RunActivity) -> Option<Message> {
-    match task.delivery? {
-        Delivery::Retrying | Delivery::Failed => Some(Message::WorkspaceRunOwed),
-        Delivery::LocalBlocked(failure) => Some(disk_words(failure)),
-        Delivery::Fetching | Delivery::Saved | Delivery::Gone => None,
+const fn in_the_way(trouble: Trouble) -> Message {
+    match trouble {
+        Trouble::Disk(failure) => disk_words(failure),
+        _ => Message::WorkspaceRunOwed,
     }
 }
 
 /// The documents and the tasks a page about `scope` lists.
 pub(crate) fn produced(
     scope: ProducedScope,
-    found: &Produced<'_>,
+    Produced { made, project, trouble }: Produced<'_>,
     clock: &Clock<'_>,
     catalog: &I18nCatalog,
 ) -> (ProducedState, TasksView) {
-    let owed: Vec<(OwedRun, Message)> = found.tasks.iter().filter_map(owed_of).collect();
-    let nobody = ChatFound::Is(ChatOutput::default());
-    let wrote = found.wrote.unwrap_or(if found.session.is_some() { &ChatFound::Reading } else { &nobody });
-    let output = if let ChatFound::Is(output) = wrote { Some(output) } else { None };
-    // Whom the chat sent out is not known without its engine; what it ordered itself is.
-    let itself: BTreeSet<SessionId> = found.session.cloned().into_iter().collect();
-    let ordered_by = match scope {
-        ProducedScope::Chat => Some(output.map_or(&itself, |output| &output.sessions)),
-        ProducedScope::Project => None,
-    };
-    let runs = match found.project {
-        ProjectFound::Is(project) => {
-            let owed: Vec<OwedRun> = owed.iter().map(|(owed, _)| owed.clone()).collect();
-            project.runs(&owed, ordered_by)
-        }
-        ProjectFound::Reading | ProjectFound::Failed => Vec::new(),
-    };
-    let documents = match (wrote, output) {
-        (_, Some(output)) => {
-            let view = |path: &String, is_checked| ProducedFileView { path: path.clone(), is_checked };
-            ProducedState::Files(output.beside(&runs).map(|file| view(&file.path, file.is_checked)).collect())
-        }
-        (ChatFound::Failed, None) => ProducedState::Failed,
-        (_, None) => ProducedState::Reading,
+    let view = |FinishedFile { path, is_checked }| ProducedFileView { path, is_checked };
+    let documents = match made.documents {
+        ChatFound::Is(files) => ProducedState::Files(files.into_iter().map(view).collect()),
+        ChatFound::Failed => ProducedState::Failed,
+        ChatFound::Reading => ProducedState::Reading,
     };
     let task = |run: SavedRun| RunView {
         title: title_of(run.updated_at, clock, catalog.locale()),
         files: run.files.into_iter().map(file).collect(),
         is_readable: run.is_readable,
-        trouble: owed.iter().find(|(owed, _)| owed.run == run.run).map(|(_, words)| *words),
+        trouble: trouble(&run.run).map(in_the_way),
         run: run.run,
     };
-    let runs = match found.project {
+    let runs = match project {
         ProjectFound::Reading => RunsState::Reading,
         ProjectFound::Failed => RunsState::Failed,
         ProjectFound::Is(project) => {
             let usage = project.usage();
             let count = catalog.text(Message::WorkspaceTurnFiles).replace("{count}", &usage.files.to_string());
             let usage = format!("{} · {count}", size_of(usage.bytes));
-            RunsState::Read { usage, runs: runs.into_iter().map(task).collect() }
+            RunsState::Read { usage, runs: made.runs.into_iter().map(task).collect() }
         }
     };
     (documents, TasksView { scope, runs })
-}
-
-fn owed_of(task: &RunActivity) -> Option<(OwedRun, Message)> {
-    let words = trouble_of(task)?;
-    let owed = OwedRun {
-        run: task.job.as_ref()?.as_str().to_owned(),
-        ended_at: task.ended_at.unwrap_or(task.created_at),
-        session: task.order.as_ref().and_then(|order| order.session.clone()),
-    };
-    Some((owed, words))
 }
 
 fn file(file: SavedFile) -> RunFileView {

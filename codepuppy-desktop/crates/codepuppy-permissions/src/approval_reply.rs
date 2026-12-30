@@ -188,6 +188,12 @@ pub fn can_remember_request(facts: &ApprovalFacts, basis: Option<&RememberBasis>
     remember_plan(facts, basis, SavedAt::from_utc(UtcTimestamp::from_epoch_millis(0))).is_some()
 }
 
+/// Whether a card for `facts` offers "always": where it can be remembered without widening it, and for the computer, which
+/// it allows for the session at most.
+pub fn offers_always(facts: &ApprovalFacts, basis: Option<&RememberBasis>) -> bool {
+    ApprovalChoice::always_for(&facts.action) == Some(ApprovalChoice::Session) || can_remember_request(facts, basis)
+}
+
 /// Whether "always" can be remembered from `facts` alone (without `request.save` or `metadata.policy`).
 pub fn can_remember(facts: &ApprovalFacts) -> bool {
     can_remember_request(facts, None)
@@ -270,6 +276,19 @@ mod tests {
         assert_eq!((in_project.allows(), ApprovalChoice::Deny.allows()), (Some(scope), None));
         for this_call in [ApprovalChoice::Once, ApprovalChoice::UnderSession, ApprovalChoice::UnderRule] {
             assert_eq!(this_call.allows(), Some(ApprovalScope::Once), "{this_call:?}");
+        }
+    }
+
+    #[test]
+    fn always_is_offered_where_it_can_be_remembered_and_for_the_computer_that_never_is() {
+        let offered = |action| {
+            let facts = facts(action, &["*"]);
+            (can_remember(&facts), offers_always(&facts, None))
+        };
+        assert_eq!(offered(ApprovalAction::Shell { program: String::from("git") }), (true, true));
+        assert_eq!(offered(ApprovalAction::ComputerUse { class: ComputerUseClass::Act }), (false, true));
+        for never in [ApprovalAction::Tool, ApprovalAction::PackageInstall] {
+            assert_eq!(offered(never.clone()), (false, false), "{never:?}");
         }
     }
 

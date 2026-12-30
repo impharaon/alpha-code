@@ -18,11 +18,13 @@
 //! connection that waits or was refused), [`connector_view`] (what the page of a connector may ask of the application),
 //! `public_suffix` (which hosts are one site), [`tool_policy`] (the document of
 //! the user's tool settings), [`tool_inventory`] (every tool with the rule it goes by), [`unfence`] (when
-//! one tool call may leave the fence), [`network_activity`] (when its connections need no question) and
-//! [`approval_reply`] (the engine reply port and which answers a card may offer).
+//! one tool call may leave the fence), [`network_activity`] (when its connections need no question),
+//! [`asked`] (what a request is about and who asks) and [`approval_reply`] (the engine reply port and which answers a
+//! card may offer).
 #![forbid(unsafe_code)]
 
 pub mod approval_reply;
+pub mod asked;
 pub mod connector_view;
 pub mod directory_fence;
 pub mod egress_cua;
@@ -45,7 +47,7 @@ pub mod write_locations;
 
 pub use approval_reply::{
     ApprovalChoice, ApprovalReplyPort, FolderAccess, PolicyBasis, RememberBasis, RememberPlan, can_remember,
-    can_remember_request, remember_plan, remembers_all_project_edits,
+    can_remember_request, offers_always, remember_plan, remembers_all_project_edits,
 };
 pub use press::{Decision, DecisionsOnDisk, PolicyWriteDelta, UnconfirmedDecision, UnconfirmedDecisions};
 pub use public_suffix::is_public_name;

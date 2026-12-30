@@ -733,7 +733,7 @@ impl HostCore {
             WorkspaceEffect::LastFolderFound(found) => self.last_folder_found(found),
             WorkspaceEffect::Preview(command) => return self.preview(command).map(drop),
             WorkspaceEffect::FilesChanged { workspace, changed } => {
-                self.check_produced(&workspace, |path| changed.names(path));
+                self.own::<WorkspaceScope>().check_produced(&workspace, |path| changed.names(path));
                 self.read_files_again(&workspace, |path| changed.names(path));
             }
             WorkspaceEffect::TerminalDrawn(lease) => self.terminal_drawn(lease),
@@ -2322,7 +2322,7 @@ impl DesktopHost {
                 let looks = matches!(tab, WorkspaceTab::Files | WorkspaceTab::Review);
                 if looks && core.chat_of(window).is_ok() {
                     core.look_again(window)?;
-                    core.look_at_made(window);
+                    core.own::<WorkspaceScope>().look_at_made(window);
                 }
             }
             WorkspaceAction::ShowReview(shown) => {
@@ -2331,14 +2331,14 @@ impl DesktopHost {
             }
             WorkspaceAction::ShowFiles(shown) => {
                 view.files_shown = shown;
-                core.look_at_made(window);
+                own.look_at_made(window);
             }
             WorkspaceAction::ShowProduced(scope) => {
                 view.produced_scope = scope;
-                core.look_at_made(window);
+                own.look_at_made(window);
             }
             WorkspaceAction::FetchRun { run } => core.fetch_run(window, &run)?,
-            WorkspaceAction::ReadProduced => core.read_produced_again(window)?,
+            WorkspaceAction::ReadProduced => own.read_produced_again(window)?,
             WorkspaceAction::ShowFolder { path } => {
                 view.folder = path;
                 core.look_again(window)?;

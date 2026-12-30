@@ -286,6 +286,11 @@ impl Snapshot {
         self.writing.get(&window)
     }
 
+    /// The comment `window` writes about the changes of `session`.
+    pub fn writing_on(&self, window: WindowId, session: &SessionId) -> Option<&CommentWriting> {
+        self.writing_in(window).filter(|writing| writing.is_in(session))
+    }
+
     /// The comments that go along with the next message from the draft of `key`, as the model reads them.
     /// `is_outdated` says which lines are of an older turn. `None` without any.
     pub fn comments_text(&self, key: &DraftKey, is_outdated: &dyn Fn(&CommentedLine) -> bool) -> Option<String> {

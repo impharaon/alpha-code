@@ -77,7 +77,7 @@ pub use memory::{
     MemoryRequest, MemoryScope, MemoryService, MemoryState, MemorySyncRecord, MemoryUnread, MemoryWorkerState,
     NumberedRefresh, ReadContext, SeenMemory, SettledMemoryItem, carried_into, memory_project,
 };
-pub use produced::{ChatOutput, ChatWrites, FinishedFile, ToolWrite, WriteKind, is_work_file};
+pub use produced::{ChatOutput, ChatWrites, FinishedFile, Made, ToolWrite, WriteKind, is_work_file};
 pub use project_output::{
     FileState, OwedRun, ProjectFound, ProjectOutput, ProjectReads, ProjectUsage, SavedFile, SavedRun,
 };

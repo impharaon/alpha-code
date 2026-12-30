@@ -533,6 +533,13 @@ impl SessionTimeline {
         is_at_it.then_some((phase, *since))
     }
 
+    /// The message in the queue of the engine that the chat begins with: nothing was said there yet, and nothing runs that
+    /// it could wait for.
+    pub fn begins_with(&self) -> Option<&QueuedPrompt> {
+        let is_new = self.status == ExecutionStatus::Idle && self.from_the_first().next().is_none();
+        self.dock.queue().first().filter(|_| is_new)
+    }
+
     /// Whether a turn runs, also one that is being stopped.
     pub const fn is_at_work(&self) -> bool {
         matches!(self.status, ExecutionStatus::Running { .. } | ExecutionStatus::Stopping)

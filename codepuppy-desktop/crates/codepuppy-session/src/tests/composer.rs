@@ -16,7 +16,7 @@ use crate::composer::*;
 use crate::outgoing::{LiveEngine, OutgoingStep, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
 use crate::prompt::PromptOrigin;
 use crate::service::{HeldBack, PromptReceipt, SessionService, SubmitOutcome, probe_outgoing, send_prepared};
-use crate::timeline::{HistoryExecution, MessageRole, TimelineEvent};
+use crate::timeline::{ExecutionStatus, HistoryExecution, MessageRole, TimelineEvent};
 use crate::{
     CallsUnread, Command, DraftKey, EngineControl, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
     SubmissionState, UnsentTexts,
@@ -648,6 +648,27 @@ fn on_its_way(chat: &DraftKey, text: &str) -> (SessionService, MessageId) {
     let message = sent.submission().message_id.clone();
     sessions.begin_prompt_submission(sent);
     (sessions, message)
+}
+
+/// The engine says nothing of what a message calls before that is done. Until then its chat is at work, and it is being
+/// stopped once the user asked for that.
+#[test]
+fn a_chat_is_at_work_with_what_a_message_calls_though_its_engine_says_that_it_rests() {
+    let chat = key(1, Some("ses_1"));
+    let rests = |sessions: &mut SessionService| {
+        sessions.apply_history(session("ses_1"), history(1, 1, Vec::new(), HistoryExecution::Idle)).unwrap();
+    };
+    let (mut sessions, _) = on_its_way(&chat, "/deploy now");
+    let running = ExecutionStatus::Running { turn_id: None };
+    assert_eq!(sessions.snapshot().execution(&chat), running, "its engine said nothing yet");
+    rests(&mut sessions);
+    assert_eq!(sessions.snapshot().execution(&chat), running);
+    assert!(sessions.stop_call(&session("ses_1")).is_some());
+    assert_eq!(sessions.snapshot().execution(&chat), ExecutionStatus::Stopping);
+    // A message that calls nothing begins a turn, and of that the engine says itself how far it is.
+    let (mut sessions, _) = on_its_way(&chat, "deploy now");
+    rests(&mut sessions);
+    assert_eq!(sessions.snapshot().execution(&chat), ExecutionStatus::Idle);
 }
 
 /// The engine takes no id with a command, and a chat gets messages from others too: a subagent that is done, another

@@ -157,6 +157,35 @@ fn a_hidden_field_without_a_default_says_nothing_and_keeps_nothing_from_being_se
     assert_eq!(answer(&sessions), Some(serde_json::json!({ "loud": false })));
 }
 
+/// The form the engine makes of two questions of the assistant (`toField` of
+/// `packages/core/src/tool/plugin/question.ts`), after `change`.
+fn questions(change: impl FnOnce(&mut serde_json::Value)) -> Elicitation {
+    let options = serde_json::json!([{ "value": "SQLite", "label": "SQLite", "description": "One file" }]);
+    let mut form = serde_json::json!({ "id": "frm_1", "sessionID": "ses_1", "title": "Questions", "fields": [
+        { "key": "q0", "title": "Storage", "description": "Which one?", "type": "string", "options": options, "custom": true },
+        { "key": "q1", "title": "Tests", "description": "Which ones?", "type": "multiselect", "options": options, "custom": true },
+    ] });
+    change(&mut form);
+    Elicitation::new(serde_json::from_value(form).unwrap(), EngineGeneration::new(1))
+}
+
+#[test]
+fn what_the_assistant_asks_is_told_from_the_forms_of_connectors() {
+    use serde_json::{Value, json};
+    assert!(questions(|_| {}).is_question());
+    let others: [fn(&mut Value); 6] = [
+        |form| form["title"] = json!("Sign in"),
+        |form| form["fields"][1]["key"] = json!("tests"),
+        |form| form["fields"][0]["custom"] = json!(false),
+        |form| form["fields"][1]["description"] = Value::Null,
+        |form| form["fields"][0] = json!({ "key": "q0", "description": "Which one?", "type": "string" }),
+        |form| form["fields"] = json!([]),
+    ];
+    for (index, other) in others.into_iter().enumerate() {
+        assert!(!questions(other).is_question(), "{index}");
+    }
+}
+
 #[test]
 fn a_question_of_a_kind_this_build_does_not_know_can_only_be_cancelled() {
     let mut sessions = SessionService::new();

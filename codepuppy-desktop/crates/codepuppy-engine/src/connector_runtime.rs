@@ -122,7 +122,49 @@ pub enum TaskEnd {
     Failed,
 }
 
+/// How a task stands, for the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStanding {
+    Working,
+    NeedsInput,
+    Reconnecting,
+    NeedsSignIn,
+    /// The user ended it, and the connector did not say yet that it is over.
+    Cancelling,
+    /// The user wanted it ended, and nobody could tell the connector.
+    NotCancelled,
+    Done,
+    Failed,
+    Cancelled,
+    /// Nobody has it any more ([`ConnectorTask::is_lost`]).
+    Lost,
+}
+
 impl ConnectorTask {
+    /// How it stands. What is over is over, whatever the connection is; of what goes on, the first that the user should
+    /// know.
+    pub fn standing(&self) -> TaskStanding {
+        match (self.status, self.connection) {
+            (TaskStatus::Completed, _) => TaskStanding::Done,
+            (TaskStatus::Failed, _) if self.is_lost => TaskStanding::Lost,
+            (TaskStatus::Failed, _) => TaskStanding::Failed,
+            (TaskStatus::Cancelled, _) => TaskStanding::Cancelled,
+            _ if self.cancel_requested => TaskStanding::Cancelling,
+            _ if self.end == TaskEnd::Failed => TaskStanding::NotCancelled,
+            // A wish the connector does not know of waits for it, and the user sees why.
+            (TaskStatus::InputRequired, _) if self.end == TaskEnd::Settled => TaskStanding::NeedsInput,
+            (_, TaskConnection::Reconnecting) => TaskStanding::Reconnecting,
+            (_, TaskConnection::NeedsAuth) => TaskStanding::NeedsSignIn,
+            (_, TaskConnection::Connected) if self.end == TaskEnd::Wanted => TaskStanding::Cancelling,
+            (_, TaskConnection::Connected) => TaskStanding::Working,
+        }
+    }
+
+    /// Whether the user wants it ended, whatever that waits for.
+    pub fn is_ending(&self) -> bool {
+        self.cancel_requested || self.end == TaskEnd::Wanted
+    }
+
     /// Whether it goes on where the engine cannot ask how far it is.
     pub fn is_out_of_reach(&self) -> bool {
         !self.status.is_over() && self.connection == TaskConnection::Reconnecting

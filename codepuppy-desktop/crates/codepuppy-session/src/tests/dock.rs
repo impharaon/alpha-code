@@ -5,12 +5,12 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 
-use super::timeline::live;
+use super::timeline::{live, mid};
 use super::{ScriptedEngine, dir, key, session};
 use crate::dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow};
 use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
-use crate::timeline::{ExecutionStatus, LiveOutcome, TimelineEvent};
+use crate::timeline::{ExecutionStatus, LiveOutcome, MessageRole, TimelineEvent};
 use crate::{Command, ControlFailure, DomainError, ReconcileOutcome, SessionEffect};
 
 fn item(id: &str) -> InboxItemId {
@@ -56,6 +56,24 @@ fn asked(sessions: &mut SessionService) -> Option<SendNow> {
 
 fn answer(sessions: &mut SessionService, request: SendNow, result: Result<(), ControlFailure>) {
     sessions.apply(Command::SendNowAnswered { request, result }).unwrap();
+}
+
+/// The first message in the queue of a new chat waits for nothing. It does for a turn, and behind what was said before.
+#[test]
+fn a_chat_begins_with_the_first_message_in_its_queue_while_nothing_runs_or_was_said() {
+    let begins_with = |sessions: &SessionService| {
+        let timeline = sessions.snapshot().timeline(&session("ses_1")).unwrap();
+        timeline.begins_with().map(|first| first.id.clone())
+    };
+    let mut sessions = queued_session();
+    assert_eq!(begins_with(&sessions), Some(item("in_1")));
+    sessions.apply_live_event(session("ses_1"), live(1, 2, TimelineEvent::ExecutionStarted { turn_id: Some(turn()) }));
+    assert_eq!(begins_with(&sessions), None);
+
+    let mut sessions = queued_session();
+    let said = TimelineEvent::MessageStarted { message_id: mid("msg_1"), role: MessageRole::User, turn_id: None };
+    sessions.apply_live_event(session("ses_1"), live(1, 2, said));
+    assert_eq!((status(&sessions), begins_with(&sessions)), (ExecutionStatus::Idle, None));
 }
 
 /// While a turn runs, once a stop left it waiting, and also when it steers already and waits for the next step.

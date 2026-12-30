@@ -28,7 +28,7 @@ impl HostCore {
             self.providers_left(window);
         }
         if before != surface {
-            self.close_run(window);
+            self.own::<AutomationScope>().close_run(window);
         }
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
@@ -168,7 +168,7 @@ impl DesktopHost {
     pub fn close_window(&self, window: WindowId) {
         let mut core = self.core.borrow_mut();
         core.end_typing(window);
-        core.hold_comment(window);
+        core.own::<ConversationScope>().hold_comment(window);
         core.windows.remove(window);
         core.links.window_gone(window);
         core.kernel.window_gone(window);

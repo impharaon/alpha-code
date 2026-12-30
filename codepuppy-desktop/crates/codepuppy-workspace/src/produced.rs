@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 use codepuppy_contracts::primitives::Sha256Digest;
 
+use crate::chat_reads::ChatFound;
 use crate::files::FolderDisk;
-use crate::project_output::SavedRun;
+use crate::project_output::{OwedRun, ProjectFound, SavedRun};
 
 /// The folder document tools work in. What lies there is not finished.
 const WORK_FOLDER: &str = ".document-output";
@@ -86,6 +87,44 @@ impl ChatOutput {
     pub fn beside<'a>(&'a self, runs: &'a [SavedRun]) -> impl Iterator<Item = &'a FinishedFile> {
         let is_of_task = |path: &str| runs.iter().flat_map(|run| &run.files).any(|saved| saved.path == path);
         self.files.iter().filter(move |file| !is_of_task(&file.path))
+    }
+}
+
+/// What there is to list of what was made in a folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Made {
+    /// The documents of the chat, but for those that are listed with their task.
+    pub documents: ChatFound<Vec<FinishedFile>>,
+    /// The tasks; none while the folder was not read.
+    pub runs: Vec<SavedRun>,
+}
+
+impl Made {
+    /// The documents that `wrote` says the chat `session` made, and the tasks in `project` with those that are `owed`: all
+    /// of them, or those that the chat ordered when `is_of_chat`.
+    pub fn of(
+        session: Option<&SessionId>,
+        wrote: Option<&ChatFound<ChatOutput>>,
+        (project, owed): (&ProjectFound, &[OwedRun]),
+        is_of_chat: bool,
+    ) -> Self {
+        // Without a turn nothing was written.
+        let nothing = ChatFound::Is(ChatOutput::default());
+        let wrote = wrote.unwrap_or(if session.is_some() { &ChatFound::Reading } else { &nothing });
+        let output = if let ChatFound::Is(output) = wrote { Some(output) } else { None };
+        // Whom the chat sent out is not known without its engine; what it ordered itself is.
+        let itself: BTreeSet<SessionId> = session.cloned().into_iter().collect();
+        let ordered_by = is_of_chat.then(|| output.map_or(&itself, |output| &output.sessions));
+        let runs = match project {
+            ProjectFound::Is(project) => project.runs(owed, ordered_by),
+            ProjectFound::Reading | ProjectFound::Failed => Vec::new(),
+        };
+        let documents = match wrote {
+            ChatFound::Is(output) => ChatFound::Is(output.beside(&runs).cloned().collect()),
+            ChatFound::Failed => ChatFound::Failed,
+            ChatFound::Reading => ChatFound::Reading,
+        };
+        Self { documents, runs }
     }
 }
 
@@ -182,6 +221,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::project_output::{ProjectOutput, SavedFile};
 
     fn write(path: &str, at: i64, kind: WriteKind) -> ToolWrite {
         ToolWrite { path: path.to_owned(), at, kind }
@@ -209,6 +249,46 @@ mod tests {
         let folder = CanonicalDirectory::new("/Users/a/plan").unwrap();
         let told = produced_files(&folder, changed.map(ToolWrite::told_whole).to_vec(), |_| true);
         assert_eq!(told.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["src/main.rs", "readme.md"]);
+    }
+
+    /// Whom a chat sent out only its engine says. Until then it has the tasks it ordered itself, and what it wrote is not
+    /// known; one that has not begun has neither.
+    #[test]
+    fn a_chat_has_its_own_tasks_before_its_engine_says_whom_it_sent_out() {
+        let session = |id: &str| SessionId::new(id).unwrap();
+        let saved = |run: &str, by: &str| SavedRun {
+            run: run.to_owned(),
+            updated_at: None,
+            session: Some(by.to_owned()),
+            files: vec![SavedFile {
+                name: String::from("a.md"),
+                id: None,
+                path: format!("{run}/a.md"),
+                bytes: None,
+                state: None,
+            }],
+            is_readable: true,
+        };
+        let runs =
+            [("job_1", "ses_1"), ("job_2", "ses_helper"), ("job_3", "ses_other")].map(|(run, by)| saved(run, by));
+        let project = ProjectFound::Is(ProjectOutput::new(runs.to_vec()));
+        let listed = |chat: Option<&SessionId>, wrote: Option<&ChatFound<ChatOutput>>, is_of_chat| {
+            let Made { documents, runs } = Made::of(chat, wrote, (&project, &[]), is_of_chat);
+            (documents, runs.into_iter().map(|run| run.run).collect::<Vec<_>>().join(" "))
+        };
+        let (chat, own) = (session("ses_1"), String::from("job_1"));
+        assert_eq!(listed(Some(&chat), None, true), (ChatFound::Reading, own.clone()));
+        assert_eq!(listed(Some(&chat), Some(&ChatFound::Failed), true), (ChatFound::Failed, own));
+        let file = |path: &str| FinishedFile { path: path.to_owned(), is_checked: false };
+        let said = ChatFound::Is(ChatOutput {
+            files: vec![file("job_2/a.md"), file("plan.md")],
+            sessions: BTreeSet::from([chat.clone(), session("ses_helper")]),
+        });
+        // A document of a task is listed with that.
+        let documents = || ChatFound::Is(vec![file("plan.md")]);
+        assert_eq!(listed(Some(&chat), Some(&said), true), (documents(), String::from("job_1 job_2")));
+        assert_eq!(listed(Some(&chat), Some(&said), false), (documents(), String::from("job_1 job_2 job_3")));
+        assert_eq!(listed(None, None, true), (ChatFound::Is(Vec::new()), String::new()));
     }
 
     #[test]

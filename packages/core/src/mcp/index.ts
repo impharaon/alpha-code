@@ -795,7 +795,7 @@ export const layer = (options?: Options) =>
                           integrationID,
                           methodID,
                           anew: answer["codepuppy.anew"] === true, // codepuppy(alpha-work#366): see `McpOAuth.authorize`
-                          tookBack: (confirmed) => void ((entries.get(name) ?? entry).takenBack = confirmed),
+                          tookBack: (confirmed) => void ((entries.get(name) ?? entry).takenBack = confirmed), // codepuppy(alpha-work#366)
                         }).pipe(
                           Effect.provideService(Credential.Service, credentials),
                           Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch(name, target.config.url, fetch)),

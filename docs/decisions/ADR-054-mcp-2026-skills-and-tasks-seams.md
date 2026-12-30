@@ -43,6 +43,7 @@ owner 2026-12-02 原话（U-07）：**「1. 终稿批准与发车：确认，批
 | `skill/instructions.ts` | `Instructions.make` 的 read/render 合同；`InstructionState.commit` 是否仍只在快照变化时追加 |
 | `tool/plugin/{skill,read}.ts` | 工具输入输出 schema 写法；`parseSkillUri` 的安全段规则 |
 | `session.synthetic`（未接管，依赖它） | 仍为 durable、仍投影为会话历史里的背景消息、`metadata` 原样保留 |
+| `mcp/tasks.ts`（自有文件，依赖协议与 SDK 的错误形状） | 服务对 `tasks/get` 答 -32602 仍只表示它没有这个任务（ext-tasks 2026-07-28「Protocol Errors」）；SDK 的错误在服务有答复时仍带数字 `code`，没有答复时不带。判据 `packages/core/test/codepuppy-mcp-tasks.test.ts`「a task the server does not have any more is over, and the session hears it once」「a task the server still has goes on after a refused cancel, can be cancelled again, and brings its result」 |
 
 判据登记在[权威登记册](../architecture/codepuppy-authority-registry.json) 的 `mcp-2026-skills-and-tasks`。
 

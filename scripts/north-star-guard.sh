@@ -130,6 +130,8 @@ UPSTREAM_EXCLUDES=(
   # S17, signed ADR-040 amendment v3: pre-evaluation admission, duplicate settlement, and no host-code fallback.
   ':(exclude)packages/core/src/plugin/supervisor.ts'
   ':(exclude)packages/core/src/plugin/module.ts'
+  # alpha-work#366: plugin.ts also says whether Code Puppy's approval rules stand in a folder; permission.ts, tool.ts and
+  # mcp/index.ts below ask it at their `codepuppy(#366)` blocks. Why, guards, upgrade checks and retirement: ADR-047, its row.
   ':(exclude)packages/core/src/plugin.ts'
   # S14 / ADR-053: hosted discovery/config isolation and pre-generation Console exclusion.
   ':(exclude)packages/core/src/config/discovery.ts'

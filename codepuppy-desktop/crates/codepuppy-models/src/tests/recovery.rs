@@ -3,8 +3,8 @@
 use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::{PreflightBlockReason, SelectedInvalidReason, SendBlockReason};
 
-use crate::Snapshot;
 use crate::recovery::{RecoveryPage, preflight_recovery, selected_recovery};
+use crate::{SendPress, Snapshot};
 
 const RECOVERY_TABLE: &str = include_str!("../../../../../scripts/native-architecture/baseline/recovery.json");
 
@@ -81,4 +81,22 @@ fn a_send_without_a_target_always_names_what_stops_it() {
     assert_eq!(Snapshot { send_block: Some(gone), ..initial.clone() }.send_target(), Err(gone));
     // A snapshot that says nothing is not known yet; it never passes for one that can send.
     assert_eq!(Snapshot { send_block: None, ..initial }.send_target(), Err(not_ready));
+}
+
+/// What stops a message that may wait does not turn away who presses, and what is not known yet turns away nobody.
+#[test]
+fn a_press_of_send_is_taken_or_told_why_it_is_not() {
+    let model = (Some(super::mref("deepseek-byok", "deepseek-chat")), None);
+    let unregistered = SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered);
+    let gone = SendBlockReason::Selected(SelectedInvalidReason::ProviderGone);
+    let may_wait = |reason| reason == unregistered;
+    for (said, comes_to) in [
+        (Some(Ok(())), SendPress::Goes(model.clone())),
+        (None, SendPress::Waits(model.clone())),
+        (Some(Err(unregistered)), SendPress::Waits(model.clone())),
+        (Some(Err(gone)), SendPress::Stays(gone)),
+    ] {
+        assert_eq!(SendPress::of((model.clone(), said), may_wait), comes_to, "{said:?}");
+    }
+    assert_eq!(SendPress::of((model, Some(Err(unregistered))), |_| false), SendPress::Stays(unregistered));
 }

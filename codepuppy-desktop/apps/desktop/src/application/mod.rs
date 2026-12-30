@@ -67,8 +67,6 @@ use crate::bindings::automation as automation_binding;
 use crate::bindings::conversation as conversation_binding;
 use crate::bindings::customization as customization_binding;
 use crate::bindings::models as models_binding;
-#[cfg(test)]
-use crate::bindings::models::SendCheck;
 use crate::bindings::settings::{self as settings_binding, DesktopSettings, WindowSettings};
 use crate::bindings::sidebar::{self as sidebar_binding, Sidebar, SidebarTarget};
 use crate::bindings::status as status_binding;

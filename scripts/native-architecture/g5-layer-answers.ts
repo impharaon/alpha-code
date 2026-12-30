@@ -107,8 +107,6 @@ export const UNSETTLED: LayerList = {
     "step: CloudTaskStep by shown.page.step, shown.run",
   ],
   "bindings/models.rs": [
-    // No press asks this: only tests do, and what they prove is not what `conversation/sending.rs` decides of a send.
-    "check_send: SendCheck by draft, models",
     "readiness: Readiness by models.choices, models.engine.facts",
   ],
   "bindings/pictures.rs": [

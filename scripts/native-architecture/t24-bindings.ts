@@ -417,7 +417,7 @@ export const IPC: Record<string, Binding> = {
         "assert_eq!(run.host.window_models(id_of(&run.rt)).send_block, None);",
       ],
     },
-    seen: ["catalog_bytes", "platform_catalog", "check_send", "PLATFORM_LIST", "PROVIDER_LIST_LINE"],
+    seen: ["catalog_bytes", "platform_catalog", "press_of_send", "PLATFORM_LIST", "PROVIDER_LIST_LINE"],
     says: { gap: "旧清单的时间" },
     published: /^(models-.+|codepuppy-catalog-.+)$/,
   },

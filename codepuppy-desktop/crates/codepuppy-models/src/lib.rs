@@ -198,6 +198,37 @@ pub type SavedDefault = Option<EngineModelRef>;
 /// The model and reasoning variant a message carries.
 pub type MessageModel = (Option<EngineModelRef>, Option<ReasoningVariantId>);
 
+/// What a press of send comes to, by the model of the message: whether that can run now ([`Snapshot::send_target`]), and
+/// what becomes of the message where it cannot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendPress {
+    /// There is nothing to send; nothing happens.
+    Nothing,
+    /// It goes out on exactly this model and variant. Without a model it names none, and the engine goes on with the one
+    /// the session has.
+    Goes(MessageModel),
+    /// It is taken with this model and decided again before it goes: what decides is still being read, or an engine that
+    /// is started for it may put right what stops it now.
+    Waits(MessageModel),
+    /// It stays in the composer, and this is why.
+    Stays(SendBlockReason),
+}
+
+impl SendPress {
+    /// What [`ModelsService::message_model`] `said` of a message, for one that is sent now. `may_wait` says of what stops
+    /// it whether the message is taken nevertheless.
+    pub fn of(
+        said: (MessageModel, Option<Result<(), SendBlockReason>>),
+        may_wait: impl FnOnce(SendBlockReason) -> bool,
+    ) -> Self {
+        match said {
+            (model, Some(Ok(()))) => Self::Goes(model),
+            (_, Some(Err(reason))) if !may_wait(reason) => Self::Stays(reason),
+            (model, None | Some(Err(_))) => Self::Waits(model),
+        }
+    }
+}
+
 /// Immutable view published to windows: the facts, resolved for one chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {

@@ -705,6 +705,71 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
     assert_eq!(run.draft(), "as it was pressed, and more", "what was typed since is still there");
 }
 
+/// A file alone is a message. The round button sends it, also while nobody knows the models yet, and the engine is given
+/// the file and no text: nobody wrote one.
+#[test]
+fn a_file_alone_is_sent_by_the_button_and_reaches_the_engine_without_a_word() {
+    let root = TempRoot::new("send-file-alone", BuildChannel::Dev);
+    let outside = computer(&[CHAT, REASONER]);
+    let (mut run, gate) = begin_with_slow_models(&outside, &root);
+    poll_until(&run.host, "the window's folder", |host| host.chat(run.window).is_some());
+    run.attach(&root.path, "report.md");
+    run.rt.invalidate();
+    run.rt.frame(0.1);
+    press_only(&mut run.rt, feature_conversation::SEND);
+    assert!(draft_attachment_names(&run.host, run.window).is_empty(), "the press took it");
+    poll_until(&run.host, "the read of the models", |_| gate.entered() == 1);
+    assert_eq!(outside.engine.prompts.submitted(), [], "it waits for the models");
+
+    gate.open();
+    run.has_sent(&outside, &[""]);
+    let sent = outside.engine.prompts.submitted().remove(0);
+    assert_eq!(only_files(&sent.parts), ["report.md"]);
+    assert_eq!(sent.model, Some(model_ref(BYOK, CHAT)));
+    run.ends();
+}
+
+/// While the assistant works the round button ends that, and Enter sends. A file alone waits for its turn like any other
+/// message: the engine is given it for its queue, without a text.
+#[test]
+fn a_file_alone_goes_into_the_queue_behind_a_running_answer() {
+    use codepuppy_contracts::session::PromptDelivery;
+    use codepuppy_engine::EngineLiveNotification;
+    use codepuppy_session::timeline::{LiveEvent, MessageRole, TimelineEvent};
+    use codepuppy_ui::host::{Key, Mods};
+
+    let root = TempRoot::new("send-file-queued", BuildChannel::Dev);
+    let outside = computer(&[CHAT]);
+    run_with_a_key(&outside, &root);
+    let mut run = begin(&outside, &root, Surface::Conversation);
+    run.pick(CHAT);
+    press_send(&run.host, run.window, "begins the chat");
+    run.has_sent(&outside, &["begins the chat"]);
+    let chat = run.host.chat(run.window).unwrap();
+    let session = chat.session.expect("it is a session now");
+    let generation = outside.engine.submitted_by_generation.lock().unwrap()[0].0;
+    let message_id = outside.engine.prompts.submitted()[0].message_id.clone();
+    let began = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
+    for (seq, event) in [(1, began), (2, TimelineEvent::ExecutionStarted { turn_id: None })] {
+        outside.engine.live.report(EngineLiveNotification::SessionEvent {
+            session: session.clone(),
+            directory: Ok(chat.directory.clone()),
+            event: LiveEvent { generation, seq: EventSeq::new(seq), event },
+        });
+    }
+    poll_until(&run.host, "the running answer", |_| run.shows(STOP));
+
+    run.attach(&root.path, "report.md");
+    press(&mut run.rt, feature_conversation::COMPOSER);
+    key(&mut run.rt, Key::Enter, Mods::NONE);
+    run.has_sent(&outside, &["begins the chat", ""]);
+    let queued = outside.engine.prompts.submitted().remove(1);
+    assert_eq!((only_files(&queued.parts), queued.delivery), (vec!["report.md"], PromptDelivery::Queue));
+    assert_eq!(queued.session_id, Some(session));
+    assert!(draft_attachment_names(&run.host, run.window).is_empty(), "the press took it");
+    run.ends();
+}
+
 /// What the user edits until the press goes out as it is then. A file that is another one by the time its message goes
 /// out is none the user sent: the message is a draft again and says so, and goes with the file as it is at the next press.
 #[test]
@@ -1430,6 +1495,17 @@ impl RetiringSetup {
 
 fn tells_notice(host: &DesktopHost, window: WindowId, message: Message) -> bool {
     host.place(window, Place::Notices).is_some_and(|node| format!("{node:?}").contains(message.key()))
+}
+
+/// The names of the files `parts` are. Nothing else is among them.
+fn only_files(parts: &[PromptPartSnapshotV1]) -> Vec<&str> {
+    parts
+        .iter()
+        .map(|part| match part {
+            PromptPartSnapshotV1::File { filename, .. } => filename.as_deref().unwrap_or_default(),
+            other => panic!("{other:?} goes along, and nobody wrote it"),
+        })
+        .collect()
 }
 
 fn draft_attachment_names(host: &DesktopHost, window: WindowId) -> Vec<String> {

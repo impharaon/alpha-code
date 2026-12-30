@@ -641,7 +641,7 @@ struct EngineDesk {
     /// Those that were let go, each until everything it set going is known to have ended.
     ending: Arc<LetGo>,
     changes: PackageChanges,
-    said: Untaken<Said>,
+    said: Arc<Untaken<Said>>,
     /// Does what the thread that reads a pipe must not wait for. What it is at ends with the engine that is for.
     crew: Crew,
     /// Itself, for what the crew does for it. That keeps no data root from being given up.
@@ -669,6 +669,33 @@ enum Said {
     ChecksGoOn(Arc<Documents>),
     /// A credential of a package was added, replaced or taken away.
     ConnectorsMoved,
+}
+
+impl Said {
+    fn take_in(self, desk: &Weak<EngineDesk>, answers: &SidecarAnswers, admitted: &AdmittedAnswer) {
+        match self {
+            Self::Loaded(change) => answers.packages_loaded(admitted, change),
+            Self::NotLoaded(change) => answers.packages_not_loaded(admitted, change),
+            Self::CloudTask(by, said) => answers.cloud_task_answered(admitted, by, &said),
+            Self::Languages(engine) => {
+                let said = iter::from_fn(|| engine.languages.take_next());
+                answers.language_services(admitted, engine.generation, said);
+            }
+            Self::LaunchStopped(engine, start) => engine.launches.look_into(&start),
+            Self::Check(engine, location, admission) => {
+                // The next engine tells the chat again of one that was not settled by this one.
+                if let Some(documents) = engine.documents.as_ref().filter(|_| !engine.is_gone()) {
+                    documents.admitted(&location, &admission);
+                }
+            }
+            Self::ChecksGoOn(documents) => documents.go_on_with_checks(),
+            Self::ConnectorsMoved => {
+                if let Some(desk) = desk.upgrade() {
+                    desk.connectors_moved();
+                }
+            }
+        }
+    }
 }
 
 /// One question on its way, with everything its answer needs.
@@ -700,12 +727,11 @@ impl Question {
         }
         let known = match (&self.message, &self.answers, &self.engine) {
             (SidecarInbound::Credentials, _, Some(engine)) => {
-                let Some(desk) = self.desk.upgrade() else { return };
-                let of = CredentialsOf { engine, sources: &desk.credentials };
-                let goes_without = engine.credentials.tell(&of, |answer| {
+                let Some(sources) = self.desk.upgrade().map(|desk| Arc::clone(&desk.credentials)) else { return };
+                let goes_without = engine.credentials.tell(&CredentialsOf { engine, sources: &sources }, |answer| {
                     self.reply.send(&HostReply::Credentials(answer)).ok();
                 });
-                if goes_without {
+                if goes_without && let Some(desk) = self.desk.upgrade() {
                     desk.recover(engine);
                 }
                 return;
@@ -800,7 +826,7 @@ impl EngineDesk {
             engines: Mutex::default(),
             ending: Arc::default(),
             changes: PackageChanges::default(),
-            said: Untaken::default(),
+            said: Arc::default(),
             crew,
             own: own.clone(),
         })
@@ -899,37 +925,15 @@ impl EngineDesk {
         if self.said.is_empty() {
             return;
         }
-        let (desk, Some((answers, admitted))) = (self.own.clone(), self.admitted()) else { return };
+        let Some((answers, admitted)) = self.admitted() else { return };
+        let (desk, said) = (self.own.clone(), Arc::clone(&self.said));
         let comes = move || {
-            while let Some(desk) = desk.upgrade()
-                && let Some(said) = desk.said.take_next()
-            {
-                desk.take(said, &answers, &admitted);
+            while let Some(next) = said.take_next() {
+                next.take_in(&desk, &answers, &admitted);
             }
         };
         // It was kept before anybody was asked to come.
         self.crew.begin(comes, |_| ());
-    }
-
-    fn take(&self, said: Said, answers: &SidecarAnswers, admitted: &AdmittedAnswer) {
-        match said {
-            Said::Loaded(change) => answers.packages_loaded(admitted, change),
-            Said::NotLoaded(change) => answers.packages_not_loaded(admitted, change),
-            Said::CloudTask(by, said) => answers.cloud_task_answered(admitted, by, &said),
-            Said::Languages(engine) => {
-                let said = iter::from_fn(|| engine.languages.take_next());
-                answers.language_services(admitted, engine.generation, said);
-            }
-            Said::LaunchStopped(engine, start) => engine.launches.look_into(&start),
-            Said::Check(engine, location, admission) => {
-                // The next engine tells the chat again of one that was not settled by this one.
-                if let Some(documents) = engine.documents.as_ref().filter(|_| !engine.is_gone()) {
-                    documents.admitted(&location, &admission);
-                }
-            }
-            Said::ChecksGoOn(documents) => documents.go_on_with_checks(),
-            Said::ConnectorsMoved => self.connectors_moved(),
-        }
     }
 
     /// `engine` says with a sign of life which list of the packages it goes by and which plugins it would not run.

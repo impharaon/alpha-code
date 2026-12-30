@@ -1455,6 +1455,7 @@ mod tests {
     use codepuppy_engine::{
         DirectoryRefusal, EngineConnectionHandle, EngineReadError, ExchangeFailure, ToolRulesError, ToolRulesOf,
     };
+    use codepuppy_extensions::builtin::BuiltinPolicy;
     use codepuppy_models::resolve::{CatalogModel, ModelCatalog};
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
@@ -1470,7 +1471,7 @@ mod tests {
     use codepuppy_session::tool_display::{
         CallFacts, ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding,
     };
-    use codepuppy_session::{ListedChat, ListedProject, PromptReceipt, QueuedProbe, SentCommand};
+    use codepuppy_session::{ListedChat, ListedProject, PromptReceipt, QueuedProbe, SendWaits, SentCommand};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
         ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, ChatStatus, Component,
@@ -1969,11 +1970,21 @@ mod tests {
 
     /// The same by the time of `at`, if there is one.
     fn application_at(name: &str, engine: &Arc<Engine>, at: Option<Arc<ManualClock>>) -> DesktopHost {
+        application_of(name, engine, at, |composition| composition)
+    }
+
+    /// The same of what `with` makes of the composition.
+    fn application_of(
+        name: &str,
+        engine: &Arc<Engine>,
+        at: Option<Arc<ManualClock>>,
+        with: impl FnOnce(crate::Composition) -> crate::Composition,
+    ) -> DesktopHost {
         // What an earlier run of the test kept, like a rule, is not of this one.
         let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
         let folder = std::env::temp_dir().join(format!("cp-engine-events-{started}-{name}"));
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(folder.clone()).unwrap() };
-        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let composition = with(crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap());
         *engine.tool_policy_dir.lock().unwrap() = Some(
             composition
                 .layout
@@ -3626,7 +3637,14 @@ mod tests {
         is_on: bool,
         clock: Option<Arc<ManualClock>>,
     ) -> (DesktopHost, Arc<Engine>, WindowId, ItemRef) {
-        let (host, engine, window) = chat_at(name, clock);
+        with_package(chat_at(name, clock), is_on)
+    }
+
+    /// The same of a chat that is there.
+    fn with_package(
+        (host, engine, window): (DesktopHost, Arc<Engine>, WindowId),
+        is_on: bool,
+    ) -> (DesktopHost, Arc<Engine>, WindowId, ItemRef) {
         press_extensions(&host, window, "a connector", None);
         settle(&host);
         let (item, list) = {
@@ -3677,11 +3695,16 @@ mod tests {
 
     /// Everything lands but what the lane of the ledger has: that is held.
     fn settle_beside_the_ledger(host: &DesktopHost) {
+        settle_beside(host, &[LaneName::Host]);
+    }
+
+    /// Everything lands but what the lanes have that are `held`.
+    fn settle_beside(host: &DesktopHost, held: &[LaneName]) {
         for _ in 0..3 {
             {
                 let mut core = host.core.borrow_mut();
                 core.finish_waiting_sends();
-                for lane in LaneName::all().filter(|lane| *lane != LaneName::Host) {
+                for lane in LaneName::all().filter(|lane| !held.contains(lane)) {
                     let ended = core.kernel.lane(lane).finish();
                     core.absorb_jobs(ended);
                 }
@@ -3720,6 +3743,56 @@ mod tests {
             (what, before, taken, has_it)
         });
         assert_eq!(seen, WAYS.map(|(what, _, takes)| (what, vec![], vec![takes], true)));
+    }
+
+    /// A key store that gives back what it was given.
+    struct Turned;
+
+    impl codepuppy_account::CredentialSealer for Turned {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, codepuppy_account::SealError> {
+            Ok(plaintext.iter().map(|byte| !byte).collect())
+        }
+
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, codepuppy_account::SealError> {
+            self.seal(sealed)
+        }
+    }
+
+    /// The user adds a connector that has a key and sends a message while the key store has yet to answer for that. What
+    /// they press since is done, and the message says that it waits. It goes to an engine that has the connector; or, where
+    /// the key store has nothing for anybody, they are told and it goes out without.
+    #[test]
+    fn a_message_waits_for_the_key_of_a_connector_that_was_added_before_it() {
+        let seen = [true, false].map(|gives| {
+            let engine = Arc::<Engine>::default();
+            let host =
+                application_of(&format!("pressed-with-a-key-{gives}"), &engine, None, |composition| match gives {
+                    true => composition.with_package_sealer(Arc::new(Turned)),
+                    false => composition,
+                });
+            let (host, engine, window, item) = with_package(first_chat(host, engine), true);
+            // Where the key store is asked, which a user may take minutes to answer.
+            let asked = LaneName::sources();
+            let held = asked.map(|lane| host.core.borrow_mut().hold_lane(lane));
+            let key = String::from("DOCS_TOKEN=FAKE-docs");
+            host.core.borrow_mut().own::<ExtensionsScope>().type_own_connector(window, OwnConnectorField::Secrets, key);
+            press_extensions(&host, window, "a connector", Some(&item));
+            sends(&host, window);
+            press_extensions(&host, window, "of the engine", None);
+            settle_beside(&host, &asked);
+            let is_done = host.core.borrow().extensions.view().builtin != BuiltinPolicy::default();
+            let waits = (told(&engine).1, host.core.borrow().waiting_send(window), is_done);
+            drop(held);
+            settle(&host);
+            let taken = told(&engine).1;
+            let now = engine.packages.lock().unwrap().as_ref().unwrap()();
+            let has_it = taken.iter().all(|taken| engine.found.lock().unwrap()[taken] == now);
+            let is_told = matches!(host.job_error(window), Some(HostError::Customization(_)));
+            let packages = host.core.borrow().extensions.view().packages.len();
+            (waits, taken.len(), (has_it, packages), is_told)
+        });
+        let waits = || (vec![], Some(SendWaits::Extensions), true);
+        assert_eq!(seen, [(waits(), 1, (true, 2), false), (waits(), 1, (true, 1), true)]);
     }
 
     /// Something only reads from the engine that runs as the user sends a message, after they switched an extension and that
@@ -4468,8 +4541,12 @@ mod tests {
 
     fn chat_at(name: &str, clock: Option<Arc<ManualClock>>) -> (DesktopHost, Arc<Engine>, WindowId) {
         let engine = Arc::<Engine>::default();
+        first_chat(application_at(name, &engine, clock), engine)
+    }
+
+    /// The same in the application `host`, whose engine is `engine`.
+    fn first_chat(host: DesktopHost, engine: Arc<Engine>) -> (DesktopHost, Arc<Engine>, WindowId) {
         engine.histories.lock().unwrap().push_back(Ok(history(1)));
-        let host = application_at(name, &engine, clock);
         let window = host.open_window(Surface::Conversation).window();
         host.open_chat_session(window, Some(session("ses_1"))).unwrap();
         settle(&host);

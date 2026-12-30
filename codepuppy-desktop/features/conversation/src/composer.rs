@@ -223,6 +223,10 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
         SubmissionState::Follows => {
             waits_for_engine(props, HELD, Message::ConversationFollows, Some(Message::ConversationFollows))
         }
+        SubmissionState::FollowsExtensions => {
+            let words = Message::ConversationFollowsExtensions;
+            waits_for_engine(props, HELD, words, Some(words))
+        }
         SubmissionState::AwaitsAccount => ComposerNotice::new(HELD, Message::ModelsPurseUnread)
             .detail(Message::ConversationHeldUntilReady)
             .action(HELD_SIGN_IN, Message::AccountSignInShort, Command::AccountSignIn),

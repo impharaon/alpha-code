@@ -1809,6 +1809,8 @@ impl SessionService {
         self.snapshot.engines.go_on_after(since.engines);
         self.snapshot.commands.extend(since.commands);
         self.snapshot.turns.extend(since.turns);
+        // That heard which of those that began before are over.
+        self.snapshot.changes = since.changes;
         self.snapshot.goes_on.extend(since.goes_on);
         for (key, draft) in since.drafts {
             self.edit_draft(key, |had| had.goes_on_with(draft));

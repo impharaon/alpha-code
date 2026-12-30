@@ -28,6 +28,15 @@ pub enum Awaited {
     Other,
 }
 
+impl Awaited {
+    /// Whether what the user sends after the press goes to an engine that has what comes of it. So it is with what they
+    /// typed, which waits for nobody but the key store of the system. A message is not held up for what waits for a
+    /// download, a service or a sign-in: that has minutes.
+    pub const fn is_before_what_is_sent(&self) -> bool {
+        matches!(self, Self::OwnConnector | Self::Settings(_))
+    }
+}
+
 /// The presses of a window that are not answered yet, by their number, with what it adds from outside the catalog.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Presses {

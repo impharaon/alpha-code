@@ -453,6 +453,7 @@ impl SessionService {
         if written_since {
             self.takes_over_new_chats(before);
         }
+        self.snapshot.changes = std::mem::take(&mut before.snapshot.changes);
         let is_kept = |rec: &OutgoingRecord| written_since && rec.key.session.is_none();
         let waits = before.snapshot.outgoing.iter().filter(|(_, rec)| rec.place.is_here());
         let waits: Vec<_> = waits.map(|(id, rec)| (id.clone(), is_kept(rec))).collect();

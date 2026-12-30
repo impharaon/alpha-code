@@ -54,6 +54,8 @@ pub enum SendNotice {
     Held,
     /// It waits for the end of a command.
     Follows,
+    /// It waits for what was pressed of the extensions before it.
+    FollowsExtensions,
     /// It waits for the sign-in, which could not be read.
     AwaitsAccount,
     /// It waits for the disk, which did not take it.
@@ -161,6 +163,9 @@ fn notice_node(notice: SendNotice, misses_key: bool) -> Node {
     match notice {
         SendNotice::Held => Node::Notice { key: "models/send-held", message: Message::ConversationHeld.key() },
         SendNotice::Follows => Node::Notice { key: "models/send-held", message: Message::ConversationFollows.key() },
+        SendNotice::FollowsExtensions => {
+            Node::Notice { key: "models/send-held", message: Message::ConversationFollowsExtensions.key() }
+        }
         SendNotice::AwaitsAccount => {
             Node::Notice { key: "models/send-held", message: Message::ModelsPurseUnread.key() }
         }

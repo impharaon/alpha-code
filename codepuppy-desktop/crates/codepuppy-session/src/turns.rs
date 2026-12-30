@@ -1,6 +1,7 @@
 //! What begins a turn without a message of its own: a summary, and a message that waits in the engine and is sent now.
 //! It has its place among what was pressed in its chat, as a message has ([`crate::plan_outgoing_steps`]), and none
-//! among what was pressed in another one.
+//! among what was pressed in another one. What was pressed of the extensions is before every message that is sent after
+//! it, whichever chat that is in: they all have one engine.
 
 use std::collections::BTreeSet;
 
@@ -20,6 +21,9 @@ pub enum SendWaits {
     Disk,
     /// The end of something that was pressed before it. It goes out by itself then.
     Before,
+    /// That what was pressed of the extensions before it is on record. It goes out by itself then, to an engine that has
+    /// that, or without it where nothing came of the press.
+    Extensions,
     /// The next message or press of the user in its chat. Nobody does anything for it until then.
     User,
     /// That the sign-in is read, or the user signs in: an earlier run sent it, or one before it. It goes on by itself
@@ -57,11 +61,17 @@ impl Snapshot {
         self.turns.iter().any(|asked| asked.control.place_in() == chat && asked.after < rec.pressed)
     }
 
-    /// Whether the message `rec` waits for the end of something in its chat, or is a command and there is no way for one
-    /// (`has_way`), for others are at work.
+    /// Whether something was pressed of the extensions before the message `rec` that is not on record yet.
+    fn follows_a_change(&self, rec: &OutgoingRecord) -> bool {
+        self.changes.values().any(|after| *after < rec.pressed)
+    }
+
+    /// Whether the message `rec` waits for the end of something in its chat or of the extensions, or is a command and
+    /// there is no way for one (`has_way`), for others are at work.
     pub fn has_to_follow(&self, rec: &OutgoingRecord, has_way: bool) -> bool {
         let chat = rec.submission.session_id.as_ref();
-        self.follows_a_turn(rec)
+        self.follows_a_change(rec)
+            || self.follows_a_turn(rec)
             || chat.is_some_and(|chat| self.call_in(chat).is_some())
             || may_call(&rec.submission) && !has_way
     }
@@ -75,6 +85,7 @@ impl Snapshot {
         let rec = of_chat.find(|rec| rec.place.is_here())?;
         Some(match rec.waits_for_user() {
             true => SendWaits::User,
+            false if self.follows_a_change(rec) => SendWaits::Extensions,
             false if self.has_to_follow(rec, has_way) => SendWaits::Before,
             false if rec.is_unwritten => SendWaits::Disk,
             false => SendWaits::Engine,
@@ -97,6 +108,18 @@ impl Snapshot {
 }
 
 impl SessionService {
+    /// The press `change` of the extensions was taken, which the engines are to have what comes of. It is on record, or
+    /// nothing came of it, with [`Self::change_ended`]: what is sent until then waits for that.
+    pub fn change_begins(&mut self, change: u64) {
+        let after = self.snapshot.unsent.pressed_last();
+        self.snapshot.changes.insert(change, after);
+    }
+
+    /// The press `change` is over, whatever came of it.
+    pub fn change_ended(&mut self, change: u64) {
+        self.snapshot.changes.remove(&change);
+    }
+
     /// `control` was pressed in `window`. Returns whether it has its place here: then [`Self::next_turn`] says when it
     /// goes out, and else it goes to the engine at once.
     pub fn turn_asked(&mut self, window: Option<WindowId>, control: &EngineControl) -> bool {

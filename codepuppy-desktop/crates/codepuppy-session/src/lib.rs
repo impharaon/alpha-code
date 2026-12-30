@@ -610,6 +610,8 @@ pub struct Snapshot {
     tiers_asked: Vec<TierAsked>,
     /// What begins a turn without a message of its own and the engine has not answered yet, in the order of the presses.
     turns: Vec<turns::TurnAsked>,
+    /// What was pressed of the extensions and is not on record yet, each with the last press of send before it.
+    changes: BTreeMap<u64, Press>,
     /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
     pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
     /// The agent each session goes on with, by the last user message this host sent there or found in its

@@ -214,7 +214,11 @@ impl Unsent {
             SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
             SendNotice::ChatsNotCopied => Some(HostError::OperationRefused(Message::ConversationChatsNotCopied)),
             SendNotice::CommandUnread => Some(HostError::OperationRefused(Message::ConversationCommandUnread)),
-            SendNotice::Held | SendNotice::Follows | SendNotice::AwaitsAccount | SendNotice::AwaitsDisk => None,
+            SendNotice::Held
+            | SendNotice::Follows
+            | SendNotice::FollowsExtensions
+            | SendNotice::AwaitsAccount
+            | SendNotice::AwaitsDisk => None,
             SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
         }
     }

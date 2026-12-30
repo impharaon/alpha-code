@@ -409,6 +409,14 @@ fn put_ledger(
     held.look()
 }
 
+/// How far a press got in the order of the ledger's changes with the keys it comes with.
+enum Given<T, K> {
+    /// It has none, about which nobody is asked: it is on record.
+    Done(T),
+    /// These are sealed first.
+    ToSeal(K),
+}
+
 /// How far one step of a press got it.
 enum Step {
     /// Another step says how it ends.
@@ -980,9 +988,9 @@ impl ExtensionsScope {
         })
     }
 
-    /// Saves what the window of `press` typed for the options of `item`. What is secret of it is sealed on `aside` in
-    /// between, for which the key store of the system may ask the user: no other press waits for that. Nothing comes of it
-    /// where the window saved something else of them meanwhile.
+    /// Saves what the window of `press` typed for the options of `item`, at once as any other change of the ledger. Where
+    /// something of it is secret that is sealed on `aside` first, for which the key store of the system may ask the user:
+    /// no other press waits for that. Nothing comes of it where the window saved something else of them meanwhile.
     fn save_options(
         &self,
         (press, aside): (Press, LaneName),
@@ -992,28 +1000,34 @@ impl ExtensionsScope {
     ) -> Job<Self> {
         let key = PackageKey { id: item.id.clone(), scope: item.scope.clone() };
         let entered = typed.clone();
-        let read =
-            move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.read_options(&key, &entered, clock.now_utc());
-        self.step(press, read, move |_, read, effects| {
-            effects.go_on(press.outside(
-                if read.is_plain() { LaneName::Host } else { aside },
-                move || read.seal(),
-                move |own, sealed, effects| {
-                    if own.window(press.window).is_some_and(|page| page.presses.of(press.number).is_none()) {
-                        return Step::Ends(None);
-                    }
-                    let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
-                        host.save_options(sealed, clock.now_utc())
-                    };
-                    effects.go_on(own.step(press, save, move |own, (), _| {
-                        if let Some(page) = own.window(press.window) {
-                            page.saved_options(&item, &typed, dialog);
-                        }
-                        Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
-                    }));
-                    Step::GoesOn
-                },
-            ));
+        let begin = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+            let read = host.read_options(&key, &entered, clock.now_utc())?;
+            if !read.is_plain() {
+                return Ok(Given::ToSeal(read));
+            }
+            host.save_options(read.seal()?, clock.now_utc()).map(Given::Done)
+        };
+        let saved = move |own: &mut Own<'_, Self>| {
+            if let Some(page) = own.window(press.window) {
+                page.saved_options(&item, &typed, dialog);
+            }
+            Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
+        };
+        self.step(press, begin, move |own, given, effects| {
+            let read = match given {
+                Given::Done(()) => return saved(own),
+                Given::ToSeal(read) => read,
+            };
+            let seal = move || read.seal();
+            effects.go_on(press.outside(aside, seal, move |own, sealed, effects| {
+                if own.window(press.window).is_some_and(|page| page.presses.of(press.number).is_none()) {
+                    return Step::Ends(None);
+                }
+                let save =
+                    move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.save_options(sealed, clock.now_utc());
+                effects.go_on(own.step(press, save, move |own, (), _| saved(own)));
+                Step::GoesOn
+            }));
             Step::GoesOn
         })
     }
@@ -1060,8 +1074,8 @@ impl ExtensionsScope {
         ))
     }
 
-    /// Adds the connector `typed`, which became `package`, for all the projects of the user. Its keys are sealed as
-    /// those of [`Self::save_options`] are.
+    /// Adds the connector `typed`, which became `package`, for all the projects of the user. Where it has keys they are
+    /// sealed first as those of [`Self::save_options`] are.
     fn add_connector(
         &self,
         (press, aside): (Press, LaneName),
@@ -1069,35 +1083,39 @@ impl ExtensionsScope {
         typed: OwnConnector,
         package: OwnPackage,
     ) -> Job<Self> {
-        let package = Arc::new(package);
-        let keys = {
-            let package = Arc::clone(&package);
-            move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.keys_of_own(&package, clock.now_utc())
+        let begin = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+            let keys = host.keys_of_own(&package, clock.now_utc())?;
+            if !keys.is_empty() {
+                return Ok(Given::ToSeal((package, keys)));
+            }
+            host.add_own(&package, keys.seal()?, clock.now_utc()).map(Given::Done)
         };
-        self.step(press, keys, move |_, keys, effects| {
-            effects.go_on(press.outside(
-                if keys.is_empty() { LaneName::Host } else { aside },
-                move || keys.seal(),
-                move |own, keys, effects| {
-                    let add = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
-                        host.add_own(&package, keys, clock.now_utc())
-                    };
-                    effects.go_on(own.step(press, add, move |own, is_on, _| {
-                        let name = typed.name.trim().to_owned();
-                        if let Some(page) = own.window(press.window)
-                            && page.own_connector.added(&typed)
-                        {
-                            page.close(dialog);
-                        }
-                        Step::Ends(Some(if is_on {
-                            Said::done(Message::CustomizationAdded, name)
-                        } else {
-                            Said::new(ToastLook::Success, Message::CustomizationOwnOff)
-                        }))
-                    }));
-                    Step::GoesOn
-                },
-            ));
+        let added = move |own: &mut Own<'_, Self>, is_on: bool| {
+            let name = typed.name.trim().to_owned();
+            if let Some(page) = own.window(press.window)
+                && page.own_connector.added(&typed)
+            {
+                page.close(dialog);
+            }
+            Step::Ends(Some(if is_on {
+                Said::done(Message::CustomizationAdded, name)
+            } else {
+                Said::new(ToastLook::Success, Message::CustomizationOwnOff)
+            }))
+        };
+        self.step(press, begin, move |own, given, effects| {
+            let (package, keys) = match given {
+                Given::Done(is_on) => return added(own, is_on),
+                Given::ToSeal(keyed) => keyed,
+            };
+            let seal = move || keys.seal();
+            effects.go_on(press.outside(aside, seal, move |own, keys, effects| {
+                let add = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+                    host.add_own(&package, keys, clock.now_utc())
+                };
+                effects.go_on(own.step(press, add, move |own, is_on, _| added(own, is_on)));
+                Step::GoesOn
+            }));
             Step::GoesOn
         })
     }
@@ -1253,7 +1271,16 @@ impl Press {
         work: impl FnOnce() -> Settle<ExtensionsScope> + Send + 'static,
     ) -> Job<ExtensionsScope> {
         let job = Job::on(lane, work).asked_in(self.window).within(&[Scope::Account]);
-        job.if_lost(move |own, _, _| own.answer(self, None))
+        job.if_lost(move |own, _, effects| {
+            own.answer(self, None);
+            self.ended(effects);
+        })
+    }
+
+    /// It is over, whatever came of it. The messages that were sent after it wait for nothing of it any more.
+    fn ended(self, effects: &mut Effects) {
+        effects.settle(ConversationEffect::ChangeEnded(self.number));
+        effects.look_again(ConversationEffect::PumpOutgoing);
     }
 
     /// A step of this press that waits for something outside this process, on `lane`. The extensions host is
@@ -1403,6 +1430,7 @@ impl Own<'_, ExtensionsScope> {
             }
         };
         self.answer(press, said);
+        press.ended(effects);
         failure
     }
 }
@@ -2042,6 +2070,9 @@ impl HostCore {
     fn begin_press(&mut self, press: Press, awaited: Awaited, first: Job<ExtensionsScope>) -> Result<(), HostError> {
         let window = press.window;
         self.submit(first)?;
+        if awaited.is_before_what_is_sent() {
+            self.conversation.change_begins(press.number);
+        }
         if let Some(page) = self.own::<ExtensionsScope>().window(window) {
             page.presses.begin(press.number, awaited);
             page.told.clear();

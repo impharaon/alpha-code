@@ -172,7 +172,7 @@ test("one selected test can only prove its diagnosis and needs the real runner s
     testsOfProgram: () => ["selected","unselected"], watchSuite:false,
     machine:{platform:"darwin"}, candidate:{channel:"dev"},
     prepareApp: async () => ({ folder:dir, app:join(dir,"Fake.app"), cleanup:()=>{} }),
-    buildProgram: async () => writeProgram(dir,"run.sh", "echo 'test selected ... ok'\n" + trailer),
+    buildProgram: async () => writeProgram(dir,"run.sh", "echo 'running 1 test'\necho 'test selected ... ok'\n" + trailer),
     say: line => log.push(line)
   })
   const pass = await run("echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out'")
@@ -192,6 +192,7 @@ test("a scene that asks somebody outside is played only when it is told whom, an
     const says = [
       'echo "asked: $*" >&2',
       `echo "told: $${variable}" >&2`,
+      'echo "running 1 test"',
       `echo "test ${test ?? "own_scene"} ... ok"`,
       'echo; echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out"',
     ]

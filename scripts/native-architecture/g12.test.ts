@@ -31,16 +31,16 @@ test("G12 suites and reruns preserve each file and bind its bytes", () => {
   } finally {rmSync(root,{recursive:true,force:true})}
 })
 test("G12 a missing result cannot borrow another case, a duplicate stays ambiguous", () => {
-  const result = outcomes("test first ... trace\ntest second ... ok\ntest last ... FAILED")
+  const result = outcomes("running 3 tests\ntest first ... trace\ntest second ... ok\ntest last ... FAILED")
   expect(result.get("first")).toEqual("incomplete")
   expect(result.get("second")).toEqual("ok")
-  expect(()=>outcomes("test duplicate ... ok\ntest duplicate ... FAILED")).toThrow()
+  expect(()=>outcomes("running 2 tests\ntest duplicate ... ok\ntest duplicate ... FAILED")).toThrow()
   expect(permissionIssues({run:{problems:[]},records:[{compatibility:"pass",correctness:"unverified"}]}).incomplete).toBe(1)
 })
 
 import { assessLog } from "../native-package/evidence/diagnose"
 test("G12 services require their own results and the outer exit", () => {
-  const ok = "test a ... ok\ntest b ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+  const ok = "running 2 tests\ntest a ... ok\ntest b ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
   expect(assessLog(ok, ["a","b"], 0).invalid).toBeFalse()
   expect(assessLog(ok, ["a","b"], 101).invalid).toBeTrue()
   expect(assessLog(ok.replace("a ... ok","a ... ignored"), ["a","b"], 0).invalid).toBeTrue()

@@ -45,7 +45,8 @@ use codepuppy_session::EngineControlPort;
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::usage::StoragePlaces;
 use codepuppy_storage::{
-    CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, relative_path, resolve_data_layout,
+    CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, WantedEndsFileStore, relative_path,
+    resolve_data_layout,
 };
 use codepuppy_workspace::WorkspaceFsPorts;
 
@@ -310,6 +311,7 @@ pub struct ProductionPorts {
     /// The published catalog, and the engine that runs connectors and signs in to them.
     pub customization: CustomizationServices,
     pub settings: SettingsFileStore,
+    pub wanted_ends: WantedEndsFileStore,
     pub account_gateway: Option<Wired<dyn AccountGateway>>,
     pub credential_sealer: Option<Wired<dyn CredentialSealer>>,
     /// The engine every engine port below starts on first use.
@@ -420,6 +422,7 @@ impl HostEnvironment {
                 Arc::clone(&previews.surfaces),
                 dialer,
                 Arc::clone(&ports.clock),
+                ports.wanted_ends,
                 ports.crew.clone(),
             )
         });
@@ -998,6 +1001,7 @@ pub fn production_ports(
         egress,
         customization,
         settings: composition.settings.clone(),
+        wanted_ends: WantedEndsFileStore::new(&composition.layout, composition.hardening.0.clone()),
         account_gateway: Some(Wired::<dyn AccountGateway>::of(Arc::new(gateway))),
         credential_sealer,
         registration,

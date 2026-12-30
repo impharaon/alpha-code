@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, McpAppViewId, SessionId};
 use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::connection::{EngineConnectionHandle, EngineReadError, ViewedCall};
 use codepuppy_engine::connector_runtime::work::{ConnectorEngines, ConnectorWork, ViewPlace, ViewWindow};
 use codepuppy_engine::connector_runtime::{
-    AskedConnector, ConnectorNews, ConnectorQuestion, ConnectorTask, TaskErrand, ViewDocument, ViewOwner,
+    AskedConnector, ConnectorAnswer, ConnectorNews, ConnectorQuestion, ConnectorTask, TaskErrand, ViewDocument,
+    ViewOwner,
 };
 use codepuppy_engine::sidecar_wire::JsonDocument;
 use codepuppy_permissions::connector_view::{ViewAsk, ViewMessage, ViewRefusal};
@@ -28,6 +30,7 @@ use codepuppy_preview::{
     ConnectorIcon, ConnectorView, EndedView, GivenIcons, IconBook, NativeTarget, Opening, Picture, ShownView, Snapshot,
     Speaker, VIEW_FAREWELL, ViewBook, ViewContents, ViewFailure, ViewSource, call_of_view,
 };
+use codepuppy_storage::WantedEndsFileStore;
 
 use super::engine::{EngineDemand, LazyEngine};
 use crate::application::ConnectorAppsPort;
@@ -41,6 +44,7 @@ pub(super) struct ConnectorApps {
     /// How the pages reach the addresses their connector declared.
     dialer: Arc<dyn EgressDialer>,
     clock: Arc<dyn ClockPort>,
+    ends: WantedEndsFileStore,
     crew: Crew,
     work: ConnectorWork,
     state: Mutex<State>,
@@ -68,7 +72,7 @@ impl ConnectorEngines for ConnectorApps {
         generation: EngineGeneration,
         question: &ConnectorQuestion,
         is_wanted: &dyn Fn() -> bool,
-    ) -> Option<JsonDocument> {
+    ) -> ConnectorAnswer {
         self.asked(generation, question, |_| {}, is_wanted)
     }
 
@@ -80,6 +84,17 @@ impl ConnectorEngines for ConnectorApps {
     fn rest(&self, time: Duration) -> bool {
         self.crew.rest(time)
     }
+
+    fn kept_ends(&self) -> Option<Vec<u8>> {
+        Some(match self.ends.read().ok()? {
+            RawReadOutcome::Missing => Vec::new(),
+            RawReadOutcome::Bytes(ends) => ends,
+        })
+    }
+
+    fn keep_ends(&self, ends: &[u8]) -> bool {
+        self.ends.commit(ends).is_ok()
+    }
 }
 
 impl ConnectorApps {
@@ -89,11 +104,12 @@ impl ConnectorApps {
         surfaces: Arc<PreviewSurfaces<PlatformWebSurfaceBackend>>,
         dialer: Arc<dyn EgressDialer>,
         clock: Arc<dyn ClockPort>,
+        ends: WantedEndsFileStore,
         crew: Crew,
     ) -> Arc<Self> {
         let (work, state, wake) = (ConnectorWork::default(), Mutex::default(), OnceLock::new());
         let has_news = AtomicBool::new(false);
-        Arc::new(Self { engine, carrier, surfaces, dialer, clock, crew, work, state, wake, has_news })
+        Arc::new(Self { engine, carrier, surfaces, dialer, clock, ends, crew, work, state, wake, has_news })
     }
 
     fn is_news(&self) {
@@ -113,21 +129,21 @@ impl ConnectorApps {
         self.crew.begin(move || work(&apps), move |why| undone(&without, why));
     }
 
-    /// What the engine of `generation` answers, for as long as `is_wanted` and the application goes on; the question on its
-    /// way is for `begins`. `None` where it did not do it, whyever.
+    /// What came of `question` to the engine of `generation`, waited for as long as `is_wanted` and the application goes on;
+    /// the question on its way is for `begins`.
     fn asked(
         &self,
         generation: EngineGeneration,
         question: &ConnectorQuestion,
         begins: impl FnOnce(&Arc<AskedConnector>),
         is_wanted: &dyn Fn() -> bool,
-    ) -> Option<JsonDocument> {
-        let answer = self.engine.on_connection_of(generation, demand(), |engine| {
+    ) -> ConnectorAnswer {
+        let came = self.engine.on_connection_of(generation, demand(), |engine| {
             let asked = Arc::new(engine.ask_connectors(question).ok()?);
             begins(&asked);
-            asked.wait_while(|| is_wanted() && !self.crew.is_closed())
+            Some(asked.wait_while(|| is_wanted() && !self.crew.is_closed()))
         });
-        answer.flatten()
+        came.flatten().unwrap_or(ConnectorAnswer::NotSent)
     }
 
     // ── the views ────────────────────────────────────────────────────────────────────────────
@@ -135,9 +151,9 @@ impl ConnectorApps {
     /// [`Self::asked`] for `opening`, which takes its question back when it ends.
     fn ask_for(&self, opening: &Opening, of: &ViewSource, asks: &ConnectorQuestion) -> Option<JsonDocument> {
         let begins = |asked: &Arc<AskedConnector>| lock(&self.state).views.asks(opening, Arc::clone(asked));
-        let answer = self.asked(of.generation, asks, begins, &|| lock(&self.state).views.is_wanted(opening));
+        let came = self.asked(of.generation, asks, begins, &|| lock(&self.state).views.is_wanted(opening));
         lock(&self.state).views.is_answered(opening);
-        answer
+        came.done()
     }
 
     /// Has the page of `opening` brought from its connector, with what the chat keeps of its call. An engine is started for
@@ -439,18 +455,35 @@ impl ConnectorAppsPort for SharedApps {
 mod tests {
     use std::sync::mpsc;
 
-    use codepuppy_contracts::entities::{AccountEpoch, WindowId};
+    use codepuppy_contracts::entities::{AccountEpoch, BuildChannel, WindowId};
+    use codepuppy_contracts::layout::{DataRoot, DataRootLayout};
     use codepuppy_contracts::ports::ManualClock;
     use codepuppy_contracts::primitives::UtcTimestamp;
     use codepuppy_engine::connector_runtime::TaskEnd;
+    use codepuppy_engine::connector_runtime::TaskErrand::{End, Keep, List, Reach};
     use codepuppy_platform::proxy::DirectDialer;
+    use codepuppy_platform::running_programs::this_process;
     use codepuppy_platform::web_surface::SurfaceSpec;
     use codepuppy_platform::{HostTarget, host_target};
     use codepuppy_preview::{ViewStage, view_in};
+    use codepuppy_storage::resolve_data_layout;
     use serde_json::json;
 
+    use super::super::PlatformWriteHardening;
     use super::super::engine::tests::one_runs;
     use super::*;
+
+    /// How many go beside each other here: one for each thing the case asks for, and more.
+    const PLACES: usize = 8;
+
+    /// The disk of a case, with nothing on it.
+    fn disk() -> WantedEndsFileStore {
+        let (process, born) = this_process();
+        let root = std::env::temp_dir().join(format!("cp-connector-ends-{process}-{}", born.unwrap_or_default()));
+        let root = DataRoot::new(root).unwrap();
+        let layout = resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root }).unwrap();
+        WantedEndsFileStore::new(&layout, Arc::new(PlatformWriteHardening))
+    }
 
     /// A task of the chat `ses_1`, whose connector is away, as an engine tells of it.
     fn task() -> ConnectorTask {
@@ -474,9 +507,10 @@ mod tests {
         let views = PlatformWebSurfaceBackend::new(std::env::temp_dir().join("cp-no-views"));
         let carrier = Arc::new(ManagedWebSurfaceCarrier::new(views, None, AccountEpoch::new(1)));
         let surfaces = Arc::new(PreviewSurfaces::new(Arc::clone(&carrier)));
-        let (crew, dialer) = (Crew::new("test-connectors", 4), Arc::new(DirectDialer::default()));
+        let (crew, dialer) = (Crew::new("test-connectors", PLACES), Arc::new(DirectDialer::default()));
         let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(0)));
-        let apps = ConnectorApps::new(engine, Arc::clone(&carrier), surfaces, dialer.clone(), clock, crew.clone());
+        let (ends, drawn) = (disk(), Arc::clone(&carrier));
+        let apps = ConnectorApps::new(engine, drawn, surfaces, dialer.clone(), clock, ends.clone(), crew.clone());
         let shared = SharedApps(Arc::clone(&apps));
         let (folder, chat) = (CanonicalDirectory::new("/work").unwrap(), SessionId::new("ses_1").unwrap());
         // Whether the next look at the icon has it asked for. This look does not.
@@ -490,7 +524,7 @@ mod tests {
 
         let (goes_on, waits) = mpsc::channel::<()>();
         let waits = Arc::new(Mutex::new(waits));
-        for _ in 0..4 {
+        for _ in 0..PLACES {
             let waits = Arc::clone(&waits);
             let work = move || {
                 lock(&waits).recv().ok();
@@ -508,7 +542,7 @@ mod tests {
         assert_eq!(end(), TaskEnd::Failed, "the user hears that it does not work now");
         for _ in 0..2 {
             let due = apps.work.follow(runs, Instant::now());
-            assert!(matches!(&*due, [TaskErrand::List { .. }, TaskErrand::Reach { .. }]), "{due:?}");
+            let [List { .. }, Reach { .. }, End { .. }, Keep] = &*due else { panic!("{due:?}") };
             apps.go_for(due);
         }
         shared.take_news();
@@ -526,7 +560,8 @@ mod tests {
                 carrier.return_app_credit(surface).unwrap();
             }
         }
-        assert_eq!(crew.at_work(), 4, "nobody went for any of it");
+        assert_eq!(crew.at_work(), PLACES, "nobody went for any of it");
+        assert_eq!(ends.read().unwrap(), RawReadOutcome::Missing, "nor told the disk");
 
         drop(goes_on);
         let late = Instant::now() + Duration::from_secs(20);
@@ -536,11 +571,18 @@ mod tests {
         }
         // One of them calls the connector again and again, for as long as the application goes on.
         shared.show_views(&[]);
-        assert!(crew.at_work() > 0 && apps.work.follow(runs, Instant::now()).is_empty(), "somebody goes for all of it");
+        let mut due = apps.work.follow(runs, Instant::now());
+        // This engine has no pipe, so what it was to tell the connector is as due as before, after a while.
+        due.retain(|due| !matches!(due, TaskErrand::End { .. }));
+        assert!(crew.at_work() > 0 && due.is_empty(), "somebody goes for all of it: {due:?}");
+        let asks = ConnectorQuestion::Tasks { session: String::from("ses_1") };
+        assert_eq!(apps.ask(generation, &asks, &|| true), ConnectorAnswer::NotSent);
         shared.end_task("k/t");
         assert_eq!(end(), TaskEnd::Wanted);
         shared.icon(&folder, "standin", "chart", false);
         assert!(!icon_is_due(), "this one asks");
         assert_eq!(crew.stop_until(Instant::now() + Duration::from_secs(20)), 0, "all of them come back");
+        let kept = apps.kept_ends().unwrap();
+        assert!(String::from_utf8(kept).unwrap().contains(r#""taskId":"t""#), "the next process knows of the wish");
     }
 }

@@ -546,6 +546,26 @@ impl CloudStateFileStore {
     }
 }
 
+/// Which tasks of their connectors the user wants ended, until those know of it. A data clear takes it with the rest.
+#[derive(Clone, Debug)]
+pub struct WantedEndsFileStore {
+    file: DocumentFile,
+}
+
+impl WantedEndsFileStore {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { file: DocumentFile::new(&layout.path(LayoutKey::State).join("connector-ends.json"), hardening) }
+    }
+
+    pub fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
+        self.file.read()
+    }
+
+    pub fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.file.commit(bytes)
+    }
+}
+
 /// The cloud domain's state files are this store's files.
 impl codepuppy_cloud::CloudStoragePorts for CloudStateFileStore {
     fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {

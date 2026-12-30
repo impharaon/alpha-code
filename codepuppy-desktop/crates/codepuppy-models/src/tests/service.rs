@@ -1202,6 +1202,23 @@ fn read_kept(chat: &mut Chat, account: Option<&str>, day: UtcTimestamp) {
     chat.models.handle(read).unwrap();
 }
 
+/// The lists are looked after for the first time while what an earlier run kept is being read. That is no newer list, and
+/// without a network there is no other: it is there then. It is not once the look is for another account.
+#[test]
+fn what_was_kept_outlives_the_first_look_at_the_lists() {
+    let day = Some(UtcTimestamp::from_epoch_millis(0));
+    for (looked_for, offered) in [(1, (true, day)), (2, (false, None))] {
+        let (mut chat, _) = service(Ok(facts(1, engine_with_proxy())));
+        let ticket = chat.models.stored_catalog_ticket();
+        let (epoch, now) = (AccountEpoch::new(looked_for), MonotonicInstant::from_nanos(1));
+        chat.models.handle(Event::FollowLists { epoch, now }).unwrap();
+        let bytes = KeptOffer::file(None, Some(fixture_text(V4_PRODUCER).as_bytes()));
+        chat.models.handle(Event::StoredPlatformCatalogRead { ticket, bytes, written_at: day }).unwrap();
+        let has_list = chat.models.catalog_facts().platform_list.is_some();
+        assert_eq!((has_list, chat.models.platform_at()), offered, "{looked_for}");
+    }
+}
+
 /// Until the list of the account that just signed in is there, nobody knows whether the automatic default is one of the
 /// platform. It is not taken for no model, and not for one the user pays a provider for.
 #[test]

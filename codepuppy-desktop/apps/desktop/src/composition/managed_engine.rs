@@ -414,8 +414,10 @@ struct KnownEngine {
     launches: Arc<Launches>,
     /// `None` for an installation that makes no documents.
     documents: Option<Arc<Documents>>,
-    /// Where its extension reads the user's tool settings, and who writes them now for the engines of this data root.
-    tool_policy: (PathBuf, Arc<ToolSettings>),
+    /// Where its extension reads the user's tool settings.
+    tool_policy: PathBuf,
+    /// Who writes them now, of all the engines of this data root.
+    tool_settings: Arc<ToolSettings>,
     /// What it writes under now; `None` where this system has no fence.
     fence: Mutex<Option<WriteFence>>,
     sessions: Mutex<EngineSessions>,
@@ -475,7 +477,7 @@ impl KnownEngine {
     fn put_away(&self, until: Instant) -> EndState {
         let _alone = lock(&self.put_away);
         self.close_packages();
-        let settings = self.tool_policy.1.end(self.generation, until);
+        let settings = self.tool_settings.end(self.generation, until);
         let left = until.saturating_duration_since(Instant::now());
         let installs = self.packages.as_ref().map_or(EndState::Ended, |packages| packages.have_ended(left));
         let connectors = self.launches.close();
@@ -531,7 +533,7 @@ impl KnownEngine {
         if let SidecarInbound::ConnectorLaunch(asked @ ConnectorLaunchRequest::ContainerStart { identity, .. }) = asked
         {
             self.launches.ended(LaunchHolding::Container, identity);
-            // One that was given back is not begun any more, and gone as soon as somebody was about to.
+            // Given back, it is not made any more: whoever is about to finds that, and lets its place go.
             let (report, may_write): (_, &dyn Fn(&Path) -> bool) = (Arc::new(|_| ()), &|_| false);
             self.launches.answer(asked, &AskingLaunch { programs: &|_| None, report, may_write, opens: &|| None });
         }
@@ -809,9 +811,8 @@ impl Question {
                 Some(HostReply::PackageManager(engine.package_manager(asked)))
             }
             (SidecarInbound::ToolPolicyWrite(asked), Some((answers, admitted))) => {
-                let (folder, settings) = &engine.tool_policy;
-                let write = || answers.write_tool_policy(admitted, folder, asked);
-                Some(HostReply::ToolPolicyWrite(settings.write(engine.generation, asked, write)))
+                let write = || answers.write_tool_policy(admitted, &engine.tool_policy, asked);
+                Some(HostReply::ToolPolicyWrite(engine.tool_settings.write(engine.generation, asked, write)))
             }
             (SidecarInbound::Document(asked), Some((answers, admitted))) => {
                 engine.documents.as_ref().map(|documents| {
@@ -1884,10 +1885,8 @@ impl ManagedEngineActivator {
             taken_back,
             launches,
             documents,
-            tool_policy: (
-                Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
-                Arc::clone(&self.desk.tool_settings),
-            ),
+            tool_policy: Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
+            tool_settings: Arc::clone(&self.desk.tool_settings),
             fence: Mutex::new(writes),
             sessions: Mutex::default(),
             work: Mutex::default(),
@@ -2670,7 +2669,8 @@ pub(crate) mod tests {
             taken_back: 0,
             launches: Arc::new(Launches::new(files, None, PathBuf::new(), None, computer, reach)),
             documents: None,
-            tool_policy: Default::default(),
+            tool_policy: PathBuf::new(),
+            tool_settings: Arc::default(),
             fence: Mutex::default(),
             sessions: Mutex::default(),
             work: Mutex::default(),

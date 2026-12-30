@@ -1565,6 +1565,12 @@ impl SessionService {
             stopped,
             ..
         } = texts;
+        // A chat has a name of its own as soon as the user left it or had the application ask something, whether or not its
+        // first message went out by then.
+        let waits_here = OutgoingPlace::Here { prior_engine: None };
+        let first = outgoing.values().filter(|sent| sent.starts_chat && sent.place == waits_here);
+        let is_new = |chat: &SessionId| !models.contains_key(chat) && !last.contains_key(chat);
+        let never_began: BTreeSet<_> = first.filter_map(|sent| sent.key.session.clone()).filter(is_new).collect();
         called::go_on_with(called, &mut self.snapshot.unsent.called);
         stopped::go_on_with(stopped, &mut self.snapshot.unsent.stopped);
         for (chat, whose) in texts.summaries {
@@ -1601,6 +1607,8 @@ impl SessionService {
             let next = WindowId::new(u64::MAX - self.closed.len() as u64);
             key.window = *windows.entry(key.window).or_insert(next);
             self.closed.insert(key.window);
+            // No engine was told of that chat, so no list has it. What was sent and written there is of the next new one.
+            key.session.take_if(|chat| never_began.contains(chat));
         };
         commands.values_mut().filter_map(|of| of.said.as_mut()).for_each(|said| closed(&mut said.key));
         self.snapshot.commands.extend(commands);
@@ -1635,10 +1643,6 @@ impl SessionService {
                 // Its chat was looked at and it never went out, so no engine is asked for it: what another command left
                 // there would pass for its own.
                 rec.place = OutgoingPlace::Here { prior_engine: None };
-            }
-            if rec.starts_chat && rec.place == (OutgoingPlace::Here { prior_engine: None }) {
-                // What the application asks for the user has a chat from the press on. No engine was told of that one.
-                rec.key.session = None;
             }
             if rec.key.session.is_none() && rec.wish != OutgoingWish::Drop && !rec.is_in_draft() {
                 // No engine said that it has this chat, so no page shows it: until one says what became of the message

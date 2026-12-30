@@ -226,6 +226,31 @@ fn a_question_no_engine_was_told_of_is_in_the_new_chat_of_the_next_run() {
     }
 }
 
+/// The user sends the first message of a chat, looks at another chat and is back, writes what comes next, and ends the
+/// application while the engine still starts. Both are theirs: the next run has them in the new chat. Red before: they
+/// were kept in a chat nobody could open.
+#[test]
+fn what_was_sent_and_written_in_a_chat_that_never_began_is_in_the_new_chat_of_the_next_run() {
+    let ((mut sessions, slot), ids) = (new_chat("the first"), SequentialIdMint::default());
+    let choice = (Some(model("mine")), None, true);
+    sessions.prepare_outgoing_submission(&slot, choice, dir(), PromptDelivery::Queue, &ids, &[]).unwrap();
+    let first = sessions.snapshot().outgoing.keys().next().cloned().unwrap();
+    let left = sessions.leave_unsent_outgoing(&first);
+    let there = DraftKey { session: left, ..slot.clone() };
+    assert!(there.session.is_some());
+    sessions.apply(Command::ChatShown { key: there.clone() }).unwrap();
+    sessions.apply(Command::EditDraft { key: there, text: String::from("and then") }).unwrap();
+    sessions.keep_drafts();
+
+    let mut next = SessionService::new();
+    let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+    next.apply(Command::UnsentRead { texts }).unwrap();
+    next.apply(Command::ChatShown { key: slot.clone() }).unwrap();
+    let beside = next.snapshot().set_aside(&slot).iter().map(|sent| sent.said.text.clone()).collect::<Vec<_>>();
+    let written = next.snapshot().drafts.get(&slot).map(|draft| draft.text.clone());
+    assert_eq!((written.as_deref(), beside), (Some("and then"), vec![String::from("the first")]));
+}
+
 /// While the sign-in is the same it goes out for whoever pressed, on the model that was there then: another one that new
 /// chats go on by now may be paid by somebody else. Before anybody knows who is signed in it is of whoever that is.
 #[test]

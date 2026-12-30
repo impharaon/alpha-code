@@ -9,6 +9,7 @@ use std::time::Duration;
 use codepuppy_contracts::entities::EngineGeneration;
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_extensions::supervisor::TripReason;
 
 /// How long after each loss in a row the next start is, as in the released client (`sidecar-self-heal.ts`).
 const PAUSES: [Duration; 5] = [
@@ -187,6 +188,23 @@ pub enum End {
     Silent,
     /// It never ran.
     NotStarted,
+}
+
+impl End {
+    /// Whether nobody wanted the end of an engine that ran.
+    pub const fn is_by_itself(self) -> bool {
+        self.breaks_off().is_some()
+    }
+
+    /// How it counts against the code of a package that was still in the engine; `None` where somebody wanted it, and for
+    /// one that never ran.
+    pub const fn breaks_off(self) -> Option<TripReason> {
+        match self {
+            Self::Broke => Some(TripReason::SidecarUnexpectedExit),
+            Self::Silent => Some(TripReason::HeartbeatStall),
+            Self::Planned | Self::NotStarted => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -784,6 +802,16 @@ mod tests {
                 assert_eq!(life, before, "{fact:?}");
             }
         }
+    }
+
+    /// Red where an end the host wanted counts against a package that was at work in the engine, which would be switched off
+    /// for it, or where one that nobody wanted is not reported as lost.
+    #[test]
+    fn only_an_engine_that_ran_and_ended_unwanted_is_lost_and_counts_against_what_ran_in_it() {
+        let ends = [End::Broke, End::Silent, End::Planned, End::NotStarted];
+        assert_eq!(ends.map(End::is_by_itself), [true, true, false, false]);
+        let reasons = [Some(TripReason::SidecarUnexpectedExit), Some(TripReason::HeartbeatStall), None, None];
+        assert_eq!(ends.map(End::breaks_off), reasons);
     }
 
     #[test]

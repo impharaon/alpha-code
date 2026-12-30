@@ -57,7 +57,6 @@ use codepuppy_extensions::host_code::CodeTools;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::start::Starts;
-use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_permissions::rules::AccountPartition;
@@ -663,7 +662,7 @@ impl Generations {
 
     /// The engine of `generation` is gone by `fact`. If nobody wanted that, whoever used it hears of it.
     fn lose(&self, generation: EngineGeneration, fact: Fact) {
-        if self.note(fact).is_some_and(ended_by_itself) {
+        if self.note(fact).is_some_and(End::is_by_itself) {
             self.latest().take_if(|(held, _)| *held == generation);
             *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(generation);
         }
@@ -792,19 +791,13 @@ impl Generations {
         let gone = self.instances().remove(&generation)?;
         self.latest().take_if(|(held, _)| *held == generation);
         if let Some(answers) = self.answers.get() {
-            match gone.end {
-                Some(End::Broke) => answers.engine_broke(generation, TripReason::SidecarUnexpectedExit),
-                Some(End::Silent) => answers.engine_broke(generation, TripReason::HeartbeatStall),
-                Some(End::Planned | End::NotStarted) | None => answers.engine_let_go(generation),
+            match gone.end.and_then(End::breaks_off) {
+                Some(reason) => answers.engine_broke(generation, reason),
+                None => answers.engine_let_go(generation),
             }
         }
         gone.end
     }
-}
-
-/// Whether nobody wanted the end of an engine that ran.
-const fn ended_by_itself(end: End) -> bool {
-    matches!(end, End::Broke | End::Silent)
 }
 
 impl EngineLossWatcher for Generations {
@@ -1311,7 +1304,7 @@ impl LazyEngine {
     fn settle_losses(&self) {
         let lost: Vec<(EngineGeneration, ResourceKey, LeaseGeneration)> = {
             let instances = self.generations.instances();
-            let lost = instances.iter().filter(|(_, instance)| instance.end.is_some_and(ended_by_itself));
+            let lost = instances.iter().filter(|(_, instance)| instance.end.is_some_and(End::is_by_itself));
             lost.map(|(engine, instance)| (*engine, instance.key.clone(), instance.generation)).collect()
         };
         for (engine, key, generation) in lost {

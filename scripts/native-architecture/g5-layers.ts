@@ -4,9 +4,9 @@
 //     It is dropped by `.ok();`, `let _ =`, `drop(…)` or by saying nothing of it: whoever asked cannot ask again, and nobody is told.
 //     To turn it into another error before changes nothing of that; to put the work back there, to ask again or to tell somebody does.
 //   composition-decision: the composition connects. It goes round and waits for nothing by itself, for a while or for as long as it
-//     takes, there or in a function of its own that it calls; no plain condition of it refuses, on whichever side of it and however it
-//     is written, and it picks no value that a domain, an adapter or a contract defines by two facts or more. What follows an `if`
-//     that returns is the other side of it, and so part of the same choice.
+//     takes, there or in a function or a closure of its own that it calls there; no plain condition of it refuses, on whichever side of
+//     it and however it is written, and it picks no value that a domain, an adapter or a contract defines by two facts or more. What
+//     follows an `if` that returns is the other side of it, and so part of the same choice.
 //   binding-decision: a binding puts one answer of a domain into words. A state that it picks by two facts or more is the answer
 //     itself, and belongs to who has the facts. Words, signs and colours are its own: they are `codepuppy-ui`'s.
 // A finding is known by its file, its function and `found`, so it counts as another one once what it goes by changes. ANSWERS has
@@ -14,10 +14,11 @@
 // nothing joins them, and one that is gone leaves. What the files of OBSERVED have is listed as well, and fails nothing.
 // Not seen: a refusal that travels in another error, work a library or another crate starts, an answer that is taken and then left
 // alone, a choice that comes to a yes or no, a number or a place in a list, one by a single fact, one that somebody writes into a
-// name and gives later, state kept behind a lock, and a loop that waits by going through a channel or behind two functions or more.
+// name and gives later, state kept behind a lock, and a loop that waits by going through a channel, behind two functions or more, or
+// in a closure that it hands to somebody.
 import type { Expr, Pattern } from "./rust-expr"
 import { fileReferences, lineOf, type ModuleNode, type ReferenceOptions, walkModules } from "./rust-items"
-import { below, type Func, functionsOf, paramsOf, partsOf } from "./rust-walk"
+import { below, type Func, functionsOf, paramsOf, partsOf, type Use, usesOf } from "./rust-walk"
 import { ANSWERS, OBSERVED, UNSETTLED } from "./g5-layer-answers"
 
 export type LayerRule = "background-work" | "composition-decision" | "binding-decision"
@@ -175,9 +176,24 @@ export function findInLayers(files: Map<string, string>, crates: Map<string, Cra
     const others = functions.filter(other => other.name === one.name && (isPrivate(one) ? other.node.file === one.node.file : !isPrivate(other)))
     return others.every(other => those.includes(other)) ? (isPrivate(one) ? one.node.file + "|" + one.name : one.name) : undefined
   }
-  /** The functions of the composition that wait: whoever calls one waits there. */
-  const waiting = functions.filter(one => one.node.path[0] === "composition" && one.body && [...now(one.body)].some(part => WAITS.has(nameOf(part))))
-  const waiters = new Set(waiting.map(one => knownBy(one, waiting)))
+  const usesIn = new Map<Func, Map<Expr, Use>>()
+  /** The closure of `one` that `expr` calls, by its name or where it is written: what it does is done there. */
+  const calledBy = (one: Func, expr: Expr) => {
+    if (expr.kind !== "call") return undefined
+    if (!usesIn.has(one)) usesIn.set(one, usesOf(one))
+    const callee = usesIn.get(one)!.get(expr.callee)?.binding.value ?? expr.callee
+    return callee.kind === "closure" ? callee : undefined
+  }
+  /** The functions of the composition that wait: whoever calls one waits there. Nobody is known yet while they are looked for. */
+  const waiters = new Set<string | undefined>()
+  const isWait = (one: Func, expr: Expr): boolean => {
+    const called = calledBy(one, expr)
+    if (called) return [...now(called.body)].some(part => isWait(one, part))
+    const name = nameOf(expr)
+    return WAITS.has(name) || waiters.has(name) || waiters.has(one.node.file + "|" + name)
+  }
+  const waiting = functions.filter(one => one.node.path[0] === "composition" && one.body && [...now(one.body)].some(part => isWait(one, part)))
+  for (const one of waiting) waiters.add(knownBy(one, waiting))
   for (const one of functions) {
     if (one.node.path[0] === "runtime" && isPrivate(one)) continue
     if (answerOf(one).some(part => REFUSALS.includes(part))) admits.set(one.name, "Result")
@@ -208,8 +224,8 @@ export function findInLayers(files: Map<string, string>, crates: Map<string, Cra
     if (layer === "composition") {
       for (const expr of below(one.body)) {
         if (expr.kind !== "loop") continue
-        const waits = [...below(expr.body), ...expr.parts.flatMap(part => [...below(part)])]
-          .find(part => WAITS.has(nameOf(part)) || waiters.has(nameOf(part)) || waiters.has(one.node.file + "|" + nameOf(part)))
+        // A closure that is only built there, or handed to somebody, does later what it does.
+        const waits = [expr.body, ...expr.parts].flatMap(part => [...now(part)]).find(part => isWait(one, part))
         if (waits) tell("composition-decision", one, waits.offset, "waits in a loop", "goes round and waits by itself; how often and how long something is tried belongs to who owns it")
       }
       decided(one, "composition-decision")

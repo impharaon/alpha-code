@@ -27,7 +27,6 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -501,9 +500,13 @@ fn a_key_that_is_refused_is_told_and_never_goes_to_the_platform() {
 
 // ── real providers ──────────────────────────────────────────────────────────────────────────
 
-/// What a provider is asked for in one chat: an answer, one that takes a tool, and one that is stopped while it comes.
+/// What a provider is asked for in one chat: an answer, one that takes a tool, and one that is stopped long before it is
+/// whole.
 const DAYS: &str = "Name the days of the week in English, one on each line, and nothing else.";
-const COUNTS: &str = "Count from 1 to 200, one number on each line, and nothing else.";
+const LISTS: &str = "Write 400 numbered lines in plain text. Each one names another animal and says in a full sentence how \
+                     it lives. Leave none out, and write nothing else.";
+/// A provider hears of a stop within that time. An answer that went on to its end for longer was not stopped.
+const CUT_WITHIN: Duration = Duration::from_secs(2);
 /// How long one may take, the pause before its first word included (`PATIENCE` of `live/run.ts`).
 const PROVIDER_PATIENCE: Duration = Duration::from_secs(180);
 
@@ -529,7 +532,7 @@ fn way_of(asked: &Asked, port: u16) -> Option<&'static str> {
 /// What was sent in `sent`, how much of that the provider had kept, what it wrote and how much of that it only thought. A
 /// request that is cut off counts for nothing, as nobody says what it took.
 fn sum_of(sent: &[Sent]) -> [u64; 4] {
-    let counted = sent.iter().filter(|one| !one.was_left).filter_map(|one| one.counted);
+    let counted = sent.iter().filter(|one| !one.is_cut()).filter_map(|one| one.counted);
     counted.fold([0; 4], |sum, one| std::array::from_fn(|at| sum[at] + one[at]))
 }
 
@@ -566,6 +569,13 @@ fn has_answer(rt: &Runtime<WindowShell>, question: &str) -> bool {
     said.iter().position(|text| text.starts_with(question)).is_some_and(|at| at + 1 < said.len())
 }
 
+/// Whether the page says that the user stopped a turn.
+fn says_it_was_stopped(rt: &Runtime<WindowShell>) -> bool {
+    let words = I18nCatalog::new(Locale::EnUs);
+    let says = words.text(Message::ConversationTurnStopped);
+    rt.elements().into_iter().any(|info| !info.exiting && info.text.is_some_and(|text| text.contains(says)))
+}
+
 /// Something the scene waited for did not come. [`Talks::wrong`] says what.
 struct Broken;
 
@@ -582,12 +592,14 @@ struct Talks<'a> {
     wrong: Vec<String>,
     /// How much of that was wrong before the turn that is under way.
     before: usize,
+    /// What could not be shown this time, and why. That speaks neither for the application nor against it.
+    unproven: Vec<String>,
 }
 
 impl<'a> Talks<'a> {
-    fn on(run: Run<'a>, live: &Arc<Live>, routes: Vec<Value>, wrong: Vec<String>) -> Self {
+    fn on(run: Run<'a>, live: &Arc<Live>, routes: Vec<Value>, [wrong, unproven]: [Vec<String>; 2]) -> Self {
         let (live, start, before) = (Arc::clone(live), live.sent().len(), wrong.len());
-        Self { run, live, start, turns: Vec::new(), routes, wrong, before }
+        Self { run, live, start, turns: Vec::new(), routes, wrong, before, unproven }
     }
 
     fn holds(&mut self, what: String, is_so: bool) {
@@ -596,10 +608,15 @@ impl<'a> Talks<'a> {
         }
     }
 
-    /// Writes down what was seen so far. Neither a question nor an answer is in it.
-    fn notes(&self) {
+    /// What was seen so far. Neither a question nor an answer is in it.
+    fn facts(&self) -> Value {
         let named: usize = self.live.tally().values().map(|[_, named]| named).sum();
-        self.live.notes(&json!({ "routes": self.routes, "named": named, "wrong": self.wrong }));
+        json!({ "routes": self.routes, "named": named, "wrong": self.wrong, "unproven": self.unproven })
+    }
+
+    /// What the page shows of the answer to `question`, once there is a word of it.
+    fn answer_to(&self, question: &str) -> Option<String> {
+        messages(&self.run.rt).pop().filter(|_| has_answer(&self.run.rt, question))
     }
 
     /// Draws until `done`, or until a request of this chat was turned away.
@@ -623,17 +640,21 @@ impl<'a> Talks<'a> {
         }
     }
 
-    /// The turn that is over goes into the record: its requests, what the page says of it and, where nothing was wrong
-    /// with it, what was `seen`.
-    fn turn(&mut self, way: &str, turn: &str, first: usize, requests: usize, seen: &str) {
+    /// The turn that is over goes into the record: its requests, what the page says under it and, where nothing was wrong
+    /// with it, what was `seen`. Where nothing could be, nobody knows how much of the answer the application heard of.
+    fn turn(&mut self, way: &str, turn: &str, first: usize, requests: usize, seen: Option<&str>) {
         let sent = self.live.sent().split_off(first);
-        let (foot, counted) = (feet(&self.run.rt).pop().unwrap_or_default(), foot_of(&sent));
+        // One that was stopped before its first word has nothing under it, and then the last one is of the turn before.
+        let foot = feet(&self.run.rt).into_iter().nth(self.turns.len()).unwrap_or_default();
+        let counted = foot_of(&sent);
         self.holds(format!("{way}, {turn}: one press is {requests} requests"), sent.len() == requests);
         self.holds(format!("{way}, {turn}: over this way only"), sent.iter().all(|one| one.route == way));
-        self.holds(format!("{way}, {turn}: the page says {foot:?}, and {counted:?} was counted"), foot == counted);
+        let is_so = foot == counted || seen.is_none();
+        self.holds(format!("{way}, {turn}: the page says {foot:?}, and {counted:?} was counted"), is_so);
         let (told, is_so): (Vec<_>, _) = (sent.iter().map(Sent::told).collect(), self.wrong.len() == self.before);
         let page = json!({ "used": foot.0, "kept": foot.1 });
-        self.turns.push(json!({ "turn": turn, "requests": told, "page": page, "seen": is_so.then_some(seen) }));
+        let seen = seen.filter(|_| is_so);
+        self.turns.push(json!({ "turn": turn, "requests": told, "page": page, "seen": seen }));
         self.before = self.wrong.len();
     }
 
@@ -659,18 +680,21 @@ impl<'a> Talks<'a> {
         let turns = std::mem::take(&mut self.turns);
         self.routes.push(json!({ "route": way, "picked": model, "turns": turns }));
         self.before = self.wrong.len();
-        self.notes();
+        self.live.notes(&self.facts());
         if shown.is_none() && node(&self.run.rt, STOP).is_some() {
             press_only(&mut self.run.rt, STOP);
         }
         shown
     }
 
-    /// An answer, one with a tool, and one that is stopped. The figures of the chat are what all of them took.
+    /// An answer, one with a tool, and one that is stopped. The figures of the chat are what all of them took, where the
+    /// stop came in time: else nobody knows how much of the last one the application heard of.
     fn asks_for_all(&mut self, way: &'static str) -> Result<Shown, Broken> {
         self.is_answered(way)?;
         self.uses_a_tool(way)?;
-        self.is_stopped(way)?;
+        if !self.is_stopped(way)? {
+            return self.shown();
+        }
         let [prompt, kept, written, thought] = sum_of(&self.live.sent()[self.start..]);
         let words = I18nCatalog::new(Locale::EnUs);
         let [input, output] = [prompt - kept, written - thought].map(|amount| words.amount(amount));
@@ -686,21 +710,23 @@ impl<'a> Talks<'a> {
         self.run.types(DAYS, SEND);
         let rests = self.rests(first);
         self.waits(&format!("{way}: the answer"), |rt| rests() && feet(rt).len() == 1)?;
-        self.came_in_pieces(way, first, DAYS);
-        self.turn(way, "answer", first, 1, "回答分段到达，显示在对话里，下面的用量和服务商报的数一致");
+        let came = self.came_whole(way, first, DAYS);
+        let seen = format!("回答{came}，显示在对话里，下面的用量和服务商报的数一致");
+        self.turn(way, "answer", first, 1, Some(&seen));
         Ok(())
     }
 
-    /// The last answer since the request `first` came piece by piece to its end, and all of it is on the page under
-    /// `question`.
-    fn came_in_pieces(&mut self, way: &str, first: usize, question: &str) {
+    /// The last answer since the request `first` came to its end, and all of it is on the page under `question`. Says how
+    /// it came: into how many pieces an answer is divided is up to the provider, and a short one may be a single piece.
+    fn came_whole(&mut self, way: &str, first: usize, question: &str) -> &'static str {
         let sent = self.live.sent().split_off(first);
-        let is_whole = |last: &Sent| last.pieces > 1 && last.is_whole && !last.was_left;
-        self.holds(format!("{way}: an answer in pieces, to its end"), sent.last().is_some_and(is_whole));
+        let pieces = sent.last().filter(|last| last.finished.is_some()).map_or(0, |last| last.pieces);
+        self.holds(format!("{way}: an answer to its end"), pieces > 0);
         self.holds(format!("{way}: the provider says what it took"), sent.iter().all(|one| one.counted.is_some()));
-        let shown = messages(&self.run.rt).pop().filter(|_| has_answer(&self.run.rt, question));
-        let (shown, came) = (shown.map(|text| letters(&text)), sent.last().map(|last| last.letters));
+        let shown = self.answer_to(question).map(|text| letters(&text));
+        let came = sent.last().map(|last| last.letters);
         self.holds(format!("{way}: of {came:?} letters {shown:?} are on the page"), shown == came);
+        if pieces > 1 { "分段到达" } else { "由服务商一次发完" }
     }
 
     fn uses_a_tool(&mut self, way: &'static str) -> Result<(), Broken> {
@@ -728,46 +754,48 @@ impl<'a> Talks<'a> {
         self.holds(format!("{way}: the command ran once"), lines_of(&file) == 1);
         let went_on: Vec<_> = self.live.sent()[first..].iter().map(|one| one.goes_on).collect();
         self.holds(format!("{way}: the model was told what came of it"), went_on == [false, true]);
-        self.came_in_pieces(way, first, asks);
+        self.came_whole(way, first, asks);
         let seen = "模型要求运行指定的命令，卡片上允许一次后运行了一次，结果交回模型，模型再作回答";
-        self.turn(way, "tool", first, 2, seen);
+        self.turn(way, "tool", first, 2, Some(seen));
         Ok(())
     }
 
-    fn is_stopped(&mut self, way: &'static str) -> Result<(), Broken> {
+    /// The press comes as soon as the provider has taken the request and the page shows that the turn runs, whether or not
+    /// there is a word of the answer. Returns whether it came in time: a provider that had said all by then was stopped by
+    /// nobody, and that is no fault of the application. One that went on for longer is.
+    fn is_stopped(&mut self, way: &'static str) -> Result<bool, Broken> {
         let (first, live) = (self.live.sent().len(), Arc::clone(&self.live));
-        let turns = feet(&self.run.rt).len();
         self.live.expects(way, 1);
-        self.run.types(COUNTS, SEND);
+        self.run.types(LISTS, SEND);
         let (rests, is_stoppable) = (self.rests(first), |rt: &Runtime<WindowShell>| node(rt, STOP).is_some());
-        // Its request is open, and there is more of it than at the look before.
-        let looked = Cell::new(0);
-        let is_coming = || {
-            let Some(one) = live.sent().get(first).cloned() else { return false };
-            let before = looked.replace(one.pieces);
-            before > 0 && one.pieces > before && one.took_ms.is_none()
-        };
-        self.waits(&format!("{way}: the beginning of an answer"), |rt| {
-            is_coming() && has_answer(rt, COUNTS) && is_stoppable(rt) || rests()
-        })?;
-        // One that is over by now was stopped by nobody, whatever it looks like afterwards.
-        if live.sent()[first].took_ms.is_some() || !is_stoppable(&self.run.rt) {
-            self.wrong.push(format!("{way}: the answer was over before anybody stopped it"));
-            return Err(Broken);
+        let is_open = || live.sent().get(first).is_some_and(|one| one.status.is_some());
+        self.waits(&format!("{way}: a turn to stop"), |rt| is_open() && is_stoppable(rt) || rests())?;
+        // The line that is being written may look another way once there is more of it.
+        let had = self.answer_to(LISTS).and_then(|had| Some(had.rsplit_once('\n')?.0.to_owned())).unwrap_or_default();
+        let (is_pressed, pressed) = (is_stoppable(&self.run.rt), Instant::now());
+        if is_pressed {
+            press_only(&mut self.run.rt, STOP);
         }
-        let (had, pressed) = (messages(&self.run.rt).pop().unwrap(), Instant::now());
-        press_only(&mut self.run.rt, STOP);
-        self.waits(&format!("{way}: the stop"), |rt| rests() && !is_stoppable(rt) && feet(rt).len() == turns + 1)?;
+        self.waits(&format!("{way}: the end of the stopped turn"), |rt| rests() && !is_stoppable(rt))?;
         let one = live.sent().remove(first);
+        let took = Duration::from_millis(one.took_ms.unwrap_or_default());
+        let is_soon = |finished| if is_pressed { finished < pressed + CUT_WITHIN } else { took < CUT_WITHIN };
+        if one.finished.is_some_and(is_soon) {
+            self.unproven.push(format!("{way}: the provider had ended before the stop"));
+            self.turn(way, "stopped", first, 1, None);
+            return Ok(false);
+        }
         let after = one.ended.and_then(|ended| ended.checked_duration_since(pressed));
-        let was_cut = one.was_left && !one.is_whole && after.is_some();
-        self.holds(format!("{way}: the request ended after the stop and before its answer did"), was_cut);
-        let has = messages(&self.run.rt).pop().filter(|_| has_answer(&self.run.rt, COUNTS));
-        self.holds(format!("{way}: what had come is still there"), has.is_some_and(|has| has.starts_with(&had)));
-        let seen = "回答到达途中按了停止，之后发给服务商的请求断开，当时已显示的部分留在对话里，没有再发请求";
-        self.turn(way, "stopped", first, 1, seen);
+        let was_cut = one.is_cut() && after.is_some();
+        self.holds(format!("{way}: the request was cut off after the stop and before its answer ended"), was_cut);
+        let is_told = comes(&mut self.run.rt, ENGINE_PATIENCE, says_it_was_stopped);
+        self.holds(format!("{way}: the page says that the turn was stopped"), is_told);
+        let is_there = had.is_empty() || self.answer_to(LISTS).is_some_and(|has| has.starts_with(&had));
+        self.holds(format!("{way}: what had come is still there"), is_there);
+        let seen = "发给服务商的请求接通后按了停止，请求随后断开，这时回答还没有发完；对话里写明由用户停止，已显示的部分留着，下面没有用量，没有再发请求";
+        self.turn(way, "stopped", first, 1, Some(seen));
         self.turns.last_mut().unwrap()["cutAfterStopSeconds"] = json!(after.map(|after| after.as_secs_f64()));
-        Ok(())
+        Ok(true)
     }
 
     /// Opens the chat `session` of the last start, which looked like `before` then.
@@ -785,11 +813,11 @@ impl<'a> Talks<'a> {
     }
 }
 
-/// The packaged application asks real providers over its three ways, each in a chat of its own. An answer comes in
-/// pieces, one takes a tool the user allows, one is stopped while it comes. One press is one request, or two with a tool,
-/// and none is made again, over another way or for the account that was signed in before. What the provider counted is
-/// what the page shows, and the next start shows every chat as it was and asks nobody. Of the words of a provider only
-/// their number is looked at.
+/// The packaged application asks real providers over its three ways, each in a chat of its own. An answer comes to its
+/// end, one takes a tool the user allows, one is stopped long before it is whole. One press is one request, or two with a
+/// tool, and none is made again, over another way or for the account that was signed in before. What the provider counted
+/// is what the page shows, and the next start shows every chat as it was and asks nobody. Of the words of a provider only
+/// their number is looked at. Where one had said all before the stop, that shows nothing, which is not green either.
 #[test]
 #[ignore = "asks real providers (CODEPUPPY_SCENE_LIVE); scripts/native-sdk-probe/live/packaged.ts runs it"]
 fn a_real_provider_answers_takes_a_tool_and_is_stopped_over_every_way() {
@@ -803,7 +831,7 @@ fn a_real_provider_answers_takes_a_tool_and_is_stopped_over_every_way() {
         sign_in(&bench.machine.world, &mut run.rt, "account/sign-in", NEXT);
         run.enters();
         brings_both(&mut run, live.picks("custom").unwrap_or(LAB_MODEL));
-        let mut talks = Talks::on(run, &live, Vec::new(), Vec::new());
+        let mut talks = Talks::on(run, &live, Vec::new(), [Vec::new(), Vec::new()]);
         let (mut chats, mut expected) = (Vec::new(), BTreeMap::new());
         for way in ROUTES.map(|route| route.kind) {
             let Some(model) = live.picks(way) else { continue };
@@ -814,19 +842,24 @@ fn a_real_provider_answers_takes_a_tool_and_is_stopped_over_every_way() {
         }
         let asked = live.tally();
         talks.holds(format!("over each way {expected:?} was asked for, and {asked:?} came"), asked == expected);
-        let Talks { run, routes, wrong, .. } = talks;
+        let Talks { run, routes, wrong, unproven, .. } = talks;
         run.quits();
 
-        let mut talks = Talks::on(Run::again(bench), &live, routes, wrong);
+        let mut talks = Talks::on(Run::again(bench), &live, routes, [wrong, unproven]);
         for (at, chat) in chats.iter().enumerate() {
             let Some((session, before)) = chat else { continue };
             talks.routes[at]["again"] = talks.reads_again(session, before).unwrap_or(Value::Null);
         }
         let is_quiet = live.tally() == asked;
         talks.holds(String::from("a chat that is read again asks for nothing, and for no name"), is_quiet);
-        talks.notes();
-        let Talks { run, wrong, .. } = talks;
+        let mut facts = talks.facts();
+        live.notes(&facts);
+        let Talks { run, wrong, unproven, .. } = talks;
         run.quits();
         assert_eq!((live.tally(), wrong), (asked, Vec::new()));
+        // By that `packaged.ts` knows a scene that is red only for what it could not show.
+        facts["holds"] = json!(true);
+        live.notes(&facts);
+        assert!(unproven.is_empty(), "not proven: {unproven:?}");
     });
 }

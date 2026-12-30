@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Instant;
@@ -54,13 +54,18 @@ pub struct Sent {
     pub took_ms: Option<u64>,
     /// When its connection to the relay ended.
     pub ended: Option<Instant>,
-    /// The provider said that this was all.
-    pub is_whole: bool,
+    /// When the provider said that this was all.
+    pub finished: Option<Instant>,
     /// The application left before.
     pub was_left: bool,
 }
 
 impl Sent {
+    /// The application left before the provider had said all. Whoever leaves after that has cut nothing off.
+    pub fn is_cut(&self) -> bool {
+        self.was_left && self.finished.is_none()
+    }
+
     pub fn told(&self) -> Value {
         let counted = self.counted.map(|[prompt, kept, written, thought]| {
             json!({ "prompt": prompt, "cached": kept, "completion": written, "reasoning": thought })
@@ -68,7 +73,7 @@ impl Sent {
         json!({
             "keptBack": self.kept_back, "outputLimit": self.limit, "afterTool": self.goes_on, "status": self.status,
             "pieces": self.pieces, "counted": counted, "firstPieceMs": self.first_piece_ms, "tookMs": self.took_ms,
-            "whole": self.is_whole, "left": self.was_left,
+            "whole": self.finished.is_some(), "left": self.was_left,
         })
     }
 }
@@ -219,7 +224,8 @@ impl Live {
             self.under().sent[at].took_ms = Some(since());
             return Ok(Reply::Raw(status, vec![("Content-Type", String::from("application/json"))], said));
         }
-        let (send, events) = channel();
+        // None is read on before the one before it is on its way, so that nothing ends here that the application left.
+        let (send, events) = sync_channel(0);
         let live = Arc::clone(self);
         thread::spawn(move || {
             for line in body.lines().map_while(Result::ok) {
@@ -253,7 +259,9 @@ impl Live {
             sent.letters += letters(text);
             sent.first_piece_ms.get_or_insert(now);
         }
-        sent.is_whole |= choice["finish_reason"].is_string();
+        if choice["finish_reason"].is_string() {
+            sent.finished.get_or_insert_with(Instant::now);
+        }
         let usage = &piece["usage"];
         if let (Some(prompt), Some(written)) = (usage["prompt_tokens"].as_u64(), usage["completion_tokens"].as_u64()) {
             // DeepSeek says how much it had kept in a place of its own as well.

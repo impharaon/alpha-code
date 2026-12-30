@@ -7,7 +7,7 @@ import http from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { packaged, problemsOf, type Play } from "./packaged"
+import { packaged, problemsOf, unprovenOf, type Play } from "./packaged"
 import type { Round } from "./relay"
 
 const KEY = "only-this-case-knows-it"
@@ -62,8 +62,12 @@ type Message = { role: string; content: string }
 /** What the scene has the application ask on each route: an answer, a tool, what came of it, and what is stopped. */
 const ASKED: Message[] = [{ role: "user", content: "days" }, { role: "user", content: "run" }, { role: "tool", content: "ran" }, { role: "user", content: "count" }]
 
-/** Asks `messages` over every route, each in a request of its own, as the scene does for the application. The counting is cut off. */
-const plays = ({ left }: Provider, messages: Message[], status: "passed" | "failed" = "passed"): Play => async (_bundle, _evidence, text) => {
+/** The receipt of a scene that is red. */
+const RED = { status: "failed" as const, problems: ["packaged_models exited with code 101 and signal none"] }
+
+/** Asks `messages` over every route, each in a request of its own, as the scene does for the application. The counting is cut off. The
+ *  scene writes `notes` down besides. */
+const plays = ({ left }: Provider, messages: Message[], receipt: { status: "passed" | "failed"; problems: string[] } = { status: "passed", problems: [] }, notes = {}): Play => async (_bundle, _evidence, text) => {
   const { placeholder, facts, routes }: Told = JSON.parse(text)
   for (const { relay, asks, asked } of Object.values(routes)) {
     for (const message of messages) {
@@ -80,8 +84,8 @@ const plays = ({ left }: Provider, messages: Message[], status: "passed" | "fail
     }
   }
   const turns = [{ turn: "answer", requests: [], page: { used: "9 tokens", kept: null }, seen: "seen" }]
-  writeFileSync(facts, JSON.stringify({ routes: Object.entries(routes).map(([route, { pick }]) => ({ route, picked: pick, turns })), named: 3, wrong: [] }))
-  return { status, candidate: { buildId: "native267" }, problems: [] }
+  writeFileSync(facts, JSON.stringify({ routes: Object.entries(routes).map(([route, { pick }]) => ({ route, picked: pick, turns })), named: 3, wrong: [], unproven: [], ...notes }))
+  return { ...receipt, candidate: { buildId: "native267" } }
 }
 
 test("four requests go over each route, with the key put in on the way, and the record has neither that nor a word", async () => {
@@ -89,7 +93,7 @@ test("four requests go over each route, with the key put in on the way, and the 
   const said: string[] = []
   const { path, record, problems } = await packaged(args(far.url), { play: plays(far, ASKED), say: (line) => said.push(line) })
   expect(said).toEqual(["At most 12 requests, 4 over each of: platform, byok, custom. 35 of 100 are used."])
-  expect(problems).toEqual([])
+  expect([problems, record.unproven, record.outcome]).toEqual([[], [], "proven"])
   expect(far.asked.map(({ key, path }) => `${key} ${path}`)).toEqual(Array(12).fill(`Bearer ${KEY} /v1/chat/completions`))
   expect(far.asked.map(({ model }) => model)).toEqual(Array(12).fill("deepseek-v4-flash"))
   expect(record.requests).toEqual({ atMost: 12, usedBefore: 35, usedAfter: 47, total: 100 })
@@ -120,8 +124,25 @@ test("a request too many is not sent, and that, one that is missing and a scene 
   const problems = async (play: Play) => (await packaged(args(far.url, "--routes", "platform"), { play, say: () => {} })).problems
   expect(await problems(plays(far, [...ASKED, ASKED[0]!]))).toEqual(["platform: a request was not sent: this run may use 4 rounds"])
   expect(far.asked).toHaveLength(4)
-  expect(await problems(plays(far, ASKED.slice(0, 3), "failed"))).toEqual(["the scene is failed", "platform: 3 requests were sent and not 4"])
+  expect(await problems(plays(far, ASKED.slice(0, 3), RED))).toEqual(["the scene is failed", ...RED.problems, "platform: 3 requests were sent and not 4"])
   expect(await problems(async () => undefined)).toEqual(["the scene is not played", "the scene wrote nothing down", "platform: 0 requests were sent and not 4"])
+})
+
+test("an answer that was over before the stop is neither green nor a fault, unless something else is wrong", async () => {
+  const [far, { args }] = [await provider(), computer()]
+  const over = [...ASKED.slice(0, 3), ASKED[0]!]
+  const [unproven, uncut] = [["byok: the provider had ended before the stop"], "byok: the relay saw no request that was cut off"]
+  const says = async (play: Play) => {
+    const { record } = await packaged(args(far.url, "--routes", "byok"), { play, say: () => {} })
+    return [record.outcome, record.problems, record.unproven]
+  }
+  expect(await says(plays(far, over, RED, { unproven, holds: true }))).toEqual(["not proven", [], [...unproven, uncut]])
+  // So it is where the scene took it for a stop, and the relay saw that nobody left.
+  expect(await says(plays(far, over))).toEqual(["not proven", [], [uncut]])
+  // A scene that is red for more than that says so, and one that did not come to its end says nothing.
+  expect(await says(plays(far, over, RED, { unproven, wrong: ["byok: what had come is still there"] }))).toEqual(
+    ["failed", ["the scene is failed", ...RED.problems, "byok: what had come is still there"], [...unproven, uncut]])
+  expect(await says(plays(far, ASKED, RED, { unproven }))).toEqual(["failed", ["the scene is failed", ...RED.problems], unproven])
 })
 
 test("the scene hears what the application has to ask for on each route, and what whoever stands in calls it", async () => {
@@ -148,14 +169,16 @@ test("a key in any file the run left behind is told, and then there is no record
   expect(readdirSync(evidence)).toEqual(["deep"])
 })
 
-test("what the relay saw has to be an answer, a tool with what came of it, and one that was stopped", () => {
+test("what the relay saw has to be an answer, a tool with what came of it, and one that was cut off, which alone may be missing", () => {
   const rounds: Round[] = [0, 1, 2, 3].map((at) => ({ round: at + 1, request: "POST /v1/chat/completions", toolContinuation: at === 2, outputLimit: 1, status: 200, hungUp: at === 3 }))
-  expect(problemsOf("byok", rounds)).toEqual([])
+  const both = (rounds: Round[]) => [problemsOf("byok", rounds).length, unprovenOf("byok", rounds).length]
+  expect(both(rounds)).toEqual([0, 0])
   // As round 35 of the ledger: all of it had come, and what it took was said.
   const usage = { prompt_tokens: 11991, completion_tokens: 3 }
-  expect(problemsOf("byok", rounds.with(0, { ...rounds[0]!, hungUp: true, usage }))).toEqual([])
-  expect(problemsOf("byok", rounds.with(3, { ...rounds[3]!, usage }))).toHaveLength(1)
-  expect(problemsOf("byok", rounds.map((one) => ({ ...one, hungUp: false })))).toHaveLength(1)
-  expect(problemsOf("byok", rounds.map((one) => ({ ...one, toolContinuation: false })))).toHaveLength(1)
+  expect(both(rounds.with(0, { ...rounds[0]!, hungUp: true, usage }))).toEqual([0, 0])
+  expect(both(rounds.with(0, { ...rounds[0]!, hungUp: true }))).toEqual([1, 0])
+  expect(both(rounds.with(3, { ...rounds[3]!, usage }))).toEqual([0, 1])
+  expect(both(rounds.map((one) => ({ ...one, hungUp: false })))).toEqual([0, 1])
+  expect(both(rounds.map((one) => ({ ...one, toolContinuation: false })))).toEqual([1, 0])
   expect(problemsOf("byok", rounds.with(1, { ...rounds[1]!, status: 503 }))).toEqual(["byok: round 2 ended with 503"])
 })

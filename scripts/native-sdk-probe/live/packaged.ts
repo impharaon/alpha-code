@@ -7,12 +7,15 @@
 //     [--routes platform,byok,custom] [--max-output 393216] [--total 100]
 //
 // Where a route has no address or key of its own, the platform stands in for it, and the record says so. Each route takes four requests:
-// an answer, one with a tool, which is two, and one that is stopped while it comes. They go from the package to the scene of
+// an answer, one with a tool, which is two, and one that is stopped long before it is whole. They go from the package to the scene of
 // `codepuppy-desktop/tests/scenarios/packaged_models.rs`, from there to a relay of this process and once to the provider. None is made
 // again. All runs share the ledger of `./run.ts`; this one says how many requests it may be and does not begin when fewer are left.
 //
 // The home of the run is made in the evidence folder (`inAHomeOfItsOwn`), and its path is in what the model is told. So that folder is
 // not in the home of the user, and it is no temporary one either: every fence leaves those open.
+//
+// Ends with 0 when all of that holds, and with 1 when something does not. A provider that had said all before the stop shows nothing about
+// it: that is neither, the record calls it "not proven" and says why, and the command ends with 2.
 //
 // The package never gets the key, and the scene only a placeholder. The record has the numbers, the times and what was seen. What was
 // asked and answered goes away with the home of the run.
@@ -54,7 +57,16 @@ interface Facts {
   routes: Array<{ route: Route; picked: string; turns: object[]; again?: object }>
   named: number
   wrong: string[]
+  /** What it could not show, and why. */
+  unproven: string[]
+  /** It came to its end, and nothing was wrong. */
+  holds?: boolean
 }
+
+/** What a run says of the application, and what the command ends with. */
+const OUTCOMES = { proven: 0, failed: 1, "not proven": 2 }
+/** How `verify-scenes.ts` says that a test did not hold, whatever that was. */
+const ENDED_RED = / exited with code 101 and signal none$/
 
 export type Play = (bundle: string, evidence: string, told: string) => Promise<Pick<SuiteReceipt, "status" | "candidate" | "problems"> | undefined>
 
@@ -127,17 +139,25 @@ const scene: Play = async (bundle, evidence, told) => {
   return made && JSON.parse(readFileSync(join(evidence, made.receipts[0]!.receipt), "utf8"))
 }
 
+/** Whoever hangs up once the provider said what it took has cut nothing off. */
+const isCut = ({ hungUp, usage }: Round) => hungUp && !usage
+
+/** What the requests over one route do not show, by what the relay saw of them. */
+export function unprovenOf(route: string, rounds: readonly Round[]) {
+  const sent = rounds.filter(({ round }) => round !== undefined)
+  return sent.length === EACH && !isCut(sent[EACH - 1]!) ? [`${route}: the relay saw no request that was cut off`] : []
+}
+
 /** What does not hold of the requests over one route, by what the relay saw of them. */
 export function problemsOf(route: string, rounds: readonly Round[]) {
   const sent = rounds.filter(({ round }) => round !== undefined)
-  // The model gets the result of the tool in the third, and the fourth is cut off. Whoever hangs up once the provider said what it took
-  // has cut nothing off.
-  const inOrder = sent.every((one, at) => one.toolContinuation === (at === 2) && (one.hungUp && !one.usage) === (at === 3))
+  // The model gets the result of the tool in the third, and only the fourth may be cut off.
+  const inOrder = sent.every((one, at) => one.toolContinuation === (at === 2) && (at === 3 || !isCut(one)))
   return [
     ...(sent.length === EACH ? [] : [`${route}: ${sent.length} requests were sent and not ${EACH}`]),
     ...rounds.flatMap(({ refused }) => (refused ? [`${route}: a request was not sent: ${refused}`] : [])),
     ...sent.flatMap(({ round, status, failed }) => (status === 200 && !failed ? [] : [`${route}: round ${round} ended with ${failed ?? status ?? "no answer"}`])),
-    ...(sent.length !== EACH || inOrder ? [] : [`${route}: not an answer, a tool with what came of it, and one that was stopped`]),
+    ...(sent.length !== EACH || inOrder ? [] : [`${route}: not an answer, a tool with what came of it, and one more after that`]),
   ]
 }
 
@@ -170,14 +190,18 @@ export async function packaged(args: string[], { play = scene, say = console.log
   }
 
   const facts: Facts | undefined = existsSync(written) ? JSON.parse(readFileSync(written, "utf8")) : undefined
+  // A test program knows nothing between green and red. So the scene ends red for what it could not show, and says when it was only that.
+  const isOnlyUnproven = receipt?.status === "failed" && facts?.holds === true && facts.unproven.length > 0
   const problems = [
-    ...(receipt?.status === "passed" ? [] : [`the scene is ${receipt?.status ?? "not played"}`]),
-    ...(receipt?.problems ?? []),
+    ...(receipt?.status === "passed" || isOnlyUnproven ? [] : [`the scene is ${receipt?.status ?? "not played"}`]),
+    ...(receipt?.problems ?? []).filter((problem) => !(isOnlyUnproven && ENDED_RED.test(problem))),
     ...(facts ? facts.wrong : ["the scene wrote nothing down"]),
     ...ways.flatMap(({ route }, index) => problemsOf(route, relays[index]!.rounds)),
   ]
+  const unproven = [...(facts?.unproven ?? []), ...ways.flatMap(({ route }, index) => unprovenOf(route, relays[index]!.rounds))]
+  const outcome: keyof typeof OUTCOMES = problems.length > 0 ? "failed" : unproven.length > 0 ? "not proven" : "proven"
   const record = {
-    schemaVersion: 1, run, at, scene: SCENE, status: receipt?.status ?? null, candidate: receipt?.candidate ?? null,
+    schemaVersion: 2, run, at, scene: SCENE, outcome, status: receipt?.status ?? null, candidate: receipt?.candidate ?? null,
     requests: { atMost: most, usedBefore: before, usedAfter: ledger.used(), total },
     routes: ways.map(({ route, url, pick, model, standsIn }, index) => {
       const seen = facts?.routes.find((one) => one.route === route)
@@ -186,6 +210,7 @@ export async function packaged(args: string[], { play = scene, say = console.log
     // The application has each chat named by a request of its own, which the scene answers itself.
     namedByTheScene: facts?.named ?? null,
     problems,
+    unproven,
   }
   const text = `${JSON.stringify(record, null, 2)}\n`
   // Looked at before it is written, and what the run left behind too.
@@ -206,8 +231,10 @@ if (import.meta.main) {
       console.log([route, round === undefined ? "not sent" : `round ${round}`, refused ?? failed ?? status, hungUp ? "hung up" : ""].filter(Boolean).join(", "))
     }
     for (const problem of problems) console.log(`does not hold: ${problem}`)
+    for (const why of record.unproven) console.log(`not proven: ${why}`)
+    console.log(record.outcome)
     console.log(path)
-    if (problems.length > 0) process.exitCode = 1
+    process.exitCode = OUTCOMES[record.outcome]
   } catch (error) {
     console.error((error as Error).message)
     process.exitCode = 1

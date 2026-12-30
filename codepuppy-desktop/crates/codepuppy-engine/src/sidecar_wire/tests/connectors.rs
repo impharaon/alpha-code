@@ -122,6 +122,12 @@ fn what_a_starting_connector_says_is_taken_and_nothing_of_another_engine() {
     let ConnectorLaunchRequest::ContainerStart { start, asked: true, .. } = &container else { panic!() };
     assert_eq!((start.args.as_slice(), start.environment.len()), (&["--local-timezone".to_owned()][..], 1));
     assert!(!format!("{container:?}").contains("secret-value"));
+    // Red where an image or a file that is on its way for minutes counts as one of the others, which an engine gives up
+    // within seconds.
+    let in_minutes = |name: &str| said(name).unwrap().message.takes_minutes();
+    assert!(in_minutes("container-start") && in_minutes("ensure-file"));
+    let others = ["resolve-assets", "runtime-dependencies", "begin-egress", "cua-host-grant", "app-endpoints"];
+    assert!(!others.into_iter().any(in_minutes));
 
     for (name, held) in [
         ("end-egress", LaunchHolding::Egress),

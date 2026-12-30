@@ -198,6 +198,8 @@ pub(super) enum ConversationEffect {
     UsageDue(SessionId),
     /// An outgoing step finished on a background lane; pump the pure outgoing driver again.
     PumpOutgoing,
+    /// This press of the extensions is over, which the messages behind it wait for.
+    ChangeEnded(u64),
 }
 
 /// A file that was attached and is being read.
@@ -291,6 +293,12 @@ impl ConversationScope {
         let began_here = self.became.iter().any(|started| &started.session == session)
             || snapshot.submissions.values().any(is_first);
         began_here && !snapshot.admitted.contains_key(session) && snapshot.timeline(session).is_none()
+    }
+
+    /// The press `change` of the extensions was taken. What is sent after it waits for its
+    /// [end](ConversationEffect::ChangeEnded).
+    pub(super) fn change_begins(&mut self, change: u64) {
+        self.session.change_begins(change);
     }
 
     /// The data root was emptied, and the sessions with it.
@@ -764,6 +772,7 @@ impl HostCore {
                 self.follow_waiting_sends();
                 self.drain_session_effects(None).ok();
             }
+            ConversationEffect::ChangeEnded(change) => self.conversation.session.change_ended(change),
         }
         Ok(())
     }
@@ -1313,6 +1322,9 @@ impl HostCore {
         }
         match self.waiting_send(window) {
             Some(SendWaits::Before) => props.submission = feature_conversation::SubmissionState::Follows,
+            Some(SendWaits::Extensions) => {
+                props.submission = feature_conversation::SubmissionState::FollowsExtensions;
+            }
             Some(SendWaits::Engine) => props.submission = feature_conversation::SubmissionState::Held,
             Some(SendWaits::User) => props.submission = feature_conversation::SubmissionState::Rests,
             Some(SendWaits::Account) => props.submission = feature_conversation::SubmissionState::AwaitsAccount,
@@ -1360,7 +1372,7 @@ impl HostCore {
                 self.conversation.picture_standing(made, folder, runs.get_or_init(|| self.runs_of_mine()))
             };
             let project = self.chat_project(window).map(|(project, ..)| project);
-            let (view, ledger) = (self.extensions.view(), self.extensions.reading());
+            let (view, ledger) = (self.extensions.view(), self.extensions.ledger());
             let known = chat_installs::Known { view, ledger, project: project.as_ref() };
             let calls = conversation_binding::Calls {
                 opened: &part.opened_cards,

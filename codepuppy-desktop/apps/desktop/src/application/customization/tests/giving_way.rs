@@ -7,12 +7,12 @@ use std::sync::mpsc::channel;
 
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_engine::EngineReadError;
-use codepuppy_extensions::change::ConnectorRegistrations;
 use codepuppy_extensions::giving_way::Renamed;
 use codepuppy_extensions::start::Obstacle;
 use codepuppy_platform::{BrowserError, BrowserOpener, HttpUrl};
 
 use super::*;
+use crate::application::MayRead;
 use crate::composition::connectors::EngineConnectors;
 use crate::composition::engine::{EngineSite, LazyEngine};
 use crate::runtime::RuntimeDiagnostics;
@@ -334,9 +334,8 @@ fn a_sign_out_that_hangs_holds_up_nobody_but_the_one_who_is_to_have_the_name() {
 
     let (begins, begun) = channel();
     let (goes_on, hangs) = channel::<()>();
-    *desk.user.goes_out.lock().unwrap() = Some(Box::new(move |request| {
-        let is_still = |known: &ConnectorRegistrations| known.is_still(&request.name, &request.of);
-        let is_out = connectors.tell(&request.name, is_still, || {
+    *desk.user.goes_out.lock().unwrap() = Some(Box::new(move |request, is_still| {
+        let is_out = connectors.leave(request, is_still, || {
             begins.send(()).unwrap();
             hangs.recv_timeout(PATIENCE).ok();
             Ok::<_, EngineReadError>(true)
@@ -375,6 +374,7 @@ fn a_sign_out_that_hangs_holds_up_nobody_but_the_one_who_is_to_have_the_name() {
     assert_eq!((theirs(&rt), state(&rt, &key)), ([Some(Works::Loading); 2], stood));
     assert_eq!(in_the_ledger(&desk, std::slice::from_ref(&key)), names(["supabase"]));
     assert!(desk.launcher.is_configured_anew.load(Ordering::SeqCst), "the engine is told of it");
+    assert!(!may_start_with_it(&rt), "one that starts now would have two of that name");
 
     goes_on.send(()).unwrap();
     until(&mut rt, "it keeps the name", |_| in_the_ledger(&desk, std::slice::from_ref(&key)) != names(["supabase"]));
@@ -383,6 +383,110 @@ fn a_sign_out_that_hangs_holds_up_nobody_but_the_one_who_is_to_have_the_name() {
     assert_eq!((error(&rt), state(&rt, &key)), (None, waits));
     assert_eq!(accounts(&desk), [ConnectionState::Disconnected]);
     assert!(!desk.launcher.is_configured_anew.load(Ordering::SeqCst), "the engine has what they wrote");
+    assert!(may_start_with_it(&rt));
+}
+
+/// The user signs out of an extension, removes it before an engine heard of that, and installs another one again whose
+/// connector gets the name. They signed in to that long ago, and nobody asked them anew: it stays signed in, and they hear
+/// that what they signed out of is not there any more. Red before: the engine was told to sign out of the name.
+#[test]
+fn a_late_sign_out_leaves_the_one_that_has_the_name_by_then_signed_in() {
+    let desk = Desk::new("name-of-another");
+    let connectors = connectors_of(&desk);
+    let first = Offer::connector(false);
+    let [other, third] = ["other", "third"].map(|name| {
+        let mut offer = first.clone();
+        (offer.definition["id"], offer.definition["name"]) = (json!(format!("package:{name}")), json!(name));
+        offer
+    });
+    let [key, other_key, third_key] = [first.key(), other.key(), third.key()];
+    desk.web.publish(1, &[first, other, third]);
+    let mut rt = desk.start();
+    let item = |key: &PackageKey| ItemRef { id: key.id.clone(), scope: InstallScope::Global };
+    let act = |rt: &Runtime<WindowShell>, action| host(rt).customization_action(rt.state.window(), action).unwrap();
+    let part = |rt: &Runtime<WindowShell>, key: &PackageKey| {
+        let host = host(rt);
+        let core = host.core.borrow();
+        core.extensions.view.package(&key.id, &key.scope).unwrap().connectors[0].entry_id.clone()
+    };
+    press(&mut rt, "app/customize-packages");
+    refresh(&mut rt);
+    for key in [&other_key, &key] {
+        act(&rt, CustomizationAction::Install(item(key)));
+        settle(&mut rt);
+        let account = AccountOf::Package { item: item(key), part: Some(part(&rt, key)) };
+        act(&rt, CustomizationAction::AuthorizeConnector(account));
+        settle(&mut rt);
+        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::Active)));
+        if *key == other_key {
+            act(&rt, CustomizationAction::Uninstall(item(key)));
+            settle(&mut rt);
+        }
+    }
+
+    let (begins, begun) = channel();
+    let (goes_on, waits) = channel::<()>();
+    let is_told = Arc::new(AtomicBool::new(false));
+    *desk.user.goes_out.lock().unwrap() = Some({
+        let is_told = Arc::clone(&is_told);
+        Box::new(move |request, is_still| {
+            begins.send(()).unwrap();
+            waits.recv_timeout(PATIENCE).ok();
+            let is_out = connectors.leave(request, is_still, || {
+                is_told.store(true, Ordering::SeqCst);
+                Ok::<_, EngineReadError>(true)
+            });
+            is_out.map_err(|_| AuthorizationFailure::Gone)
+        })
+    });
+    // The files of a third one are on their way as they sign out, so that goes on beside the installs and not before them.
+    let comes = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionIo);
+    act(&rt, CustomizationAction::Install(item(&third_key)));
+    until(&mut rt, "nobody fetches its files", |rt| host(rt).core.borrow().extensions.fetching == 1);
+    let account = AccountOf::Package { item: item(&key), part: Some(part(&rt, &key)) };
+    act(&rt, CustomizationAction::SignOutConnector(account));
+    until(&mut rt, "nobody signs the user out", |_| begun.try_recv().is_ok());
+    comes.send(()).unwrap();
+    until(&mut rt, "the third one does not come", |rt| state(rt, &third_key).is_some());
+    act(&rt, CustomizationAction::Uninstall(item(&key)));
+    until(&mut rt, "it is not removed", |rt| state(rt, &key).is_none());
+    act(&rt, CustomizationAction::Install(item(&other_key)));
+    until(&mut rt, "the other one does not come", |rt| state(rt, &other_key) == Some(PackageRuntimeState::Active));
+
+    goes_on.send(()).unwrap();
+    until(&mut rt, "nobody hears of it", |rt| error(rt).is_some());
+    settle(&mut rt);
+    assert_eq!(error(&rt), Some(CustomizationError::from(AuthorizationFailure::Gone).into()));
+    assert!(!is_told.load(Ordering::SeqCst), "the engine was told to sign out of its name");
+    assert_eq!(state(&rt, &other_key), Some(PackageRuntimeState::Active));
+}
+
+/// Whether an engine that starts now may read what the user wrote.
+fn may_start_with_it(rt: &Runtime<WindowShell>) -> bool {
+    let answers = host(rt).sidecar_answers();
+    answers.settle_names(&answers.admit().unwrap()) != MayRead::WhatOthersHave
+}
+
+/// The user is still in the program they wrote a connector with, under the name of the extension's, and an engine starts:
+/// the window has read nothing of that yet. Once the engine reads it, the list of the packages it reads beside it has the
+/// other name already, and the engine that runs is asked to load what they wrote. The page follows by itself.
+#[test]
+fn an_engine_that_starts_finds_it_settled_whose_the_names_are_that_the_user_wrote() {
+    let desk = Desk::new("name-at-a-start");
+    let mut rt = desk.start();
+    let key = brings(&desk, &mut rt, "docs");
+    let extension = std::slice::from_ref(&key);
+    assert!(may_start_with_it(&rt));
+    assert_eq!(called(&desk, extension), [names(["docs"]), names(["docs"]), names(["docs"])], "nobody wrote anything");
+
+    desk.launcher.is_configured_anew.store(true, Ordering::SeqCst);
+    wrote(&desk, &["docs"]);
+    assert!(may_start_with_it(&rt));
+    let [ledger, list, _] = called(&desk, extension);
+    assert!(ledger == list && !ledger.contains("docs"), "{ledger:?} {list:?}");
+    assert!(!desk.launcher.is_configured_anew.load(Ordering::SeqCst), "the engine that runs is handed it");
+    assert_eq!(names([&is_called_otherwise(&desk, &mut rt, &key, "docs")]), ledger);
+    assert_eq!(error(&rt), None);
 }
 
 /// The user signs in to the connector `part` of `key`, past the page.
@@ -466,7 +570,11 @@ fn a_connector_the_user_typed_keeps_its_other_name_and_its_sign_in_as_it_is_save
     let typed = OwnConnector { name, address, is_remote: true, ..OwnConnector::default() };
     let own = typed.package(|_| Ok::<_, ()>(())).unwrap();
     let saves = |rt: &Runtime<WindowShell>| {
-        let add = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.add_own(&own, clock.now_utc());
+        let add = |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+            let now = clock.now_utc();
+            let keys = host.keys_of_own(&own, now)?.seal()?;
+            host.add_own(&own, keys, now)
+        };
         assert_eq!(host(rt).core.borrow_mut().extensions_inline(add), Ok(true));
     };
     saves(&rt);

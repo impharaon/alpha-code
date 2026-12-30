@@ -46,6 +46,7 @@
 //! * [`reach`]: which services a connector that is on opens the way to.
 //! * [`recovery`]: pure rules for settling interrupted ledger transactions and unfinished loads.
 //! * [`secrets`]: custody state of sealed package credentials (I-44).
+//! * [`asked`]: what keys are for that the key store was asked to seal, and whether that is there still.
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`sources`]: extensions from outside the catalogue, by an address, a folder or the list of a marketplace.
 //! * [`skill_consent`]: the user's consent to the exact content of a connector's skill.
@@ -71,6 +72,7 @@
 
 pub mod admission;
 pub mod archive;
+pub mod asked;
 pub mod assistant;
 pub mod builtin;
 pub mod call_log;

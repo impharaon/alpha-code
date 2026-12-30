@@ -46,7 +46,7 @@ use crate::prompt::{FileVersion, PromptInput, PromptOrigin, prepare_submission};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 use crate::timeline::{
     AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, PartPayload, SessionTimeline,
-    TimelineEvent,
+    TimelineEvent, TimelineMessage,
 };
 use crate::tool_display::{ToolDisplaySnapshotV1, ToolProvenance, TrustedBindingSet};
 use crate::unsent::beside::Lifted;
@@ -1427,9 +1427,9 @@ impl SessionService {
 
     /// The user edits the message `message` of the chat of `key` to send it again. The chat goes back to before
     /// it, which is the engine's to do; the composer gets its text then, which goes on mentioning the files it did, and
-    /// the other files that went along. `address` is the address of a file by its path in the folder of the chat.
-    /// `None` when there is nothing to edit, or a request for this chat is currently in flight. A waiting wish for
-    /// another message is dropped and reported before starting this one.
+    /// the other files that went along. A message of files alone gives those. `address` is the address of a file by its
+    /// path in the folder of the chat. `None` when there is nothing to edit, or a request for this chat is currently in
+    /// flight. A waiting wish for another message is dropped and reported before starting this one.
     pub fn edit_message(
         &mut self,
         key: &DraftKey,
@@ -1449,6 +1449,9 @@ impl SessionService {
         let (text, edited_comments) =
             match (called.and_then(|call| call.written()), chat.written_and_comments_in(message)) {
                 (Some(written), found) => (written, found.map(|(_, comments)| comments).unwrap_or_default()),
+                (None, None) if chat.message(message).is_some_and(TimelineMessage::files_go_again) => {
+                    (String::new(), Vec::new())
+                }
                 (None, found) => found?,
             };
         let said = Draft::of_message(text, &chat.sent_with(message), address);
@@ -1806,6 +1809,8 @@ impl SessionService {
         self.snapshot.engines.go_on_after(since.engines);
         self.snapshot.commands.extend(since.commands);
         self.snapshot.turns.extend(since.turns);
+        // That heard which of those that began before are over.
+        self.snapshot.changes = since.changes;
         self.snapshot.goes_on.extend(since.goes_on);
         for (key, draft) in since.drafts {
             self.edit_draft(key, |had| had.goes_on_with(draft));

@@ -278,6 +278,31 @@ fn an_edit_that_is_taken_back_leaves_the_composer_as_it_was() {
     assert_eq!(draft(&sessions, &first), (String::from("half a thought\n\n第二个问题, better"), 1));
 }
 
+/// A message of files alone is edited like any other: they are in the composer again. Where nobody knows any more where
+/// they are nothing would be, so the chat stays as it is.
+#[test]
+fn a_message_of_files_alone_is_edited_as_long_as_one_can_go_again() {
+    let key = key(1, Some("ses_1"));
+    let with = |url: &str| {
+        let file = AttachmentPart { mime: "image/png".into(), url: url.into(), ..AttachmentPart::default() };
+        let mut history = history(None);
+        history.messages[2].parts =
+            vec![HistoryPart { id: pid("msg_3:file-0"), payload: PartPayload::Attachment(file) }];
+        let mut sessions = SessionService::new();
+        read(&mut sessions, history);
+        sessions
+    };
+    let mut sessions = with("data:image/png;base64,aGk=");
+    assert!(chat(&sessions).message(&mid("msg_3")).unwrap().files_go_again());
+    edits(&mut sessions, &key, 11, "msg_3");
+    assert_eq!(draft(&sessions, &key), (String::new(), 1));
+
+    let mut sessions = with("");
+    assert!(!chat(&sessions).message(&mid("msg_3")).unwrap().files_go_again());
+    assert_eq!(sessions.edit_message(&key, &mid("msg_3"), address), None);
+    assert!(sessions.snapshot().moving.is_empty());
+}
+
 /// The text of an old message goes on mentioning what it did, and the files that went beside it are attached again:
 /// what is in the composer is what is sent. What the text names by itself was never picked.
 #[test]

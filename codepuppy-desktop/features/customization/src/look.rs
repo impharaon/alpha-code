@@ -220,6 +220,12 @@ impl PageLook {
         self.option_drafts.insert(option, Redacted::new(text));
     }
 
+    /// The options of the package that is shown are `rows` by now. What was typed for one that is none of them any more is
+    /// of something the user no longer sees.
+    pub fn follow_options(&mut self, rows: &[OptionRow]) {
+        self.option_drafts.retain(|option, _| rows.iter().any(|row| row.key == *option));
+    }
+
     /// What was typed for `item` is `saved`, which the user asked for in the dialog `one`. What they typed since is not,
     /// and the dialog stays for it.
     pub fn saved_options(&mut self, item: &ItemRef, saved: &BTreeMap<String, Redacted<String>>, one: Opened) {

@@ -41,9 +41,9 @@ impl WindowPart for AccountWindow {
     }
 }
 
-impl HostCore {
+impl AccountScope {
     /// What the picture of `state`'s window and its menu show under one `frame` reading.
-    pub(in crate::application) fn account_menu_from(
+    pub(in crate::application) fn menu_from(
         &self,
         frame: &AccountFrame,
         state: &WindowState,
@@ -53,17 +53,17 @@ impl HostCore {
         let part = state.parts.account();
         account_binding::menu_props(
             frame.reading.as_ref(),
-            self.start.account_known(),
-            self.account.is_sign_in_unreadable(),
             frame.epoch,
-            &self.account.reads,
+            &self.reads,
             state.summary.locale,
             scheme,
             part.is_menu_open,
             part.has_copied(),
         )
     }
+}
 
+impl HostCore {
     /// Opens the menu of `window`, or closes it. What the account has is asked for as it opens.
     fn show_account_menu(&mut self, window: WindowId, is_open: bool) {
         if let Some(own) = self.own::<AccountScope>().window(window) {
@@ -118,7 +118,7 @@ impl DesktopHost {
         let props = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            core.account_menu_from(&core.account.frame(), state, &core.settings.shared_snapshot())
+            core.account.menu_from(&core.account_frame(), state, &core.settings.shared_snapshot())
         };
         let is_open = props.is_open;
         let Some(action) = feature_account::menu::intent_action(&props, intent) else { return Ok(()) };

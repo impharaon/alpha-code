@@ -45,6 +45,7 @@ use super::approval_desk::{SidecarWrites, WriteFence};
 use super::cloud::{EngineCloudCall, EngineVideoAnswer};
 use super::customization::ExtensionsRestore;
 use super::extensions_host::{ConnectorLaunch, PackageCredential, PackageCredentials};
+use super::settings_writer::DesktopCapabilities;
 use super::workspace::ConnectorAppsPort;
 use super::*;
 use crate::composition::PlatformWriteHardening;
@@ -254,6 +255,22 @@ impl InstalledPackages {
 /// seconds (`DEFAULT_TIMEOUT_MS` of `packages/ext/src/hub-bridge.ts`). What was read last counts then.
 const CATALOG_ANSWER: Duration = Duration::from_secs(10);
 
+/// For how long an engine that starts waits for the credentials of its connectors where the key store of the system is
+/// asked for them already. That has them in a moment where nobody is asked. Where somebody is the engine starts without:
+/// it is given them as soon as they are there.
+const OPENS_WITHIN: Duration = Duration::from_secs(2);
+
+/// What an engine that starts may read of the user's own configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MayRead {
+    /// All of it: nobody here has packages, one of which could have a name in it.
+    All,
+    /// What has these connectors on, each with all that is written of it: whose their names are is settled.
+    Settled(BTreeMap<String, Sha256Digest>),
+    /// What the engines that run have of it. A name in it has yet to change hands: it hears of the rest with them.
+    WhatOthersHave,
+}
+
 /// The domains of this host. Each answers its own questions, and none knows of another.
 struct HostDomains {
     packages: InstalledPackages,
@@ -426,6 +443,8 @@ pub struct SidecarAnswers {
     delegated: Arc<dyn DelegatedAnswers>,
     /// It keeps the engine, which keeps this.
     connector_apps: Option<Weak<dyn ConnectorAppsPort>>,
+    /// The user's own configuration, where the host has one.
+    configuration: Option<Arc<DesktopCapabilities>>,
 }
 
 impl SidecarAnswers {
@@ -445,14 +464,25 @@ impl SidecarAnswers {
     /// The credentials of the installed packages as they count now. `None` while a staged start has
     /// not read them, the ledger is unreadable, or an enabled package secret still waits on the key store.
     pub fn package_credentials(&self) -> Option<Vec<PackageCredential>> {
+        self.credentials_once(|host| {
+            ExtensionsHost::open_secrets(host);
+            true
+        })
+    }
+
+    /// The same for an engine that starts, whose chat waits for it. It asks the key store nothing, and waits only a moment
+    /// for the answer to what is asked already: the user may take minutes over that. `None` where something is sealed
+    /// still, and the engine goes without until it is told.
+    pub fn package_credentials_at_a_start(&self) -> Option<Vec<PackageCredential>> {
+        self.credentials_once(|host| ExtensionsHost::is_open_within(host, OPENS_WITHIN))
+    }
+
+    fn credentials_once(&self, is_open: impl FnOnce(&Mutex<ExtensionsHost>) -> bool) -> Option<Vec<PackageCredential>> {
         if self.packages.restore.due.try_lock().map_or(true, |due| *due) {
             return None;
         }
         if let Some(host) = self.packages.host.upgrade() {
-            let plan = host.lock().unwrap_or_else(PoisonError::into_inner).plan_secret_opens();
-            if let Some(plan) = plan {
-                host.lock().unwrap_or_else(PoisonError::into_inner).apply_secret_opens(plan.run());
-            }
+            is_open(&host).then_some(())?;
             let view = host.lock().unwrap_or_else(PoisonError::into_inner).view();
             (!view.is_unreadable && !view.key_store_unavailable).then_some(())?;
         }
@@ -486,6 +516,22 @@ impl SidecarAnswers {
     /// on the UI thread.
     pub fn builtin_config(&self, admitted: &AdmittedAnswer) -> Map<String, Value> {
         self.extensions(admitted, |host| host.builtin().engine_config()).unwrap_or_default()
+    }
+
+    /// Has the packages give up the names the user took in their own configuration since the host read that last. For an
+    /// engine that is about to read it as it starts: it would have a connector of theirs and one of a package by the same
+    /// name. Returns what it may read of that. Reads the disk, so never on the UI thread.
+    pub fn settle_names(&self, admitted: &AdmittedAnswer) -> MayRead {
+        let Some(file) = &self.configuration else { return MayRead::All };
+        let read = file.read_document().ok().filter(|read| read.is_usable);
+        let written = read.map(|read| read.written.connectors_on());
+        let (at, mut may_read) = (self.clock.now_utc(), MayRead::All);
+        self.take_in(admitted, |host| {
+            let are_others = written.is_some_and(|written| host.follow_configuration(written, at));
+            may_read = host.settled_names().map_or(MayRead::WhatOthersHave, |names| MayRead::Settled(names.clone()));
+            are_others
+        });
+        may_read
     }
 
     /// See [`ExtensionsHost::tell_nothing_installed`].
@@ -895,6 +941,7 @@ impl HostCore {
             diagnostics: Arc::clone(&self.kernel.diagnostics),
             delegated: Arc::new(domains),
             connector_apps: self.workspace.connector_apps().map(Arc::downgrade),
+            configuration: self.settings.capabilities(),
         }
     }
 

@@ -562,6 +562,11 @@ impl Now {
         !self.is_closed && !self.waiting.is_empty()
     }
 
+    /// A folder that waits for it and is open, and what it goes by as long as it is.
+    fn who_tries(&self) -> Option<(DocumentPlace, String)> {
+        self.waiting.iter().find_map(|location| Some((location.clone(), self.open.get(location)?.clone())))
+    }
+
     /// `location` needs the office program no more once it is gone: it is not open and goes on with no check.
     fn needs_no_more_if_gone(&mut self, location: &DocumentPlace) {
         if !self.open.contains_key(location) && !self.goes_on.contains(location) {

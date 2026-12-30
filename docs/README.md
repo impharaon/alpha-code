@@ -12,7 +12,7 @@ accepted contracts. Follow the [Code Puppy Documentation Contract](https://githu
 | [`architecture/`](architecture/) | 系统形状、模块边界、约束与已知偏离，以及按日期保存的勘破记录 | [总览](architecture/overview.md) · [模块地图](architecture/modules.md) · [约束](architecture/constraints.md) · [上游集成](architecture/upstream-integration.md) · [质量门与环境](architecture/quality-gate-environments.md) |
 | [`decisions/`](decisions/) | 产品架构取舍、生效条款与替代依据 | [决策表](decisions/DECISIONS.md) |
 | [`contracts/`](contracts/) | 其他系统或仓依赖的接口、记录与发版信任 | 见下方索引 contracts 节 |
-| [`runbooks/`](runbooks/) | 构建、分发、门、卸载、恢复等操作步骤 | [门与排查](runbooks/ci.md) · [分发](runbooks/distribution.md) |
+| [`runbooks/`](runbooks/) | 构建、分发、门、卸载、恢复等操作步骤 | [门与排查](runbooks/ci.md) · [分发](runbooks/distribution.md) · [原生端真机验证](runbooks/native-device-verification.md) |
 | [`design/`](design/) | 界面与视觉设计稿、设计系统，以及早期放在这里的方案基线 | [设计稿模型](design/README.md) · [页面地图](design/PAGE-MAP.md) |
 | [`specs/`](specs/) | 每个功能一份 `spec.md` / `design.md` / `plan.md` | 见下方索引 specs 节 |
 | [`audits/`](audits/) | 按时间点的审计与截图，不可变 | [audits/README.md](audits/README.md) |
@@ -367,6 +367,7 @@ status.
 | `RUNBOOK-alpha-code-extension-tx-journal` | [runbooks/extension-tx-journal.md](runbooks/extension-tx-journal.md) | Extension transaction journal diagnosis | active |
 | `RUNBOOK-alpha-code-model-catalog-updates` | [runbooks/model-catalog-updates.md](runbooks/model-catalog-updates.md) | Model catalog updates (platform proxy & BYOK) | active |
 | `RUNBOOK-alpha-code-naming-migration` | [runbooks/naming-migration.md](runbooks/naming-migration.md) | 升级到新名字:首次启动的数据迁移与回退 | superseded |
+| `RUNBOOK-native-device-verification` | [runbooks/native-device-verification.md](runbooks/native-device-verification.md) | 原生客户端（0.4.0）还没在真机和真实服务上做过的检查：macOS、Windows 和外部服务各要什么、怎么做、怎么还原 | active |
 | `RUNBOOK-alpha-code-settings-storage-recovery` | [runbooks/settings-storage-recovery.md](runbooks/settings-storage-recovery.md) | Settings storage recovery | active |
 | `RUNBOOK-alpha-code-uninstall` | [runbooks/uninstall.md](runbooks/uninstall.md) | 卸载 Code Puppy 与数据残留清单(C16) | active |
 | `RUNBOOK-upstream-development` | [runbooks/upstream-development.md](runbooks/upstream-development.md) | Use these package conventions for upstream and legacy TypeScript work. | active |

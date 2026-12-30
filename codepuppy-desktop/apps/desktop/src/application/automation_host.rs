@@ -459,6 +459,15 @@ thread_local! {
     pub(super) static HISTORIES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The automations as far as they are known, for whoever is signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Known<'a> {
+    /// Nobody read the ledger yet, so what is not in it may be there.
+    Unread,
+    Unreadable,
+    Are(&'a Summary),
+}
+
 /// A copy of the automation state for reading: pages and snapshots read it while a change may be
 /// running on the host's background worker, so drawing never waits for the ledger.
 #[derive(Clone, Debug)]
@@ -938,9 +947,13 @@ impl AutomationView {
         self.service.as_ref().map(|service| service.runs_of(id)).unwrap_or_default()
     }
 
-    /// Whether the ledger was read, so that what is not in it is not there.
-    pub(crate) const fn is_read(&self) -> bool {
-        self.is_read
+    /// The automations as every page says them. A ledger that cannot be read goes before one that is still to be.
+    pub(crate) fn known(&self) -> Known<'_> {
+        match self.summary() {
+            None => Known::Unreadable,
+            Some(_) if !self.is_read => Known::Unread,
+            Some(summary) => Known::Are(summary),
+        }
     }
 
     /// Last observed off-frame engine readiness for unattended runs.

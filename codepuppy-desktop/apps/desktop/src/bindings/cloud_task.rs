@@ -7,10 +7,10 @@ use codepuppy_cloud::chosen_files::{FilePreview, FilesRefusal, Finding, UploadPr
 use codepuppy_cloud::delivery::{DiskFailure, LocalIoFailure};
 use codepuppy_cloud::{
     AccountNow, Admission, AdmissionCache, AdmissionSaid, CloudFailure, DispatchOutcome, DomainError as CloudError,
-    EnvelopeRefusal, FirstPartyCloudTool, FormSent, FormStep, Lacks, Refusal, RunActivity, Stage, Stopping,
+    EnvelopeRefusal, FirstPartyCloudTool, FormSent, FormShows, Lacks, Refusal, RunActivity, Stage, StopWish, Stopping,
     TaskAdmission, TaskControl, TaskField, TaskForm, Trouble, Verdict,
 };
-use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, RequestId};
 use codepuppy_platform::filesystem::ReviewOf;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, grouped};
 use codepuppy_workspace::GitError;
@@ -139,8 +139,8 @@ pub(crate) struct Shown<'a> {
     pub(crate) admission: Option<&'a Admission>,
     /// The task it sent or recovered, as long as the ledger has it.
     pub(crate) run: Option<&'a RunActivity>,
-    /// The user just wanted it to end.
-    pub(crate) is_stop_asked: bool,
+    /// How far a wish to stop that is.
+    pub(crate) stop: StopWish,
     /// The page has more than one form.
     pub(crate) is_named: bool,
     /// The page says itself what goes to the cloud.
@@ -287,18 +287,19 @@ fn in_the_way(came: Trouble) -> CloudTaskFailure {
     trouble(words, came.may_be_tried_again().then_some(CloudTaskWay::Retry))
 }
 
-fn step_of_run(run: &RunActivity, is_copied: bool, is_stop_asked: bool) -> (CloudTaskStep, Option<CloudTaskFailure>) {
-    let cancel = match (run.is_stopping, is_stop_asked) {
-        (true, _) => CloudTaskCancel::Stopping,
-        (_, true) => CloudTaskCancel::Asked,
-        _ => CloudTaskCancel::No,
+fn step_of_run(run: &RunActivity, is_copied: bool, stop: StopWish) -> (CloudTaskStep, Option<CloudTaskFailure>) {
+    let cancel = match stop {
+        StopWish::No => CloudTaskCancel::No,
+        StopWish::Asked => CloudTaskCancel::Asked,
+        StopWish::Stopping => CloudTaskCancel::Stopping,
+        StopWish::Over => CloudTaskCancel::Over,
     };
     let (stage, came) = run.stage();
     let step = match stage {
         Stage::Open => CloudTaskStep::Open,
         Stage::Queued => CloudTaskStep::Running { said: Message::CloudTaskQueued, cancel },
         Stage::Working => CloudTaskStep::Running { said: Message::CloudTaskProgress, cancel },
-        Stage::Fetching => CloudTaskStep::Running { said: Message::CloudTaskCompleted, cancel: CloudTaskCancel::Over },
+        Stage::Fetching => CloudTaskStep::Running { said: Message::CloudTaskCompleted, cancel },
         Stage::Done { place } => {
             CloudTaskStep::Done { folder: place, answer: run.answer.clone(), files: run.saved_files.clone(), is_copied }
         }
@@ -308,12 +309,10 @@ fn step_of_run(run: &RunActivity, is_copied: bool, is_stop_asked: bool) -> (Clou
 
 /// How far the task is, and why it came to nothing.
 fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
-    match (&shown.page.step, shown.run) {
-        (FormStep::Choosing { .. } | FormStep::Sending, _) => (CloudTaskStep::Sending, None),
-        (FormStep::Open | FormStep::Asking { .. } | FormStep::Sent { .. }, Some(run)) => {
-            step_of_run(run, shown.page.is_copied, shown.is_stop_asked)
-        }
-        (FormStep::Open | FormStep::Asking { .. } | FormStep::Sent { .. }, None) => (CloudTaskStep::Open, None),
+    match shown.page.shows(shown.run) {
+        FormShows::Open => (CloudTaskStep::Open, None),
+        FormShows::Sending => (CloudTaskStep::Sending, None),
+        FormShows::Run(run) => step_of_run(run, shown.page.is_copied, shown.stop),
     }
 }
 
@@ -368,7 +367,7 @@ pub(crate) struct PageInput<'a> {
 pub(crate) fn page_views(
     input: &PageInput<'_>,
     catalog: &I18nCatalog,
-    is_stop_asked: impl Fn(&CloudJobId) -> bool,
+    stop_of: impl Fn(&RunActivity) -> StopWish,
 ) -> Vec<CloudTaskView> {
     let blank = TaskPage::default();
     let is_named = input.shown.len() != 1;
@@ -382,7 +381,6 @@ pub(crate) fn page_views(
             if let Some(r) = run {
                 claimed.insert(r.request_id.clone());
             }
-            let is_stop_asked = run.and_then(|r| r.job.as_ref()).is_some_and(&is_stop_asked);
             view(
                 &Shown {
                     key,
@@ -391,7 +389,7 @@ pub(crate) fn page_views(
                     gate: input.gate,
                     admission: input.admissions.get(&form.kind, input.epoch),
                     run,
-                    is_stop_asked,
+                    stop: run.map_or(StopWish::No, &stop_of),
                     is_named,
                     is_told: input.is_told,
                     current: &AccountNow { epoch: input.epoch, id: input.account.cloned() },
@@ -402,15 +400,14 @@ pub(crate) fn page_views(
         .collect();
     if input.include_standalone {
         for run in input.runs.iter().filter(|r| r.is_unclaimed_attention(&claimed)) {
-            let stop = run.job.as_ref().is_some_and(&is_stop_asked);
-            views.push(standalone_view(run, input.copied.contains(&run.request_id), stop));
+            views.push(standalone_view(run, input.copied.contains(&run.request_id), stop_of(run)));
         }
     }
     views
 }
 
-pub(crate) fn standalone_view(run: &RunActivity, is_copied: bool, is_stop_asked: bool) -> CloudTaskView {
-    let (step, failure) = step_of_run(run, is_copied, is_stop_asked);
+pub(crate) fn standalone_view(run: &RunActivity, is_copied: bool, stop: StopWish) -> CloudTaskView {
+    let (step, failure) = step_of_run(run, is_copied, stop);
     CloudTaskView {
         id: None,
         request: Some(run.request_id.clone()),
@@ -485,7 +482,7 @@ pub(crate) fn view(shown: &Shown<'_>, catalog: &I18nCatalog) -> CloudTaskView {
 #[allow(clippy::panic, clippy::unwrap_used)]
 mod tests {
     use codepuppy_cloud::{Delivery, JobPhase, RunPhase, TaskOrder};
-    use codepuppy_contracts::entities::CanonicalDirectory;
+    use codepuppy_contracts::entities::{CanonicalDirectory, CloudJobId};
     use codepuppy_contracts::primitives::UtcTimestamp;
 
     use super::*;
@@ -517,7 +514,7 @@ mod tests {
 
     /// How far the form of `run` is, in short.
     fn says(run: &RunActivity) -> (Step, InTheWay) {
-        let (step, failure) = step_of_run(run, false, false);
+        let (step, failure) = step_of_run(run, false, StopWish::No);
         let step = match step {
             CloudTaskStep::Running { said, .. } => Ok(said),
             CloudTaskStep::Done { folder, .. } => Err(Some(folder)),
@@ -591,16 +588,12 @@ mod tests {
 
     #[test]
     fn a_task_that_is_to_end_says_so_while_the_cloud_works_on_it() {
-        let cancel = |run: &RunActivity, is_asked| match step_of_run(run, false, is_asked).0 {
+        let cancel = |phase, stop| match step_of_run(&run(RunPhase::Job(phase), None), false, stop).0 {
             CloudTaskStep::Running { cancel, .. } => cancel,
             other => panic!("{other:?}"),
         };
-        let works = run(RunPhase::Job(JobPhase::Running), None);
-        let stops = RunActivity { is_stopping: true, ..works.clone() };
-        let seen = [cancel(&works, false), cancel(&works, true), cancel(&stops, true), cancel(&stops, false)];
-        let (asked, stopping) = (CloudTaskCancel::Asked, CloudTaskCancel::Stopping);
-        assert_eq!(seen, [CloudTaskCancel::No, asked, stopping, stopping]);
-        let fetched = run(RunPhase::Job(JobPhase::Completed), Some(Delivery::Fetching));
-        assert_eq!(cancel(&fetched, true), CloudTaskCancel::Over);
+        let seen = [StopWish::No, StopWish::Asked, StopWish::Stopping].map(|stop| cancel(JobPhase::Running, stop));
+        assert_eq!(seen, [CloudTaskCancel::No, CloudTaskCancel::Asked, CloudTaskCancel::Stopping]);
+        assert_eq!(cancel(JobPhase::Completed, StopWish::Over), CloudTaskCancel::Over);
     }
 }

@@ -8,7 +8,7 @@ use super::{account, epoch};
 use crate::AccountNow;
 use crate::activity::{JobPhase, RunActivity, RunPhase};
 use crate::chosen_files::ChosenFile;
-use crate::form::{FormPage, FormSent, FormStep};
+use crate::form::{FormPage, FormSent, FormShows, FormStep};
 use crate::limits::CheckedLimits;
 use crate::tasks::{PreparedTask, TaskForm};
 
@@ -97,10 +97,13 @@ fn a_form_shows_its_own_task_or_the_one_that_needs_the_user() {
     let runs = [run("unheard", RunPhase::Unconfirmed), run("sent", RunPhase::Job(JobPhase::Failed))];
     let shown = |page: &Page, whose| page.run(&form, Some(&account(whose)), &runs).map(|run| run.request_id.clone());
     assert_eq!((shown(&page, 1), shown(&page, 2)), (Some(request("unheard")), None));
+    assert_eq!((page.shows(Some(&runs[0])), page.shows(None)), (FormShows::Run(&runs[0]), FormShows::Open));
     page.sends();
     assert_eq!(shown(&page, 1), None);
+    assert_eq!([page.shows(Some(&runs[0])), page.shows(None)], [FormShows::Sending; 2], "it is on its way");
     page.settle(account(1), taken("sent"));
     assert_eq!(shown(&page, 1), Some(request("sent")));
+    assert_eq!(page.shows(Some(&runs[1])), FormShows::Run(&runs[1]));
     page.settle(account(1), taken("unheard"));
     page.put_aside(&request("unheard"));
     assert_eq!(shown(&page, 1), Some(request("sent")), "another one was put aside");

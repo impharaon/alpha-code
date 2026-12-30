@@ -10,7 +10,8 @@ pub enum HandOver {
     /// Their copy says the same already.
     Same,
     Changed,
-    /// The copy could not be written: they have the one before.
+    /// The copy could not be written, or other connectors were written since whose names nobody has settled: they have
+    /// the one before.
     Failed,
 }
 

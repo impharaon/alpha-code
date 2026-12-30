@@ -44,7 +44,6 @@ pub enum PackageSource {
 pub struct Fetched {
     /// Every file of its definition and no other.
     pub files: Files,
-    pub keys: Keys,
     /// The publication that vouches for them, if any does.
     pub set: Option<Arc<CoherentCatalogSet>>,
     pub code: Option<PreparedCode>,
@@ -59,6 +58,14 @@ impl Fetched {
 }
 
 impl PackageSource {
+    /// The keys that stood in it. They are sealed apart from its files, for whoever installs it.
+    pub fn keys(&self) -> Keys {
+        match self {
+            Self::Import(_, keys) => keys.clone(),
+            Self::Catalog(_) => Keys::new(),
+        }
+    }
+
     /// Fetches `definition` and prepares its code with `tools`. What `read` has of it since before is not fetched again.
     pub fn fetch<E: From<NotPublished> + From<ConversionRefusal> + From<HostCodeRefusal>>(
         self,
@@ -67,16 +74,16 @@ impl PackageSource {
         download: &Download<'_, E>,
         tools: (Option<&dyn CodeTools>, Option<&DownloadMirrors>),
     ) -> Result<Fetched, E> {
-        let (files, keys, set) = match self {
-            Self::Import(files, keys) => (files, keys, None),
+        let (files, set) = match self {
+            Self::Import(files, _) => (files, None),
             Self::Catalog(Offer { package, set }) => {
                 let files = files_there(definition, read).map_or_else(|| package.files(download), Ok)?;
-                (files, Keys::new(), Some(set))
+                (files, Some(set))
             }
         };
         let fetched = Fetched::of(definition, files)?;
         let code = PreparedCode::of(definition, &fetched.files, tools)?;
-        Ok(Fetched { keys, set, code, ..fetched })
+        Ok(Fetched { set, code, ..fetched })
     }
 }
 

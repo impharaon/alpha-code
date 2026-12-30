@@ -154,15 +154,21 @@ impl AccountScope {
         *self.after_read.borrow_mut() = Some(Box::new(after));
     }
 
-    /// What the account is at this moment, read once for a whole frame or press.
-    pub(super) fn frame(&self) -> AccountFrame {
-        let reading = self.service().map(|service| service.reading());
+    /// What the account is at this moment, read once for a whole frame or press. `has_looked` says whether anybody did
+    /// at what is stored of the sign-in.
+    fn frame(&self, has_looked: bool) -> AccountFrame {
+        let reading = self.service().map(|service| service.reading(has_looked));
         #[cfg(test)]
         if let Some(after) = self.after_read.borrow_mut().as_mut() {
             after();
         }
         let epoch = reading.as_ref().map_or(self.published_epoch, |r| r.snapshot.epoch);
         AccountFrame { epoch, reading }
+    }
+
+    /// What the page of the account shows under one `frame` reading.
+    pub(super) fn props_from(&self, frame: &AccountFrame, locale: Locale) -> feature_account::ViewProps {
+        account_binding::page_props(frame.reading.as_ref(), &self.reads, locale)
     }
 
     /// Whether what was asked under `epoch` is for whoever is signed in now. What was asked before the stored
@@ -465,20 +471,16 @@ impl HostCore {
             && self.kernel.lanes.cloud.pending() > 0
     }
 
-    pub(in crate::application) fn account_props_from(
-        &self,
-        frame: &AccountFrame,
-        locale: Locale,
-    ) -> feature_account::ViewProps {
-        let (known, is_unread) = (self.start.account_known(), self.account.is_sign_in_unreadable());
-        account_binding::page_props(frame.reading.as_ref(), known, is_unread, &self.account.reads, locale)
+    /// The account at this moment, read once for a whole frame or press.
+    pub(in crate::application) fn account_frame(&self) -> AccountFrame {
+        self.account.frame(self.start.account_known())
     }
 
     /// The account page a press in `window` was made on, or what it shows now where it was never drawn.
     fn pressed_account_page(&self, window: WindowId) -> Result<feature_account::ViewProps, HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         let drawn = state.pressed(|drawn| drawn.page.as_ref()?.account()).cloned();
-        Ok(drawn.unwrap_or_else(|| self.account_props_from(&self.account.frame(), state.summary.locale)))
+        Ok(drawn.unwrap_or_else(|| self.account.props_from(&self.account_frame(), state.summary.locale)))
     }
 
     /// Tells every subscriber about the account domain's current state: the models domain its
@@ -1474,13 +1476,13 @@ mod tests {
         // Before `poll_background` / `publish_account` runs, page, menu and wallet must ALREADY show loading for B, never A's ¥88.00 or trouble!
         {
             let core = desktop.host.core.borrow();
-            let frame = core.account.frame();
-            let AccountViewState::SignedIn(view) = core.account_props_from(&frame, Locale::ZhCn).state else {
+            let frame = core.account_frame();
+            let AccountViewState::SignedIn(view) = core.account.props_from(&frame, Locale::ZhCn).state else {
                 panic!()
             };
             assert_eq!(view.overview, Loaded::Loading, "B's page must not show A's ¥88.00 balance");
             let settings = core.settings.shared_snapshot();
-            let menu = core.account_menu_from(&frame, core.windows.get(&desktop.window).unwrap(), &settings);
+            let menu = core.account.menu_from(&frame, core.windows.get(&desktop.window).unwrap(), &settings);
             assert_eq!(menu.summary, None, "B's menu must not show A's summary");
         }
         let wallet_node = format!("{:?}", desktop.host.wallet_page(wallet_win).unwrap());

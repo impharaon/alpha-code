@@ -1,13 +1,13 @@
 {
   "schema": "codepuppy.release-manifest.trust.v1",
   "sequence": 1,
-  "publishedAt": "2026-12-30T05:37:22.000Z",
+  "publishedAt": "2026-12-30T14:43:04.000Z",
   "keys": [
     {
-      "keyId": "55bc8d609958a59a2ccc55369abdd0d8f8723f79caa89ad13a56b2a6c7fb2904",
-      "publicKey": "MCowBQYDK2VwAyEAiseLu4CbGknRElvJ/g+9GUqIOrnAzKch+1WmiPdOjyU=",
+      "keyId": "ca199aff965ff32e34a01da834084111efb0b7a9019b0577a0950fc590669efc",
+      "publicKey": "MCowBQYDK2VwAyEAqioEWlljghW4ZQkeBw4/sJsgszepOieVrIAHNJlxETA=",
       "status": "active",
-      "notBefore": "2026-12-30T05:37:22.000Z"
+      "notBefore": "2026-12-30T14:43:04.000Z"
     }
   ],
   "revokedManifests": []

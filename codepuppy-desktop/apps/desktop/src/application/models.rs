@@ -1417,6 +1417,7 @@ impl HostCore {
             state.parts.conversation().preedit(key.as_ref()).map(str::to_owned),
             match self.waiting_send(window) {
                 Some(SendWaits::Before) => Some(SendNotice::Follows),
+                Some(SendWaits::Extensions) => Some(SendNotice::FollowsExtensions),
                 Some(SendWaits::Engine) => Some(SendNotice::Held),
                 Some(SendWaits::Account) => Some(SendNotice::AwaitsAccount),
                 Some(SendWaits::Disk) => Some(SendNotice::AwaitsDisk),

@@ -250,9 +250,10 @@ fn a_question_about_a_video_keeps_the_name_of_its_request() {
     let prepare = asked(json!({ "action": "prepare", "requestId": "vid_1", "request": request }));
     let Ok(SidecarInbound::VideoUnderstand(prepared)) = taken(KIND, prepare) else { panic!() };
     assert!(matches!(&prepared.action, VideoAction::Prepare { request_id, .. } if request_id == "vid_1"));
-    assert!(taken(KIND, asked(json!({ "action": "start", "request": request }))).is_ok());
+    let start = asked(json!({ "action": "start", "request": request }));
+    assert!(taken(KIND, start).is_ok_and(|asked| asked.takes_minutes()), "the whole video is sent for it");
     let query = asked(json!({ "action": "query", "requestId": "vid_1" }));
-    assert!(taken(KIND, query.clone()).is_ok());
+    assert!(taken(KIND, query.clone()).is_ok_and(|asked| !asked.takes_minutes()));
     assert!(taken(KIND, asked(json!({ "action": "cancel", "requestId": "" }))).is_err());
     assert!(taken(KIND, asked(json!({ "action": "start" }))).is_err());
 

@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken, Sha256Digest};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use serde_json::{Map, Value};
 
@@ -31,7 +31,7 @@ mod draft;
 mod merge;
 mod written;
 
-pub use draft::CapabilityDraft;
+pub use draft::{CapabilityDraft, TextStanding};
 pub use merge::ClashingPlace;
 use merge::Merged;
 pub use written::{
@@ -284,6 +284,13 @@ fn shown(loaded: Loaded) -> CapabilityDocument {
     let members = parse_object(&loaded.text).ok();
     let (is_usable, written) = (members.is_some(), members.as_ref().map(Written::of).unwrap_or_default());
     CapabilityDocument { revision: loaded.revision, text: loaded.text, is_usable, written }
+}
+
+/// The connectors that are on in the document `raw`, as [`Written::connectors_on`] has them. `None` where that has no
+/// effect.
+pub fn connectors_on(raw: RawReadOutcome) -> Option<BTreeMap<String, Sha256Digest>> {
+    let read = load_raw(raw).ok().map(shown).filter(|document| document.is_usable)?;
+    Some(read.written.connectors_on())
 }
 
 /// Why an edit of the member `key` in the document of `revision` was refused.

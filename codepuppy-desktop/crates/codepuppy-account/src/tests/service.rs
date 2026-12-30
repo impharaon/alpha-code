@@ -21,7 +21,7 @@ use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessE
 use crate::service::{
     AccountOrigin, ModelAccess, PkceCallback, PlatformModels, RefreshFailure, RenewalAction, RenewalOutcome,
     RenewalSettlement, RenewalTicketId, RestoredAccount, SignInChange, SignInGrant, SignInLeft, SignInOutcome,
-    StoredAuth,
+    SignInStanding, StoredAuth,
 };
 use crate::{AuthState, Command, CredentialSlot, CredentialTable, CredentialWriter, DomainError};
 
@@ -459,6 +459,38 @@ fn a_definite_refusal_requires_reauthentication_without_touching_byok_keys() {
     assert_eq!(h.service.byok_key(&provider).unwrap().expose_secret(), "sk-byok-raw");
     assert_eq!(h.store.events().last(), Some(&StoreEvent::Cleared(CredentialSlot::Auth)));
     assert_eq!(h.service.begin_or_join_renewal(epoch.next(), generation), Err(DomainError::NotSignedIn));
+}
+
+/// Every window says the same of who is signed in. Whoever has to sign in again is still there.
+#[test]
+fn who_is_signed_in_is_one_answer_from_before_the_first_look_on() {
+    let standing = |h: &Harness| h.service.reading(true).standing;
+    let pending = |nonce: &str, is_unread| SignInStanding::Pending { nonce: nonce.to_owned(), is_unread };
+    let begin = |h: &Harness, nonce: &str| {
+        h.service.begin_pkce_sign_in(nonce.to_owned(), secret(VERIFIER), Some(600_000)).unwrap();
+    };
+    let h = harness();
+    assert_eq!(h.service.reading(false).standing, SignInStanding::Reading, "that is not nobody");
+    assert_eq!(standing(&h), SignInStanding::Nobody);
+    begin(&h, "nonce-1");
+    assert_eq!(standing(&h), pending("nonce-1", false));
+    let epoch = h.sign_in("a", None);
+    assert_eq!(standing(&h), SignInStanding::SignedIn);
+    let generation = h.service.snapshot().credential_generation;
+    let ticket = initiated(h.service.begin_or_join_renewal(epoch, generation).unwrap());
+    let refused = RenewalOutcome::Failed(MutationFailure::definite(RefreshFailure::InvalidGrant));
+    h.service.settle_renewal(ticket, epoch, refused).unwrap();
+    assert_eq!(h.service.snapshot().auth_state, AuthState::ReauthRequired);
+    assert_eq!(standing(&h), SignInStanding::SignedIn);
+    begin(&h, "nonce-2");
+    assert_eq!(standing(&h), SignInStanding::SignedIn, "whoever is there goes before a sign-in that is open");
+
+    let h = harness();
+    let locked = RestoredAccount { unreadable: vec![LayoutKey::Auth], ..RestoredAccount::default() };
+    h.service.restore_signed_in(locked);
+    assert_eq!(standing(&h), SignInStanding::Unread, "somebody may be there");
+    begin(&h, "nonce-1");
+    assert_eq!(standing(&h), pending("nonce-1", true));
 }
 
 #[test]

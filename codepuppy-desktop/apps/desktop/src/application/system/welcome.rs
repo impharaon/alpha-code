@@ -35,7 +35,7 @@ impl HostCore {
         if !self.system.welcome.is_due() {
             return None;
         }
-        let account = self.account_props_from(drawing.account, drawing.state.summary.locale);
+        let account = self.account.props_from(drawing.account, drawing.state.summary.locale);
         let failed = drawing.state.job_error.as_ref().map(|failure| failure_words(failure, catalog));
         guide::view(&account, failed)
     }
@@ -73,7 +73,7 @@ impl DesktopHost {
         let account = {
             let core = self.core.borrow();
             let locale = core.windows.get(&window).ok_or(HostError::UnknownWindow)?.summary.locale;
-            core.account_props_from(&core.account.frame(), locale)
+            core.account.props_from(&core.account_frame(), locale)
         };
         match guide::intent_action(&account, intent) {
             Some(GuideAction::Account(action)) => self.account_action(window, action),

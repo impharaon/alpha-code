@@ -389,6 +389,7 @@ const fn customization_error(error: &CustomizationError) -> Message {
         | CustomizationError::NotOffered
         | CustomizationError::RequestGone
         | CustomizationError::NothingToAuthorize
+        | CustomizationError::Changed
         | CustomizationError::Authorization(AuthorizationFailure::Gone)
         | CustomizationError::Setting(SettingRefusal::Unknown)
         | CustomizationError::Supervisor(

@@ -208,6 +208,25 @@ impl ConnectorNeeds {
     pub fn is_empty(&self) -> bool {
         self.secrets.is_empty() && self.login.is_none()
     }
+
+    /// What of it the user has to do something about. A key that `is_being_read` is none of that: nobody knows yet
+    /// whether it is missing.
+    #[must_use]
+    pub fn of_the_user(mut self, is_being_read: impl Fn(&str) -> bool) -> Self {
+        self.secrets.retain(|id| !is_being_read(id));
+        self
+    }
+}
+
+/// The ids of those of the `secrets` of a package that its connector `entry` is started with, also of the ones it can do
+/// without: its own, and those of the package as a whole, which every process of the package is told of
+/// (`CLAUDE_PLUGIN_OPTION_*`, [`crate::process`]).
+pub fn secrets_for<'a>(secrets: &'a [Value], entry: &'a str) -> impl Iterator<Item = &'a str> {
+    let reaches = move |need: &&Value| {
+        let part = need.get("componentId").and_then(Value::as_str);
+        part.is_some_and(|part| part == entry || part == "$package")
+    };
+    secrets.iter().filter(reaches).filter_map(|need| need.get("id").and_then(Value::as_str))
 }
 
 /// One connector a package contributes.

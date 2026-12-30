@@ -15,6 +15,13 @@ use crate::host_names::is_ours;
 use crate::key::PackageKey;
 use crate::standing::Works;
 
+mod connecting;
+mod enabling;
+
+pub(crate) use self::connecting::CONNECTS_WITHIN;
+pub use self::connecting::{StartSteps, start_and_wait};
+pub use self::enabling::{ConnectorSteps, WantedConnector};
+
 /// An installed package as far as an engine that runs has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -256,6 +263,11 @@ impl Turns {
         self.turned.clear();
     }
 
+    /// Of those no engine was told of it has to hear of the ones that are `news` alone.
+    pub fn only(&mut self, news: &[ConnectorTurn]) {
+        self.turned.retain(|turn| news.contains(turn));
+    }
+
     /// `left` were not followed everywhere: they are kept until [`Self::again`].
     pub fn left(&mut self, left: Vec<ConnectorTurn>) {
         self.left.extend(left);
@@ -480,6 +492,8 @@ pub struct ConnectorRegistrations {
     told: BTreeMap<String, usize>,
     /// Those among them that somebody else gets as soon as it has answered. Nobody begins to tell it more under these.
     due: BTreeSet<String>,
+    /// Those among them it is being told to sign out of. It is told of no connector under these before it has answered.
+    left: BTreeSet<String>,
 }
 
 impl ConnectorRegistrations {
@@ -711,6 +725,12 @@ impl ConnectorRegistrations {
             .map(|held| held.spec.is_remote)
     }
 
+    /// Whether what is held at `place` is on for the time of a sign-in alone. A package that has a connector run there
+    /// says how it is set up, whether it is the one that was signed in to or another that has the name since.
+    pub fn is_on_for_a_sign_in(&self, place: &ConnectorPlace) -> bool {
+        self.held.get(place).is_some_and(|held| held.spec.setup.is_none())
+    }
+
     /// Active `(name, project)` registrations held in `folder` of `generation`.
     pub fn active_in_folder(
         &self,
@@ -781,8 +801,20 @@ impl ConnectorRegistrations {
         let is_over = *times == 0;
         if is_over {
             self.told.remove(name);
+            self.left.remove(name);
         }
         is_over && self.due.contains(name)
+    }
+
+    /// An engine is told to sign out of what goes by `name`, and ends what it keeps under that when it gets there: whoever
+    /// is to have the name next is registered only once that [is over](Self::answered).
+    pub fn leaves(&mut self, name: &str) {
+        self.left.insert(name.to_owned());
+    }
+
+    /// Whether an engine is being told to sign out of what goes by `name`.
+    pub fn is_left(&self, name: &str) -> bool {
+        self.left.contains(name)
     }
 
     /// Whether what was registered under `name` ends without a word to what an engine lists there: that is the user's, or
@@ -793,7 +825,8 @@ impl ConnectorRegistrations {
 
     /// Whether what goes by `name` still is the connector `of` that somebody meant by it. An engine is told of one by its
     /// name alone, and does that to whatever goes by it. A package's has the name until the user gives it to one of theirs,
-    /// and one of theirs is that one for as long as it is written as it was.
+    /// and one of theirs is that one for as long as it is written as it was. Which package's it is only the ledger knows
+    /// ([`ConnectorAccounts::follow_names`](crate::connector_accounts::ConnectorAccounts::follow_names)).
     pub fn is_still(&self, name: &str, of: &ConnectorOf) -> bool {
         match of {
             ConnectorOf::Package { .. } => !self.gives_way(name),
@@ -979,6 +1012,22 @@ mod tests {
             assert_eq!(regs.is_the_users(&place, ListedConnector::Connected), expected, "{is_off} {theirs}");
             assert!(!regs.is_the_users(&place, ListedConnector::Absent), "nothing is there");
         }
+    }
+
+    /// A connector is on while the user signs in to it or out of it, and off again after that. By the time a sign-out that
+    /// hung is over its name may be that of another package, whose connector goes on running there.
+    #[test]
+    fn a_place_is_there_for_a_sign_in_until_a_package_has_its_connector_run_there() {
+        let folder = CanonicalDirectory::new("/work").unwrap();
+        let place = ConnectorPlace { generation: EngineGeneration::new(1), name: String::from("docs"), folder };
+        let spec = |setup| ConnectorSpec { project: None, setup, config: digest("docs"), is_remote: true };
+        let mut regs = ConnectorRegistrations::default();
+        assert!(!regs.is_on_for_a_sign_in(&place));
+        regs.record_confirmed(place.clone(), spec(None));
+        assert!(regs.is_on_for_a_sign_in(&place));
+        regs.record_confirmed(place.clone(), spec(Some(digest("another"))));
+        assert!(!regs.is_on_for_a_sign_in(&place));
+        assert_eq!(regs.active_is_remote(&place, None), Some(true), "whoever goes by the name alone would end it");
     }
 
     /// What was asked of a connector is about that one alone, whoever goes by its name when it is that far.

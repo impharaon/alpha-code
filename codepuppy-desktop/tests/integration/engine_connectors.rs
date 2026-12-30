@@ -759,7 +759,11 @@ fn a_sign_out_ends_the_sign_in_in_the_engine_and_leaves_the_connector_as_it_was(
     let said = || Said { state: "connected", signed_in: true, connects_to: "needs_auth", ..Said::default() };
     let engine = Engine::start(said());
     let desk_of_it = desk("signs-out", &engine);
-    assert_eq!(desk_of_it.connectors.sign_out(&request()), Ok(false), "this engine cannot say what the service said");
+    assert_eq!(
+        desk_of_it.connectors.sign_out(&request(), &|| true),
+        Ok(false),
+        "this engine cannot say what the service said"
+    );
     assert_eq!(engine.done(), LEAVES);
     let now = engine.said.lock().unwrap();
     assert_eq!((now.state, now.signed_in), ("needs_auth", false));
@@ -768,7 +772,7 @@ fn a_sign_out_ends_the_sign_in_in_the_engine_and_leaves_the_connector_as_it_was(
     // The engine does not do it: nobody is told that they are signed out.
     let engine = Engine::start(Said { keeps: true, ..said() });
     let desk = desk("stays-in", &engine);
-    let failure = desk.connectors.sign_out(&request()).unwrap_err();
+    let failure = desk.connectors.sign_out(&request(), &|| true).unwrap_err();
     assert!(matches!(failure, AuthorizationFailure::Failed(failure) if failure.fault == SignInFault::OutOfReach));
     assert!(engine.said.lock().unwrap().signed_in);
 }
@@ -793,7 +797,11 @@ fn the_user_signs_in_to_a_connector_of_their_own_and_out_of_it_as_the_engine_has
         engine.said.lock().unwrap().unsaid = unsaid;
         assert_eq!(says(), Some(vec![(Works::Yes, is_signed_in)]));
     }
-    assert_eq!(desk.connectors.sign_out(&own("notes")), Ok(false), "this engine cannot say what the service said");
+    assert_eq!(
+        desk.connectors.sign_out(&own("notes"), &|| true),
+        Ok(false),
+        "this engine cannot say what the service said"
+    );
     let asks = Some(vec![(Works::NeedsSignIn, Some(false))]);
     assert_eq!((engine.done(), says()), (LEAVES.map(String::from).to_vec(), asks));
     assert_eq!(engine.said.lock().unwrap().done_in, ["/work"; 3]);
@@ -1110,7 +1118,7 @@ fn what_was_asked_of_a_package_under_a_name_the_user_has_taken_since_does_nothin
         // The engine has read what the user wrote.
         engine.said.lock().unwrap().state = "connected";
         assert_eq!(authorize(&desk, &request()), Err(AuthorizationFailure::Gone));
-        assert_eq!(desk.connectors.sign_out(&request()), Err(AuthorizationFailure::Gone));
+        assert_eq!(desk.connectors.sign_out(&request(), &|| true), Err(AuthorizationFailure::Gone));
         assert_eq!((engine.done(), engine.said.lock().unwrap().signed_in), (Vec::new(), true), "{is_off}");
         assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
         engine.done();
@@ -1126,7 +1134,7 @@ fn who_has_the_name_by_then_is_asked_nothing_that_was_meant_for_the_one_before()
     let work = CanonicalDirectory::new("/work").unwrap();
     let anew = SignInCourse::new(SignIn::anew(), || {});
     let asks: [Ask; 3] = [
-        &|desk, request| desk.connectors.sign_out(request).err(),
+        &|desk, request| desk.connectors.sign_out(request, &|| true).err(),
         &|desk, request| authorize(desk, request).err(),
         &|desk, request| desk.connectors.authorize_in_turn(desk.connectors.take_turn(), request, &anew).err(),
     ];
@@ -1195,6 +1203,22 @@ fn what_a_package_runs_leaves_the_one_alone_that_has_its_name_by_then() {
     }
 }
 
+/// Another package has the name by the time the engine has said how the connector is, and the user signed in to that long
+/// ago. The engine is asked for nothing: it would sign them out of that one. Red before: whichever package's had the name
+/// was signed out.
+#[test]
+fn a_sign_out_touches_nothing_of_another_package_that_has_the_name_by_then() {
+    let engine =
+        Engine::start(Said { state: "connected", signed_in: true, connects_to: "needs_auth", ..Said::default() });
+    let desk = desk("name-of-another", &engine);
+    let is_anothers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let comes = Arc::clone(&is_anothers);
+    engine.meanwhile("GET /api/mcp", move || comes.store(true, std::sync::atomic::Ordering::SeqCst));
+    let is_still = || !is_anothers.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(desk.connectors.sign_out(&request(), &is_still), Err(AuthorizationFailure::Gone));
+    assert_eq!((engine.done(), engine.said.lock().unwrap().signed_in), (Vec::new(), true));
+}
+
 /// The user writes one of the name while the engine signs them out of the package's. Whoever gives the name away waits for
 /// nothing: it stays with the package's until the engine has answered, and they hear of that. Everything else they wrote is
 /// theirs at once, and what is still to be told goes to the one it is meant for.
@@ -1214,12 +1238,12 @@ fn a_name_changes_hands_once_the_engine_has_done_what_it_was_told_of_the_one_bef
         // The engine answers only once that has come back.
         gives.send(EngineConnectorLauncher(connectors).leave_to_the_user(wrote)).unwrap();
     });
-    assert_eq!(desk.connectors.sign_out(&request()), Ok(false));
+    assert_eq!(desk.connectors.sign_out(&request(), &|| true), Ok(false));
     assert_eq!(given.recv().unwrap(), written(&["search"], "theirs"));
     assert_eq!(engine.done(), [LEAVES[0], LEAVES[1], FREE]);
 
     // Nobody begins anything under it any more, and the next who asks for it has it.
-    assert_eq!(desk.connectors.sign_out(&request()), Err(AuthorizationFailure::Gone));
+    assert_eq!(desk.connectors.sign_out(&request(), &|| true), Err(AuthorizationFailure::Gone));
     assert_eq!(launcher.leave_to_the_user(all.clone()), all);
     assert_eq!(engine.done(), Vec::<String>::new());
 }

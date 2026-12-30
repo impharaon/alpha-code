@@ -357,6 +357,34 @@ for (const selected of ["standard", "none"] as const)
     }),
   )
 
+// #366: 连接器页面的调用没有工具调用。修复前没列出的工具由引擎默认放行(红);已列出的照旧拒绝。
+for (const selected of ["standard", "none"] as const)
+  it.effect(`${selected} 连接器页面的调用没人能确认就拒绝,引擎没列出的工具与已列出的一样,零 Asked`, () =>
+    Effect.gen(function* () {
+      const host = yield* setup(selected)
+      const permission = yield* Permission.Service
+      const page = (action: string) =>
+        host.immediate(
+          permission
+            .assert({
+              sessionID: host.session.id,
+              action,
+              resources: ["*"],
+              save: ["*"],
+              metadata: { input: {}, codepuppyMcpApp: { toolCallID: "call_view" } },
+            })
+            .pipe(Effect.exit),
+        )
+      for (const action of ["unattended_write", "unattended_redraw"]) {
+        const result = yield* page(action)
+        expect(result).not.toBe("asked")
+        expect(Exit.isFailure(result)).toBe(true)
+        expect((Cause.squash(result.cause) as Error).message).toContain("需要确认")
+      }
+      expect(yield* permission.list()).toEqual([])
+    }),
+  )
+
 it.effect("在册会话切换 agent 后仅按 none 拒绝,缺省 agent 也读真实当前会话", () =>
   Effect.gen(function* () {
     const host = yield* setup("standard", { ask: true })

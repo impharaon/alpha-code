@@ -73,20 +73,34 @@ impl ExtensionsHost {
             .connectors()
             .into_iter()
             .filter_map(|connector| {
-                let needs =
+                let mut needs =
                     outstanding(&connector.entry_id, &connector.needs, held.clone(), &connections, self.last_seen);
+                let mut read = self.keys_being_read(key, package, &connector.entry_id);
+                read.retain(|id| !needs.secrets.contains(id));
+                needs.secrets.extend(read);
                 (!needs.is_empty()).then_some((connector, needs))
             })
             .collect()
+    }
+
+    /// Those of them that wait for the user, and for what. All there is to say of the others is that their keys are
+    /// being read.
+    pub(super) fn left_to_the_user(&self, key: &PackageKey) -> Vec<(ConnectorDefinition, ConnectorNeeds)> {
+        let secrets = self.committed.secrets.of(key);
+        let of_the_user = |(connector, needs): (ConnectorDefinition, ConnectorNeeds)| {
+            let needs = needs.of_the_user(|id| secrets.is_being_read(id));
+            (!needs.is_empty()).then_some((connector, needs))
+        };
+        self.unmet(key).into_iter().filter_map(of_the_user).collect()
     }
 
     /// The connectors of the package `key` in its order, those that are switched off among them.
     pub(super) fn held_connectors(&self, key: &PackageKey, of: Standing) -> Vec<HeldConnector> {
         let Some(package) = self.runtime_package(key) else { return Vec::new() };
         let read = self.loads.read(key, self.present());
-        let (unmet, connections) = (self.unmet(key), self.committed.connections.of(key));
+        let (waiting, connections) = (self.left_to_the_user(key), self.committed.connections.of(key));
         let held = package.connectors_among(|_| true).into_iter().map(|connector| {
-            let needs = unmet.iter().find(|(own, _)| own.entry_id == connector.entry_id).map(|(_, needs)| needs);
+            let needs = waiting.iter().find(|(own, _)| own.entry_id == connector.entry_id).map(|(_, needs)| needs);
             let entry = package.entry_of(&connector);
             let standing = Standing {
                 waits: needs.map(ConnectorWait::from),
@@ -158,7 +172,7 @@ impl ExtensionsHost {
                 meant.retain(|connector| part.as_ref().is_none_or(|part| *part == connector.entry_id));
                 let is_asked =
                     |one: &ConnectorDefinition| self.heard.wants_sign_in(&(key.clone(), one.entry_id.clone()));
-                let next = next_sign_in(&meant, &self.unmet(key), is_asked, is_anew)?;
+                let next = next_sign_in(&meant, &self.left_to_the_user(key), is_asked, is_anew)?;
                 (self.account_with(package, next)?, self.usable.contains(key))
             }
         };
@@ -245,9 +259,11 @@ impl ExtensionsHost {
         let (unmet, connections) = (self.unmet(key), self.committed.connections.of(key));
         let mut connectors = package.connectors();
         connectors.retain(|connector| part.is_none_or(|part| part == connector.entry_id));
-        let is_none_meant = connectors.is_empty();
+        // Of one whose key is being read nobody can tell anything yet.
+        let waiting = self.left_to_the_user(key);
+        let wants_the_user = connectors.iter().any(|connector| waiting.iter().any(|(waits, _)| waits == connector));
         connectors.retain(|connector| unmet.iter().all(|(waits, _)| waits != connector));
-        if connectors.is_empty() && !is_none_meant {
+        if connectors.is_empty() && wants_the_user {
             return Err(CustomizationError::AwaitsAuthorization);
         }
         if !self.usable.contains(key) {

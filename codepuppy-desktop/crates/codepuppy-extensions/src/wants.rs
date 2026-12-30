@@ -47,15 +47,15 @@ pub fn wants(
         })
     });
     let values = settings.into_iter().filter_map(|(setting, is_there)| {
-        let sensitive = setting.is_sensitive();
+        let (sensitive, is_key) = (setting.is_sensitive(), setting.option().is_none() && setting.secret().is_some());
         let Setting { key, title: label, help, kind, required, .. } = setting;
-        if let Some(id) = key.strip_prefix("secret:") {
-            let part = part_of(secrets, id).map(str::to_owned);
-            let what = Wanted::Key;
-            return (is_there || required).then(|| Want { part, id: id.to_owned(), label, is_there, what });
+        let id = key.split_once(':')?.1.to_owned();
+        if is_key {
+            let part = part_of(secrets, &id).map(str::to_owned);
+            return (is_there || required).then_some(Want { part, id, label, is_there, what: Wanted::Key });
         }
         let what = Wanted::Option { kind, help, required, sensitive };
-        Some(Want { part: None, id: key.strip_prefix("option:")?.to_owned(), label, is_there, what })
+        Some(Want { part: None, id, label, is_there, what })
     });
     sign_ins.chain(values).collect()
 }

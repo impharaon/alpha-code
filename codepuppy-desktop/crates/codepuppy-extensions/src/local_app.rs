@@ -79,6 +79,21 @@ impl AppState {
     }
 }
 
+/// Where a connector is let to on this computer while it starts. For one that `is_contained` that is where `docker`
+/// answers, whichever application it needs: it waits for nothing else. Any other is let to where `app` listens. `None`
+/// where the system does not say what runs.
+pub fn let_to(
+    is_contained: bool,
+    docker: impl FnOnce() -> Option<String>,
+    app: impl FnOnce() -> Option<AppState>,
+) -> Option<AppPlacesNow> {
+    if is_contained {
+        return Some(AppPlacesNow { sockets: docker().into_iter().collect(), ..AppPlacesNow::default() });
+    }
+    // One that listens nowhere is let to nothing, and the connector says so itself.
+    app().map(|state| if let AppState::Listens(places) = state { places } else { AppPlacesNow::default() })
+}
+
 /// The folder of the application `executable` is a part of: the outermost bundle, which holds its helpers too.
 pub fn bundle_of(executable: &str) -> Option<&str> {
     let mut end = 0;
@@ -218,5 +233,23 @@ mod tests {
         assert_eq!(state_of(&[unclear, own.clone()], &[], is_it, installed), Some(listens));
         assert_eq!(state_of(&[own], &[], |_| None, installed), None, "which application it is");
         assert_eq!(state_of(&[], &[], is_it, || None), None, "whether it is on this computer");
+    }
+
+    /// It never hears of the other: what a container is let to on this computer is not the application it is made for.
+    #[test]
+    fn a_connector_is_let_to_where_its_application_listens_and_one_in_a_container_to_docker_alone() {
+        let sockets =
+            |socket: &str| AppPlacesNow { sockets: BTreeSet::from([socket.to_owned()]), ..Default::default() };
+        let nobody = || unreachable!("nobody asks for that");
+        let listens = || Some(AppState::Listens(sockets("/tmp/app.sock")));
+        assert_eq!(let_to(false, nobody, listens), Some(sockets("/tmp/app.sock")));
+        for listens_nowhere in [AppState::Missing, AppState::Closed, AppState::Silent, AppState::Displaced { port: 5 }]
+        {
+            assert_eq!(let_to(false, nobody, || Some(listens_nowhere)), Some(AppPlacesNow::default()));
+        }
+        assert_eq!(let_to(false, nobody, || None), None, "the system does not say what runs");
+        let nobody = || unreachable!("nobody asks for that");
+        assert_eq!(let_to(true, || Some(String::from("/docker.sock")), nobody), Some(sockets("/docker.sock")));
+        assert_eq!(let_to(true, || None, nobody), Some(AppPlacesNow::default()), "no Docker answers");
     }
 }

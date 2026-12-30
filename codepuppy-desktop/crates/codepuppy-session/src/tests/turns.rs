@@ -1,4 +1,5 @@
-//! What begins a turn without a message of its own, among the presses of its chat.
+//! What begins a turn without a message of its own, among the presses of its chat, and what was pressed of the
+//! extensions, before whatever is sent after it.
 
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId};
 use codepuppy_contracts::ports::SequentialIdMint;
@@ -54,6 +55,39 @@ fn what_begins_a_turn_keeps_its_place_in_its_chat_and_waits_for_no_other() {
     assert_eq!((going(&mut sessions), follows(&sessions)), (vec![(String::from("ses_1"), false)], [false, true]));
     sessions.turn_answered(&revert, Ok(()));
     assert_eq!((going(&mut sessions), follows(&sessions)), (Vec::new(), [false, false]));
+}
+
+/// A message goes to an engine that has what was pressed of the extensions before it, so it waits for that, in whichever
+/// chat it is, and says so. One that was sent before does not. A press that ended while the chats were put aside for a
+/// clear that did not come off holds nobody up after it.
+#[test]
+fn a_message_waits_for_what_was_pressed_of_the_extensions_before_it_and_for_nothing_since() {
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let first = message(&mut sessions, &ids, "ses_1");
+    sessions.change_begins(7);
+    let second = message(&mut sessions, &ids, "ses_2");
+    sessions.change_begins(8);
+    let last = message(&mut sessions, &ids, "ses_3");
+    let waits = |sessions: &SessionService| {
+        let snapshot = sessions.snapshot();
+        [(&first, "ses_1"), (&second, "ses_2"), (&last, "ses_3")].map(|(id, chat)| {
+            (
+                snapshot.has_to_follow(&snapshot.outgoing[id], true),
+                snapshot.waits_in(&key(1, Some(chat)), true).unwrap(),
+            )
+        })
+    };
+    let (goes, stays) = ((false, SendWaits::Engine), (true, SendWaits::Extensions));
+    assert_eq!(waits(&sessions), [goes, stays, stays]);
+    sessions.change_ended(7);
+    assert_eq!(waits(&sessions), [goes, goes, stays]);
+
+    let mut since = SessionService::new();
+    since.goes_on_since_clear(&mut sessions, false);
+    since.change_ended(8);
+    sessions.go_on_after(since);
+    let next = message(&mut sessions, &ids, "ses_4");
+    assert!(!sessions.snapshot().has_to_follow(&sessions.snapshot().outgoing[&next], true));
 }
 
 /// An engine runs and the disk does not take the message, so it waits for the disk, however often that is tried, and says

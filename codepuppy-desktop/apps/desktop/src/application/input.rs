@@ -385,7 +385,9 @@ impl DesktopHost {
             PageTextField::Builtin => core.own::<ExtensionsScope>().type_builtin(window, text),
             PageTextField::SignInAddress => core.own::<ExtensionsScope>().type_sign_in_address(window, text),
             PageTextField::PackageSearch => core.type_search(window, &text),
-            PageTextField::Option { field, .. } => core.own::<ExtensionsScope>().type_option(window, field, text),
+            PageTextField::Option { field, secret } => {
+                core.own::<ExtensionsScope>().type_option(window, (field, secret), text);
+            }
             PageTextField::CloudTask { field, .. } => core.type_in_task(window, field, text),
             PageTextField::ChatName => core.type_chat_name(window, text),
             PageTextField::Palette => core.type_palette(window, text),

@@ -1650,7 +1650,11 @@ mod tests {
             Some(*asked)
         }
 
-        fn hand_over_configuration(&self, _: serde_json::Map<String, serde_json::Value>) -> HandOver {
+        fn hand_over_configuration(
+            &self,
+            _: serde_json::Map<String, serde_json::Value>,
+            _: &BTreeMap<String, Sha256Digest>,
+        ) -> HandOver {
             *self.comes_to.lock().unwrap()
         }
     }

@@ -45,4 +45,8 @@ mkdir -p "${runner_lock_file%/*}" &&
   { echo "::error::runner lock: 拿不到 shared 锁($runner_lock_file),本 runner 不跑" >&2; exit 1; }
 
 cd "$ROOT/$WORKDIR" || exit 1
-"$cargo_bin" test --workspace --lib --bins "${targets[@]}" 9>&-
+run=("$cargo_bin" test --workspace --lib --bins "${targets[@]}")
+[ -n "${GATE_REPORT_DIR:-}" ] || { "${run[@]}" 9>&-; exit; }
+# The gate adds the tests up and drops this output. What became of each one stays beside its reports, for whoever has to prove a case.
+"${run[@]}" 9>&- 2>&1 | tee "$GATE_REPORT_DIR/$step.log"
+exit "${PIPESTATUS[0]}"

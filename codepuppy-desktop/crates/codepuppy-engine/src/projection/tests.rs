@@ -503,6 +503,34 @@ fn what_the_user_wrote_since_reaches_no_engine_with_a_change_of_the_packages() {
     assert!(files.is_written_since(), "that is still to be taken in");
     project_user_engine_config(&files, Some(&of("/two")));
     assert_eq!((has().0, files.is_written_since()), ("notes-of-the-package".to_owned(), false));
+
+    // Red where the file is read once for the names and once more for the engine: what they wrote in between ran beside
+    // the package that has the name.
+    let settled = || connectors_on(files.read_user_config().unwrap()).unwrap();
+    writes("notes");
+    let looked_at = settled();
+    writes("search-of-the-package");
+    assert_eq!(files.project_settled(&looked_at, &of("/three")), None);
+    assert_eq!((has(), files.is_written_since()), (("notes-of-the-package".to_owned(), "/two".to_owned()), true));
+    let is_projected = |outcome| files.project_settled(&settled(), &of("/three")).unwrap().outcome == outcome;
+    assert!(is_projected(ProjectionOutcome::Written));
+    assert_eq!((has(), files.is_written_since()), (("search-of-the-package".to_owned(), "/three".to_owned()), false));
+
+    // Nor is it lost where an engine started without it, for a name in it that had yet to change hands.
+    let looked_at = settled();
+    writes("calendar-of-the-package");
+    files.renew_for_start(&of("/three"));
+    assert!(!files.is_written_since(), "the engines hear of it once the name is free");
+    assert_eq!(files.project_settled(&looked_at, &of("/three")), None);
+    assert!(files.is_written_since(), "somebody has to read it");
+    assert!(is_projected(ProjectionOutcome::Written));
+
+    // What nobody can read changes no name, and is not looked at again until it is mended.
+    let looked_at = settled();
+    fs::write(layout.path(LayoutKey::Config), "{ broken").unwrap();
+    let kept = files.project_settled(&looked_at, &of("/four")).unwrap().outcome;
+    assert!(matches!(kept, ProjectionOutcome::KeptLastGood { last_good: LastGoodState::Present, .. }));
+    assert_eq!((has(), files.is_written_since()), (("calendar-of-the-package".to_owned(), "/four".to_owned()), false));
 }
 
 #[test]

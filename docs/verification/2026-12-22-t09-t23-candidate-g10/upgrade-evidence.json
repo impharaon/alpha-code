@@ -8,22 +8,22 @@
     "buildId": "native267",
     "sdkMode": "ts",
     "bundleId": "com.tide.codepuppy",
-    "sourceCommit": "4df7951319bcd4bd55e2bf8feaad3379e752d899",
+    "sourceCommit": "8a0480a3b5277ff48ba17e01087077ae42aa0e9e",
     "modified": [],
     "node": "24.24.0",
     "engine": "2.6.7",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "bun": "1.4.4",
-    "desktopBytes": 84295792,
-    "bundleBytes": 648119687,
+    "desktopBytes": 84443248,
+    "bundleBytes": 648269061,
     "files": 7281,
-    "bundleSha256": "431a74f45d8252fc51c0d178614c20b75bb47ace497b3573a29359a5625c5040",
+    "bundleSha256": "a9b4cb028bebe17439d456936d4d644ef850ddf9184ac576b53ba34f9d8fbae9",
     "sbom": {
       "components": 7720,
-      "sha256": "7bf60544ccd29f7a9f96e71405c1fdd66ae7fe4172434d1637426e766a551295"
+      "sha256": "920735003b9872f54d05173eeb1ecaaa4448d82ba5f99f7c78f58d494afe4562"
     },
     "manifest": {
-      "keyId": "55bc8d609958a59a2ccc55369abdd0d8f8723f79caa89ad13a56b2a6c7fb2904",
+      "keyId": "ca199aff965ff32e34a01da834084111efb0b7a9019b0577a0950fc590669efc",
       "testKey": true
     },
     "macSigning": {
@@ -34,12 +34,12 @@
       "stapled": false
     },
     "productTrees": {
-      "codepuppy-desktop": "f8963f8dcee9637a867332c1f7bb30bfad315ee5",
-      "packages": "8ca1a9c252eea5468b3421180f754bffce100d7e",
+      "codepuppy-desktop": "1055cc0c1eeacfd0b5a0c2a5bd9579d87e02d280",
+      "packages": "5869cca3623a7c2fcf6e8142c2bf07ea27343ae1",
       "patches": "f4325199588b3f8154322ba91f9ea45298ebd25e",
-      "scripts/native-package": "9fa5d63608ddf9c95babcda614afb701d8b4e4f6",
+      "scripts/native-package": "f216b7b5f230189a65e2a25c1ba40c22e3fc2e9a",
       "scripts/native-architecture/baseline": "383457731bb2a2612d67ca8de945008b5e9ed1b6",
-      "scripts/north-star-guard.sh": "662c4dbedf0471943b302428d711f5c2ee47634d",
+      "scripts/north-star-guard.sh": "8273e54989f151d15d6e710d1ac1f18ca868afdf",
       "scripts/test-isolation": "c3c62109c45158aa96467fe192c74bb00167152e",
       "bun.lock": "72f8fefb6e1457d7e9916954ee1651a8d5340148",
       "package.json": "cb7a9c688166f8270df40856582edaf5373bc7fd"
@@ -66,7 +66,7 @@
     "requirement": "identifier \"com.tide.codepuppy.upgrade-check\""
   },
   "anotherIdentifier": {
-    "refused": "Could not locate update bundle for com.tide.codepuppy.upgrade-check within file:///var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-FmpJW9/home/Library/Caches/com.tide.codepuppy.upgrade-check.ShipIt/update.pb5GEhG/",
+    "refused": "Could not locate update bundle for com.tide.codepuppy.upgrade-check within file:///var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-mKLMzL/home/Library/Caches/com.tide.codepuppy.upgrade-check.ShipIt/update.aFM7qYQ/",
     "installedUnchanged": true
   },
   "rehearsal": {
@@ -91,7 +91,7 @@
   "start": {
     "said": "headless-smoke surface=Conversation section=General refused-links=0 version=0.4.0 elements=123",
     "again": true,
-    "engine": "engine-smoke version=2.6.7 build=native267 sdk=ts node=24.24.0 pid=42788 stopped=true program=/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-FmpJW9/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/node/bin/node entry=/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-FmpJW9/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/sidecar.js"
+    "engine": "engine-smoke version=2.6.7 build=native267 sdk=ts node=24.24.0 pid=38625 stopped=true program=/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-mKLMzL/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/node/bin/node entry=/private/var/folders/9m/lxt29cf574n04rxx3t6s3gs00000gn/T/native-upgrade-mKLMzL/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/sidecar.js"
   },
   "data": {
     "released": "com.tide.codepuppy",
@@ -123,7 +123,7 @@
   },
   "tracesRemoved": [
     "~/Library/Preferences/com.tide.codepuppy.upgrade-check.plist",
-    "$TMPDIR/com.tide.codepuppy.upgrade-check.ShipIt.7myzlWjo",
-    "$TMPDIR/com.tide.codepuppy.upgrade-check.ShipIt.pomyUtT8"
+    "$TMPDIR/com.tide.codepuppy.upgrade-check.ShipIt.RYOv9n2o",
+    "$TMPDIR/com.tide.codepuppy.upgrade-check.ShipIt.Iav4uy4T"
   ]
 }

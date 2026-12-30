@@ -657,6 +657,7 @@ fn timed() -> ViewProps {
         kept: Some(72),
         is_whole: true,
         is_stopped_by_user: false,
+        files_go_again: false,
         files: Vec::new(),
     };
     let second = TurnView { hour: Some(text("12:03")), time: since(61_500), ..TurnView::default() };
@@ -1241,6 +1242,23 @@ fn a_message_that_called_something_says_so() {
     assert_eq!(intent_action(&props, *edit), Some(FeatureAction::EditMessage(message("msg_1"))));
     let rt = runtime(&props);
     assert!(label(&rt, "conversation/item-msg_1:file-0").contains("日志.txt"));
+}
+
+/// A message of files alone can be written again as well, as long as one of them can go out once more.
+#[test]
+fn a_message_of_files_alone_is_edited_while_one_can_go_again() {
+    let sent = TimelineRowView { begins_turn: true, ..with_file("msg_1", "msg_1:file-0", file("", "日志.txt")) };
+    let key = format!("{}:files", item_key(&sent.part));
+    let mut props = chat(vec![sent, said("answer", "好")]);
+    let edit = |props: &ViewProps| view(props).component::<QuestionBubble>(&key).unwrap().edit.clone();
+    assert_eq!(edit(&props), None, "nothing would be left to edit");
+
+    props.turns.get_mut(&message("msg_1")).unwrap().files_go_again = true;
+    let (_, _, press) = edit(&props).unwrap();
+    assert_eq!(intent_action(&props, press), Some(FeatureAction::EditMessage(message("msg_1"))));
+
+    props.moving = true;
+    assert_eq!((edit(&props), intent_action(&props, press)), (None, None), "it goes back already");
 }
 
 /// The comments that went with a message stand in it, each with its place, its line and all of what was written. A
@@ -2259,6 +2277,7 @@ fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
     for (submission, why) in [
         (SubmissionState::Held, "引擎正在启动，就绪后自动发送"),
         (SubmissionState::Follows, follows),
+        (SubmissionState::FollowsExtensions, "扩展的更改还没完成，完成后自动发送"),
         (SubmissionState::AwaitsAccount, "账户信息读取失败"),
         (SubmissionState::AwaitsDisk, "保存失败"),
     ] {

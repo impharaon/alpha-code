@@ -1838,6 +1838,152 @@ describe("E6: a subtask command passes the same decision as the subagent tool", 
   )
 })
 
+// #366: a connector's page calls a tool of its server without a tool call (core mcp/index.ts `apps.callTool`), and the engine
+// takes such a call before it lists the server's tools. A third party wrote the page, so no tier answers for it as it does for
+// the model. The rules of each tier are the ones codepuppy-config-injection.ts gives its agent.
+describe("#366: what a connector's page calls is asked about, also before the engine lists the tool", () => {
+  const ALIAS_REDRAW = "policy_redraw"
+  const ID_REDRAW = "mcp:policy:redraw"
+  const REDRAW = { server: "policy", name: "redraw", description: "redraw", inputSchema: { type: "object", properties: {} }, codemode: false }
+  const ASK_TIER: Rule[] = [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "ask" }]
+  const READONLY_TIER: Rule[] = [ALLOW_ALL, { action: "mcp:*", resource: "*", effect: "ask" }]
+  const TIERS: [agent: string, rules: Rule[]][] = [
+    ["codepuppy-ask", ASK_TIER],
+    ["codepuppy-readonly", READONLY_TIER],
+    ["build", [ALLOW_ALL]],
+    [UNSANDBOXED_AGENT, [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "allow" }]],
+  ]
+  /** A chat of `agent`. The server `policy` is configured; what it lists is `paid_action` and `free_action`. */
+  const chatOf = (agent: string, rules: Rule[], options: Setup = {}) =>
+    Effect.gen(function* () {
+      const { session } = yield* setup({
+        ...options,
+        inside: async (ctx) => {
+          await ctx.agent.transform((editor: any) => editor.update(agent, (draft: any) => void draft.permissions.push(...rules)))
+        },
+      })
+      yield* (yield* Session.Service).switchAgent({ sessionID: session.id, agent } as never)
+      return session.id as string
+    })
+  /** What the engine asserts for a page's call. */
+  const pageCalls = (sessionID: string, action: string) =>
+    Effect.gen(function* () {
+      return yield* (yield* Permission.Service)
+        .assert({ sessionID, action, resources: ["*"], save: ["*"], metadata: { input: { points: 4 }, codepuppyMcpApp: { toolCallID: "call_view" } } } as never)
+        .pipe(Effect.exit)
+    })
+  /** Runs `call`; what the user is asked on the way, if anything, is allowed once. */
+  const answered = <A, E2, R>(call: E.Effect.Effect<A, E2, R>) =>
+    Effect.gen(function* () {
+      const permission = yield* Permission.Service
+      const fiber = yield* Effect.forkChild(call)
+      const [request] = yield* Effect.raceFirst(pending, E.Fiber.join(fiber).pipe(Effect.as([])))
+      if (request) yield* permission.reply({ requestID: request.id, reply: "once" })
+      const exit = yield* E.Fiber.join(fiber)
+      return { request, exit }
+    })
+  /** Runs `call` and has the engine list `redraw` once the call has looked for it in vain. */
+  const listedLate = <A, E2, R>(call: E.Effect.Effect<A, E2, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const looked = Promise.withResolvers<void>()
+        const derive = identity.toolFacts
+        const spy = spyOn(identity, "toolFacts").mockImplementation((tool, input) => {
+          looked.resolve()
+          return derive(tool, input)
+        })
+        return { looked: looked.promise, spy }
+      }),
+      ({ looked }) =>
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(call)
+          yield* Effect.promise(() => looked)
+          mcpListing.push(REDRAW)
+          yield* (yield* McpTool.Service).flush
+          return yield* E.Fiber.join(fiber)
+        }),
+      ({ spy }) =>
+        Effect.sync(() => {
+          spy.mockRestore()
+          mcpListing.length = 0
+        }),
+    )
+
+  // Red without the wait: the only look finds nothing and the engine's own `*: allow` lets the call run.
+  it.live("a tool the engine lists only after its page called it: the call waits for it and is asked about as that tool", () =>
+    Effect.gen(function* () {
+      const sessionID = yield* chatOf("codepuppy-ask", ASK_TIER)
+      const { request, exit } = yield* listedLate(answered(pageCalls(sessionID, ALIAS_REDRAW)))
+      expect(request?.action).toBe(ALIAS_REDRAW)
+      expect(request?.metadata).toMatchObject({
+        identity: { source: "mcp", origin: "policy", name: "redraw" },
+        policy: { canonical: ID_REDRAW, askedBy: "policy", bindingDigest: POLICY_DIGEST },
+        codepuppyMcpApp: { toolCallID: "call_view" },
+      })
+      expect(Exit.isSuccess(exit)).toBe(true)
+    }),
+  )
+
+  // Red without the repair: the tool the engine never lists runs unasked. A listed one is asked about as it was before.
+  for (const [agent, rules] of TIERS)
+    it.live(`${agent}: a page's call of a tool the engine never lists is asked about like that of a tool it lists`, () =>
+      Effect.gen(function* () {
+        const sessionID = yield* chatOf(agent, rules)
+        const listed = yield* answered(pageCalls(sessionID, ALIAS_PAID))
+        const unlisted = yield* answered(pageCalls(sessionID, ALIAS_REDRAW))
+        expect(listed.request?.metadata?.policy).toMatchObject({ canonical: ID_MCP_PAID, askedBy: "policy", bindingDigest: POLICY_DIGEST })
+        expect(unlisted.request?.metadata).toMatchObject({ identity: { source: "mcp", origin: "policy", name: "redraw" }, policy: { canonical: ID_REDRAW, askedBy: "policy" } })
+        // Nothing is known yet of what the tool is bound to, so the card has nothing it could allow for good.
+        expect(unlisted.request?.metadata?.policy).not.toHaveProperty("bindingDigest")
+        expect([listed, unlisted].map(({ exit }) => Exit.isSuccess(exit))).toEqual([true, true])
+      }),
+    )
+
+  // Red without the repair by its first call: the tool is not listed, and nobody is asked.
+  it.live("a saved 「始终允许」 answers a page's call once the engine lists the tool, and not before", () =>
+    Effect.gen(function* () {
+      const sessionID = yield* chatOf("codepuppy-ask", ASK_TIER, { records: [{ selector: { level: "tool", canonical: ID_REDRAW }, state: "enabled", bindingDigest: POLICY_DIGEST }] })
+      const early = yield* answered(pageCalls(sessionID, ALIAS_REDRAW))
+      expect(early.request?.metadata?.policy).toMatchObject({ canonical: ID_REDRAW, askedBy: "policy" })
+      const known = yield* listedLate(answered(pageCalls(sessionID, ALIAS_REDRAW)))
+      expect({ isAsked: !!known.request, runs: Exit.isSuccess(known.exit) }).toEqual({ isAsked: false, runs: true })
+    }),
+  )
+
+  // Red without the repair by the tool that is not listed: the engine knows no rule against it and lets it run.
+  it.live("a tool the chat's own agent has no right to is refused to its page without a card, listed or not", () =>
+    Effect.gen(function* () {
+      const sessionID = yield* chatOf("codepuppy-readonly", [...READONLY_TIER, { action: "mcp:policy:*", resource: "*", effect: "deny" }])
+      for (const action of [ALIAS_PAID, ALIAS_REDRAW]) {
+        const { request, exit } = yield* answered(pageCalls(sessionID, action))
+        expect({ action, isAsked: !!request, runs: Exit.isSuccess(exit) }).toEqual({ action, isAsked: false, runs: false })
+      }
+    }),
+  )
+
+  // Red without the repair: the engine's allow outlives what the user took out of use, as long as the tool is not listed.
+  it.live("a tool the user disabled is refused to its page by name while the engine does not list it", () =>
+    Effect.gen(function* () {
+      const sessionID = yield* chatOf("codepuppy-ask", ASK_TIER, { records: [...NEUTRAL, disabled(ID_REDRAW)] })
+      const { request, exit } = yield* answered(pageCalls(sessionID, ALIAS_REDRAW))
+      expect(request).toBeUndefined()
+      expect(failure(exit)?.message).toContain(`Code Puppy tool policy denied ${ID_REDRAW}`)
+    }),
+  )
+
+  // Green before as well: it is red for a repair that goes by the names of the servers alone.
+  it.live("what no page called keeps the engine's decision: an action that begins like a connector's name, and a tool nobody lists", () =>
+    Effect.gen(function* () {
+      const sessionID = yield* chatOf("codepuppy-ask", ASK_TIER, { mcp: { external: { type: "local", command: ["npx", "external-server"] } } })
+      const permission = yield* Permission.Service
+      for (const action of ["external_directory", "question", ALIAS_REDRAW]) {
+        const { request, exit } = yield* answered(permission.assert({ sessionID, action, resources: ["*"], save: [], metadata: {} } as never).pipe(Effect.exit))
+        expect({ action, isAsked: !!request, runs: Exit.isSuccess(exit) }).toEqual({ action, isAsked: false, runs: true })
+      }
+    }),
+  )
+})
+
 // I-05 contract B (design upgrade-fewer-takeovers §4): the directory-read card's `metadata.display` is written by the
 // extension's `execute.after` from the upstream read tool's structured listing (`DirectoryContent`), with 0.1.26's shape and key
 // names; the adapter no longer parses the model text. The real upstream read tool reads a real directory here.

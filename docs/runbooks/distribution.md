@@ -15,6 +15,7 @@ review_after: 2026-12-21
 > 权威发版文档。把 Code Puppy(opencode 引擎 + 自有前端/后端)打成**你自己**的、签名+公证、可分发给 Apple 芯片 Mac 的 app,并经 GitHub Release 走自动更新。
 > 首个签名+公证发布:**v0.1.0**(2026-07-03,`impharaon/alpha-code`),下述流程即由它验证。
 > 卸载与数据残留:见 [uninstall.md](uninstall.md)(C16;app 内入口 = 数据 ▸ 清除数据…)。
+> §0–§5 讲旧客户端(0.3.x);原生客户端(0.4.0 起)的签名、公证和更新源见 [§6](#6-原生客户端040-起签名公证磁盘映像和更新源)。
 
 ## 0. 前置(已就绪,一次性)
 
@@ -333,3 +334,65 @@ Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/offi
   4. 同时记录 main 事件循环最大延迟或 UI heartbeat,判定 **<100ms**(GC 期间 UI 无可感知冻结);
   5. 该 RC 的执行结果落 `docs/verification/`(唯一权威落点;此处只维护步骤,不存活跃结果)。
 - **耦合面复核**(C14):renderer 不 import 任何上游前端包(ADR-056;`bun scripts/assert-frontend-design-system.ts` 的模块图规则判)。
+
+## 6. 原生客户端（0.4.0 起）：签名、公证、磁盘映像和更新源
+
+> 2026-12-30 按源码 `a6aa49aaa0` 和候选包 p21f 读出。原生包没有做过正式签名、公证和装订。§1 的 `release:prep`、`release:cut`、`release:verify` 都指向 `packages/ui-mac/scripts/`（`package.json:32-34`），只打旧客户端的包。
+> 真机检查见 [原生客户端真机与外部服务验证手册](native-device-verification.md)。能不能替换 0.3.10 见 [T26 替换条件](../verification/2026-12-22-c6-t24-t25-t26-readiness/README.md#t26替换条件)。
+
+候选包 p21f 在本机 `~/.cache/cp-native-u30/package/candidates/p21f/native267/`，源提交 `4df7951319`，指纹 `431a74f45d82…`（`candidate.json`）。它之后产品代码又有改动，正式签名也会改变指纹，所以发布用的包要重新构建、重新验收。
+
+### 6.1 每一步今天由什么做
+
+脚本都在 `scripts/native-package/`，原生端源码省略开头的 `codepuppy-desktop/`，另有说明的除外。
+
+| 步骤 | 今天由什么做 | 做到哪里 | 还没有脚本的部分 |
+|---|---|---|---|
+| 构建应用、DMG、ZIP | `build-candidate.ts`，只能在 Apple 芯片的 Mac 上跑（:224） | DMG 由 `hdiutil` 做（:295），ZIP 由 `ditto` 做（:191） | 映像里只有应用，没有「应用程序」快捷方式；映像没有签名 |
+| 给内层程序签名 | `services.ts:61-75` `signPrograms` | 全部是临时签名（`--sign -`，:69）；只有 Node 和电脑操作驱动带硬化运行时和权限文件（:52-54） | 用正式证书；其余程序的硬化运行时；时间戳 |
+| 签完重写摘要清单 | `services.ts:71-73` | 三份清单各写一次 | 换证书重签后要再写一次，没有单独入口 |
+| 给包管理器助手签名 | `packages/ext/scripts/build-package-manager-helper.ts:15,21-26` | 临时签名，带 `runtime,restrict,kill`；`services.ts:67` 跳过它 | 函数能收证书名，原生打包没有传 |
+| 给应用签名 | `build-candidate.ts:273-274` | 临时签名，没有硬化运行时、权限文件和时间戳 | 整步；原生应用自己没有权限文件 |
+| 公证、装订 | 没有。`build-candidate.ts:211-217` 只读结果 | 三项都是 `false`（`candidate.json` 的 `macSigning`） | 整步，应用和 DMG 都要；旧端由 electron-builder 做（`packages/ui-mac/electron-builder.config.ts:193`） |
+| 发布清单 | `build-candidate.ts:297` → `release.ts:102` | 用只活一次的测试钥匙签，`testKey: true`（:334） | 用正式钥匙签原生清单 |
+| 0.3.10 的更新源 `latest-mac.yml` | `release.ts:49,112-115` | 和 DMG、ZIP 一起生成，并按 0.3.10 核对 | 装订后 ZIP 和它都要重做 |
+| 上传 GitHub 发布、发布后核对 | 没有 | — | 整步；旧端的做法见 §1 ④、⑤ |
+
+规则会拦住没签好的包：`beta`、`prod` 用正式钥匙签清单时，必须已签名、团队是 `RQX6X6A635`、已公证、已装订（`release-manifest.ts:414-424`）。
+
+### 6.2 包里每个程序现在的签名
+
+`codesign -dv` 逐个读 p21f，共 71 个 Mach-O 文件，全部是临时签名。下面的路径省略 `Contents/Resources/runtimes/engine/`。
+
+| 程序 | 硬化运行时 | 权限 |
+|---|---|---|
+| `Contents/MacOS/Code Puppy` | 没有 | 没有。`Info.plist` 的用途说明只有辅助功能和控制其他应用两条（`build-candidate.ts:126-127`）；应用里的网页拿不到摄像头和麦克风（`crates/codepuppy-platform/src/web_surface/webkit.rs:1482`） |
+| `node/bin/node` | 有 | `packages/ext/resources/connector-node-entitlements.plist`：allow-jit、allow-unsigned-executable-memory、disable-library-validation |
+| `cua-driver/cua-driver` | 有 | `packages/ext/resources/cua-driver-entitlements.plist`：automation.apple-events |
+| `codepuppy-fence/codepuppy-package-manager` | 有，另有 restrict 和 kill | 没有 |
+| `ripgrep/rg`、`assets/ripgrep/rg`、`connector-launchers/uv/{uv,uvx}`、`assets/opencode-pty/opencode-pty`、`assets/@lydell/…/spawn-helper`、`office-runtime/bin/python3.11`、`video-mcp/helpers/vision` | 没有 | 没有 |
+| 59 个动态库和模块：office-runtime 49、assets 5、video-mcp 4、codepuppy-fence 1 | — | — |
+
+- 公证要求每个程序都有硬化运行时（旧端的打包配置也这样写，`packages/ui-mac/electron-builder.config.ts:152`）。加上以后，Python、终端助手和 `uv` 还能不能加载自己的库，没有试过。
+- 应用有了团队签名，包管理器助手必须是同一个团队，否则围栏外的包管理器命令会被拒绝（`crates/codepuppy-platform/src/package_managers/claims.rs:282-287,438`）。这是从代码读出的，没有实测。
+- 顺序是从里到外：内层程序和库 → 重写摘要清单 → 应用 → 公证 → 装订 → 重打 DMG 和 ZIP → 发布清单。
+
+### 6.3 更新源和钥匙
+
+| 谁在更新 | 读什么 | 信什么 |
+|---|---|---|
+| 0.3.10 | `latest-mac.yml`，依次问 `github-hk.codepuppy.cn` 和 `github.com`（`packages/ext/host/main/codepuppy-environment.ts:34-37`）；正式版不看预发布（`packages/ui-mac/src/main/updater.ts:88`） | Developer ID 签名，加正式钥匙签的发布清单（`packages/ui-mac/src/main/updater.ts:208-221`） |
+| 0.4.0 起 | 只读签过名的 `codepuppy-release-manifest.json` 和 `.sig`（`crates/codepuppy-platform/src/system/app_update.rs:48-49`），地址同上（`apps/desktop/src/composition/system.rs:42-43`） | `docs/contracts/desktop-release-manifest.trust.json` 里的钥匙，加同一团队、同一类证书和系统来源检查（`crates/codepuppy-platform/src/system/app_update/installed_app.rs:5-7`）；新版 60 秒没画出窗口就换回旧版（:29） |
+
+两边的地址都写死，没有换到测试地址的开关。所以从真实的 0.3.10 更新一次，要先有一个公开的正式发布。
+
+### 6.4 要负责人给什么
+
+材料只看了名字，没有读内容。
+
+| 材料 | 2026-12-30 在这台 Mac 上 | 还缺 |
+|---|---|---|
+| Developer ID 证书 | 有。`security find-identity -v -p codesigning` 列出团队 `RQX6X6A635` 的 Developer ID Application | 同意用它签原生包 |
+| 公证用的 App Store Connect 钥匙 | 有，在 `~/.codepuppy-signing/` | 同意把包交给苹果公证 |
+| 发布清单的正式钥匙 | 有，`~/.codepuppy-signing/release-manifest-ed25519.pem` | 同意用它签 0.4.0 的清单 |
+| 公开发布 0.4.0 | 没有授权。升级计划写明生产发版、切流、退役旧客户端都未授权（规格仓 `docs/specs/codepuppy-native-upgrade/plan.md:19,21`，`f695c47`） | 明确的发布授权，和 §6.1 里没有脚本的几步 |

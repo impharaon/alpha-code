@@ -18,12 +18,23 @@ pub enum Awaited {
     Package(PackageId),
     /// The connector the window typed.
     OwnConnector,
+    /// What the window typed for the settings of this package, which the page has no place for either.
+    Settings(PackageKey),
     /// What the window asked of a source outside the catalog, which [`Presses::sources`] has a place for.
     Source(Asked),
     /// The user, which the sign-in over the page says.
     SignIn,
     /// Something the page has no place for: it says as a whole that this is on its way.
     Other,
+}
+
+impl Awaited {
+    /// Whether what the user sends after the press goes to an engine that has what comes of it. So it is with what they
+    /// typed, which waits for nobody but the key store of the system. A message is not held up for what waits for a
+    /// download, a service or a sign-in: that has minutes.
+    pub const fn is_before_what_is_sent(&self) -> bool {
+        matches!(self, Self::OwnConnector | Self::Settings(_))
+    }
 }
 
 /// The presses of a window that are not answered yet, by their number, with what it adds from outside the catalog.
@@ -34,8 +45,12 @@ pub struct Presses {
 }
 
 impl Presses {
-    /// The press `number` waits for `awaited` from now on.
+    /// The press `number` waits for `awaited` from now on. One for the settings of a package takes the place of that
+    /// before, which is what the user wanted of them no longer.
     pub fn begin(&mut self, number: u64, awaited: Awaited) {
+        if matches!(awaited, Awaited::Settings(_)) {
+            self.waits.retain(|_, held| *held != awaited);
+        }
         self.waits.insert(number, awaited);
     }
 
@@ -46,7 +61,7 @@ impl Presses {
         match awaited {
             Awaited::Source(asked) => self.sources.give_up(asked),
             Awaited::Catalog => self.sources.catalog_asked(),
-            Awaited::Package(_) | Awaited::OwnConnector | Awaited::SignIn | Awaited::Other => {}
+            Awaited::Package(_) | Awaited::OwnConnector | Awaited::Settings(_) | Awaited::SignIn | Awaited::Other => {}
         }
         Some(awaited)
     }
@@ -68,7 +83,7 @@ impl Presses {
 
     /// Whether the page as a whole says that something is on its way.
     pub fn works_on_page(&self) -> bool {
-        self.sources.works_on_page() || self.any(|awaited| *awaited == Awaited::Other)
+        self.sources.works_on_page() || self.any(|awaited| matches!(awaited, Awaited::Settings(_) | Awaited::Other))
     }
 
     /// Whether the catalog is being asked what it has now.
@@ -138,6 +153,7 @@ mod tests {
             (Awaited::Other, [true, false, false, false]),
             (Awaited::Catalog, [false, true, false, false]),
             (Awaited::OwnConnector, [false, false, true, false]),
+            (Awaited::Settings(key("package:one")), [true, false, false, false]),
             (Awaited::SignIn, [false; 4]),
             (package("package:one"), [false, false, false, true]),
             (package("package:two"), [false; 4]),
@@ -159,6 +175,18 @@ mod tests {
         assert!(presses.installs("package:one"), "the first still waits");
         presses.answer(1);
         assert!(!presses.installs("package:one"));
+    }
+
+    /// What the user saves of the settings of a package once more is what they want of them, whatever is still on its way.
+    #[test]
+    fn a_save_takes_the_place_of_the_one_before_it_of_the_same_settings_alone() {
+        let settings = |id: &str| Awaited::Settings(key(id));
+        let mut presses = Presses::default();
+        presses.begin(1, settings("package:one"));
+        presses.begin(2, settings("package:two"));
+        presses.begin(3, settings("package:one"));
+        let waits = [1, 2, 3].map(|number| presses.of(number).cloned());
+        assert_eq!(waits, [None, Some(settings("package:two")), Some(settings("package:one"))]);
     }
 
     #[test]

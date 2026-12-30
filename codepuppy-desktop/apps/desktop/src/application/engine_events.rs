@@ -116,6 +116,9 @@ const REPORTS_PER_POLL: usize = 512;
 pub(super) struct EngineNews {
     /// The sessions whose history is read, again when something was missed after that read began.
     histories: Due<SessionId>,
+    /// Those of them something was heard of during that read. It shows with a history alone, and may be the last there is
+    /// to hear.
+    heard_meanwhile: BTreeSet<SessionId>,
     /// Sessions an engine is started for to read their history, once for each start that is under way.
     starting: Vec<SessionId>,
     /// The windows that opened a session whose history has not arrived yet, with what each was told
@@ -673,8 +676,11 @@ impl HostCore {
                 let is_buffered = self.live_event(session.clone(), event) == LiveOutcome::Buffered;
                 // After a turn the page shows that alone where it could not be read what was said before.
                 let waits = is_buffered || is_over && self.server.is_awaited(&session);
-                if waits && !self.server.news.histories.is_on_its_way(&session) {
-                    self.server.news.histories.want(session);
+                let news = &mut self.server.news;
+                if waits && news.histories.is_on_its_way(&session) {
+                    news.heard_meanwhile.insert(session);
+                } else if waits {
+                    news.histories.want(session);
                 }
             }
             EngineLiveNotification::Connected => {
@@ -995,12 +1001,16 @@ impl HostCore {
     }
 
     /// A read of `session` ended; `None` when its engine is gone or it says nothing any more. A
-    /// history that could not be read leaves the session waiting: the next event of it, the stream
-    /// coming back, or opening it once more asks again.
+    /// history that could not be read leaves the session waiting: the next event of it, also one that
+    /// came during the read, the stream coming back, or opening it once more asks again.
     fn session_read(&mut self, session: SessionId, known: Vec<ApprovalRequestId>, read: Option<SessionRead>) {
+        let is_heard = self.server.news.heard_meanwhile.remove(&session);
         let Some(SessionRead { history, approvals }) = read else {
             return self.history_unread(&session, ControlFailure::EngineOffline.into());
         };
+        if is_heard && history.as_ref().is_err_and(|unread| unread.may_pass()) {
+            self.server.news.histories.want(session.clone());
+        }
         if !matches!(history, Err(EngineReadError::Unavailable(_) | EngineReadError::Opening)) {
             // Whatever it said, another engine would say the same.
             self.server.news.left_open.remove(&session);
@@ -1445,6 +1455,7 @@ mod tests {
     use codepuppy_engine::{
         DirectoryRefusal, EngineConnectionHandle, EngineReadError, ExchangeFailure, ToolRulesError, ToolRulesOf,
     };
+    use codepuppy_extensions::builtin::BuiltinPolicy;
     use codepuppy_models::resolve::{CatalogModel, ModelCatalog};
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
@@ -1460,7 +1471,7 @@ mod tests {
     use codepuppy_session::tool_display::{
         CallFacts, ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding,
     };
-    use codepuppy_session::{ListedChat, ListedProject, PromptReceipt, QueuedProbe, SentCommand};
+    use codepuppy_session::{ListedChat, ListedProject, PromptReceipt, QueuedProbe, SendWaits, SentCommand};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
         ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, ChatStatus, Component,
@@ -1959,11 +1970,21 @@ mod tests {
 
     /// The same by the time of `at`, if there is one.
     fn application_at(name: &str, engine: &Arc<Engine>, at: Option<Arc<ManualClock>>) -> DesktopHost {
+        application_of(name, engine, at, |composition| composition)
+    }
+
+    /// The same of what `with` makes of the composition.
+    fn application_of(
+        name: &str,
+        engine: &Arc<Engine>,
+        at: Option<Arc<ManualClock>>,
+        with: impl FnOnce(crate::Composition) -> crate::Composition,
+    ) -> DesktopHost {
         // What an earlier run of the test kept, like a rule, is not of this one.
         let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
         let folder = std::env::temp_dir().join(format!("cp-engine-events-{started}-{name}"));
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(folder.clone()).unwrap() };
-        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let composition = with(crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap());
         *engine.tool_policy_dir.lock().unwrap() = Some(
             composition
                 .layout
@@ -3616,7 +3637,14 @@ mod tests {
         is_on: bool,
         clock: Option<Arc<ManualClock>>,
     ) -> (DesktopHost, Arc<Engine>, WindowId, ItemRef) {
-        let (host, engine, window) = chat_at(name, clock);
+        with_package(chat_at(name, clock), is_on)
+    }
+
+    /// The same of a chat that is there.
+    fn with_package(
+        (host, engine, window): (DesktopHost, Arc<Engine>, WindowId),
+        is_on: bool,
+    ) -> (DesktopHost, Arc<Engine>, WindowId, ItemRef) {
         press_extensions(&host, window, "a connector", None);
         settle(&host);
         let (item, list) = {
@@ -3667,11 +3695,16 @@ mod tests {
 
     /// Everything lands but what the lane of the ledger has: that is held.
     fn settle_beside_the_ledger(host: &DesktopHost) {
+        settle_beside(host, &[LaneName::Host]);
+    }
+
+    /// Everything lands but what the lanes have that are `held`.
+    fn settle_beside(host: &DesktopHost, held: &[LaneName]) {
         for _ in 0..3 {
             {
                 let mut core = host.core.borrow_mut();
                 core.finish_waiting_sends();
-                for lane in LaneName::all().filter(|lane| *lane != LaneName::Host) {
+                for lane in LaneName::all().filter(|lane| !held.contains(lane)) {
                     let ended = core.kernel.lane(lane).finish();
                     core.absorb_jobs(ended);
                 }
@@ -3710,6 +3743,56 @@ mod tests {
             (what, before, taken, has_it)
         });
         assert_eq!(seen, WAYS.map(|(what, _, takes)| (what, vec![], vec![takes], true)));
+    }
+
+    /// A key store that gives back what it was given.
+    struct Turned;
+
+    impl codepuppy_account::CredentialSealer for Turned {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, codepuppy_account::SealError> {
+            Ok(plaintext.iter().map(|byte| !byte).collect())
+        }
+
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, codepuppy_account::SealError> {
+            self.seal(sealed)
+        }
+    }
+
+    /// The user adds a connector that has a key and sends a message while the key store has yet to answer for that. What
+    /// they press since is done, and the message says that it waits. It goes to an engine that has the connector; or, where
+    /// the key store has nothing for anybody, they are told and it goes out without.
+    #[test]
+    fn a_message_waits_for_the_key_of_a_connector_that_was_added_before_it() {
+        let seen = [true, false].map(|gives| {
+            let engine = Arc::<Engine>::default();
+            let host =
+                application_of(&format!("pressed-with-a-key-{gives}"), &engine, None, |composition| match gives {
+                    true => composition.with_package_sealer(Arc::new(Turned)),
+                    false => composition,
+                });
+            let (host, engine, window, item) = with_package(first_chat(host, engine), true);
+            // Where the key store is asked, which a user may take minutes to answer.
+            let asked = LaneName::sources();
+            let held = asked.map(|lane| host.core.borrow_mut().hold_lane(lane));
+            let key = String::from("DOCS_TOKEN=FAKE-docs");
+            host.core.borrow_mut().own::<ExtensionsScope>().type_own_connector(window, OwnConnectorField::Secrets, key);
+            press_extensions(&host, window, "a connector", Some(&item));
+            sends(&host, window);
+            press_extensions(&host, window, "of the engine", None);
+            settle_beside(&host, &asked);
+            let is_done = host.core.borrow().extensions.view().builtin != BuiltinPolicy::default();
+            let waits = (told(&engine).1, host.core.borrow().waiting_send(window), is_done);
+            drop(held);
+            settle(&host);
+            let taken = told(&engine).1;
+            let now = engine.packages.lock().unwrap().as_ref().unwrap()();
+            let has_it = taken.iter().all(|taken| engine.found.lock().unwrap()[taken] == now);
+            let is_told = matches!(host.job_error(window), Some(HostError::Customization(_)));
+            let packages = host.core.borrow().extensions.view().packages.len();
+            (waits, taken.len(), (has_it, packages), is_told)
+        });
+        let waits = || (vec![], Some(SendWaits::Extensions), true);
+        assert_eq!(seen, [(waits(), 1, (true, 2), false), (waits(), 1, (true, 1), true)]);
     }
 
     /// Something only reads from the engine that runs as the user sends a message, after they switched an extension and that
@@ -3975,6 +4058,48 @@ mod tests {
         until(&host, "it is asked again", || engine.histories.lock().unwrap().is_empty());
         settle(&host);
         assert_eq!(told(&engine), (Vec::new(), vec![2]));
+    }
+
+    /// The next engine does not say in time what a chat holds, so the message that waited for that goes out without it. Its
+    /// turn is over while the engine is asked once more, which has no answer in time either. What came of the message shows
+    /// with the history alone, and nothing else is heard of the chat: it is read again.
+    #[test]
+    fn what_the_next_engine_answered_shows_although_a_read_failed_that_the_turn_was_over_before() {
+        let (host, engine, window) = chat("over-before-the-read");
+        engine.breaks();
+        {
+            let mut core = host.core.borrow_mut();
+            core.stream_changed(SessionCommand::StreamDisconnected);
+            core.follow_waiting_sends();
+        }
+        let too_late = || Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(AmbiguousCause::Timeout)));
+        engine.histories.lock().unwrap().push_back(too_late());
+        sends(&host, window);
+        until(&host, "the next one starts", || engine.given.lock().unwrap().len() == 2);
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+        until(&host, "it goes to the next one", || told(&engine) == (Vec::new(), vec![2]));
+        settle(&host);
+        let sent = engine.prompts.lock().unwrap()[0].message_id.clone();
+
+        let is_read = host.core.borrow_mut().hold_lane(LaneName::Engine);
+        let says = |seq, event| {
+            let event = LiveEvent { generation: EngineGeneration::new(2), seq: EventSeq::new(seq), event };
+            let directory = Ok(host.chat(window).unwrap().directory);
+            let said = EngineLiveNotification::SessionEvent { session: session("ses_1"), directory, event };
+            engine.says.lock().unwrap().push_back(said);
+            host.poll_background();
+        };
+        says(2, TimelineEvent::MessageStarted { message_id: sent.clone(), role: MessageRole::User, turn_id: None });
+        assert!(host.core.borrow().server.news.histories.is_on_its_way(&session("ses_1")));
+        says(3, TimelineEvent::ExecutionStarted { turn_id: None });
+        says(4, TimelineEvent::ExecutionIdle);
+        let mut whole = history(4);
+        whole.messages.push(HistoryMessage { id: sent.clone(), ..whole.messages[0].clone() });
+        engine.histories.lock().unwrap().extend([too_late(), Ok(whole)]);
+        drop(is_read);
+        settle(&host);
+        let shown = host.session_snapshot().timeline(&session("ses_1")).map(|chat| chat.message(&sent).is_some());
+        assert_eq!((shown, engine.histories.lock().unwrap().len()), (Some(true), 0));
     }
 
     /// Another engine came by itself, and the host hears of it only as a message is about to be handed over to it. Taking
@@ -4416,8 +4541,12 @@ mod tests {
 
     fn chat_at(name: &str, clock: Option<Arc<ManualClock>>) -> (DesktopHost, Arc<Engine>, WindowId) {
         let engine = Arc::<Engine>::default();
+        first_chat(application_at(name, &engine, clock), engine)
+    }
+
+    /// The same in the application `host`, whose engine is `engine`.
+    fn first_chat(host: DesktopHost, engine: Arc<Engine>) -> (DesktopHost, Arc<Engine>, WindowId) {
         engine.histories.lock().unwrap().push_back(Ok(history(1)));
-        let host = application_at(name, &engine, clock);
         let window = host.open_window(Surface::Conversation).window();
         host.open_chat_session(window, Some(session("ses_1"))).unwrap();
         settle(&host);

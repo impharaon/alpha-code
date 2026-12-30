@@ -61,7 +61,7 @@ pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, contr
 pub use helpers::Helper;
 use left_by_another::Whose;
 pub use left_by_another::{LookUp, LookedUp, SignedIn, TakenOut, ToTakeOut, WaitsThere, take_out};
-pub use made_picture::{MadePicture, NotSaved, PictureOutcome, PictureRefusal};
+pub use made_picture::{MadePicture, NotSaved, PictureNow, PictureOutcome, PictureRefusal, Since};
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,
@@ -610,6 +610,8 @@ pub struct Snapshot {
     tiers_asked: Vec<TierAsked>,
     /// What begins a turn without a message of its own and the engine has not answered yet, in the order of the presses.
     turns: Vec<turns::TurnAsked>,
+    /// What was pressed of the extensions and is not on record yet, each with the last press of send before it.
+    changes: BTreeMap<u64, Press>,
     /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
     pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
     /// The agent each session goes on with, by the last user message this host sent there or found in its

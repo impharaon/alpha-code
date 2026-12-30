@@ -360,13 +360,14 @@ fn reusing_a_committed_prepared_tx_changes_no_secret_file() {
     let committed = db.install_package_with_config_tx(&prepared, &pkg, Some(&old_cfg), AT).unwrap();
 
     // Handing the same PreparedTx in again (install or save_prepared_config) is refused BEFORE
-    // sealing or writing any file, leaving the committed secret untouched.
+    // writing any file, leaving the committed secret untouched.
     let new_cfg = config(&[], &[("token", "FAKE-overwritten")]);
+    let new_sealed = db.sealed(&alpha, &new_cfg).unwrap();
     assert_eq!(
         db.install_package_with_config_tx(&prepared, &pkg, Some(&new_cfg), AT),
         Err(PackagesDbError::TransactionState)
     );
-    assert_eq!(db.save_prepared_config(&prepared, &alpha, &new_cfg, AT), Err(PackagesDbError::TransactionState));
+    assert_eq!(db.save_prepared_config(&prepared, &alpha, &new_sealed, AT), Err(PackagesDbError::TransactionState));
     assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-old-committed"))]);
 
     db.finish(committed, AT).unwrap();
@@ -1163,8 +1164,8 @@ fn a_configuration_that_was_not_saved_changes_nothing_and_leaves_no_credential()
 
     // The process dies inside the REAL save path right after staging sealed files and before SQLite commits.
     let prepared = db.begin(TxOp::SaveConfig, AT).unwrap();
-    let staged_written =
-        db.stage_prepared_config(&prepared, &alpha, &config(&[("limit", "9")], &[("need_a", INTERRUPTED)])).unwrap();
+    let interrupted = db.sealed(&alpha, &config(&[("limit", "9")], &[("need_a", INTERRUPTED)])).unwrap();
+    let staged_written = db.stage_prepared_config(&prepared, &alpha, &interrupted).unwrap();
     assert_eq!(staged_written.len(), 1);
     let staged_file = PathBuf::from(&staged_written[0].1);
     let staged_dir = staged_file.parent().unwrap().to_path_buf();
@@ -1652,6 +1653,40 @@ fn sealing_failure_writes_nothing_unsealed_and_keeps_the_earlier_valid_setting()
     assert_eq!(credential_files(&layout), 1);
 }
 
+/// Whoever waits for the key store seals first: what is sealed is written without it, for the package it was sealed for
+/// and for no other, and whoever sealed it has it open.
+#[test]
+fn what_is_sealed_is_written_without_the_key_store_and_for_its_own_package_alone() {
+    const GIVEN: &str = "FAKE-sealed-before";
+    let (_root, layout, hardening) = root("db-sealed-before");
+    let sealer = TaggedSealer::new(0x5A);
+    let db = PackagesDb::open_with_sealer(&layout, hardening, sealer.clone()).unwrap();
+    db.recover_incomplete_transactions(AT).unwrap();
+    let [alpha, beta] = ["pkg.alpha", "pkg.beta"].map(|id| {
+        installed(&db, id, &LedgerScope::Global);
+        key(id, &LedgerScope::Global)
+    });
+    let sealed = db.sealed(&alpha, &config(&[("limit", "3")], &[("token", GIVEN)])).unwrap();
+
+    sealer.set_unavailable(true);
+    assert_eq!(db.save_sealed_config(&beta, &sealed, AT), Err(PackagesDbError::InvalidInput));
+    assert_eq!(credential_files(&layout), 0);
+    db.finish(db.save_sealed_config(&alpha, &sealed, AT).unwrap(), AT).unwrap();
+    assert_eq!(credential_files(&layout), 1);
+
+    let path = all_files_below(layout.path(LayoutKey::PackageSecrets)).remove(0).to_str().unwrap().to_owned();
+    let refs = BTreeMap::from([(String::from("token"), format!("{{file:{path}}}"))]);
+    let SecretOutcome { opened, unreadable, closed, waiting } = sealed.secrets.opened(&refs);
+    let [(need, credential)] = &opened[..] else { panic!("{opened:?}") };
+    assert_eq!((&need.key, need.entry.as_str(), &need.reference), (&alpha, "token", &refs["token"]));
+    assert_eq!((&credential.path, credential.value.expose_secret().as_str()), (&path, GIVEN));
+    assert!(unreadable.is_empty() && closed.is_empty() && waiting.is_empty());
+
+    sealer.set_unavailable(false);
+    let asked = db.secret_open_plan(vec![need.clone()]).run();
+    assert_eq!(asked.opened, opened, "the key store opens the very same");
+}
+
 #[test]
 fn purposes_packages_scopes_and_entries_cannot_open_each_others_sealed_values() {
     let (_root, layout, hardening) = root("db-purpose-separation");
@@ -2043,7 +2078,8 @@ fn child_kill_between_install_and_secret_save_helper() {
     let v2_root = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
     let v2_files = BTreeMap::from([(String::from("manifest.json"), pkg.manifest_json.as_bytes().to_vec())]);
     let v2_tree = PackageTree { root: v2_root.clone(), files: &v2_files, programs: BTreeSet::new() };
-    let cfg = config(&[("fp", r#""v2""#)], &[("token", "FAKE-child-secret-v2")]);
+    let given = config(&[("fp", r#""v2""#)], &[("token", "FAKE-child-secret-v2")]);
+    let cfg = db.sealed(&key("pkg.alpha", &LedgerScope::Global), &given).unwrap();
     let signal_and_wait = || {
         let mut out = std::io::stdout();
         writeln!(out, "READY").unwrap();
@@ -2169,7 +2205,8 @@ fn a_child_killed_during_atomic_install_with_secrets_leaves_either_both_or_neith
     let v1_files = BTreeMap::from([(String::from("manifest.json"), v1.manifest_json.as_bytes().to_vec())]);
     let v1_tree = PackageTree { root: v1_root.clone(), files: &v1_files, programs: BTreeSet::new() };
     let cfg_v1 = config(&[("fp", r#""v1""#)], &[("token", "FAKE-v1-secret")]);
-    db_c.finish(db_c.commit_package_files(&v1, &[v1_tree], Some(&cfg_v1), |_| Ok(()), AT).unwrap(), AT).unwrap();
+    let sealed_v1 = db_c.sealed(&key("pkg.alpha", &LedgerScope::Global), &cfg_v1).unwrap();
+    db_c.finish(db_c.commit_package_files(&v1, &[v1_tree], Some(&sealed_v1), |_| Ok(()), AT).unwrap(), AT).unwrap();
     drop(db_c);
     spawn_and_kill_child(&root_c.0, "single-tx-before-commit");
     let db_c = reopen(&layout_c, &hardening_c);
@@ -2230,7 +2267,8 @@ fn commit_package_files_writes_trees_row_and_secrets_in_one_order_and_aborts_on_
     ]);
     let tree = PackageTree { root: tree_root.clone(), files: &files, programs: BTreeSet::from(["bin/tool"]) };
     let mut marked = Vec::new();
-    let cfg = config(&[("mode", r#""fast""#)], &[("token", "FAKE-files-secret")]);
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let cfg = db.sealed(&alpha, &config(&[("mode", r#""fast""#)], &[("token", "FAKE-files-secret")])).unwrap();
     let committed = db
         .commit_package_files(
             &pkg,
@@ -2258,7 +2296,7 @@ fn commit_package_files_writes_trees_row_and_secrets_in_one_order_and_aborts_on_
     let code = PackageTree { root: code_root.clone(), files: &files, programs: BTreeSet::new() };
     write_tree(&code, &Counting::default(), |_| Ok(())).unwrap();
     let tree_v2 = PackageTree { root: v2_root.clone(), files: &files, programs: BTreeSet::from(["bin/tool"]) };
-    let cfg_v2 = config(&[], &[("token", "FAKE-v2-fail")]);
+    let cfg_v2 = db.sealed(&alpha, &config(&[], &[("token", "FAKE-v2-fail")])).unwrap();
     let err = db
         .commit_package_files(
             &pkg_v2,

@@ -17,12 +17,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration};
+use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_engine::configuration::HandOver;
@@ -32,8 +32,8 @@ use codepuppy_engine::{
     ExchangeFailure, LocalConnector, SignInRefusal, SignInState, prepare_engine_directory,
 };
 use codepuppy_extensions::change::{
-    AfterPut, ConnectorPlace, ConnectorRegistrations, ConnectorSpec, EnableAction, EnableReason, FollowUp,
-    ListedConnector, PrepareAction, PutNext, SendOutcome,
+    ConnectorPlace, ConnectorRegistrations, ConnectorSpec, ConnectorSteps, EnableReason, FollowUp, ListedConnector,
+    PrepareAction, SendOutcome, StartSteps, WantedConnector, start_and_wait,
 };
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort, ConnectorOf, SignedIn,
@@ -46,19 +46,21 @@ use codepuppy_extensions::local_app::NeededApp;
 use codepuppy_extensions::mirrors::OwnSettings;
 use codepuppy_extensions::process::{AppPlaces, LocalProcess, ProcessPackage, Surroundings, local_process};
 use codepuppy_extensions::reach::{ConnectorReach, ConnectorService};
-use codepuppy_extensions::sign_in::{AddressRefusal, SignInCourse, SignInFailure, SignInFault, SignInWish};
+use codepuppy_extensions::sign_in::{
+    AddressRefusal, SignInCourse, SignInFailure, SignInFault, SignInProgress, SignInSteps, SignInTurns,
+};
 use codepuppy_extensions::standing::Works;
 use codepuppy_extensions::start::Starts;
 use codepuppy_extensions::written::signed_in_by;
 use codepuppy_platform::filesystem::read_named_file;
-use codepuppy_platform::{BrowserOpener, HttpUrl};
+use codepuppy_platform::{BrowserOpener, HttpUrl, SystemClock};
 
 use super::engine::{ConnectorCredentials, ConnectorCredentialsUnavailable, EngineDemand, LazyEngine};
 use super::launches::ConnectorPrograms;
 use crate::application::SidecarAnswers;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{
-    ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorTurn, ListedConnectors,
+    ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorTurn, ListedConnectors, PackageCredential,
 };
 use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -68,28 +70,31 @@ use crate::runtime::{StartContext, StartFailure, StopReport};
 pub(super) struct PackagedCredentials(pub(super) SidecarAnswers);
 
 impl ConnectorCredentials for PackagedCredentials {
-    /// Whoever is signed in: a package is installed for everybody who uses this data root. One that the
-    /// table cannot name is left out, and its connector says that it is missing.
+    /// Whoever is signed in: a package is installed for everybody who uses this data root.
     fn entries(&self, _epoch: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
-        let held = self.0.package_credentials().ok_or(ConnectorCredentialsUnavailable)?;
-        let named = held.into_iter().filter_map(|credential| {
-            let given_to = CredentialUse::Package { key: credential.package };
-            CredentialRefEntry::new(credential.path, credential.value, given_to).ok()
-        });
-        Ok(named.collect())
+        self.0.package_credentials().map(named).ok_or(ConnectorCredentialsUnavailable)
     }
+
+    fn entries_at_a_start(
+        &self,
+        _epoch: AccountEpoch,
+    ) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
+        self.0.package_credentials_at_a_start().map(named).ok_or(ConnectorCredentialsUnavailable)
+    }
+}
+
+/// What is `held`, as the table of an engine names it. One that it cannot name is left out, and its connector says that it
+/// is missing.
+fn named(held: Vec<PackageCredential>) -> Vec<CredentialRefEntry> {
+    let named = held.into_iter().filter_map(|credential| {
+        let given_to = CredentialUse::Package { key: credential.package };
+        CredentialRefEntry::new(credential.path, credential.value, given_to).ok()
+    });
+    named.collect()
 }
 
 /// The authorizer the ledger's connection records name for the engine's own sign-ins.
 const HANDLER: &str = "mcp-oauth";
-/// How often the engine is asked how far a sign-in is, as V1 does.
-const SIGN_IN_POLL: Duration = Duration::from_secs(1);
-/// The engine lets an attempt expire well before this.
-const SIGN_IN_LIMIT: Duration = Duration::from_secs(15 * 60);
-/// How often a connector that is connecting is looked at.
-const CONNECT_POLL: Duration = Duration::from_millis(200);
-/// How long the engine may take to connect one (`packages/core/src/mcp/client.ts`).
-const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 /// No file of settings of a package manager is larger.
 const SETTINGS_MAX: u64 = 1024 * 1024;
 /// Where a connector with a sign-in points while its package is out of use. Nothing answers there, and the
@@ -101,8 +106,10 @@ const NOWHERE: &str = "http://127.0.0.1:1/codepuppy-mcp-disabled";
 pub struct EngineConnectors {
     engine: Arc<LazyEngine>,
     browser: Arc<dyn BrowserOpener>,
-    /// The turn of the sign-in the user asked for last.
-    turn: AtomicU64,
+    /// The sign-ins the user asked for.
+    sign_ins: SignInTurns,
+    /// How long is waited for an answer goes by it.
+    clock: SystemClock,
     /// The connectors this process switched on, each once for every instance that uses it.
     switched_on: Mutex<Vec<SwitchedOn>>,
     /// The connectors engines were told of here; [`ConnectorRegistrations`] owns the decision on
@@ -297,7 +304,8 @@ impl EngineConnectors {
         Self {
             engine,
             browser,
-            turn: AtomicU64::new(0),
+            sign_ins: SignInTurns::default(),
+            clock: SystemClock::new(),
             switched_on: Mutex::default(),
             registrations: Mutex::default(),
             when_free: OnceLock::new(),
@@ -431,18 +439,36 @@ impl EngineConnectors {
     pub(crate) fn tell<T, E: From<EngineReadError>>(
         &self,
         name: &str,
-        is_still: impl FnOnce(&ConnectorRegistrations) -> bool,
+        is_still: impl FnOnce(&mut ConnectorRegistrations) -> bool,
         tell: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
         let _telling = {
             let mut known = self.registrations();
-            if !is_still(&known) {
+            if !is_still(&mut known) {
                 return Err(EngineReadError::Refused.into());
             }
             known.tells(name);
             Telling { connectors: self, name }
         };
         tell()
+    }
+
+    /// Has an engine sign the user out of the connector of `request` as `sign_out` asks for it, where that `is_still` what
+    /// goes by its name. No other is registered under that until it has answered.
+    pub(crate) fn leave<T, E: From<EngineReadError>>(
+        &self,
+        request: &AuthorizationRequest,
+        is_still: &dyn Fn() -> bool,
+        sign_out: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let leaves = |known: &mut ConnectorRegistrations| {
+            let leaves = is_still() && known.is_still(&request.name, &request.of);
+            if leaves {
+                known.leaves(&request.name);
+            }
+            leaves
+        };
+        self.tell(&request.name, leaves, sign_out)
     }
 
     /// The same of the connector of a package that goes by `name` for as long as the user has none of that name.
@@ -483,22 +509,24 @@ impl EngineConnectors {
         }
     }
 
-    fn spec_of(launch: &ConnectorLaunch, target: &ResolvedTarget) -> Option<ConnectorSpec> {
+    /// The connector of `launch` as it is started from `target`.
+    fn wanted_of(launch: &ConnectorLaunch, target: &ResolvedTarget) -> WantedConnector {
         let setup = launch.turned_on().map(|turn| turn.setup);
         match target {
-            ResolvedTarget::Remote(address) => Some(ConnectorSpec {
+            ResolvedTarget::Remote(address) => WantedConnector::As(ConnectorSpec {
                 project: launch.project(),
                 setup,
                 config: remote_config_digest(address),
                 is_remote: true,
             }),
-            ResolvedTarget::Local(process) => Some(ConnectorSpec {
+            ResolvedTarget::Local(process) => WantedConnector::As(ConnectorSpec {
                 project: launch.project(),
                 setup,
                 config: local_config_digest(process),
                 is_remote: false,
             }),
-            ResolvedTarget::Skip | ResolvedTarget::MissingLocal => None,
+            ResolvedTarget::MissingLocal => WantedConnector::Incomplete,
+            ResolvedTarget::Skip => WantedConnector::Untold,
         }
     }
 
@@ -521,8 +549,7 @@ impl EngineConnectors {
         Ok(folders)
     }
 
-    /// Looks first in `engine` (`GET`), then asks [`ConnectorRegistrations`] whether `launch` in `folder`
-    /// is already registered, needs taking off before `PUT`, needs one `PUT`, needs one `connect`, or stayed unclear.
+    /// Has `engine` have the connector of `launch` in `folder`, in the steps [`ConnectorRegistrations`] says.
     fn add(
         &self,
         engine: &EngineConnectionHandle,
@@ -532,84 +559,10 @@ impl EngineConnectors {
     ) -> Result<FollowUp, EngineReadError> {
         let Some(name) = name_of(launch) else { return Ok(FollowUp::Done) };
         self.works_in(engine, folder);
-        let listed = engine.connector(name, Some(folder))?;
         let place = place_of(engine, name, folder);
-        let target = self.resolve_target(engine, launch, name, folder);
-        let Some(spec) = Self::spec_of(launch, &target) else {
-            if matches!(target, ResolvedTarget::MissingLocal) && self.registrations().is_local_held(&place) {
-                self.take_back(engine, &place, listed.as_ref())?;
-            }
-            return Ok(FollowUp::Done);
-        };
-        let action = self.registrations().decide_enable(&place, &spec, listed_of(listed.as_ref()), reason);
-        let clean_before = match action {
-            EnableAction::Done => return Ok(FollowUp::Done),
-            EnableAction::Unclear => return Ok(FollowUp::Unclear),
-            EnableAction::Connect => {
-                let Some(connector) = listed else { return Ok(FollowUp::Done) };
-                let sent = self.start(engine, name, &connector);
-                return Ok(self.registrations().record_connect(&place, sent));
-            }
-            EnableAction::Put { clean_before } => clean_before,
-            EnableAction::TakeOffAndPut => {
-                if let Some(connector) = listed.as_ref() {
-                    self.take_off(engine, name, connector)?;
-                }
-                match engine.connector(name, Some(folder)) {
-                    Ok(None) => {
-                        self.registrations().remove(&place);
-                        true
-                    }
-                    Ok(Some(_)) => {
-                        self.registrations().record_unclear(place, spec);
-                        return Ok(FollowUp::Unclear);
-                    }
-                    Err(EngineReadError::Opening | EngineReadError::Unavailable(_)) => {
-                        return Ok(FollowUp::AskAgain);
-                    }
-                    Err(other) => return Err(other),
-                }
-            }
-        };
-        let outcome = match &target {
-            ResolvedTarget::Remote(address) => {
-                outcome_of(&self.tell_of_ours(name, || engine.add_remote_connector(name, address, Some(folder))))
-            }
-            ResolvedTarget::Local(process) => {
-                if self.engine.keeps_out_of_the_fence_of(engine.generation()) {
-                    // It could still write there. The engine that follows is told of it.
-                    SendOutcome::NotSent
-                } else {
-                    outcome_of(&self.tell_of_ours(name, || engine.add_local_connector(name, process, folder)))
-                }
-            }
-            ResolvedTarget::Skip | ResolvedTarget::MissingLocal => return Ok(FollowUp::Done),
-        };
-        let next = self.registrations().record_put(place.clone(), spec, outcome, clean_before);
-        match next {
-            PutNext::Done => Ok(FollowUp::Done),
-            PutNext::Unclear => Ok(FollowUp::Unclear),
-            PutNext::AskAgain => Ok(FollowUp::AskAgain),
-            PutNext::ReadAfterPut => match engine.connector(name, Some(folder)) {
-                Ok(found) => {
-                    let after = self.registrations().record_after_put(&place, Some(listed_of(found.as_ref())));
-                    match after {
-                        AfterPut::Done => Ok(FollowUp::Done),
-                        AfterPut::AskAgain => Ok(FollowUp::AskAgain),
-                        AfterPut::Connect => {
-                            let Some(connector) = found else { return Ok(FollowUp::Done) };
-                            let sent = self.start(engine, name, &connector);
-                            Ok(self.registrations().record_connect(&place, sent))
-                        }
-                    }
-                }
-                Err(EngineReadError::Opening | EngineReadError::Unavailable(_)) => {
-                    let _ = self.registrations().record_after_put(&place, None);
-                    Ok(FollowUp::AskAgain)
-                }
-                Err(other) => Err(other),
-            },
-        }
+        let mut steps =
+            InFolder { connectors: self, engine, launch, name, folder, target: ResolvedTarget::Skip, listed: None };
+        ConnectorRegistrations::enable(&self.registrations, &place, reason, &mut steps)
     }
 
     /// Has `engine` end the `connector` of a package it has under `name`, and forget what it was added with.
@@ -685,14 +638,12 @@ impl EngineConnectors {
                     self.add(engine, launch, folder, EnableReason::Automatic)
                 };
                 match step {
-                    Ok(FollowUp::Done | FollowUp::Unclear) => {}
                     Ok(FollowUp::AskAgain) => ask_again.push(launch),
-                    Err(EngineReadError::Opening) => {
-                        is_opening = true;
+                    Err(error) if error.is_silence() => {
+                        is_opening |= error == EngineReadError::Opening;
                         ask_again.push(launch);
                     }
-                    Err(EngineReadError::Unavailable(_)) => ask_again.push(launch),
-                    Err(EngineReadError::Refused | EngineReadError::Malformed | EngineReadError::SessionNotFound) => {}
+                    Ok(FollowUp::Done | FollowUp::Unclear) | Err(_) => {}
                 }
             }
         }
@@ -829,11 +780,13 @@ impl EngineConnectors {
             let Some(name) = name_of(launch) else { continue };
             let target = self.resolve_target(engine, launch, name, folder);
             let place = place_of(engine, name, folder);
-            let Some(spec) = Self::spec_of(launch, &target) else {
-                if matches!(target, ResolvedTarget::MissingLocal) {
+            let spec = match Self::wanted_of(launch, &target) {
+                WantedConnector::As(spec) => spec,
+                WantedConnector::Incomplete => {
                     self.add(engine, launch, folder, EnableReason::Automatic).ok();
+                    continue;
                 }
-                continue;
+                WantedConnector::Untold => continue,
             };
             let action = self.registrations().decide_prepare(&place, &spec, listed_of(listed.get(name)));
             match action {
@@ -896,19 +849,17 @@ impl EngineConnectors {
             .collect()
     }
 
-    fn is_turn(&self, turn: u64) -> bool {
-        self.turn.load(Ordering::SeqCst) == turn
-    }
-
     /// The connector a sign-in is for. An engine that runs since before the package was installed
     /// does not list it yet; it takes it as it runs, under the same name and address, so what is
     /// signed in to now is what it finds when it starts anew (`package-mcp-oauth.ts` does the same).
     /// One that is off points nowhere, so it is switched on for the time
-    /// of the sign-in; that it has to be ended again is said by its place.
+    /// of the sign-in; that it has to be ended again is said by its place. The engine is told of it only while it
+    /// `is_still` what goes by its name.
     fn to_sign_in(
         &self,
         engine: &EngineConnectionHandle,
         request: &AuthorizationRequest,
+        is_still: &dyn Fn() -> bool,
     ) -> Result<(EngineConnector, Option<ConnectorPlace>), EngineReadError> {
         let AuthorizationRequest { of, name, project, .. } = request;
         let ConnectorOf::Package { login, .. } = of else { return Ok((self.of_the_users(engine, name)?, None)) };
@@ -918,12 +869,16 @@ impl EngineConnectors {
         }
         let url = login.server_url.as_str();
         let find = || engine.connector(name, project.as_ref());
+        let add = |folder| {
+            let is_ours = |known: &mut ConnectorRegistrations| is_still() && !known.gives_way(name);
+            self.tell(name, is_ours, || engine.add_remote_connector(name, url, folder))
+        };
         let spec =
             ConnectorSpec { project: project.clone(), setup: None, config: remote_config_digest(url), is_remote: true };
         for folder in self.folders(engine).unwrap_or_default() {
             let place = place_of(engine, name, &folder);
             if self.registrations().is_off_for(&place, project.as_ref()) {
-                self.tell_of_ours(name, || engine.add_remote_connector(name, url, Some(&folder)))?;
+                add(Some(&folder))?;
                 self.registrations().record_confirmed(place.clone(), spec);
                 let found = engine.connector(name, Some(&folder))?;
                 return Ok((found.ok_or(EngineReadError::Refused)?, Some(place)));
@@ -937,11 +892,24 @@ impl EngineConnectors {
         if let Some(found) = found.filter(EngineConnector::signs_in) {
             return Ok((found, None));
         }
-        self.tell_of_ours(name, || engine.add_remote_connector(name, url, project.as_ref()))?;
+        add(project.as_ref())?;
         if let Some(place) = place {
             self.registrations().record_confirmed(place, spec);
         }
         Ok((find()?.ok_or(EngineReadError::Refused)?, None))
+    }
+
+    /// A sign-in switches nothing on for good, nor does a sign-out: its package does that once it may run. What
+    /// [was off](Self::to_sign_in) at `place` is so again, unless a package has a connector of that name run there by now.
+    fn off_again(
+        &self,
+        engine: &EngineConnectionHandle,
+        request: &AuthorizationRequest,
+        place: Option<&ConnectorPlace>,
+    ) {
+        if let Some(place) = place.filter(|place| self.registrations().is_on_for_a_sign_in(place)) {
+            self.end(engine, &request.name, request.project.as_ref(), &place.folder).ok();
+        }
     }
 
     /// Why nothing came of `request`, which ended with this `error`: what it was asked of may have lost its name to somebody
@@ -969,112 +937,144 @@ impl EngineConnectors {
         let asks = theirs.iter().position(|found| found.state == ConnectorState::NeedsAuth);
         Ok(theirs.swap_remove(asks.unwrap_or_default()))
     }
-
-    /// Shows the page of `sign_in` and waits for the user, and does meanwhile what they want of it in `course`.
-    fn wait_for_user(
-        &self,
-        engine: &EngineConnectionHandle,
-        sign_in: &ConnectorSignIn,
-        turn: u64,
-        course: &SignInCourse,
-    ) -> Result<(), AuthorizationFailure> {
-        let page = HttpUrl::parse(&sign_in.page).map_err(|_| SignInFault::OutOfReach)?;
-        let open = || self.browser.open(&page).map_err(|_| SignInFault::NoBrowser);
-        // They may have given it up while its service was asked for the page.
-        if !self.is_turn(turn) || course.wait(Duration::ZERO) == Some(SignInWish::GiveUp) {
-            return Err(AuthorizationFailure::Cancelled);
-        }
-        open()?;
-        course.tell(|it| it.is_shown(sign_in.takes_page));
-        let until = Instant::now() + SIGN_IN_LIMIT;
-        while self.is_turn(turn) {
-            if Instant::now() >= until {
-                return Err(SignInFault::Expired.into());
-            }
-            match course.wait(SIGN_IN_POLL) {
-                Some(SignInWish::GiveUp) => break,
-                Some(SignInWish::OpenAgain) => open()?,
-                Some(SignInWish::HandIn(address)) => {
-                    let why =
-                        engine.hand_in_page(sign_in, address.expose_secret().trim()).err().map(
-                            |refused| match refused {
-                                SignInRefusal::Said(words) => AddressRefusal::in_words(&words),
-                                SignInRefusal::Read(_) => AddressRefusal::Unsaid,
-                            },
-                        );
-                    if let Some(why) = why {
-                        course.tell(|it| it.refuses(why));
-                    }
-                }
-                None => {}
-            }
-            match engine.sign_in_state(sign_in).map_err(|error| unanswered(&error))? {
-                SignInState::Pending => {}
-                SignInState::Complete => return Ok(()),
-                SignInState::Failed(words) => return Err(ended(&words)),
-                SignInState::Expired => return Err(SignInFault::Expired.into()),
-            }
-        }
-        Err(AuthorizationFailure::Cancelled)
-    }
-
-    /// Waits until `engine` has connected `connector` with what the user signed in to, and fails if its service asks for
-    /// a sign-in as before. That a connector does not run for another reason says nothing about the sign-in. Nobody
-    /// waits for that any more once they gave it up.
-    fn takes_effect(
-        &self,
-        engine: &EngineConnectionHandle,
-        connector: &EngineConnector,
-        turn: u64,
-        course: &SignInCourse,
-    ) -> Result<(), AuthorizationFailure> {
-        let until = Instant::now() + CONNECT_LIMIT;
-        let mut asked_before = false;
-        while Instant::now() < until && self.is_turn(turn) {
-            // The engine begins to connect it a moment after that.
-            if course.wait(SIGN_IN_POLL) == Some(SignInWish::GiveUp) {
-                break;
-            }
-            let Ok(Some(now)) = engine.look_again(connector) else { break };
-            match now.state {
-                ConnectorState::Pending => asked_before = false,
-                ConnectorState::NeedsAuth if asked_before => {
-                    let (_, said) = ConnectorFailure::split(now.why().unwrap_or_default());
-                    return Err(SignInFailure::saying(SignInFault::StillWanted, said).into());
-                }
-                ConnectorState::NeedsAuth => asked_before = true,
-                ConnectorState::Connected | ConnectorState::Failed | ConnectorState::Disabled => break,
-            }
-        }
-        Ok(())
-    }
 }
 
 fn unanswered(error: &EngineReadError) -> AuthorizationFailure {
     SignInFailure::saying(SignInFault::OutOfReach, &error.to_string()).into()
 }
 
-/// How a sign-in ended that the engine says this of.
-fn ended(words: &str) -> AuthorizationFailure {
-    SignInFailure::in_words(words).map_or(AuthorizationFailure::Cancelled, AuthorizationFailure::Failed)
+/// A connector of a package in one folder of `engine`, as that is told of it.
+struct InFolder<'a> {
+    connectors: &'a EngineConnectors,
+    engine: &'a EngineConnectionHandle,
+    launch: &'a ConnectorLaunch,
+    name: &'a str,
+    folder: &'a CanonicalDirectory,
+    /// What it is started from, once that was asked.
+    target: ResolvedTarget,
+    /// As the engine had it when it was looked at last.
+    listed: Option<EngineConnector>,
+}
+
+impl ConnectorSteps for InFolder<'_> {
+    type Error = EngineReadError;
+
+    fn look(&mut self) -> Result<ListedConnector, EngineReadError> {
+        self.listed = self.engine.connector(self.name, Some(self.folder))?;
+        Ok(listed_of(self.listed.as_ref()))
+    }
+
+    fn is_silence(error: &EngineReadError) -> bool {
+        error.is_silence()
+    }
+
+    fn wanted(&mut self) -> WantedConnector {
+        self.target = self.connectors.resolve_target(self.engine, self.launch, self.name, self.folder);
+        EngineConnectors::wanted_of(self.launch, &self.target)
+    }
+
+    fn has_what_was_taken_back(&mut self) -> bool {
+        self.connectors.engine.keeps_out_of_the_fence_of(self.engine.generation())
+    }
+
+    fn take_off(&mut self) -> Result<(), EngineReadError> {
+        let listed = self.listed.as_ref();
+        listed.map_or(Ok(()), |connector| self.connectors.take_off(self.engine, self.name, connector))
+    }
+
+    fn put(&mut self) -> SendOutcome {
+        let Self { connectors, engine, name, folder, .. } = *self;
+        let put = || match &self.target {
+            ResolvedTarget::Remote(address) => engine.add_remote_connector(name, address, Some(folder)),
+            ResolvedTarget::Local(process) => engine.add_local_connector(name, process, folder),
+            ResolvedTarget::Skip | ResolvedTarget::MissingLocal => Err(EngineReadError::Refused),
+        };
+        outcome_of(&connectors.tell_of_ours(name, put))
+    }
+
+    fn connect(&mut self) -> SendOutcome {
+        let listed = self.listed.as_ref();
+        listed.map_or(SendOutcome::NotSent, |found| self.connectors.start(self.engine, self.name, found))
+    }
+}
+
+/// A sign-in with the service of `connector` that began in `engine`.
+struct BegunSignIn<'a> {
+    connectors: &'a EngineConnectors,
+    engine: &'a EngineConnectionHandle,
+    connector: &'a EngineConnector,
+    sign_in: ConnectorSignIn,
+}
+
+impl BegunSignIn<'_> {
+    fn page(&self) -> Result<HttpUrl, SignInFault> {
+        HttpUrl::parse(&self.sign_in.page).map_err(|_| SignInFault::OutOfReach)
+    }
+}
+
+impl SignInSteps for BegunSignIn<'_> {
+    fn takes_address(&self) -> Result<bool, SignInFault> {
+        self.page().map(|_| self.sign_in.takes_page)
+    }
+
+    fn open(&self) -> Result<(), SignInFault> {
+        self.connectors.browser.open(&self.page()?).map_err(|_| SignInFault::NoBrowser)
+    }
+
+    fn hand_in(&self, address: &str) -> Option<AddressRefusal> {
+        self.engine.hand_in_page(&self.sign_in, address).err().map(|refused| match refused {
+            SignInRefusal::Said(words) => AddressRefusal::in_words(&words),
+            SignInRefusal::Read(_) => AddressRefusal::Unsaid,
+        })
+    }
+
+    fn progress(&self) -> Result<SignInProgress, AuthorizationFailure> {
+        let state = self.engine.sign_in_state(&self.sign_in).map_err(|error| unanswered(&error))?;
+        Ok(match state {
+            SignInState::Pending => SignInProgress::Pending,
+            SignInState::Complete => SignInProgress::Complete,
+            SignInState::Failed(words) => SignInProgress::Failed(words),
+            SignInState::Expired => SignInProgress::Expired,
+        })
+    }
+
+    fn give_up(&self) -> bool {
+        self.engine.give_up_sign_in(&self.sign_in) == Ok(true)
+    }
+
+    fn is_taken_back(&self) -> bool {
+        self.engine.took_back_before(self.connector, &self.sign_in)
+    }
+
+    fn connector(&self) -> Option<(ListedConnector, Option<String>)> {
+        let now = self.engine.look_again(self.connector).ok().flatten()?;
+        Some((listed_of(Some(&now)), now.why().map(str::to_owned)))
+    }
+
+    fn now(&self) -> MonotonicInstant {
+        self.connectors.clock.monotonic()
+    }
 }
 
 impl ConnectorAuthorizerPort for EngineConnectors {
-    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, AuthorizationFailure> {
+    fn sign_out(
+        &self,
+        request: &AuthorizationRequest,
+        is_still: &dyn Fn() -> bool,
+    ) -> Result<bool, AuthorizationFailure> {
         let is_out = self.on_engine(|engine| {
-            let (connector, was_off_at) = self.to_sign_in(engine, request)?;
-            let is_still = |known: &ConnectorRegistrations| known.is_still(&request.name, &request.of);
-            let is_out = self.tell(&request.name, is_still, || engine.sign_out(&connector));
-            if let Some(place) = was_off_at {
-                self.end(engine, &request.name, request.project.as_ref(), &place.folder).ok();
-            }
+            let (connector, was_off_at) = self.to_sign_in(engine, request, is_still)?;
+            let is_out = self.leave(request, is_still, || engine.sign_out(&connector));
+            self.off_again(engine, request, was_off_at.as_ref());
             is_out
         });
-        is_out.ok_or(SignInFault::OutOfReach)?.map_err(|error| self.unanswered(request, &error))
+        is_out
+            .ok_or(SignInFault::OutOfReach)?
+            .map_err(|error| if is_still() { self.unanswered(request, &error) } else { AuthorizationFailure::Gone })
     }
 
     fn take_turn(&self) -> u64 {
-        self.turn.fetch_add(1, Ordering::SeqCst) + 1
+        self.sign_ins.take()
     }
 
     fn authorize_in_turn(
@@ -1083,32 +1083,23 @@ impl ConnectorAuthorizerPort for EngineConnectors {
         request: &AuthorizationRequest,
         course: &SignInCourse,
     ) -> Result<SignedIn, AuthorizationFailure> {
-        if !self.is_turn(turn) {
-            return Err(AuthorizationFailure::Cancelled);
-        }
+        self.sign_ins.still(turn)?;
         let ended = self.on_engine(|engine| {
+            let is_its_turn = || self.sign_ins.still(turn).is_ok();
             let (connector, was_off_at) =
-                self.to_sign_in(engine, request).map_err(|error| self.unanswered(request, &error))?;
+                self.to_sign_in(engine, request, &is_its_turn).map_err(|error| self.unanswered(request, &error))?;
             let start = || engine.start_sign_in(&connector, course.now().is_anew());
-            let is_still = |known: &ConnectorRegistrations| known.is_still(&request.name, &request.of);
+            let is_still = |known: &mut ConnectorRegistrations| known.is_still(&request.name, &request.of);
             let sign_in = self.tell(&request.name, is_still, start);
             let sign_in = sign_in.map_err(|refused| match refused {
                 SignInRefusal::Read(error) => self.unanswered(request, &error),
-                SignInRefusal::Said(words) => ended(&words),
+                SignInRefusal::Said(words) => AuthorizationFailure::in_words(&words),
             });
             let ended = sign_in.and_then(|sign_in| {
-                // It may have ended by itself, and the engine lets one expire that this cannot reach. What the user had
-                // finished by then the engine keeps, and so it counts.
-                self.wait_for_user(engine, &sign_in, turn, course)
-                    .or_else(|why| if engine.give_up_sign_in(&sign_in) == Ok(true) { Ok(()) } else { Err(why) })?;
-                let is_confirmed = engine.took_back_before(&connector, &sign_in);
-                self.takes_effect(engine, &connector, turn, course)?;
-                Ok(is_confirmed)
+                let begun = BegunSignIn { connectors: self, engine, connector: &connector, sign_in };
+                self.sign_ins.carry_out(turn, course, &begun)
             });
-            if let Some(place) = was_off_at {
-                // A sign-in switches nothing on for good: its package does that once it may run.
-                self.end(engine, &request.name, request.project.as_ref(), &place.folder).ok();
-            }
+            self.off_again(engine, request, was_off_at.as_ref());
             ended
         });
         let is_confirmed = ended.unwrap_or_else(|| Err(SignInFault::OutOfReach.into()))?;
@@ -1168,7 +1159,7 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         let out_of_reach = || StartFailure::clean(CONNECTOR_OUT_OF_REACH);
         let name = name_of(launch).ok_or_else(out_of_reach)?.to_owned();
         let listing = Listing { name, project: launch.project().or_else(|| launch.directory.clone()) };
-        let ended = self.0.on_engine_for(launch, |engine| {
+        let ended = self.0.on_engine_for(launch, |engine| -> Result<_, EngineReadError> {
             let listed = engine.connector(&listing.name, listing.project.as_ref())?;
             let folder = listing.project.as_ref().or(engine.default_directory());
             if let Some(folder) = folder {
@@ -1178,21 +1169,18 @@ impl ConnectorLauncher for EngineConnectorLauncher {
                     return Ok(None);
                 }
                 let target = self.0.resolve_target(engine, launch, &listing.name, folder);
-                let needs_enable = EngineConnectors::spec_of(launch, &target).map_or_else(
-                    || listed_of(listed.as_ref()).is_free(),
-                    |spec| self.0.registrations().launch_needs_enable(&place, &spec, listed_of(listed.as_ref())),
-                );
+                let listed = listed_of(listed.as_ref());
+                let needs_enable = match EngineConnectors::wanted_of(launch, &target) {
+                    WantedConnector::As(spec) => self.0.registrations().launch_needs_enable(&place, &spec, listed),
+                    WantedConnector::Incomplete | WantedConnector::Untold => listed.is_free(),
+                };
                 if needs_enable && self.0.add(engine, launch, folder, EnableReason::UserRequest)? == FollowUp::Unclear {
                     return Ok(None);
                 }
             }
-            let is_made = || {
-                let folder = listing.project.as_ref().or(engine.default_directory());
-                folder.is_some_and(|folder| {
-                    self.0.engine.contains_in(engine.generation(), folder.as_str(), &listing.name)
-                })
-            };
-            connect(&self.0, engine, &listing, &|| context.cancel.is_cancelled(), &is_made)
+            let started = start_and_wait(&StartHere { connectors: &self.0, engine, listing: &listing, context })?;
+            let switched_on = |connector| SwitchedOn { generation: engine.generation(), connector };
+            Ok(started.map(|(connector, just_now)| (switched_on(connector), just_now)))
         });
         // The engine does not know it yet, or cannot be asked: that says nothing about it.
         let Some(Ok(Some((found, just_now)))) = ended else { return Err(out_of_reach()) };
@@ -1259,8 +1247,12 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         self.0.engine.load_packages(builtin, is_new)
     }
 
-    fn hand_over_configuration(&self, builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
-        self.0.engine.hand_over_configuration(builtin)
+    fn hand_over_configuration(
+        &self,
+        builtin: serde_json::Map<String, serde_json::Value>,
+        written: &BTreeMap<String, Sha256Digest>,
+    ) -> HandOver {
+        self.0.engine.hand_over_configuration(builtin, written)
     }
 
     fn leave_to_the_user(&self, written: BTreeMap<String, Sha256Digest>) -> BTreeMap<String, Sha256Digest> {
@@ -1306,76 +1298,48 @@ impl ConnectorLauncher for EngineConnectorLauncher {
     }
 }
 
-/// How long a connector is waited for that is connecting, from the moment on that nothing is made for it any more.
-struct Patience(Instant);
-
-impl Patience {
-    /// An engine says itself when it gives one up that runs in a container.
-    fn is_over(&mut self, now: Instant, is_made: bool) -> bool {
-        if is_made {
-            self.0 = now;
-        }
-        now.duration_since(self.0) >= CONNECT_LIMIT
-    }
+/// A connector that is started for whoever uses it here.
+struct StartHere<'a> {
+    connectors: &'a EngineConnectors,
+    engine: &'a EngineConnectionHandle,
+    listing: &'a Listing,
+    context: &'a StartContext,
 }
 
-/// Has `engine` start the connector now and waits until it answered or could not; says whether that switched it on.
-/// While its container is made (`is_made`) it is waited for: an image and a Docker that is opened take minutes.
-/// `None` when the engine does not have it, when its name is the user's by now, or when nobody here saw how it ended. One
-/// with a service to sign in with is the engine's from then on: switching it off would sign the user out.
-fn connect(
-    connectors: &EngineConnectors,
-    engine: &EngineConnectionHandle,
-    listing: &Listing,
-    withdrawn: &dyn Fn() -> bool,
-    is_made: &dyn Fn() -> bool,
-) -> Result<Option<(SwitchedOn, bool)>, EngineReadError> {
-    let find = || {
-        let found = engine.connector(&listing.name, listing.project.as_ref())?;
-        // How theirs is says nothing about this one.
-        Ok(found.filter(|_| !connectors.registrations().gives_way(&listing.name)))
-    };
-    let generation = engine.generation();
-    let Some(connector) = find()? else { return Ok(None) };
-    let was_off = connector.state == ConnectorState::Disabled && !connector.signs_in();
-    // One that waits for its first use is listed as connected too, by what it offered when it last ran: that it
-    // works now only shows once it was started, which is what the engine answers after, or once it was seen on the
-    // way. A container takes longer than an answer is waited for.
-    let mut is_started = connector.state == ConnectorState::Pending
-        || connectors.start(engine, &listing.name, &connector) == SendOutcome::Ok;
-    let mut patience = Patience(Instant::now());
-    loop {
-        let is_over = patience.is_over(Instant::now(), is_made());
-        let Some(connector) = find()? else { return Ok(None) };
-        let is_connecting = connector.state == ConnectorState::Pending;
-        is_started |= is_connecting;
-        if !is_connecting || withdrawn() || is_over {
-            let is_unseen = is_connecting || connector.state == ConnectorState::Connected && !is_started;
-            if is_unseen && was_off {
-                // Nobody waits for it any more.
-                connectors.tell_of_ours(&listing.name, || engine.disconnect_connector(&connector)).ok();
-            }
-            return Ok((!is_unseen).then_some((SwitchedOn { generation, connector }, was_off)));
-        }
-        thread::sleep(CONNECT_POLL);
+impl StartSteps for StartHere<'_> {
+    type Found = EngineConnector;
+    type Error = EngineReadError;
+
+    fn find(&self) -> Result<Option<(ListedConnector, EngineConnector)>, EngineReadError> {
+        let found = self.engine.connector(&self.listing.name, self.listing.project.as_ref())?;
+        let ours = found.filter(|_| !self.connectors.registrations().gives_way(&self.listing.name));
+        Ok(ours.map(|found| (listed_of(Some(&found)), found)))
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    fn start(&self, found: &EngineConnector) -> SendOutcome {
+        self.connectors.start(self.engine, &self.listing.name, found)
+    }
 
-    #[test]
-    fn a_connector_is_waited_for_as_long_as_its_container_is_made() {
-        let begun = Instant::now();
-        let at = |seconds| begun + Duration::from_secs(seconds);
-        let mut patience = Patience(begun);
-        assert!(!patience.is_over(at(29), false));
-        assert!(patience.is_over(at(30), false));
-        // Docker opens, and an image comes.
-        assert!(!patience.is_over(at(110), true));
-        // It failed, or it runs: the engine says which of them within the time of any other.
-        assert!(!patience.is_over(at(139), false));
-        assert!(patience.is_over(at(140), false));
+    fn end(&self, found: &EngineConnector) {
+        self.connectors.tell_of_ours(&self.listing.name, || self.engine.disconnect_connector(found)).ok();
+    }
+
+    fn is_made(&self) -> bool {
+        let folder = self.listing.project.as_ref().or(self.engine.default_directory());
+        folder.is_some_and(|folder| {
+            self.connectors.engine.contains_in(self.engine.generation(), folder.as_str(), &self.listing.name)
+        })
+    }
+
+    fn is_given_up(&self) -> bool {
+        self.context.cancel.is_cancelled()
+    }
+
+    fn now(&self) -> MonotonicInstant {
+        self.connectors.clock.monotonic()
+    }
+
+    fn pause(&self, time: Duration) {
+        thread::sleep(time);
     }
 }

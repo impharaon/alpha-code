@@ -15,6 +15,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::session::{InstallCall, InstallStage};
 
 use crate::assistant::InstallPlan;
+use crate::catalog::ReadingState;
 use crate::governance::InstallSubject;
 use crate::install_desk::{AwaitedInstall, InstallEnd};
 use crate::own_plugin::DraftRefusal;
@@ -250,9 +251,42 @@ pub struct InChat {
     pub package: Option<PackageId>,
 }
 
+/// The extension of an install as it is now. `P` is what is known of one that is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstalledNow<P> {
+    /// What is installed is being read.
+    Reads,
+    /// That could not be read, or nobody knows the project it is for.
+    Unread,
+    /// Nobody said which it is.
+    Unnamed,
+    Gone,
+    There(P),
+}
+
+impl<P> InstalledNow<P> {
+    /// The one the card of `call` is about in a chat of `project`, where `asked` is what this run knows of the install.
+    /// `ledger` is how far what is installed was read, and `find` looks there for one in a scope.
+    pub fn of(
+        call: &InstallCall,
+        asked: Option<&InChat>,
+        project: Option<&ProjectId>,
+        ledger: ReadingState,
+        find: impl FnOnce(&PackageId, &InstallScope) -> Option<P>,
+    ) -> Self {
+        let Some((scope, package)) = card_is_of(call, asked, project) else { return Self::Unread };
+        match (ledger, package) {
+            (ReadingState::Loading, _) => Self::Reads,
+            (ReadingState::Failed, _) => Self::Unread,
+            (ReadingState::Known, None) => Self::Unnamed,
+            (ReadingState::Known, Some(id)) => find(id, &scope).map_or(Self::Gone, Self::There),
+        }
+    }
+}
+
 /// The extension the card of `call` is about in a chat of `project`: where it belongs, and which one it is where this run
 /// knows that (`asked`) or the call says it. One in another scope is another one. `None` for one of a project nobody knows.
-pub fn card_is_of<'a>(
+fn card_is_of<'a>(
     call: &'a InstallCall,
     asked: Option<&'a InChat>,
     project: Option<&ProjectId>,
@@ -629,6 +663,38 @@ mod tests {
         }
         assert_eq!([Became::AsksOnPage, Became::Declined].map(Became::failure), [Some(ConsentRequired); 2]);
         assert_eq!([Became::OnItsWay, Became::Installed].map(Became::failure), [None; 2]);
+    }
+
+    /// One in another scope is another one. Before what is installed was read nobody can say that it is gone.
+    #[test]
+    fn the_extension_of_a_card_is_looked_for_where_it_belongs_once_what_is_installed_was_read() {
+        let of = |package: Option<&str>, is_for_project| InstallCall {
+            name: String::from("Git"),
+            source: None,
+            request: None,
+            package: package.map(|id| PackageId::new(id).unwrap()),
+            is_for_project,
+            stage: InstallStage::Committed,
+        };
+        let now = |call: &InstallCall, asked: Option<&InChat>, project: Option<&ProjectId>, ledger| {
+            let find = |id: &PackageId, scope: &InstallScope| (id.as_str() == "mcp:git").then(|| scope.clone());
+            InstalledNow::of(call, asked, project, ledger, find)
+        };
+        let (shop, known) = (ProjectId::new("shop").unwrap(), ReadingState::Known);
+        let (everywhere, for_project) = (of(Some("mcp:git"), false), of(Some("mcp:git"), true));
+        assert_eq!(now(&everywhere, None, Some(&shop), known), InstalledNow::There(InstallScope::Global));
+        let in_shop = InstallScope::Project { project_id: shop.clone() };
+        assert_eq!(now(&for_project, None, Some(&shop), known), InstalledNow::There(in_shop));
+        assert_eq!(now(&for_project, None, None, known), InstalledNow::Unread, "nobody knows that project");
+        let other = of(Some("mcp:time"), false);
+        assert_eq!(now(&other, None, None, known), InstalledNow::Gone);
+        let asked = InChat { became: Became::Installed, package: everywhere.package.clone() };
+        assert_eq!(now(&other, Some(&asked), None, known), InstalledNow::There(InstallScope::Global), "this run knows");
+        assert_eq!(now(&of(None, false), None, None, known), InstalledNow::Unnamed);
+        for call in [&everywhere, &of(None, false)] {
+            assert_eq!(now(call, None, None, ReadingState::Loading), InstalledNow::Reads);
+            assert_eq!(now(call, None, None, ReadingState::Failed), InstalledNow::Unread);
+        }
     }
 
     /// Why whoever carries an install out says that it failed.

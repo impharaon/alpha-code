@@ -214,7 +214,7 @@ impl HostCore {
             is_told: matches!(state.parts.extensions().shown(), Shown::Offer { .. }),
             include_standalone: shows_standalone(state),
         };
-        binding::page_views(&input, &I18nCatalog::new(self.kernel.locale), |job| self.cloud.follower.is_stop_asked(job))
+        binding::page_views(&input, &I18nCatalog::new(self.kernel.locale), |run| self.cloud.follower.stop_of(run))
     }
 
     /// The form that has the field at `index` of the page, with that field.

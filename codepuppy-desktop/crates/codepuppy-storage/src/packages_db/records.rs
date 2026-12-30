@@ -19,6 +19,8 @@ use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::sources::newer::Here;
 use codepuppy_extensions::supervisor::{AttemptPhase, BeginAttempt, TripReason};
 
+use super::SealedSecrets;
+
 /// Where a package row lives. A project row carries the project's key and its canonical folder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LedgerScope {
@@ -181,6 +183,15 @@ pub struct PackageConfig {
     pub options: BTreeMap<String, String>,
     /// The credentials that were entered, by the id the definition gives each.
     pub secrets: BTreeMap<String, Redacted<String>>,
+}
+
+/// A [`PackageConfig`] as a change of the ledger takes it: its credentials are sealed by then, so that no change waits
+/// for the key store of the system ([`SecretSealPlan`](super::SecretSealPlan)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SealedConfig {
+    /// The JSON text of every option that was set, by its key.
+    pub options: BTreeMap<String, String>,
+    pub secrets: SealedSecrets,
 }
 
 /// Everything one install or update commits for a package.

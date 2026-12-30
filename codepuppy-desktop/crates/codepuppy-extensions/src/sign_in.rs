@@ -6,9 +6,11 @@ use codepuppy_contracts::primitives::Redacted;
 
 use crate::connector_failure::ConnectorFailure;
 
+mod carried;
 mod course;
 mod dialog;
 
+pub use self::carried::{SignInProgress, SignInSteps, SignInTurns};
 pub use self::course::SignInCourse;
 pub use self::dialog::{ShownSignIn, SignInDialog, SignInTo};
 

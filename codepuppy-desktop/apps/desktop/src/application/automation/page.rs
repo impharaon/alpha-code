@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use codepuppy_automation::{
-    CloudWish, NewTaskDraft, PendingScheduleQuestion, RowEditState, SavingState, Summary, TaskOptions, TaskPageEdits,
+    CloudWish, NewTaskDraft, PendingScheduleQuestion, RowEditState, SavingState, TaskOptions, TaskPageEdits,
     TaskSettingChange, TaskSummary,
 };
 use codepuppy_contracts::entities::AutomationId;
@@ -12,6 +12,7 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_ui::ChoiceLabel;
 use feature_automation::{DetailTab, Row, Setting, TaskFilter, TextInput};
 
+use super::automation_host::Known;
 use super::in_cloud::in_ledger_change;
 use super::*;
 use crate::windows::PageTextField;
@@ -179,10 +180,11 @@ impl AutomationWindow {
     /// What the page shows: the new automation while one is written or there is no other, and otherwise the
     /// selected one, or the first of the list.
     pub(crate) fn shown<'a>(&self, view: &'a AutomationView) -> Page<'a> {
-        let Some(Summary { tasks, .. }) = view.summary() else { return Page::Unreadable };
-        if !view.is_read() {
-            return Page::Unread;
-        }
+        let tasks = match view.known() {
+            Known::Unread => return Page::Unread,
+            Known::Unreadable => return Page::Unreadable,
+            Known::Are(summary) => &summary.tasks,
+        };
         if self.new.is_some() || tasks.is_empty() {
             return Page::New;
         }

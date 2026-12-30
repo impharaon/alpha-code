@@ -110,9 +110,9 @@ impl ExtensionsHost {
 
     fn diagnosis_of(&self, row: &PackageView, language: &str, at: UtcTimestamp) -> PackageDiagnosis {
         let (key, package) = (&row.package.key, self.runtime_package(&row.package.key));
-        let unmet = self.unmet(key);
+        let waiting = self.left_to_the_user(key);
         let secrets = package.map(|package| package.secrets.as_slice()).unwrap_or_default();
-        let missing = |part: Option<&str>| MissingKey::all_of(missing_keys(&unmet, part, secrets));
+        let missing = |part: Option<&str>| MissingKey::all_of(missing_keys(&waiting, part, secrets));
         // Its publisher lists them for the package as a whole.
         let tools = row.package.facts.tools.len();
         let read = self.loads.read(key, self.present());

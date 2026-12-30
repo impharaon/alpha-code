@@ -4,6 +4,8 @@
 //   · a pre-switch takeover (the 49 paths `scripts/north-star-guard.sh --print-takeover` printed at the anchor
 //     revision) maps to no entry;
 //   · a held entry's mechanism file or one of its proof tests is missing, or the test name is not in that file;
+//   · the name of a proof test has a place in it that is filled in before the case is played (`%s` and `$name` of
+//     `test.each`, `${…}`): no case goes by that name, so nobody can play it;
 //   · an entry is blocked (the decision is not re-held yet — the orchestrator must decide);
 //   · an entry that existed when the registry was first committed is gone without a `retired` record carrying the
 //     owner's words and a date.
@@ -38,6 +40,17 @@ interface World {
   readonly firstIds: readonly string[]
 }
 
+/**
+ * Whether a value is put into `name` before the case is played: for `%s` and `$name` by `test.each`, for `${…}` between backticks.
+ * In any other title these stand for themselves.
+ */
+function isFilledIn(name: string, source: string): boolean {
+  const before = source.slice(0, source.indexOf(name))
+  const declared = before.match(/(?<![.\w])(?:test|it|describe)(?:\.\w+)*[(<`]|\.each[(<`]/g)?.at(-1) ?? ""
+  if (declared.includes(".each") && /%[psdifjo#]|\$[#\w]/.test(name)) return true
+  return name.includes("${") && /`[^`\n]*$/.test(before)
+}
+
 export function problems(registry: Registry, world: World): string[] {
   const out: string[] = []
   const seen = new Set<string>()
@@ -58,6 +71,7 @@ export function problems(registry: Registry, world: World): string[] {
     for (const proof of entry.tests ?? []) {
       if (!world.exists(proof.file)) out.push(`${entry.id}: test file missing (${proof.file})`)
       else if (!world.read(proof.file).includes(proof.name)) out.push(`${entry.id}: test not found in ${proof.file}: ${proof.name}`)
+      else if (isFilledIn(proof.name, world.read(proof.file))) out.push(`${entry.id}: no case goes by a name that is filled in, in ${proof.file}: ${proof.name}`)
     }
   }
   const covered = new Set(registry.entries.flatMap((entry) => entry.takeovers ?? []))
@@ -127,6 +141,20 @@ describe("authority registry judge", () => {
     expect(problems(registry([{ ...held, retired: { quote: "", date: "2026-11-09", by: "owner" } }]), world()).join("\n")).toContain("retired without")
     expect(problems(registry([{ ...held, retired: { quote: "不要了", date: "2026-11-09", by: "owner" } }]), world())).toEqual([])
     expect(problems(registry([held, held]), world()).join("\n")).toContain("duplicate id")
+  })
+
+  test("a proof is named as its case is played: a name that is filled in before that is red", () => {
+    for (const [source, name, isRed] of [
+      ['test.each(["a", "b"])("%s holds the decision", () => {})', "%s holds the decision", true],
+      ['test.each([\n  ["a", 1],\n])(\n  "case %#: it holds",\n  () => {},\n)', "%#: it holds", true],
+      ['describe.each<Who>([{ who: "a" }])("$who holds the decision", () => {})', "$who holds the decision", true],
+      ["test(`${who} holds the decision`, () => {})", "${who} holds the decision", true],
+      ['test("a holds the decision", () => {})\ntest.each(["a"])("%s holds", () => {})', "a holds the decision", false],
+      ['test.if(true)("%s, $ARGUMENTS and ${HOME} are passed on", () => {})', "%s, $ARGUMENTS and ${HOME} are passed on", false],
+    ] as const) {
+      const found = problems(registry([{ ...held, tests: [{ file: "proof.test.ts", name }] }]), world({ read: () => source }))
+      expect(found, source).toEqual(isRed ? [`held: no case goes by a name that is filled in, in proof.test.ts: ${name}`] : [])
+    }
   })
 
   test("deleting an entry is red unless it is retired with the owner's words", () => {

@@ -193,11 +193,16 @@ fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog
         }
     }
     let (pictures, files) = attachments::of_message(&files, !is_moving, catalog);
+    let edited = |question: QuestionBubble, key: &str, row: &TimelineRowView| {
+        question.edit(format!("{key}:edit"), Message::ConversationEditResend, (EDIT, mark(&row.part)))
+    };
     let Some(first) = first else {
+        let file = rows.iter().find(|row| matches!(row.item, TimelineItemView::Attachment(_)))?;
         let key = format!("{}:files", item_key(&rows.first()?.part));
-        let has_files = !pictures.is_empty() || !files.is_empty();
-        let question = QuestionBubble::new(key, "").pictures(pictures).files(files);
-        return has_files.then(|| question.meta(sent).dot(dot).into());
+        let question = QuestionBubble::new(key.clone(), "").pictures(pictures).files(files).meta(sent).dot(dot);
+        // Without a file that goes out once more nothing would be left of it to edit.
+        let can_be_edited = turn.files_go_again && !is_moving;
+        return Some(if can_be_edited { edited(question, &key, file) } else { question }.into());
     };
     let key = item_key(&first.part);
     let question = QuestionBubble::new(key.clone(), texts.join("\n")).call(call).pictures(pictures).files(files);
@@ -206,11 +211,7 @@ fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog
         let label = catalog.filled(Message::ConversationComments, &comments.len().to_string());
         question = question.comments(label, cards(&key, comments.into_iter()));
     }
-    if is_moving {
-        return Some(question.into());
-    }
-    let edit = (EDIT, mark(&first.part));
-    Some(question.edit(format!("{key}:edit"), Message::ConversationEditResend, edit).into())
+    Some(if is_moving { question } else { edited(question, &key, first) }.into())
 }
 
 /// The line under the answers `texts` of a turn that is over: who gave the last one, and a button that copies all.

@@ -148,8 +148,14 @@ pub trait ConnectorAuthorizerPort: Send + Sync {
 
     /// Takes back what the user signed in with to the connector of `request`: its service is told, and nothing of it is
     /// kept. The connector asks for a sign-in after that. An error when something of it is still there, or nobody knows.
-    /// Returns whether the service confirmed that it took everything back.
-    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, AuthorizationFailure>;
+    /// Returns whether the service confirmed that it took everything back. Whoever goes by its name may be another by the
+    /// time an engine is asked: it is [`Gone`](AuthorizationFailure::Gone) then, and nothing is touched, where `is_still`
+    /// says no right before.
+    fn sign_out(
+        &self,
+        request: &AuthorizationRequest,
+        is_still: &dyn Fn() -> bool,
+    ) -> Result<bool, AuthorizationFailure>;
 }
 
 /// One connector authorization as the ledger stores it.
@@ -462,6 +468,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::standing::ConnectorWait;
 
     const NOON: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_798_718_400_000);
     const LATER: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_798_722_000_000);
@@ -657,6 +664,19 @@ mod tests {
         let signed_in = outstanding("mcp:notes", &needs, [], std::slice::from_ref(&record), NOON);
         assert_eq!((signed_in.secrets.as_slice(), signed_in.login), (&held[..], None), "the key is still missing");
         assert!(outstanding("mcp:notes", &needs, &held, &[record], NOON).is_empty());
+    }
+
+    #[test]
+    fn a_key_that_is_being_read_is_none_the_user_is_asked_for() {
+        let left = |keys: &[&str], login: Option<LoginNeed>| {
+            let secrets = keys.iter().map(|key| (*key).to_owned()).collect();
+            ConnectorNeeds { secrets, login }.of_the_user(|id| id == "TOKEN")
+        };
+        assert!(left(&["TOKEN"], None).is_empty());
+        let (another, sign_in) =
+            (left(&["TOKEN", "SPACE"], Some(login("notes"))), left(&["TOKEN"], Some(login("notes"))));
+        assert_eq!(another.secrets, ["SPACE"], "that one is missing for all the first may say");
+        assert_eq!([&another, &sign_in].map(ConnectorWait::from), [ConnectorWait::Key, ConnectorWait::SignIn]);
     }
 
     /// A remote connector at `url`, whose definition names `service` when it announces a sign-in.

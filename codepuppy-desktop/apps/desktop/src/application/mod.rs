@@ -174,7 +174,7 @@ pub(crate) use customization::{CustomizationWindow, ForeignFailure, language};
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
 pub(crate) use models::ServiceTest;
-pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
+pub use sidecar_answers::{AdmittedAnswer, AskingEngine, MayRead, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume, Woken};
 pub use system::updates::UpdateState;
 pub(crate) use use_cases::WindowParts;

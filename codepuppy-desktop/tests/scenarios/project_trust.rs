@@ -583,21 +583,70 @@ mod with_the_engine_of_this_repository {
     use std::time::Duration;
 
     use codepuppy_contracts::layout::LayoutKey;
+    use codepuppy_desktop::runtime::ResourceKind;
     use codepuppy_ui::components::open_key;
     use serde_json::json;
 
-    use super::candidate::{Machine, ModelCall, connector_program, runtime_of};
+    use super::candidate::{ENGINE_PATIENCE, Machine, ModelCall, connector_program, runtime_of};
     use super::*;
 
+    #[track_caller]
     fn wait(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
         until_within(rt, Duration::from_secs(8), what, done);
     }
 
-    /// Sends `text`, and waits until the turn ended with `answer`.
-    fn asks(rt: &mut Runtime<WindowShell>, text: &str, answer: &str) {
+    /// How far a message got, which a case that is red says.
+    struct HowFar<'a> {
+        machine: &'a Machine,
+        host: DesktopHost,
+        /// How often the model had been asked before it was sent.
+        before: usize,
+    }
+
+    impl HowFar<'_> {
+        /// What the engines wrote last, one after the other.
+        fn written(&self) -> String {
+            let logs = std::fs::read_dir(self.machine.world.root.path.join("opencode/data/opencode/log"));
+            let logs = logs.into_iter().flatten().flatten().filter_map(|log| std::fs::read_to_string(log.path()).ok());
+            let last = |log: String| {
+                let earlier = log.lines().count().saturating_sub(120);
+                log.lines().skip(earlier).map(|line| format!("  {line}\n")).collect::<String>()
+            };
+            logs.map(last).collect()
+        }
+    }
+
+    impl Drop for HowFar<'_> {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                return;
+            }
+            let session = self.host.session_snapshot();
+            session.outgoing.values().for_each(|sent| eprintln!("on its way: {sent:?}"));
+            for chat in session.timelines.values() {
+                eprintln!("the chat is {:?}, as the engine of {:?} said", chat.status(), chat.generation());
+            }
+            let engine = self.host.resource_states(ResourceKind::Engine);
+            eprintln!("the engine is {engine:?} and runs as {:?}", self.machine.engine_processes());
+            let asked = self.machine.gateway.all_calls().split_off(self.before);
+            let asked: Vec<_> = asked.iter().map(|call| (call.turn_users(), call.texts("tool"))).collect();
+            eprintln!("the model was asked since: {asked:?}");
+            eprintln!("the engines wrote:\n{}", self.written());
+        }
+    }
+
+    /// Sends `text`, and waits until the turn ended with `answer`. Code the user just agreed to runs in the next engine
+    /// only: the message waits here until the one there is has ended and that one has started. For this it has the time
+    /// the application gives an engine to start, and the turn has its own.
+    #[track_caller]
+    fn asks(machine: &Machine, rt: &mut Runtime<WindowShell>, text: &str, answer: &str) {
+        let _how_far = HowFar { machine, host: host_of(rt).clone(), before: machine.gateway.calls() };
         go(rt, Surface::Conversation);
         fill(rt, COMPOSER, text);
         press_only(rt, "conversation/send");
+        until_within(rt, ENGINE_PATIENCE, &format!("an engine that has {text:?}"), |rt| {
+            on_its_way(host_of(rt), id_of(rt)).is_empty()
+        });
         wait(rt, answer, |rt| shows(rt, answer) && node(rt, "conversation/stop").is_none());
     }
 
@@ -618,7 +667,7 @@ mod with_the_engine_of_this_repository {
         press(&mut rt, "workspace/open-folder");
         wait(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
         machine.gateway.says_next("hello");
-        asks(&mut rt, "hi", "hello");
+        asks(machine, &mut rt, "hi", "hello");
         wait(&mut rt, "the question about the project", |rt| asked(rt).is_some());
         rt
     }
@@ -646,7 +695,7 @@ mod with_the_engine_of_this_repository {
         let heard = |rt: &mut Runtime<WindowShell>, turn: &str| {
             machine.gateway.calls_next(&format!("call_{turn}"), "team_day", &json!({}));
             machine.gateway.says_next(&format!("{turn} it is"));
-            asks(rt, turn, &format!("{turn} it is"));
+            asks(&machine, rt, turn, &format!("{turn} it is"));
             machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
         };
         press(&mut rt, RUN);
@@ -691,7 +740,7 @@ mod with_the_engine_of_this_repository {
         let heard = |rt: &mut Runtime<WindowShell>, turn: &str| {
             machine.gateway.calls_next(&format!("call_{turn}"), "team_day", &json!({}));
             machine.gateway.says_next(&format!("{turn} it is"));
-            asks(rt, turn, &format!("{turn} it is"));
+            asks(&machine, rt, turn, &format!("{turn} it is"));
             machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
         };
         let word = |rt: &mut Runtime<WindowShell>| {
@@ -746,7 +795,7 @@ mod with_the_engine_of_this_repository {
             press(&mut rt, if agrees { ALLOW } else { TEXT_ONLY });
             wait(&mut rt, "the answer", |rt| asked(rt).is_none());
             machine.gateway.says_next("go ahead");
-            asks(&mut rt, "ready?", "go ahead");
+            asks(&machine, &mut rt, "ready?", "go ahead");
 
             // The chat sends the assistant out, which tries to write.
             let sends_out = |agent: &str| json!({ "agent": agent, "description": "look", "prompt": "look around" });
@@ -780,7 +829,7 @@ mod with_the_engine_of_this_repository {
             for _ in 0..3 {
                 machine.gateway.says_next("as you say");
             }
-            asks(&mut rt, "and the other one", "as you say");
+            asks(&machine, &mut rt, "and the other one", "as you say");
             if !agrees {
                 wait(&mut rt, "the other one", |_| machine.gateway.turns().len() >= before + 3);
             }
@@ -814,7 +863,7 @@ mod with_the_engine_of_this_repository {
         press(&mut rt, ALLOW);
         wait(&mut rt, "the answer", |rt| asked(rt).is_none());
         machine.gateway.says_next("there it is");
-        asks(&mut rt, "go on", "there it is");
+        asks(&machine, &mut rt, "go on", "there it is");
         wait(&mut rt, "the connector", |_| starts() == "team\n");
         drop((rt, host));
         machine.world.nothing_left_this_computer();

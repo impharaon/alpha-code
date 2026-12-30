@@ -208,6 +208,9 @@ pub enum SubmissionState {
     /// The message waits for the end of a command, and goes out by itself. It is taken back and followed like one
     /// that is held.
     Follows,
+    /// The message waits for what was pressed of the extensions before it, and goes out by itself. It is taken back and
+    /// followed like one that is held.
+    FollowsExtensions,
     /// The message waits for the sign-in, which could not be read, and goes out by itself once that is. It is taken back
     /// and followed like one that is held.
     AwaitsAccount,
@@ -546,6 +549,8 @@ pub struct TurnView {
     pub is_whole: bool,
     /// Whether the user stopped it, also where its engine was gone before it said so.
     pub is_stopped_by_user: bool,
+    /// Whether files the user sent with its question can go out once more.
+    pub files_go_again: bool,
     /// The files it left.
     pub files: Vec<TurnFileView>,
 }
@@ -946,6 +951,7 @@ impl ViewProps {
             self.submission,
             SubmissionState::Held
                 | SubmissionState::Follows
+                | SubmissionState::FollowsExtensions
                 | SubmissionState::AwaitsAccount
                 | SubmissionState::AwaitsDisk
         )
@@ -1464,7 +1470,8 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                     item:
                         TimelineItemView::UserText { .. }
                         | TimelineItemView::Commented { .. }
-                        | TimelineItemView::Called { .. },
+                        | TimelineItemView::Called { .. }
+                        | TimelineItemView::Attachment(_),
                     ..
                 },
                 _,

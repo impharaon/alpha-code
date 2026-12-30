@@ -61,6 +61,8 @@ pub enum TaskState {
         /// It was told to stop.
         is_stopping: bool,
     },
+    /// It is on its way out: its runs in the cloud end first.
+    Removing,
 }
 
 /// A run, wherever it was made.
@@ -142,7 +144,7 @@ pub struct TaskView {
 
 impl TaskView {
     pub(crate) const fn is_running(&self) -> bool {
-        matches!(self.state, TaskState::Running { .. })
+        matches!(self.state, TaskState::Running { .. } | TaskState::Removing)
     }
 }
 
@@ -152,7 +154,7 @@ fn head(task: &TaskView) -> Node {
     let badge = match &task.state {
         TaskState::Waiting => Vec::new(),
         TaskState::Paused => nodes![mark(Status::Idle, Message::AutomationPaused.into())],
-        TaskState::Running { is_stopping: true, .. } => {
+        TaskState::Running { is_stopping: true, .. } | TaskState::Removing => {
             nodes![mark(Status::Running, Message::AutomationStopping.into())]
         }
         TaskState::Running { status, words, .. } => nodes![mark(status.clone(), words.clone().into())],
@@ -175,9 +177,14 @@ fn head(task: &TaskView) -> Node {
     meta.extend(project.map(|project| fact("automation/project-now", IconName::Folder, project.into())));
     let enabled = Switch::bare(ENABLED, Message::AutomationEnabledLabel, task.enabled.is_on);
     let enabled = enabled.busy(task.enabled.is_busy).press(ENABLED);
-    let run: Node = if let TaskState::Running { is_stopping, .. } = &task.state {
-        let label = if *is_stopping { Message::AutomationStopping } else { Message::AutomationStopRun };
-        Button::new(STOP, label).sm().icon(IconName::Square).busy(*is_stopping).press(STOP).into()
+    let stops = match &task.state {
+        TaskState::Running { is_stopping, .. } => Some(*is_stopping),
+        TaskState::Removing => Some(true),
+        TaskState::Waiting | TaskState::Paused => None,
+    };
+    let run: Node = if let Some(is_stopping) = stops {
+        let label = if is_stopping { Message::AutomationStopping } else { Message::AutomationStopRun };
+        Button::new(STOP, label).sm().icon(IconName::Square).busy(is_stopping).press(STOP).into()
     } else {
         let (label, hint) = if task.is_in_cloud {
             (Message::AutomationRunHere, Message::AutomationRunHereHint)

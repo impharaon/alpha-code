@@ -32,7 +32,7 @@ import { realpathSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
-import { createCatalog } from "./catalog"
+import { catalogRules, createCatalog } from "./catalog"
 import { attachConnectorCall } from "./connector-call"
 import { mcpRuntimes } from "../../../util/src/codepuppy-mcp-runtime"
 import { attachCutOffInstalls, attachDirectoryDisplay, attachFailureGrounding, attachInstallOutcome, attachUnattendedDenial, attachNetFailure, attachTerminal, backgroundShellEnd, displaySnapshot, groundRefusal, installNotes, refusedWriteNote, refusedWriteTargets, shellEnd, withDisplay, wrapForDisplay, type RefusedWriteCall, type WriteDecision } from "./display"
@@ -44,6 +44,7 @@ import {
   loadBundledTools,
   serverAuthorities,
   toolFacts,
+  unlistedToolFacts,
   type RegisteredTool,
   type ToolFacts,
 } from "./identity"
@@ -105,6 +106,13 @@ const toolCallKey = (call: InstallCall) => JSON.stringify([call.sessionID, call.
 
 /** Marks the after-the-fact approval wrapper on the shell tool (v7 BR-11), so a rebuild never wraps twice. */
 const REFUSED_WRITE_WRAPPED = Symbol.for("codepuppy.policy.refused-write")
+
+/**
+ * #366: how long a page's call waits for the engine to list its tool (`gatePageCall`), a second in all. Counted in looks and not
+ * by the clock, so an engine that is busy has had its turns to list it.
+ */
+const PAGE_TOOL_LOOKS = 20
+const PAGE_TOOL_LOOK_MS = 50
 
 /** MCP argv placeholder replaced with the Location directory at spawn time (#1011, REQ-134). */
 export const WORKSPACE_PLACEHOLDER = "{workspace}"
@@ -556,6 +564,32 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     }
   }
 
+  /**
+   * #366: a connector's page calls a tool of its server without a tool call (core mcp/index.ts `apps.callTool`). A third party
+   * wrote the page, so no tier answers for what it calls: the user is asked, unless they saved a choice for the tool. The engine
+   * takes such a call before it lists the server's tools (core tool/mcp.ts does 100 ms after the server last announced any; only
+   * the model's request has it done first), so the decision waits for the tool, `PAGE_TOOL_LOOKS` looks at most and no longer
+   * than the call. A tool that is still not listed is judged by its server and name and gets the answer a listed one gets; its
+   * facts are returned, since the rest of the hook cannot look them up.
+   */
+  const gatePageCall = async (event: import("@opencode/plugin/promise/permission").PermissionEvaluation, selected: UnattendedProfile | undefined, signal: AbortSignal): Promise<ToolFacts | undefined> => {
+    const look = async () => (await allFacts()).find((item) => item.permission === event.action)
+    let listed = await look()
+    for (let left = PAGE_TOOL_LOOKS; !listed && left > 0 && !signal.aborted; left--) {
+      await new Promise((resolve) => setTimeout(resolve, PAGE_TOOL_LOOK_MS))
+      listed = await look()
+    }
+    if (!listed && event.effect === "deny") return
+    const facts = listed ?? unlistedToolFacts(event.action, mcp)
+    await gateWithoutToolCall(deps, event as never, facts, "build", selected)
+    if (listed) return
+    // What the rules of the chat's own agent deny, the engine refuses before it asks here, but only of a tool it lists (catalog.ts).
+    const agent = event.agent ?? (await context.session.get({ sessionID: event.sessionID })).agent ?? "build"
+    const rules = catalogRules(await sessionRules(event.sessionID, agent, selected), [facts], await store.snapshot(), packageAgents.get(agent))
+    if (rules.some((rule) => rule.action === event.action && rule.effect === "deny")) event.effect = "deny"
+    return facts
+  }
+
   // Risk facts on every approval request (#1285): Code Puppy's classification overrides what a tool reports.
   // Code Puppy's own gate requests already carry theirs (`confirm`); their ask is held so no later evaluate hook can
   // turn it into allow (`holdAsk`).
@@ -575,12 +609,14 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       return selected === undefined ? holdAsk(event) : holdUnattendedDeny(event, event.action, (denial) => denied(event.source?.type === "tool" ? event.source.id : undefined, denial))
     }
     // A tool's permission action asserted without a tool call (a subtask command, review R1 #2) is decided like the
-    // tool's call; a tool call's own assert already passed confirm() in execute.before.
-    if (event.source === undefined) {
+    // tool's call; a tool call's own assert already passed confirm() in execute.before. Of a page's call the engine says so.
+    const isPageCall = event.source === undefined && event.metadata?.codepuppyMcpApp !== undefined
+    const unlisted = isPageCall ? await gatePageCall(event, selected, signal) : undefined
+    if (event.source === undefined && !isPageCall) {
       const facts = (await allFacts()).find((item) => item.permission === event.action)
       if (facts) await gateWithoutToolCall(deps, event as never, facts, "build", selected)
     }
-    const sourceFacts = (await allFacts()).find(item => item.permission === event.action || canonicalToolIdentity(item.identity) === event.action)
+    const sourceFacts = unlisted ?? (await allFacts()).find(item => item.permission === event.action || canonicalToolIdentity(item.identity) === event.action)
     if (sourceFacts) {
       const rules = invocationRules(event.sessionID, sourceFacts, undefined, event.resources)
       const bound = event.source?.type === "tool" ? packageHooks.get(toolCallKey({ sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id })) : undefined

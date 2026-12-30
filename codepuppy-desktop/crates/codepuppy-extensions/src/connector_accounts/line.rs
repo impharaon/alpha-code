@@ -2,8 +2,11 @@
 //!
 //! One window may sign in to it, another change its account and a third sign out of it, and each of that takes its time:
 //! a sign-in that was given up may be storing what the user finished as a sign-out begins. So each has a place from the
-//! press on and is carried out once whatever was asked of the same connector before is. Nobody waits for another
-//! connector, nor for the ledger, which hears of what was carried out in any order: there the last one counts.
+//! press on and is carried out once whatever was asked of the same connector before is. Nobody waits for the ledger,
+//! which hears of what was carried out in any order: there the last one counts.
+//!
+//! Nobody waits for another connector either, but for one: the engine knows a connector by its name alone, and at the end
+//! of a sign-out it ends what it keeps under that. So whoever has the name by then is signed in once that is over.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -24,17 +27,34 @@ struct Line {
 struct Places {
     /// How many there were so far. Each has that as its number, so none is ever given twice.
     given: u64,
-    /// Those somebody stands at, each with the connector it is of.
-    taken: BTreeMap<u64, SignInTo>,
+    /// Those somebody stands at, each with what they stand there for.
+    taken: BTreeMap<u64, Asked>,
     /// The last one of each connector of which the ledger has what was carried out.
     booked: HashMap<SignInTo, u64>,
+}
+
+/// What is asked of the account with a connector.
+#[derive(Clone, Debug)]
+pub struct Asked {
+    pub connector: SignInTo,
+    /// What the engine calls it.
+    pub name: String,
+    /// The user wants out.
+    pub is_out: bool,
+}
+
+impl Asked {
+    /// Whether what is asked `later` is carried out only after this.
+    fn holds_up(&self, later: &Self) -> bool {
+        self.connector == later.connector || self.is_out && self.name == later.name
+    }
 }
 
 /// A place in it, which is left when this is dropped.
 #[derive(Debug)]
 pub struct Place {
     line: SignInLine,
-    connector: SignInTo,
+    asked: Asked,
     number: u64,
 }
 
@@ -47,14 +67,14 @@ pub struct CarriedOut {
 }
 
 impl SignInLine {
-    /// The last place, for something the user just asked of the account with `connector`.
-    pub fn stand(&self, connector: SignInTo) -> Place {
+    /// The last place, for what the user just `asked`.
+    pub fn stand(&self, asked: Asked) -> Place {
         let mut places = self.places();
         places.given += 1;
         let number = places.given;
-        places.taken.insert(number, connector.clone());
+        places.taken.insert(number, asked.clone());
         drop(places);
-        Place { line: self.clone(), connector, number }
+        Place { line: self.clone(), asked, number }
     }
 
     fn places(&self) -> MutexGuard<'_, Places> {
@@ -63,16 +83,17 @@ impl SignInLine {
 }
 
 impl Place {
-    /// Waits until everything that was asked of the same connector before is carried out, or came to nothing.
+    /// Waits until everything that was asked of the same connector before is carried out, or came to nothing, and every
+    /// sign-out of one that had its name.
     pub fn wait(&self) {
         let is_behind =
-            |places: &mut Places| places.taken.range(..self.number).any(|(_, before)| *before == self.connector);
+            |places: &mut Places| places.taken.range(..self.number).any(|(_, before)| before.holds_up(&self.asked));
         drop(self.line.0.moved.wait_while(self.line.places(), is_behind).unwrap_or_else(PoisonError::into_inner));
     }
 
     /// What was asked for is carried out: whoever waits goes on.
     pub fn carried_out(self) -> CarriedOut {
-        CarriedOut { line: self.line.clone(), connector: self.connector.clone(), number: self.number }
+        CarriedOut { line: self.line.clone(), connector: self.asked.connector.clone(), number: self.number }
     }
 }
 
@@ -110,11 +131,16 @@ mod tests {
 
     const SOON: Duration = Duration::from_secs(20);
 
-    fn connector(project: Option<&str>, entry: &str) -> SignInTo {
+    fn to_sign_in(connector: SignInTo) -> Asked {
+        Asked { name: format!("{connector:?}"), connector, is_out: false }
+    }
+
+    fn connector(project: Option<&str>, entry: &str) -> Asked {
         let scope = project.map_or(InstallScope::Global, |project| InstallScope::Project {
             project_id: ProjectId::new(project).unwrap(),
         });
-        SignInTo::Package(PackageKey { id: PackageId::new("acme:notes").unwrap(), scope }, Some(entry.to_owned()))
+        let package = PackageKey { id: PackageId::new("acme:notes").unwrap(), scope };
+        to_sign_in(SignInTo::Package(package, Some(entry.to_owned())))
     }
 
     /// `place` says when its turn is, and is left after that once this was heard.
@@ -138,7 +164,7 @@ mod tests {
         let [second, third, fourth] = [(); 3].map(|()| line.stand(connector(None, "mcp:notes")));
         let of_another = line.stand(connector(None, "mcp:board"));
         let of_a_project = line.stand(connector(Some("a"), "mcp:notes"));
-        let of_the_users = line.stand(SignInTo::Written(String::from("mcp:notes")));
+        let of_the_users = line.stand(to_sign_in(SignInTo::Written(String::from("mcp:notes"))));
 
         first.wait();
         assert!(waits(of_another).recv_timeout(SOON).is_ok(), "that is another connector");
@@ -162,5 +188,28 @@ mod tests {
         assert!(!second.counts(), "that is over by now");
         assert!(of_another.counts(), "another connector has its own");
         assert!(line.stand(connector(None, "mcp:notes")).carried_out().counts(), "so has what is asked afterwards");
+    }
+
+    /// The user removes a package while the engine still signs out of its connector, and signs in to that of another one,
+    /// which has the name by now. The engine would end that sign-in as well as it comes to the end of the sign-out.
+    #[test]
+    fn who_has_the_name_of_a_connector_that_is_signed_out_of_waits_until_that_is_over() {
+        let line = SignInLine::default();
+        let docs = |package: &str, is_out| {
+            let package = PackageKey { id: PackageId::new(package).unwrap(), scope: InstallScope::Global };
+            Asked { name: String::from("docs"), is_out, ..to_sign_in(SignInTo::Package(package, None)) }
+        };
+        let signs_in = line.stand(docs("acme:old", false));
+        let next = waits(line.stand(docs("acme:new", false)));
+        assert!(next.recv_timeout(SOON).is_ok(), "a sign-in that waits for the user ends nothing of another");
+        drop(signs_in);
+
+        let signs_out = line.stand(docs("acme:old", true));
+        let next = waits(line.stand(docs("acme:new", false)));
+        let of_another = waits(line.stand(connector(None, "mcp:board")));
+        assert!(of_another.recv_timeout(SOON).is_ok());
+        assert!(is_waiting(&next), "it would be signed out again");
+        drop(signs_out);
+        assert!(next.recv_timeout(SOON).is_ok());
     }
 }

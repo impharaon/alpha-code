@@ -654,6 +654,21 @@ impl SessionTimeline {
         self.buffer.len()
     }
 
+    /// Whether a turn runs by what the stream said since it is back, while a history is still to come. `None` when it said
+    /// nothing yet, or more than is kept.
+    pub fn is_heard_running(&self) -> Option<bool> {
+        let of_a_turn = |event: &LiveEvent| match event.event {
+            TimelineEvent::ExecutionStarted { .. } => Some(true),
+            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted | TimelineEvent::ExecutionCutOff => {
+                Some(false)
+            }
+            _ => None,
+        };
+        let is_heard = !self.buffer.is_empty() && !self.buffer_overflowed;
+        // Anything else is of one that began before.
+        is_heard.then(|| self.buffer.iter().rev().find_map(of_a_turn).unwrap_or(true))
+    }
+
     /// Where `anchor` lands: a pinned message that left the timeline falls back to the tail.
     pub fn resolve_anchor(&self, anchor: &ScrollAnchor) -> ResolvedAnchor {
         match anchor {

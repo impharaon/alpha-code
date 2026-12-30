@@ -794,16 +794,39 @@ impl HostCore {
         self.server.news.histories.want_each(waiting);
     }
 
+    /// Lets go of the history of `session`, which is due, when nobody is to see it: its chat was removed or put away, and no
+    /// window shows it since. Returns whether that is so. Two things of it still count: a card that waits there and may be
+    /// settled by now, and whether its turn goes on, which keeps the engine, for as long as the stream has not said it.
+    fn lets_go_of(&mut self, engine: &LazyEngine, session: &SessionId, known: &[ApprovalRequestId]) -> bool {
+        let snapshot = self.conversation.snapshot();
+        let chat = snapshot.chat_of(session);
+        let shows_it = |window| self.chat_session(window).is_some_and(|shown| &shown == chat || &shown == session);
+        if !known.is_empty() || !snapshot.is_gone(chat) || self.windows.ids().into_iter().any(shows_it) {
+            return false;
+        }
+        match snapshot.timeline(session).and_then(SessionTimeline::is_heard_running) {
+            None if engine.running_turns().contains(session) => return false,
+            Some(false) => self.server.follow_turn(session, TurnChange::Ended(self.server.generation)),
+            _ => {}
+        }
+        self.server.news.histories.ended(session);
+        self.server.news.unshown.remove(session);
+        true
+    }
+
     /// Hands the reads that are due to the engine lane, one per session at a time. A lane that is
     /// full is asked again on the next poll.
     fn submit_engine_reads(&mut self, engine: &Arc<LazyEngine>) {
         let generation = self.server.generation;
         self.server.news.reads_again(self.kernel.clock.monotonic());
         while let Some(session) = self.server.news.histories.take() {
-            let (engine, asked) = (Arc::clone(engine), session.clone());
-            let unread = session.clone();
             // One that is asked while the engine is read may not be in what it says.
             let known = self.approvals.view().asked_by_engine(Some(&session));
+            if self.lets_go_of(engine, &session, &known) {
+                continue;
+            }
+            let (engine, asked) = (Arc::clone(engine), session.clone());
+            let unread = session.clone();
             let read = move || -> Settle<ServerScope> {
                 let read = engine.read_session(&asked, generation).map(Box::new);
                 Box::new(move |own, standing, effects| {
@@ -4204,6 +4227,28 @@ mod tests {
         assert_eq!((shown, engine.histories.lock().unwrap().len()), (Some(true), 0));
     }
 
+    /// What was answered in the first chat, and all of that with it.
+    fn answer() -> (MessageId, HistorySnapshot) {
+        let (answer, mut whole) = (MessageId::new("msg_answer").unwrap(), history(4));
+        whole.messages.push(HistoryMessage { id: answer.clone(), ..whole.messages[0].clone() });
+        (answer, whole)
+    }
+
+    /// The engine says that a turn of the first chat, which is in `folder`, answered and is over.
+    fn says_it_answered(host: &DesktopHost, engine: &Engine, folder: CanonicalDirectory) {
+        let began =
+            TimelineEvent::MessageStarted { message_id: answer().0, role: MessageRole::Assistant, turn_id: None };
+        let events = [TimelineEvent::ExecutionStarted { turn_id: None }, began, TimelineEvent::ExecutionIdle];
+        let generation = host.core.borrow().server.generation;
+        let said = (2..).zip(events).map(|(seq, event)| EngineLiveNotification::SessionEvent {
+            session: session("ses_1"),
+            directory: Ok(folder.clone()),
+            event: LiveEvent { generation, seq: EventSeq::new(seq), event },
+        });
+        engine.says.lock().unwrap().extend(said);
+        host.poll_background();
+    }
+
     /// The stream broke, and the turn of a chat is over while that chat is read anew, or just before. No read has an answer
     /// in time, and the engine has nothing more to say of the chat. What was answered shows all the same: it is asked for
     /// again after a while. Red before: nobody asked until the next message or until the chat was opened again.
@@ -4224,21 +4269,9 @@ mod tests {
             }
             assert_eq!(host.core.borrow().server.news.histories.is_on_its_way(&session("ses_1")), is_during);
 
-            let answer = MessageId::new("msg_answer").unwrap();
-            let mut whole = history(4);
-            whole.messages.push(HistoryMessage { id: answer.clone(), ..whole.messages[0].clone() });
+            let (answer, whole) = answer();
             engine.histories.lock().unwrap().extend([too_late(), Ok(whole)]);
-            let (message_id, role) = (answer.clone(), MessageRole::Assistant);
-            let began = TimelineEvent::MessageStarted { message_id, role, turn_id: None };
-            let events = [TimelineEvent::ExecutionStarted { turn_id: None }, began, TimelineEvent::ExecutionIdle];
-            let generation = host.core.borrow().server.generation;
-            let said = (2..).zip(events).map(|(seq, event)| EngineLiveNotification::SessionEvent {
-                session: session("ses_1"),
-                directory: Ok(host.chat(window).unwrap().directory),
-                event: LiveEvent { generation, seq: EventSeq::new(seq), event },
-            });
-            engine.says.lock().unwrap().extend(said);
-            host.poll_background();
+            says_it_answered(&host, &engine, host.chat(window).unwrap().directory);
             drop(is_read);
             settle(&host);
             let shows = || {
@@ -4255,6 +4288,109 @@ mod tests {
             assert_eq!(shows(), (true, 0), "{name}");
             assert!(host.core.borrow().server.news.unshown.is_empty(), "{name}");
         }
+    }
+
+    /// A turn of the first chat begins, and whether one of any chat keeps the engine.
+    fn begins_a_turn(host: &DesktopHost) -> impl Fn() -> bool + '_ {
+        let (generation, event) =
+            (host.core.borrow().server.generation, TimelineEvent::ExecutionStarted { turn_id: None });
+        host.session_live_event(session("ses_1"), LiveEvent { generation, seq: EventSeq::new(2), event });
+        || !host.core.borrow().server.engine().unwrap().running_turns().is_empty()
+    }
+
+    /// The stream breaks and comes back.
+    fn comes_back(host: &DesktopHost, engine: &Engine) {
+        host.core.borrow_mut().stream_changed(SessionCommand::StreamDisconnected);
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+        settle(host);
+    }
+
+    /// The stream broke in the middle of a turn, the rest of the turn was heard, and no read of the chat has an answer. Then
+    /// the chat is removed or put away, before it is asked for again or while it is. However long the engine runs on and
+    /// whatever else it says of the chat, nobody asks for it any more, and an answer that comes late changes nothing about
+    /// that; nor does its turn, which is over, keep the engine. Only a window that shows it once more asks. Red before: it
+    /// was read every fifteen seconds for as long as the engine did not answer.
+    #[test]
+    fn a_chat_that_is_gone_is_asked_for_no_more_whatever_was_heard_of_it() {
+        let too_late = || Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(AmbiguousCause::Timeout)));
+        for (name, is_deleted, is_asked) in [
+            ("removed", true, false),
+            ("put-away", false, false),
+            ("removed-while-it-is-asked-for", true, true),
+            ("put-away-while-it-is-asked-for", false, true),
+        ] {
+            let clock = standing_clock();
+            let (host, engine, window) = chat_at(name, Some(Arc::clone(&clock)));
+            let folder = host.chat(window).unwrap().directory;
+            engine.histories.lock().unwrap().extend((0..20).map(|_| too_late()));
+            let asked = || 20 - engine.histories.lock().unwrap().len();
+            let is_kept = begins_a_turn(&host);
+            comes_back(&host, &engine);
+            says_it_answered(&host, &engine, folder.clone());
+            settle(&host);
+            assert!(is_kept(), "{name}: nobody knows yet that it is over");
+            let before = asked();
+            clock.advance_millis(15_000);
+            let is_read = is_asked.then(|| host.core.borrow_mut().hold_lane(LaneName::Engine));
+            settle_unless(&host, is_asked);
+            assert_eq!(host.core.borrow().server.news.histories.is_on_its_way(&session("ses_1")), is_asked, "{name}");
+            assert_eq!(asked(), before + usize::from(!is_asked), "{name}: until then it is asked for again and again");
+
+            let gone = EngineLiveNotification::ChatGone { session: session("ses_1"), is_deleted };
+            engine.says.lock().unwrap().push_back(gone);
+            host.poll_background();
+            assert_eq!(host.chat(window).unwrap().session, None, "{name}");
+            if is_asked {
+                says_it_answered(&host, &engine, folder.clone());
+            }
+            drop(is_read);
+            settle(&host);
+            let after = before + 1;
+            for _ in 0..4 {
+                assert_eq!(asked(), after, "{name}");
+                clock.advance_millis(15_000);
+                settle(&host);
+            }
+            assert!(!is_kept(), "{name}: the engine is kept for a turn that is over");
+            says_it_answered(&host, &engine, folder.clone());
+            comes_back(&host, &engine);
+            assert_eq!(asked(), after, "{name}: nor is it by what else is heard, or when the stream comes back");
+            let is_heard_of = {
+                let news = &host.core.borrow().server.news;
+                !news.unshown.is_empty() || !news.heard_meanwhile.is_empty() || news.histories.is_due(&session("ses_1"))
+            };
+            assert!(!is_heard_of, "{name}");
+
+            let (answer, whole) = answer();
+            *engine.histories.lock().unwrap() = [Ok(whole)].into();
+            host.open_chat_session(window, Some(session("ses_1"))).unwrap();
+            settle(&host);
+            let sessions = host.session_snapshot();
+            let is_shown = sessions.timeline(&session("ses_1")).is_some_and(|chat| chat.message(&answer).is_some());
+            assert!(is_shown, "{name}: whoever opens it sees what is there");
+        }
+    }
+
+    /// A chat is put away while its turn runs, and the turn ends while the stream is broken: nobody heard that, and the
+    /// engine would be kept for good. So it is asked for once, and then no more.
+    #[test]
+    fn the_end_nobody_heard_of_a_turn_in_a_chat_that_was_put_away_lets_go_of_the_engine() {
+        let (host, engine, _) = chat("put-away-at-work");
+        engine.histories.lock().unwrap().extend([Ok(answer().1), Ok(answer().1)]);
+        let is_kept = begins_a_turn(&host);
+        let gone = EngineLiveNotification::ChatGone { session: session("ses_1"), is_deleted: false };
+        engine.says.lock().unwrap().push_back(gone);
+        settle(&host);
+        assert!(is_kept(), "it goes on");
+        for _ in 0..2 {
+            comes_back(&host, &engine);
+            assert_eq!((is_kept(), engine.histories.lock().unwrap().len()), (false, 1));
+        }
+    }
+
+    /// As [`settle`], or one look alone while a lane is held.
+    fn settle_unless(host: &DesktopHost, is_held: bool) {
+        if is_held { _ = host.poll_background() } else { settle(host) }
     }
 
     /// Another engine came by itself, and the host hears of it only as a message is about to be handed over to it. Taking

@@ -222,7 +222,7 @@ fn a_question_no_engine_was_told_of_is_in_the_new_chat_of_the_next_run() {
         next.prepare_outgoing_submission(&slot, choice, dir(), PromptDelivery::Queue, &ids, &[]).unwrap();
         let sent: Vec<_> = next.snapshot().outgoing.values().collect();
         let [sent] = &sent[..] else { panic!("{sent:?}") };
-        assert_eq!((sent.submission.text.as_str(), &sent.submission.session_id), (ASKS, &Some(session(CHAT))));
+        assert_eq!((sent.submission.text.as_str(), sent.starts_chat), (ASKS, true), "as any other of a new chat");
     }
 }
 

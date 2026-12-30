@@ -286,6 +286,11 @@ impl Snapshot {
         }
     }
 
+    /// Whether nothing can be offered before an engine said what it has: the models of an earlier run are there at once.
+    pub fn is_loading(&self) -> bool {
+        self.engine.facts == EngineModelFacts::NotReady && self.choices.is_empty()
+    }
+
     /// Recovery offered for the current selection, if it is not usable.
     pub fn selected_recovery(&self) -> Option<ModelRecoveryAction> {
         self.selected_invalid.map(selected_recovery)

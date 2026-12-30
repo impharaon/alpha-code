@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use codepuppy_account::ServiceAt;
 use codepuppy_contracts::entities::IdError;
-use codepuppy_contracts::models::{EngineModelFacts, ModelId, ProviderId};
+use codepuppy_contracts::models::{ModelId, ProviderId};
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_models::Snapshot as ModelsSnapshot;
@@ -24,12 +24,8 @@ use feature_models::{
     SendNotice, StoredPart, ViewProps,
 };
 
-/// Whether there are models to show: those of an earlier run are, before any engine said what it has.
-pub fn readiness(models: &ModelsSnapshot) -> Readiness {
-    match models.engine.facts {
-        EngineModelFacts::NotReady if models.choices.is_empty() => Readiness::Loading,
-        EngineModelFacts::NotReady | EngineModelFacts::Ready(_) => Readiness::Ready,
-    }
+fn readiness(models: &ModelsSnapshot) -> Readiness {
+    if models.is_loading() { Readiness::Loading } else { Readiness::Ready }
 }
 
 /// The notice the session domain holds for `key`: a refused or unconfirmed last submission. One

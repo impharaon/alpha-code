@@ -1271,7 +1271,7 @@ pub fn models_view(
     });
     ModelsView {
         chosen,
-        is_loading: models_binding::readiness(models) == feature_models::Readiness::Loading,
+        is_loading: models.is_loading(),
         efforts: models.variant_choices.clone(),
         effort: models.variant.clone(),
         without_platform: without_catalog.map(providers_binding::why_unlisted),

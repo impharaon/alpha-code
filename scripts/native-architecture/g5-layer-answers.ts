@@ -86,9 +86,6 @@ export const ANSWERS: readonly LayerAnswer[] = [
 /** Not judged, or judged and not moved. What is found besides fails: the list only gets shorter, but for what a rule finds that has
  *  learned to see more. */
 export const UNSETTLED: LayerList = {
-  "bindings/models.rs": [
-    "readiness: Readiness by models.choices, models.engine.facts",
-  ],
   "bindings/pictures.rs": [
     "standing: PictureStanding by file+on_shelf, picture.outcome, unsaved",
   ],

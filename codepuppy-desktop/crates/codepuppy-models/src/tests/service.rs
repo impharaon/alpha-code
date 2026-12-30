@@ -21,8 +21,8 @@ use crate::refresh::{Event, FetchFailure, ListFailure};
 use crate::resolve::send_verdict;
 use crate::service::{AccountFacts, CatalogFacts, PlatformAccess, StoredModels};
 use crate::{
-    CatalogError, ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, Ports, RegistrationSource,
-    SavedDefault, SessionBinding, Snapshot,
+    CatalogError, ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, ModelChoice, Ports,
+    RegistrationSource, SavedDefault, SessionBinding, Snapshot,
 };
 
 /// Registration source whose recorded answer the test can change between reads.
@@ -86,6 +86,23 @@ fn initial_snapshot_is_not_ready_rather_than_empty() {
     assert_eq!(snapshot.preflight, Some(PreflightBlockReason::NotReady));
     assert_eq!(snapshot.default, DefaultResolution::Wait);
     assert_eq!(snapshot.preflight_recovery(), Some(ModelRecoveryAction::WaitForEngineFacts));
+}
+
+/// The models of an earlier run are offered at once. An engine that has none said so, and nobody waits for it any more.
+#[test]
+fn models_are_waited_for_until_there_are_some_or_an_engine_said_that_it_has_none() {
+    let nothing = Snapshot::initial(AccountEpoch::new(1));
+    assert!(nothing.is_loading());
+    let kept = ModelChoice {
+        key: key(ModelSource::Platform, PLATFORM, "deepseek-v4-flash"),
+        name: String::from("DeepSeek V4 Flash"),
+        supplier: None,
+        selectable: true,
+        unavailable: None,
+        traits: None,
+    };
+    assert!(!Snapshot { choices: vec![kept], ..nothing.clone() }.is_loading());
+    assert!(!Snapshot { engine: facts(1, Vec::new()), ..nothing }.is_loading());
 }
 
 #[test]

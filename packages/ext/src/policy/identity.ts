@@ -397,6 +397,30 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
 }
 
 /**
+ * #366: what is known of a server's tool while the registry does not list it, from the permission action of its call alone.
+ * The server is the configured one whose namespace the action begins with (the longest, where one begins another). Nothing
+ * vouches for the tool and it has no binding digest, so a saved enable does not answer for it yet, while a deny holds. No
+ * such server ⇒ a plugin tool of unknown origin, as `toolFacts` has it.
+ */
+export function unlistedToolFacts(action: string, servers: IdentityInput["mcp"]): ToolFacts {
+  const [server, entry] =
+    [...servers]
+      .filter(([name]) => mcpNamespace(name) !== REHOMED_NAMESPACE && action.startsWith(`${mcpNamespace(name)}_`))
+      .sort(([left], [right]) => mcpNamespace(right).length - mcpNamespace(left).length)[0] ?? []
+  return {
+    technicalId: action,
+    permission: action,
+    identity:
+      server === undefined
+        ? { source: "plugin", origin: "", name: action }
+        : { source: "mcp", origin: server, name: action.slice(mcpNamespace(server).length + 1) },
+    authority: { kind: "not-asserted" },
+    location: mcpLocation(entry),
+    transport: mcpTransportFact(entry),
+  }
+}
+
+/**
  * #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2 point 7): how often a call's output needs a fresh secret collection.
  * `state-read` and `managed-catalog` tools write nothing a protected source holds, so they may reuse a refresh within the
  * same turn and collection epoch; anything else — shell, write, other plugins, MCP servers — refreshes at begin and end.

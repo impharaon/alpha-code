@@ -357,6 +357,37 @@ for (const selected of ["standard", "none"] as const)
     }),
   )
 
+// #366: 连接器页面的调用没有工具调用。修复前:没列出的工具由引擎默认放行(红),列出的在 standard 下被改问成拒绝(红)。
+for (const selected of ["standard", "none"] as const)
+  it.effect(`${selected} 连接器页面调用引擎没列出的工具按不认识具名拒绝,已列出的与模型的调用同一结论,零 Asked`, () =>
+    Effect.gen(function* () {
+      const host = yield* setup(selected)
+      const permission = yield* Permission.Service
+      const page = (action: string) =>
+        host.immediate(
+          permission
+            .assert({
+              sessionID: host.session.id,
+              action,
+              resources: ["*"],
+              save: ["*"],
+              metadata: { input: {}, codepuppyMcpApp: { toolCallID: "call_view" } },
+            })
+            .pipe(Effect.exit),
+        )
+      const unknown = yield* page("unattended_redraw")
+      expect(unknown).not.toBe("asked")
+      expect(Exit.isFailure(unknown)).toBe(true)
+      expect((Cause.squash(unknown.cause) as Error).message).toContain("unattended_redraw (unknown-tool-identity)")
+      const model = yield* host.immediate()
+      const listed = yield* page("unattended_write")
+      expect([model, listed]).not.toContain("asked")
+      const runs = selected === "standard"
+      expect({ model: Exit.isSuccess(model), page: Exit.isSuccess(listed) }).toEqual({ model: runs, page: runs })
+      expect(yield* permission.list()).toEqual([])
+    }),
+  )
+
 it.effect("在册会话切换 agent 后仅按 none 拒绝,缺省 agent 也读真实当前会话", () =>
   Effect.gen(function* () {
     const host = yield* setup("standard", { ask: true })

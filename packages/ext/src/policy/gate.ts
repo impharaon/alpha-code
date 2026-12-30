@@ -227,6 +227,7 @@ export async function confirm(deps: GateDeps, decision: GateDecision, call: Gate
  * asserting the subagent tool's permission (core config/plugin/command.ts) — gets that tool's identity-axis decision,
  * as `decide` + `confirm` give a tool call: deny ⇒ denied by name; ask (document or ruleset axis) ⇒ asked with Code
  * Puppy's identity envelope and held against later evaluate hooks; allow ⇒ OpenCode's own evaluation stands.
+ * `isWaived` (#366): the rules a tool call's ask is judged by allow this tool (catalog.ts, the tier's waiver) ⇒ not asked.
  */
 export async function gateWithoutToolCall(
   deps: GateDeps,
@@ -240,6 +241,7 @@ export async function gateWithoutToolCall(
   facts: ToolFacts,
   agent: string,
   profile?: UnattendedProfile,
+  isWaived = false,
 ): Promise<void> {
   const [snapshot, ruleset] = await Promise.all([deps.store.snapshot(), deps.ruleset(event.sessionID, event.agent ?? agent, profile)])
   const effective = effectiveFor(facts, snapshot, ruleset)
@@ -258,7 +260,7 @@ export async function gateWithoutToolCall(
   }
   const canonical = canonicalToolIdentity(facts.identity)
   const askedBy = rulesetIdentityEffect(canonical, ruleset) === "ask" ? "ruleset" : effective.action === "ask" ? "policy" : undefined
-  if (!askedBy) return
+  if (!askedBy || isWaived) return
   const bindingDigest = subjectBindingDigest({ identity: facts.identity, authority: facts.authority, bindingDigest: facts.bindingDigest })
   if (event.metadata)
     Object.assign(event.metadata, {

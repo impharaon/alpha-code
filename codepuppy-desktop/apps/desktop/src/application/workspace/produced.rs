@@ -7,7 +7,7 @@ use codepuppy_contracts::entities::RequestId;
 use codepuppy_preview::is_document;
 use codepuppy_ui::I18nCatalog;
 use codepuppy_workspace::{
-    ChatFound, ChatOutput, ChatReads, ProjectFound, ProjectReads, SavedRun, ToolWrite, TurnFile,
+    ChatFound, ChatOutput, ChatReads, Made, OwedRun, ProjectFound, ProjectReads, SavedRun, ToolWrite, TurnFile,
 };
 use feature_workspace::{ProducedState, TasksView};
 
@@ -41,6 +41,21 @@ impl ProducedFiles {
 
 const PRODUCED: ChatReader<ChatOutput> =
     ChatReader { kept: |own| &mut own.produced.chats, subject: "conversation.files", wanted: Wanted::Files };
+
+/// `task` as its folder lists it, whose files are not all there though it is over.
+fn owed_of(task: &RunActivity) -> Option<OwedRun> {
+    task.owes()?;
+    Some(OwedRun {
+        run: task.job.as_ref()?.as_str().to_owned(),
+        ended_at: task.over_at(),
+        session: task.order.as_ref().and_then(|order| order.session.clone()),
+    })
+}
+
+/// Whether the cloud calls `task` `run`.
+fn is_run(task: &RunActivity, run: &str) -> bool {
+    task.job.as_ref().is_some_and(|job| job.as_str() == run)
+}
 
 impl WorkspaceScope {
     /// Where the file `name` of the task `run`, which the cloud calls `id`, is saved in `project`, as far as somebody looked.
@@ -133,16 +148,17 @@ impl HostCore {
     /// The documents and the tasks a window lists of what was made in the folder of its chat; `None` without one.
     /// Joins what the workspace found with the tasks of the cloud and the clock of the shell.
     pub(super) fn produced_state(&self, state: &WindowState) -> Option<(ProducedState, TasksView)> {
-        let chat = state.chat.as_ref()?;
-        let found = Produced {
-            session: chat.session.as_ref(),
-            wrote: chat.session.as_ref().and_then(|session| self.workspace.produced.chats.of(session)),
-            project: self.workspace.produced.projects.of(&chat.directory),
-            tasks: &self.tasks_in(&chat.directory),
-        };
-        let clock = Clock { now: self.kernel.clock.now_utc(), offset: &|at| self.shell.offset_at(at) };
+        let (chat, ProducedFiles { chats, projects }) = (state.chat.as_ref()?, &self.workspace.produced);
+        let (session, project) = (chat.session.as_ref(), projects.of(&chat.directory));
+        let tasks = self.tasks_in(&chat.directory);
+        let owed: Vec<OwedRun> = tasks.iter().filter_map(owed_of).collect();
         let scope = state.parts.workspace().view.produced_scope;
-        Some(binding::produced(scope, &found, &clock, &I18nCatalog::new(state.summary.locale)))
+        let wrote = session.and_then(|session| chats.of(session));
+        let made = Made::of(session, wrote, (project, &owed), scope == ProducedScope::Chat);
+        let trouble = |run: &str| tasks.iter().filter(|task| is_run(task, run)).find_map(RunActivity::owes);
+        let clock = Clock { now: self.kernel.clock.now_utc(), offset: &|at| self.shell.offset_at(at) };
+        let found = Produced { made, project, trouble: &trouble };
+        Some(binding::produced(scope, found, &clock, &I18nCatalog::new(state.summary.locale)))
     }
 
     /// Has the engine say what the chat `session` wrote. Joins the workspace with the engine and how far the chat is.
@@ -187,8 +203,7 @@ impl HostCore {
     /// with the tasks of the cloud.
     pub(super) fn fetch_run(&mut self, window: WindowId, run: &str) -> Result<(), HostError> {
         let project = self.chat_of(window)?.directory;
-        let is_it = |task: &RunActivity| task.job.as_ref().is_some_and(|job| job.as_str() == run);
-        if let Some(task) = self.tasks_in(&project).into_iter().find(is_it) {
+        if let Some(task) = self.tasks_in(&project).into_iter().find(|task| is_run(task, run)) {
             self.retry_task(window, None, &task.request_id);
         }
         Ok(())

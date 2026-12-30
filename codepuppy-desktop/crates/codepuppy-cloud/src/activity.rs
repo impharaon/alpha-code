@@ -246,7 +246,7 @@ pub fn listed(
     now: UtcTimestamp,
     is_stop_asked: impl Fn(&CloudJobId) -> bool,
 ) -> Vec<(RunActivity, Standing)> {
-    let ended = |run: &RunActivity| run.ended_at.unwrap_or(run.created_at).epoch_millis();
+    let ended = |run: &RunActivity| run.over_at().epoch_millis();
     let tasks = runs.into_iter().filter(|run| run.tool == FirstPartyCloudTool::Dispatch || run.job.is_some());
     let tasks = tasks.map(|mut run| {
         let is_asked = run.job.as_ref().is_some_and(&is_stop_asked);
@@ -281,6 +281,11 @@ impl RunActivity {
             (_, Some(Delivery::Fetching | Delivery::Retrying)) => Standing::Running,
             (RunPhase::Answered | RunPhase::Job(JobPhase::Completed), Some(Delivery::Saved) | None) => Standing::Done,
         }
+    }
+
+    /// When it was over; when it began, where nobody said when that was.
+    pub fn over_at(&self) -> UtcTimestamp {
+        self.ended_at.unwrap_or(self.created_at)
     }
 
     /// Whether the cloud can still be told to stop it.

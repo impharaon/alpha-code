@@ -128,13 +128,36 @@ async function renderPptx(bytes: Uint8Array): Promise<Rendered> {
   }
 }
 
+/** 这么大起的工作簿在 worker 里解析,页面照样能动。 */
+const WORKER_FROM = 1024 * 1024
+/** worker 报错时渲染库自己退回页面里解析;一声不响时它会一直等,表格永远是空的。所以先问一句空的:能用的 worker 立刻就答,与工作簿多大、要解析多久无关。 */
+const SILENT_AFTER = 5_000
+
+function answers(workerUrl: string): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const worker = new Worker(workerUrl, { type: "module" })
+    const limit = setTimeout(() => end(false), SILENT_AFTER)
+    const end = (answered: boolean) => {
+      clearTimeout(limit)
+      worker.terminate()
+      resolve(answered)
+    }
+    worker.onmessage = () => end(true)
+    worker.onerror = () => end(false)
+    worker.postMessage({ type: "parseWorkbook" })
+  }).catch(() => false)
+}
+
 async function renderXlsx(bytes: Uint8Array): Promise<Rendered> {
   const { renderFileViewerSpreadsheet } = await import("@file-viewer/renderer-spreadsheet")
+  // 地址同 pptx 一样要显式给。
+  const workerUrl = new URL("./sheet.worker.js", location.href).href
+  const isUsable = bytes.byteLength < WORKER_FROM || (await answers(workerUrl))
+  if (!isUsable) console.warn("[file-viewer] sheet.worker.js 没有回答,改在页面里解析。")
   // 渲染库建好空表就返回,工作簿此时还没解析;它的截图钩子等到第一屏单元格,解析失败时抛出原因。
   let firstCells: ((signal: AbortSignal) => void | Promise<void>) | undefined
   await renderFileViewerSpreadsheet(bytes.buffer as ArrayBuffer, root, "xlsx", {
-    // 1 MB 起的工作簿在 worker 里解析,地址同 pptx 一样要显式给;起不来时渲染库退回页面里解析,解析完之前页面不动。
-    options: { spreadsheet: { workerUrl: new URL("./sheet.worker.js", location.href).href } },
+    options: { spreadsheet: isUsable ? { workerUrl, workerAutoThreshold: WORKER_FROM } : { worker: false } },
     registerThumbnailAdapter: (adapter) => {
       firstCells = (signal) =>
         adapter?.beforeCapture?.({ width: 0, height: 0, format: "png", quality: 1, fit: "contain", background: "", signal })

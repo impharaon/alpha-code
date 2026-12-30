@@ -28,6 +28,8 @@ describe("真宿主页(构建产物 + 生产 CSP):图表画出来,项目符号�
   let outDir: string
   /** 页面此刻取到的文档,与它向这里要过的每个地址。 */
   let opened: Uint8Array
+  /** 表格的 worker 是一份能装载、却什么都不做的空脚本。 */
+  let isSilent = false
   const asked: string[] = []
   let browser: Browser
   let server: ReturnType<typeof Bun.serve>
@@ -46,6 +48,7 @@ describe("真宿主页(构建产物 + 生产 CSP):图表画出来,项目符号�
         const name = rel.startsWith(`${OFFICE_PREVIEW_PREFIX}/`) ? rel.slice(OFFICE_PREVIEW_PREFIX.length + 1) : ""
         const mime = OFFICE_PREVIEW_ASSETS[name]
         if (!mime) return new Response(null, { status: 403 })
+        if (isSilent && name === "sheet.worker.js") return new Response("", { headers: { ...headers, "Content-Type": mime } })
         return new Response(Bun.file(path.join(outDir, name)), { headers: { ...headers, "Content-Type": mime } })
       },
     })
@@ -102,24 +105,57 @@ describe("真宿主页(构建产物 + 生产 CSP):图表画出来,项目符号�
     }
   }, 60_000)
 
-  test("1 MB 起的工作簿在自己的 worker 里解析,不退回页面里", async () => {
+  /** 打开 1 MB 以上的那份工作簿:页面的结局、画到表面上的字,与渲染库和宿主页说过的「没用成 worker」。 */
+  async function openLarge() {
     opened = await largeWorkbook()
     expect(opened.byteLength).toBeGreaterThan(1024 * 1024)
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
-    // worker 起不来时渲染库照样把表画出来,只在这里说一句。
     const fellBack: string[] = []
     page.on("console", (message) => {
       if (message.text().startsWith("[file-viewer]")) fellBack.push(message.text())
+    })
+    // 单元格只画在画布上,没有对应的元素:记下画过的每个字。
+    await page.addInitScript(() => {
+      const drawn: string[] = ((window as unknown as { drawn: string[] }).drawn = [])
+      const fillText = CanvasRenderingContext2D.prototype.fillText
+      CanvasRenderingContext2D.prototype.fillText = function (text, ...place) {
+        drawn.push(text)
+        return fillText.call(this, text, ...place)
+      }
     })
     asked.length = 0
     try {
       await page.goto(new URL(`${OFFICE_PREVIEW_PREFIX}/host.html?kind=xlsx`, server.url).href)
       const outcome = await page.evaluate(() => (window as unknown as { __codepuppyOfficeSettled: Promise<unknown> }).__codepuppyOfficeSettled)
-      expect(outcome).toEqual({ status: "rendered", subtype: "xlsx", detail: "workbook", charts: "settled", missing: [] })
-      expect(asked).toContain(`${OFFICE_PREVIEW_PREFIX}/sheet.worker.js`)
-      expect(fellBack).toEqual([])
+      // 表格把画推到下一帧。等不到就照样往下走,由下面的比对说出表面上有什么。
+      await page.waitForFunction((cells) => cells.every((cell) => (window as unknown as { drawn: string[] }).drawn.includes(cell)), CELLS, { timeout: 5_000 }).catch(() => {})
+      return { outcome, fellBack, drawn: await page.evaluate(() => (window as unknown as { drawn: string[] }).drawn) }
     } finally {
       await page.close()
+    }
+  }
+  /** 那份工作簿第一张表最前面几格。空表面上一格也没有。 */
+  const CELLS = ["Region", "Sales", "West", "200", "North", "199"]
+  const RENDERED = { status: "rendered", subtype: "xlsx", detail: "workbook", charts: "settled", missing: [] }
+
+  test("1 MB 起的工作簿在自己的 worker 里解析,不退回页面里,单元格画了出来", async () => {
+    const { outcome, fellBack, drawn } = await openLarge()
+    expect(outcome).toEqual(RENDERED)
+    expect(drawn).toEqual(expect.arrayContaining(CELLS))
+    expect(asked).toContain(`${OFFICE_PREVIEW_PREFIX}/sheet.worker.js`)
+    expect(fellBack).toEqual([])
+  }, 60_000)
+
+  test("表格的 worker 一声不响时改在页面里解析,单元格照样画出来,只画一张表", async () => {
+    isSilent = true
+    try {
+      const { outcome, fellBack, drawn } = await openLarge()
+      expect(outcome).toEqual(RENDERED)
+      expect(drawn).toEqual(expect.arrayContaining(CELLS))
+      expect(asked.filter((address) => address === `${OFFICE_PREVIEW_PREFIX}/sheet.worker.js`)).toHaveLength(1)
+      expect(fellBack).toEqual(["[file-viewer] sheet.worker.js 没有回答,改在页面里解析。"])
+    } finally {
+      isSilent = false
     }
   }, 60_000)
 })

@@ -104,7 +104,7 @@ impl PromptReconcilePort for Asked {
     fn probe_admitted(&self, _: &SessionId, id: &MessageId) -> ReconcileOutcome {
         match self.finds(id) {
             QueuedProbe::StillQueued | QueuedProbe::Delivered => ReconcileOutcome::Accepted,
-            QueuedProbe::Absent => ReconcileOutcome::Absent,
+            QueuedProbe::Absent | QueuedProbe::NoChat => ReconcileOutcome::Absent,
             QueuedProbe::StillUnknown => ReconcileOutcome::StillUnknown,
         }
     }

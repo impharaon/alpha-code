@@ -403,6 +403,8 @@ fn an_unanswered_prompt_is_ambiguous_and_only_ever_looked_up() {
     }
 }
 
+/// That the engine has no such chat is told apart from a chat without the message: what an earlier run was to begin with
+/// that message never began then.
 #[test]
 fn probe_queued_distinguishes_inbox_item_from_delivered_message_and_absent() {
     use codepuppy_session::QueuedProbe;
@@ -417,10 +419,14 @@ fn probe_queued_distinguishes_inbox_item_from_delivered_message_and_absent() {
         "GET /api/session/ses_1/inbox" => ok(json!([
             { "id": "msg_queued", "sessionID": "ses_1", "payload": { "text": "waiting" } }
         ])),
+        "GET /api/session/ses_none/message/msg_absent" => error(404, "SessionNotFoundError"),
         _ => error(404, "NotFound"),
     });
     let engine = external(&server);
     let ses = SessionId::new("ses_1").unwrap();
+    let (none, absent) = (SessionId::new("ses_none").unwrap(), MessageId::new("msg_absent").unwrap());
+    assert_eq!(engine.probe_queued(&none, &absent), QueuedProbe::NoChat);
+    assert_eq!(engine.probe_admitted(&none, &absent), ReconcileOutcome::Absent);
     assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_delivered").unwrap()), QueuedProbe::Delivered);
     assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_queued").unwrap()), QueuedProbe::StillQueued);
     assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_absent").unwrap()), QueuedProbe::Absent);

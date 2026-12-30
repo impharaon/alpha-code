@@ -508,6 +508,7 @@ impl HostCore {
             self.conversation.session.apply(seen).ok();
         }
         self.tell_of_returned();
+        self.follow_never_begun();
         if self.may_begin().is_err() || !is_known {
             return;
         }
@@ -647,6 +648,7 @@ impl HostCore {
                     let out = ports.map_or(QueuedProbe::StillUnknown, |p| probe_outgoing(p.as_ref(), &asked));
                     let rev = self.conversation.snapshot().engines.is_revoked(g);
                     self.conversation.session.settle_outgoing_ask(id, g, out, rev, now_ms);
+                    self.follow_never_begun();
                     return true;
                 };
                 let (i1, i2) = (id.clone(), id.clone());

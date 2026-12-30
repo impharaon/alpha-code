@@ -426,9 +426,7 @@ impl SessionService {
 
     /// Nobody goes on with `writing` for now: it is of a window that is closed.
     pub(crate) fn leave_writing(&mut self, writing: CommentWriting) {
-        let free = (0..=u64::MAX).rev().map(WindowId::new).find(|window| !self.closed.contains(window));
-        let Some(window) = free else { return };
-        self.closed.insert(window);
+        let Some(window) = self.a_closed_window() else { return };
         let draft = DraftKey { window, ..writing.draft };
         self.snapshot.writing.insert(window, CommentWriting { draft, ..writing });
     }

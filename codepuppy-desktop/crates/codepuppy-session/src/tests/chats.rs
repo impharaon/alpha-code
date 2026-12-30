@@ -11,7 +11,7 @@ use crate::timeline::{
     AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageFacts,
     MessageRole, PartPayload, TextPart,
 };
-use crate::{ChatListing, Command, DraftKey, ListedChat, QueuedPrompt};
+use crate::{AttachmentRef, ChatListing, Command, DraftKey, ListedChat, QueuedPrompt};
 
 fn titles(sessions: &SessionService, directory: &CanonicalDirectory, query: &str) -> Vec<String> {
     sessions.snapshot().chats_in(directory, query).into_iter().map(|chat| chat.title.unwrap_or_default()).collect()
@@ -103,6 +103,24 @@ fn a_chat_that_was_just_started_is_listed_and_one_nothing_is_known_of_is_not() {
     // A chat only the engine knows, until its history is read.
     sessions.apply(Command::ChatOpened { session: session("ses_old"), directory: dir() }).unwrap();
     assert_eq!(titles(&sessions, &dir(), ""), ["你好"]);
+}
+
+/// A file begins a chat without a word of the user: nothing gives it a name yet, and it is in the list all the same. Red
+/// before: it was in none until an engine named it, and no engine may have it.
+#[test]
+fn a_chat_that_was_started_with_a_file_alone_is_listed_without_a_name() {
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let new: DraftKey = key(1, None);
+    let file = AttachmentRef { mime: "image/png".into(), url: "file:///a.png".into(), filename: Some("a.png".into()) };
+    sessions.apply(Command::AttachToDraft { key: new.clone(), attachment: file, content: None }).unwrap();
+    let prepared = sessions.prepare_prompt_submission(&new, dir(), PromptOrigin::Composer, &ids).unwrap();
+    let started = prepared.submission().session_id.clone().unwrap();
+    sessions.begin_prompt_submission(prepared);
+    let listed = sessions.snapshot().chats_in(&dir(), "");
+    assert_eq!(
+        listed.iter().map(|chat| (&chat.session, chat.title.as_deref())).collect::<Vec<_>>(),
+        [(&started, None)]
+    );
 }
 
 pub(super) fn kept(id: &str, title: Option<&str>, updated_ms: u64, directory: &CanonicalDirectory) -> ListedChat {

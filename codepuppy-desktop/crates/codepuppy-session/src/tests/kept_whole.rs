@@ -152,6 +152,17 @@ fn of_every_kind() -> UnsentTexts {
     assert!(sessions.edit_message(&edited, &mid("msg_said"), |path| format!("file:///{path}")).is_some());
     does(&mut sessions, Command::CheckpointAnswered { session: session("ses_edited"), result: Ok(()) });
 
+    // No engine has named the chat of this comment: the message that was to begin it was removed when the user had left it.
+    let slot = key(4, None);
+    writes(&mut sessions, &slot, "to begin with");
+    let choice = (None, None, true);
+    let id = sessions.prepare_outgoing_submission(&slot, choice, dir(), PromptDelivery::Queue, &ids, &[]).unwrap();
+    let begun = DraftKey { session: sessions.leave_unsent_outgoing(&id), ..slot };
+    assert!(sessions.set_outgoing_wish(&id, OutgoingWish::Drop));
+    sessions.finish_outgoing_drop(&id);
+    sessions.begin_comment(begun.clone(), line(3), None);
+    sessions.type_comment(begun.window, String::from("where nobody looks"));
+
     // The window of one was closed.
     let left = key(3, Some("ses_left"));
     writes(&mut sessions, &left, "left");
@@ -242,7 +253,7 @@ fn what_is_of_no_message_is_there_for_every_account() {
         json!({ "drafts": drafts, "writing": document["writing"] })
     };
     let had = of_none(read(&texts));
-    assert_eq!((had["drafts"].as_object().unwrap().len(), had["writing"].as_array().unwrap().len()), (5, 2));
+    assert_eq!((had["drafts"].as_object().unwrap().len(), had["writing"].as_array().unwrap().len()), (5, 3));
     for is_known_first in [false, true] {
         let mut found = Vec::new();
         let sessions = next_run(&texts, "b", is_known_first);

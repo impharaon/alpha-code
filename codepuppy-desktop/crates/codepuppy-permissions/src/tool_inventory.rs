@@ -178,23 +178,33 @@ const LOOKUPS: [&str; 6] = [
     "cloud_status",
 ];
 
+/// What the tiers that do not run by themselves make of a tool the user chose nothing for. The other two let it through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ByTier {
+    Asked,
+    /// It is asked for where every action is, and refused in read-only.
+    RefusedInReadOnly,
+}
+
 impl InventoryTool {
-    /// Whether the tier of a chat decides if this tool asks: the user chose nothing for it, and the tiers that run by
-    /// themselves let through what its kind asks for (`waived` in `packages/ext/src/policy/catalog.ts`).
-    pub fn asks_by_tier(&self) -> bool {
+    /// What the tier of a chat decides about this tool, `None` where that is the same in each of them: the user chose
+    /// nothing for it, and the tiers that run by themselves let through what its kind asks for (`waived` in
+    /// `packages/ext/src/policy/catalog.ts`).
+    pub fn by_tier(&self) -> Option<ByTier> {
         let EffectiveToolRule { state, reason } = &self.effective;
         let is_by_default = *state == ToolPolicyState::Ask && matches!(reason, ToolRuleReason::Default { .. });
         let name = self.identity.name.as_str();
-        let is_the_same_in_all = match self.identity.source {
-            ToolOrigin::Plugin => INSTALLS.contains(&name) || LOOKUPS.contains(&name),
-            // Only our own driver is taken at its word that it just looks at the screen.
-            ToolOrigin::Mcp => {
-                let is_ours = matches!(self.authority, ToolAuthority::CodepuppyBundled { .. });
-                is_ours && self.identity.origin == COMPUTER_USE && self.annotations.read_only_hint == Some(true)
+        let is_ours = matches!(self.authority, ToolAuthority::CodepuppyBundled { .. });
+        let decides = match self.identity.source {
+            ToolOrigin::Plugin if INSTALLS.contains(&name) || LOOKUPS.contains(&name) => None,
+            // Only our own driver is taken at its word that it just looks at the screen. Whatever else it does is refused in
+            // read-only (the rules of that tier in `packages/ext/host/main/codepuppy-config-injection.ts`).
+            ToolOrigin::Mcp if is_ours && self.identity.origin == COMPUTER_USE => {
+                (self.annotations.read_only_hint != Some(true)).then_some(ByTier::RefusedInReadOnly)
             }
-            _ => false,
+            _ => Some(ByTier::Asked),
         };
-        is_by_default && !is_the_same_in_all
+        decides.filter(|_| is_by_default)
     }
 }
 
@@ -599,7 +609,8 @@ mod tests {
     }
 
     /// The page says of a tool in which tiers it does not ask. Of an install, which asks in each of them, and of a look
-    /// at something, which asks in none, that would be wrong.
+    /// at something, which asks in none, that would be wrong. What our own driver does to the computer is not asked for in
+    /// read-only but refused. Red before: the page promised a question there that never comes.
     #[test]
     fn a_tier_decides_whether_a_tool_asks_but_not_of_an_install_nor_of_a_look() {
         let by_tier = |(source, origin, name): (&str, &str, &str), is_ours: bool, reads: bool| {
@@ -612,19 +623,24 @@ mod tests {
                 tool["effective"]["reason"] = json!({ "kind": "default", "class": "plugin" });
                 tool["annotations"]["readOnlyHint"] = json!(reads);
             });
-            inventory.unwrap().services[0].tools[0].asks_by_tier()
+            inventory.unwrap().services[0].tools[0].by_tier()
         };
         for name in INSTALLS.iter().chain(&LOOKUPS) {
-            assert!(!by_tier(("plugin", "", name), true, false), "{name}");
+            assert_eq!(by_tier(("plugin", "", name), true, false), None, "{name}");
         }
         let (click, look) = (("mcp", COMPUTER_USE, "click"), ("mcp", COMPUTER_USE, "list_windows"));
-        assert!(by_tier(click, true, false) && !by_tier(look, true, true));
-        assert!(by_tier(look, false, true), "another server by that name is one like any other");
-        assert!(
-            by_tier(("mcp", "notes", "read"), false, true)
-                && by_tier(("plugin", "", "codepuppy_document"), true, false)
-        );
-        assert!(!answer(|_| {}).unwrap().services[0].tools[0].asks_by_tier(), "one that has changed asks everywhere");
+        assert_eq!((by_tier(click, true, false), by_tier(look, true, true)), (Some(ByTier::RefusedInReadOnly), None));
+        for (tool, is_ours, reads) in [
+            // Another server by that name is one like any other.
+            (click, false, false),
+            (look, false, true),
+            (("mcp", "notes", "read"), false, true),
+            (("plugin", "", "codepuppy_document"), true, false),
+        ] {
+            assert_eq!(by_tier(tool, is_ours, reads), Some(ByTier::Asked), "{tool:?}");
+        }
+        let changed = answer(|_| {}).unwrap().services[0].tools[0].by_tier();
+        assert_eq!(changed, None, "one that has changed asks everywhere");
 
         // The names are those of the extension, all of them.
         let hub = include_str!("../../../../packages/ext/src/hub-tools.ts");
@@ -641,6 +657,12 @@ mod tests {
         assert!(cloud.contains(&format!("CLOUD_READ_ONLY_TOOLS = [\"{}\", \"{}\"] as const", LOOKUPS[4], LOOKUPS[5])));
         let driver = include_str!("../../../../packages/ext/host/shared/computer-use-service.ts");
         assert!(driver.contains("if (spec.class === \"observe\") return { readOnlyHint: true,"));
+        assert!(driver.contains(&format!("COMPUTER_USE_MCP_NAME = \"{COMPUTER_USE}\"")));
+        // And the tier that refuses is that one alone.
+        let tiers = include_str!("../../../../packages/ext/host/main/codepuppy-config-injection.ts");
+        let refused = "[`mcp:${COMPUTER_USE_MCP_NAME}:*`, \"deny\"],";
+        let read_only = tiers.split_once("[READONLY_AGENT]: {").unwrap().1.split_once("...readOnlyAllow,").unwrap().0;
+        assert!(read_only.contains(refused) && tiers.matches("${COMPUTER_USE_MCP_NAME}").count() == 1);
     }
 
     #[test]

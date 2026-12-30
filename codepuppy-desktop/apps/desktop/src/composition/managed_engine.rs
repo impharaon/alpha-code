@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -394,10 +394,7 @@ impl CredentialPipe for CredentialsOf<'_> {
     }
 
     fn rest(&self, time: Duration) {
-        let until = Instant::now() + time;
-        while !self.engine.is_gone() && Instant::now() < until {
-            thread::sleep(CANCEL_POLL);
-        }
+        self.engine.rest(time);
     }
 }
 
@@ -443,7 +440,9 @@ struct KnownEngine {
     told: Mutex<Option<EngineHeartbeat>>,
     /// The user's own endpoints as they were before it started, which is when it reads them.
     endpoints: FileMark,
-    gone: AtomicBool,
+    gone: Mutex<bool>,
+    /// It runs by now, or it is gone.
+    moved: Condvar,
     /// Held while what ran for it is put away.
     put_away: Mutex<()>,
 }
@@ -496,7 +495,27 @@ impl KnownEngine {
     }
 
     fn is_gone(&self) -> bool {
-        self.gone.load(Ordering::SeqCst)
+        *lock(&self.gone)
+    }
+
+    /// From here on nobody waits for it any more.
+    fn goes(&self) {
+        *lock(&self.gone) = true;
+        self.moved.notify_all();
+    }
+
+    /// It runs from here on, for whoever waited for that.
+    fn runs(&self, process: ManagedEngineProcess, connection: EngineConnectionHandle) {
+        self.running.set((process, connection)).ok();
+        // Whoever looked before this waits by now.
+        drop(lock(&self.gone));
+        self.moved.notify_all();
+    }
+
+    /// For whoever tries something with it once more after a while: `time`, or until it is gone.
+    fn rest(&self, time: Duration) {
+        let rested = self.moved.wait_timeout_while(lock(&self.gone), time, |is_gone| !*is_gone);
+        drop(rested.unwrap_or_else(PoisonError::into_inner));
     }
 
     /// Whether `beat` says of the published list it goes by, or of the plugins it would not run, what the host does not
@@ -537,9 +556,8 @@ impl KnownEngine {
 
     /// A stream to it. Its connectors start as it does, and one may be ready before it is known to run.
     fn open_stream(&self) -> Option<Arc<dyn LinePipe>> {
-        while self.running.get().is_none() && !self.is_gone() {
-            thread::sleep(Duration::from_millis(20));
-        }
+        let is_neither = |is_gone: &mut bool| !*is_gone && self.running.get().is_none();
+        drop(self.moved.wait_while(lock(&self.gone), is_neither).unwrap_or_else(PoisonError::into_inner));
         let (process, _) = self.running.get()?;
         Some(Arc::new(process.open_stream().ok()?))
     }
@@ -925,7 +943,7 @@ impl EngineDesk {
         let ending = self.ending.add(move || known.put_away(until));
         lock(&self.engines).remove(&engine.generation);
         self.changes.ended(engine.generation);
-        engine.gone.store(true, Ordering::SeqCst);
+        engine.goes();
         engine.vouch();
         self.waits_no_more(engine);
         self.ending.tell(&ending)
@@ -1883,7 +1901,8 @@ impl ManagedEngineActivator {
             running: OnceLock::new(),
             told: Mutex::default(),
             endpoints: FileMark::of(self.layout.path(LayoutKey::CustomProviders)),
-            gone: AtomicBool::new(false),
+            gone: Mutex::default(),
+            moved: Condvar::new(),
             put_away: Mutex::default(),
         };
         let spec = ManagedEngineSpec {
@@ -2316,7 +2335,7 @@ impl ManagedEngineActivator {
                 let _ = self.desk.forget(&known, Instant::now());
             })?;
         // From here on the host answers for its sessions, and its extension may ask about them.
-        known.running.set((process.clone(), connection.clone())).ok();
+        known.runs(process.clone(), connection.clone());
         if let Some(documents) = &known.documents {
             let process = process.clone();
             documents.speak_by(Box::new(move |notice| drop(process.notify(&HostNotice::Document(notice)))));
@@ -2665,7 +2684,8 @@ pub(crate) mod tests {
             running: OnceLock::new(),
             told: Mutex::default(),
             endpoints: FileMark::of(Path::new("")),
-            gone: AtomicBool::new(false),
+            gone: Mutex::default(),
+            moved: Condvar::new(),
             put_away: Mutex::default(),
         }
     }
@@ -2853,11 +2873,12 @@ pub(crate) mod tests {
                 what => sh(&format!("cat > \"$1\" <<'EOF'\n{what}\nEOF"), &at),
             }
         };
-        let seen = || {
+        let reads = |what: &str| {
             use codepuppy_engine::projection::EngineConfigStore;
             let Ok(RawReadOutcome::Bytes(bytes)) = activator.user_config.read_last_good() else { panic!("written") };
-            String::from_utf8(bytes).unwrap().contains(&skills)
+            String::from_utf8(bytes).unwrap().contains(what)
         };
+        let seen = || reads(&skills);
         published(&list.to_string());
         let whole = (activator.hand_over_configuration(Map::new()), seen());
         published("");
@@ -2874,15 +2895,13 @@ pub(crate) mod tests {
 
         // Red where a change of the packages hands over the file of the user too, before the host knows whose the names of
         // the connectors in it are.
-        let named =
-            |name: &str| std::fs::read_to_string(activator.user_config.last_good_path()).unwrap().contains(name);
         published(&list.to_string());
         let written = r#"{ "mcp": { "servers": { "written-since": { "url": "https://mcp.example.test" } } } }"#;
         sh(&format!("cat > \"$1\" <<'EOF'\n{written}\nEOF"), activator.layout.path(LayoutKey::Config));
         activator.load_packages(Map::new(), false);
-        assert_eq!((seen(), named("written-since")), (true, false));
+        assert_eq!((seen(), reads("written-since")), (true, false));
         assert!(activator.user_config.is_written_since(), "the next message is answered by an engine that reads it");
-        assert_eq!((activator.hand_over_configuration(Map::new()), named("written-since")), (HandOver::Changed, true));
+        assert_eq!((activator.hand_over_configuration(Map::new()), reads("written-since")), (HandOver::Changed, true));
     }
 
     /// AC-09: the engine hears of all the folders of one request in one revision, or of none.

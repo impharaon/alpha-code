@@ -4,7 +4,8 @@
 //! handed back when that is over.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{EngineGeneration, MessageId, SessionId};
 use codepuppy_session::ReconcileOutcome;
@@ -14,6 +15,29 @@ use crate::life::Need;
 /// How long a turn waits at most for what holds an engine that takes work and runs no turn. A read is over by then. A task
 /// of a connector or the slides may go on for minutes, and the turn begins beside them.
 const HOLD_WAIT: Duration = Duration::from_secs(3);
+
+/// Before the next engine is asked for, where the one there was takes nothing new.
+const NEXT_ENGINE: Duration = Duration::from_millis(10);
+
+/// Has one turn of the user begin on the engine that takes it, for a thread that may wait. `begins` has it begin on the one
+/// there is, or comes to `None` where that takes nothing new by now, which was left as it was. Then the next one is asked
+/// for: no later than `within`, and not for a turn that `moves` to the next engine by itself. `None` where none took it, or
+/// none could be asked.
+pub fn begins_on_the_next<T, E>(
+    within: Duration,
+    moves: impl Fn() -> bool,
+    mut begins: impl FnMut() -> Result<Option<T>, E>,
+) -> Option<T> {
+    let until = Instant::now() + within;
+    while Instant::now() < until && !moves() {
+        let begun = begins().ok()?;
+        if begun.is_some() {
+            return begun;
+        }
+        thread::sleep(NEXT_ENGINE);
+    }
+    None
+}
 
 /// The turns that keep an engine now, one of each session.
 pub struct RunningTurns<H>(BTreeMap<SessionId, RunningTurn<H>>);
@@ -117,6 +141,8 @@ impl<H> RunningTurns<H> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     const FIRST: EngineGeneration = EngineGeneration::new(1);
@@ -128,6 +154,26 @@ mod tests {
 
     fn sent(id: &str) -> MessageId {
         MessageId::new(id).unwrap()
+    }
+
+    /// Red where the turn is given up with the engine that takes nothing new, or is begun once more after it was: what the
+    /// user asked for would not happen, or happen twice.
+    #[test]
+    fn a_turn_begins_once_and_on_the_next_engine_where_the_one_before_takes_nothing_new() {
+        let asked = Cell::new(0);
+        let asks = |is_there: bool, takes: u32| {
+            asked.set(asked.get() + 1);
+            if is_there { Ok((asked.get() == takes).then_some("begun")) } else { Err(()) }
+        };
+        let long = Duration::from_secs(60);
+        assert_eq!((begins_on_the_next(long, || false, || asks(true, 3)), asked.take()), (Some("begun"), 3));
+        assert_eq!(
+            (begins_on_the_next(long, || asked.get() == 2, || asks(true, 9)), asked.take()),
+            (None, 2),
+            "it moves"
+        );
+        assert_eq!((begins_on_the_next(long, || false, || asks(false, 1)), asked.take()), (None, 1), "there is none");
+        assert_eq!((begins_on_the_next(Duration::ZERO, || false, || asks(true, 1)), asked.take()), (None, 0));
     }
 
     /// Red where any end counts: an engine that was replaced would end the turn that runs on the one after it, and nothing

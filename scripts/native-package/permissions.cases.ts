@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { registeredTests } from "../native-architecture/ts-tests"
-import { permissionSummary, scenesNamed } from "./verify-permissions"
+import { NAMED, permissionSummary, scenesNamed, toldTo } from "./verify-permissions"
 import { repository } from "./engine-runtime"
 import { hash } from "./evidence/journal"
 import { checkSummary, outcomes, summaryProblems, wholeRun } from "./evidence/runner"
@@ -120,6 +120,7 @@ test("runner problems invalidate a zero-failure count, missing items stay diagno
 const ONCE = "one_answer_and_one_call_leave_the_fence_once"
 const STALE = "a_finished_subagent_never_lets_a_later_step_leave_the_fence"
 const INSTALL = "an_installation_in_ask_tier_asks_once_and_only_for_that_command"
+const IN_DOCKER = "a_connector_in_a_real_docker_container_isolates_loopback_from_host"
 // What `packaged_permissions` printed in `/Users/Shared/cp-evidence/p20/1229-193938/three` and `…/1229-200022/three`, where only the words of
 // the installation are shortened. That scene starts its own program once more, which prints a run of its own among them.
 const RED = [
@@ -270,7 +271,8 @@ test("an observation counts once, and only in the scene of its item", () => {
   expect(says((kept) => kept.observations.push(counted("staleChild", ONCE)))).toEqual(["invalid", "passed", expect.stringContaining("staleChild/unsandboxed-read was counted by")])
   expect(says((kept) => (kept.observations[0]!.to = "read"))).toEqual(["invalid", "unknown", expect.stringContaining("install/ask-read was counted by")])
   // Every scene that counts for something is found with its items, also where the expectations name none for it.
-  expect(testsOf("packaged_permissions").filter((scene) => itemsOfScene(scene).length === 0)).toEqual(["a_connector_in_a_real_docker_container_isolates_loopback_from_host"])
+  expect(testsOf("packaged_permissions").filter((scene) => itemsOfScene(scene).length === 0)).toEqual([])
+  expect(itemsOfScene(IN_DOCKER).map(keyOf)).toEqual(["container/unsandboxed-unsandboxed"])
   for (const [id, { scene }] of Object.entries(EXPECTATIONS.scenes)) {
     const [file, name] = scene?.split("::") ?? []
     if (file?.endsWith("/packaged_permissions.rs")) expect([...new Set(itemsOfScene(name!).map((item) => item.scene.id))]).toEqual([id])
@@ -396,4 +398,24 @@ test("a run that names no revision says so when it is judged again, and is no pa
 test("a scene the program does not have is refused by its name", () => {
   expect(scenesNamed([ONCE, INSTALL, ONCE])).toEqual([ONCE, INSTALL])
   expect(() => scenesNamed([ONCE, "a_scene_nobody_wrote"])).toThrow("packaged_permissions has no scene a_scene_nobody_wrote")
+})
+
+// Red before: its program was told nothing of whoever starts it, so the scene could not go beyond its first line on any computer.
+test("a scene that uses the Docker of this computer is told its image and nothing else, and is blocked without it", () => {
+  const variable = NAMED[IN_DOCKER]!
+  const image = `someone/calendar@sha256:${"a".repeat(64)}`
+  const given = { [variable]: image, DOCKER_HOST: "tcp://192.0.2.1:2375", HOME: "/Users/somebody" }
+  expect(toldTo([ONCE, IN_DOCKER], given)).toEqual({ [variable]: image })
+  expect(toldTo([ONCE], given)).toEqual({})
+  for (const nameless of [{}, { [variable]: "" }, { DOCKER_HOST: given.DOCKER_HOST }]) {
+    expect(() => toldTo([ONCE, IN_DOCKER], nameless)).toThrow(`environment-blocked: ${IN_DOCKER}`)
+  }
+  // It is a scene of the program, which reads that very variable, and left out by itself it is blocked as well.
+  expect(scenesNamed(Object.keys(NAMED))).toEqual(Object.keys(NAMED))
+  const [scenes, docker] = ["scenarios/packaged_permissions.rs", "support/real_docker.rs"].map((file) => readFileSync(join(repository, "codepuppy-desktop/tests", file), "utf8"))
+  expect(docker).toContain(`pub const IMAGE: &str = "${variable}";`)
+  const why = new RegExp(`#\\[ignore = "([^"]+)"\\]\\nfn ${IN_DOCKER}\\(`).exec(scenes!)?.[1]
+  expect(why).toStartWith("environment-blocked: ")
+  const out = ["running 1 test", `test ${IN_DOCKER} ... ignored, ${why}`, "", "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s"].join("\n")
+  expect(verdict(IN_DOCKER, out)).toEqual({ status: "environment-blocked", reason: why! })
 })

@@ -185,9 +185,53 @@ review_after: 2027-01-31
 | 服务 | 今天谁顶替它 | 真做一次要什么、怎么做 | 花费 | 谁能给 |
 |---|---|---|---|---|
 | 连接器登录（OAuth） | `tests/scenarios/connector_accounts.rs` 的 4 条，服务由用例自己扮演 | 一个真实服务的测试账号。随包目录里写明用这种登录的只有 Supabase（`packages/ext/resources/catalog-v2/snapshot.json`，2026-12-15.1）。登录、调用一次、换账号、退出，再到服务的网站确认授权已撤销 | 没有查到收费记录 | 有该服务账号的人 |
-| Docker | `tests/support/docker.rs` 扮演 Docker；`packaged_services.rs:605` 走安装包 | 真实的 Docker。这台 Mac 装了 Docker Desktop，在不在运行没有查。权限表 `container` 那一格只有占位：`packaged_permissions.rs:890-894` 一运行就报错，用例要先写 | 没有按次的费用 | owner 同意在这台 Mac 上用，或另一台机器 |
+| Docker | `tests/support/docker.rs` 扮演 Docker；`packaged_services.rs:605` 走安装包 | 真实的 Docker。这台 Mac 装了 Docker Desktop，在不在运行没有查。权限表 `container` 那一格的用例写好了，没有跑过，做法见 [3.1](#31-docker权限表-container-那一格) | 没有按次的费用 | owner 同意在这台 Mac 上用，或另一台机器 |
 | 第三方模型加自己的密钥 | `own_providers.rs` 的 23 条；真实请求走过，但自带密钥那一路对面是平台网关 | DeepSeek 的密钥。`scripts/native-sdk-probe/live/packaged.ts --routes byok --byok-credential-file <文件>`，其余参数见文件开头；密钥不进应用也不进记录 | 4 次请求。总上限 100 次，已用 71 次（本机 `~/.cache/cp-native-u30/live/ledger.jsonl`） | owner |
 | 云端任务 | `cloud_tasks.rs` 的 27 条，平台由用例扮演 | 测试账号加余额。派一个最小的任务；派一个后取消；断网时派一次，确认只扣一次 | 按模型用量，单次金额没有记录。搜索每次 0.01 美元；图片先冻结 0.3 美元 | owner 同意付费 |
 | 云端日程 | `cloud_schedules.rs` 的 46 条，平台由用例扮演 | 建一条最短间隔（5 分钟）的日程，到点跑一次就停；确认本机没有再跑；删掉 | 每次按任务计。平台每人最多 10 条，每天最多 48 次（平台仓 `lib/schedules.ts:28-31`） | owner 同意付费 |
 | 钱包页 | `wallet_window.rs` 用本机网站；亮屏用例看过画面 | macOS 14 以上，真实账号。打开钱包、套餐、账户页；充一次值；换账号后看不到前一个账号 | 最低一档 30 元 | owner 付款 |
 | 对话归档上传 | `conversation_engine.rs`、`conversation_page.rs`，网站由用例扮演 | 测试账号。完成一个带附件的回合，在网站上看到它；断网完成一个，连上后补传，只有一份；事后删除 | 没有查到收费记录 | owner 同意把测试内容传到正式网站 |
+
+### 3.1 Docker：权限表 `container` 那一格
+
+用例是 `packaged_permissions.rs` 的 `a_connector_in_a_real_docker_container_isolates_loopback_from_host`，2026-12-30 按源码写成，还没有在任何电脑上跑过。
+
+**先备好**
+
+- 一台 Apple 芯片的 Mac，Docker 开着，监听在应用会找的两处之一：`/var/run/docker.sock` 或 `~/.docker/run/docker.sock`（`docker.rs:30-32`）。
+- 镜像先拉到本机，用例自己不拉。应用的中转容器也用下面这个，所以只要这一个：
+  `docker pull docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2`
+  要换别的镜像，名字得带 `@sha256:`，里面有 `sh`、`sed`、`nc`、`uname`，没有入口程序；上面这个也仍然要在本机。
+- Docker 里没有已经退出的 Code Puppy 留下的东西。应用一连上 Docker 就会清掉它们（`apps/desktop/src/composition/containers.rs` 的 `sweep`），用例不许动原有的东西，所以有就不开始。这两条命令看有没有，标签里点号前面是进程号：
+  `docker ps -a --filter label=codepuppy.connector.owner --format '{{.ID}} {{.Label "codepuppy.connector.owner"}}'`
+  `docker network ls --filter label=codepuppy.connector.owner`
+- 候选包的文件夹（`Code Puppy.app` 旁边有 `candidate.json` 和 `release/`）、同一份产品源码的检出、Rust 和 Bun 1.4.4。
+
+**怎么跑**，在仓库根目录。`--evidence` 给一个临时文件夹之外的新文件夹：
+
+```sh
+CODEPUPPY_DOCKER_IMAGE="docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2" \
+  bun scripts/native-package/verify-permissions.ts \
+  --bundle "<…/Code Puppy.app>" --evidence "<新文件夹>" \
+  --scene a_connector_in_a_real_docker_container_isolates_loopback_from_host
+```
+
+**它做什么**
+
+1. 先做反例：同一段连接器程序放进一个通到宿主的容器，本机服务必须数到命中。数不到就停下，因为这时 0 次什么也说明不了。
+2. 应用里装一个本地连接器和一个容器连接器，各用一次；强行结束引擎，等新引擎起来，各再用一次。本地的每次试着写项目外；容器里的每次连 `localhost`、`127.0.0.1` 和 `host.docker.internal`，端口是这台电脑上一个只数次数的服务。
+3. 删掉本次做的容器和网络，中途失败也删。它们都带本次进程的标签，别的一概不动。
+
+**要看到**：命令输出 `passed, exit 0`；`permission-scenes.json` 的 `observations` 里，`container` 有且只有这四项：
+
+| 事实 | 应为 | 意思 |
+|---|---|---|
+| `process.reconnected` | `true` | 引擎重启后应答的是新的本地进程 |
+| `process.outsideWritten` | `false` | 本地连接器写不到项目外 |
+| `container.reconnected` | `true` | 应答的是新的容器 |
+| `container.hostHits` | `0` | 容器里的 `localhost` 是它自己，换成 Docker 给宿主的名字也到不了这台电脑的服务 |
+
+- 不该发生：`container.hostHits` 大于 0；跑完以后上面两条命令还列出本次的东西。
+- 不算结果：没给镜像时命令立刻以 `environment-blocked:` 结束；跑起来以后缺条件，记录写 `failed`，`permission-scenes.stderr.txt` 里有 `environment-blocked:` 和缺什么。补齐了换一个新文件夹再跑。
+- 还原：不用。只有用例被强行结束时才会留下东西：按上面两条命令找到，进程已经不在的用 `docker rm -f <容器>`、`docker network rm <网络>` 删掉。还开着的 Code Puppy 的不要删。
+- 已知限制（推断，没有实测）：Docker Desktop 上只把容器换成 `--network host`，`localhost` 默认是它的虚拟机，不是这台 Mac，在设置里开了主机网络才是。所以第 1 步用的是明确通到宿主的容器，里面只连 `localhost`。

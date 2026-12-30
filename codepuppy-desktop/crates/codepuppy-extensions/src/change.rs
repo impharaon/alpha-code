@@ -256,6 +256,11 @@ impl Turns {
         self.turned.clear();
     }
 
+    /// Of those no engine was told of it has to hear of the ones that are `news` alone.
+    pub fn only(&mut self, news: &[ConnectorTurn]) {
+        self.turned.retain(|turn| news.contains(turn));
+    }
+
     /// `left` were not followed everywhere: they are kept until [`Self::again`].
     pub fn left(&mut self, left: Vec<ConnectorTurn>) {
         self.left.extend(left);

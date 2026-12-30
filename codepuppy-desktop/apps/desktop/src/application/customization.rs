@@ -48,8 +48,8 @@ use feature_customization::{
 };
 
 use super::extensions_host::{
-    AskedSkill, ConnectorRuntime, ConnectorTurn, ConnectorWord, CustomizationServices, ExtensionsLook, InstallEnd,
-    InstallStep, PackageFetch, ShownFile,
+    AskedSkill, ConnectorRuntime, ConnectorTurn, ConnectorWord, CustomizationServices, ExtensionsLook, ForeignEntry,
+    InstallEnd, InstallStep, PackageFetch, ShownFile,
 };
 use super::local_import::read_import;
 use super::receipts::{nothing, told};
@@ -114,6 +114,11 @@ pub(super) struct ExtensionsScope {
     is_name_free: Arc<AtomicBool>,
     /// The newer versions of what this app came with waited for the engines and may come now, while no lane took them.
     updates_due: bool,
+    /// The key store of the system is to be asked for what is sealed of the packages that are on, while it is asked
+    /// already or no lane took that.
+    opens_due: bool,
+    /// It is asked, and has not answered yet.
+    is_opening: bool,
     /// How often a window pressed for something that is answered later.
     presses: u64,
     /// Where Claude Code and Codex setups and environment variables are read from.
@@ -331,6 +336,8 @@ struct Press {
 pub(super) enum ExtensionsEffect {
     /// Show the ledger as it is: a change of it did not say how it ended.
     LookAgain,
+    /// Something of what is on is sealed, and the key store of the system has yet to be asked for it.
+    OpenSecrets,
     /// Engines may not have heard that these plugins were switched off.
     TellAgain(Vec<ConnectorTurn>),
     /// Ask the sources for the rest of what a window wants to know.
@@ -365,7 +372,7 @@ pub(super) struct ExtensionsRestore {
 
 impl ExtensionsRestore {
     /// Opens, recovers and publishes the ledger into `host` unless that was done. Whoever comes
-    /// meanwhile waits for it.
+    /// meanwhile waits for it, so nothing is opened here that the key store of the system has to be asked for.
     pub(super) fn run(&self, host: &Mutex<ExtensionsHost>) {
         let mut due = self.due.lock().unwrap_or_else(PoisonError::into_inner);
         if !std::mem::replace(&mut *due, false) {
@@ -409,21 +416,11 @@ pub(crate) const fn language(locale: Locale) -> &'static str {
     }
 }
 
-/// What `act` came to, and what is installed after it. Any enabled package secrets waiting to be
-/// opened from the operating-system key store are opened outside the extensions-host lock in a
-/// single batch.
+/// What `act` came to, and what is installed after it. What of that is sealed is
+/// [asked for](ExtensionsScope::changed) once this is settled: the lane is that of every other change.
 fn act_and_look<T>(host: &Mutex<ExtensionsHost>, act: impl FnOnce(&mut ExtensionsHost) -> T) -> (T, ExtensionsLook) {
-    let (found, plan) = {
-        let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = act(&mut host);
-        match host.plan_secret_opens() {
-            Some(plan) => (found, plan),
-            None => return (found, host.look()),
-        }
-    };
-    let opened = plan.run();
     let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
-    host.apply_secret_opens(opened);
+    let found = act(&mut host);
     (found, host.look())
 }
 
@@ -439,6 +436,10 @@ impl ExtensionsScope {
         is_staged: bool,
     ) -> Self {
         let host = ExtensionsHost::open(packages, runtime_snapshot.clone(), generation, clock.as_ref());
+        let host = Arc::new(Mutex::new(host));
+        // Without a stage all of the start comes before the first frame, and nothing is open yet that could wait.
+        ExtensionsHost::open_secrets(&host);
+        let view = host.lock().unwrap_or_else(PoisonError::into_inner).view();
         let restore = ExtensionsRestore {
             due: Mutex::new(is_staged),
             source: source.clone(),
@@ -447,12 +448,12 @@ impl ExtensionsScope {
             clock: Arc::clone(&clock),
         };
         Self {
-            view: host.view(),
+            view,
             seen: 0,
             is_read: !is_staged,
             asked: Arc::default(),
             allowed: Arc::default(),
-            host: Arc::new(Mutex::new(host)),
+            host,
             restore: Arc::new(restore),
             source,
             runtime_snapshot,
@@ -463,6 +464,8 @@ impl ExtensionsScope {
             leaves_open: false,
             power: None,
             updates_due: false,
+            opens_due: false,
+            is_opening: false,
             fetching: 0,
             joined: Joined::default(),
             account_due: None,
@@ -545,10 +548,11 @@ impl ExtensionsScope {
         self.host.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Shows the installed packages as they are now, retrying any pending sealed credentials outside
-    /// the host lock. It waits for the ledger: off the frame only.
+    /// Shows the installed packages as they are now, with what of them is sealed. It waits for the ledger and for the
+    /// key store of the system: off the frame only.
     pub(super) fn look_again(&mut self) {
-        let ((), look) = act_and_look(&self.host, |_| ());
+        ExtensionsHost::open_secrets(&self.host);
+        let look = self.lock().look();
         self.show(look);
     }
 
@@ -580,9 +584,17 @@ impl ExtensionsScope {
         }
     }
 
+    /// Shows what a change left, and has the key store asked for what of it is sealed.
+    fn changed(&mut self, look: ExtensionsLook, effects: &mut Effects) {
+        if look.is_sealed {
+            effects.look_again(ExtensionsEffect::OpenSecrets);
+        }
+        self.show(look);
+    }
+
     /// Shows what a look at the host found, unless a later one is shown already.
     fn show(&mut self, look: ExtensionsLook) {
-        let ExtensionsLook { number, view } = look;
+        let ExtensionsLook { number, view, .. } = look;
         if number > self.seen {
             if view.configuration != self.view.configuration {
                 self.connectors_changed();
@@ -681,7 +693,7 @@ impl ExtensionsScope {
         let look = Job::on(LaneName::Host, move || {
             let (found, look) = act_and_look(&host, act);
             let settle: Settle<Self> = Box::new(move |own, _, effects| {
-                own.show(look);
+                own.changed(look, effects);
                 then(own, found, effects)
             });
             settle
@@ -757,7 +769,7 @@ impl ExtensionsScope {
         press.job(LaneName::Host, move || {
             let (result, look) = act_and_look(&host, |host| act(host, clock.as_ref()));
             Box::new(move |own, standing, effects| {
-                own.show(look);
+                own.changed(look, effects);
                 own.settle_step(press, result, standing, effects, then)
             })
         })
@@ -926,23 +938,42 @@ impl ExtensionsScope {
         })
     }
 
-    /// Saves what the window of `press` typed for the options of `item`.
+    /// Saves what the window of `press` typed for the options of `item`. What is secret of it is sealed on `aside` in
+    /// between, for which the key store of the system may ask the user: no other press waits for that.
     fn save_options(
         &self,
-        press: Press,
+        (press, aside): (Press, LaneName),
         item: ItemRef,
         dialog: Opened,
         typed: BTreeMap<String, Redacted<String>>,
     ) -> Job<Self> {
         let key = PackageKey { id: item.id.clone(), scope: item.scope.clone() };
-        let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
-            host.save_options(&key, &typed, clock.now_utc()).map(|()| typed)
-        };
-        self.step(press, save, move |own, saved, _| {
-            if let Some(page) = own.window(press.window) {
-                page.saved_options(&item, &saved, dialog);
-            }
-            Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
+        let entered = typed.clone();
+        let read =
+            move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.read_options(&key, &entered, clock.now_utc());
+        self.step(press, read, move |_, read, effects| {
+            effects.go_on(press.outside(
+                if read.is_plain() { LaneName::Host } else { aside },
+                move || read.seal(),
+                move |own, sealed, effects| {
+                    let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+                        host.save_options(sealed, clock.now_utc())
+                    };
+                    effects.go_on(own.step(press, save, move |own, is_saved, effects| {
+                        if !is_saved {
+                            // What was sealed was for another version of it.
+                            effects.go_on(own.save_options((press, aside), item, dialog, typed));
+                            return Step::GoesOn;
+                        }
+                        if let Some(page) = own.window(press.window) {
+                            page.saved_options(&item, &typed, dialog);
+                        }
+                        Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
+                    }));
+                    Step::GoesOn
+                },
+            ));
+            Step::GoesOn
         })
     }
 
@@ -988,21 +1019,45 @@ impl ExtensionsScope {
         ))
     }
 
-    /// Adds the connector `typed`, which became `package`, for all the projects of the user.
-    fn add_connector(&self, press: Press, dialog: Opened, typed: OwnConnector, package: OwnPackage) -> Job<Self> {
-        let add = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.add_own(&package, clock.now_utc());
-        self.step(press, add, move |own, is_on, _| {
-            let name = typed.name.trim().to_owned();
-            if let Some(page) = own.window(press.window)
-                && page.own_connector.added(&typed)
-            {
-                page.close(dialog);
-            }
-            Step::Ends(Some(if is_on {
-                Said::done(Message::CustomizationAdded, name)
-            } else {
-                Said::new(ToastLook::Success, Message::CustomizationOwnOff)
-            }))
+    /// Adds the connector `typed`, which became `package`, for all the projects of the user. Its keys are sealed as
+    /// those of [`Self::save_options`] are.
+    fn add_connector(
+        &self,
+        (press, aside): (Press, LaneName),
+        dialog: Opened,
+        typed: OwnConnector,
+        package: OwnPackage,
+    ) -> Job<Self> {
+        let package = Arc::new(package);
+        let keys = {
+            let package = Arc::clone(&package);
+            move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.keys_of_own(&package, clock.now_utc())
+        };
+        self.step(press, keys, move |_, keys, effects| {
+            effects.go_on(press.outside(
+                if keys.is_empty() { LaneName::Host } else { aside },
+                move || Ok(keys.run()?),
+                move |own, keys, effects| {
+                    let add = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+                        host.add_own(&package, keys, clock.now_utc())
+                    };
+                    effects.go_on(own.step(press, add, move |own, is_on, _| {
+                        let name = typed.name.trim().to_owned();
+                        if let Some(page) = own.window(press.window)
+                            && page.own_connector.added(&typed)
+                        {
+                            page.close(dialog);
+                        }
+                        Step::Ends(Some(if is_on {
+                            Said::done(Message::CustomizationAdded, name)
+                        } else {
+                            Said::new(ToastLook::Success, Message::CustomizationOwnOff)
+                        }))
+                    }));
+                    Step::GoesOn
+                },
+            ));
+            Step::GoesOn
         })
     }
 
@@ -1043,26 +1098,53 @@ impl ExtensionsScope {
             })
     }
 
-    /// Commits one chosen foreign entry per serial `Host` job, handing install decisions to
-    /// `ExtensionsHost::install_foreign` and advancing [`ForeignBatchRunner`].
+    /// Takes over one chosen foreign entry: its keys are sealed on `aside`, where no other press waits for them, as the
+    /// key store of the system may ask the user. Then it is [committed](Self::foreign_import_commit). The files of a
+    /// plugin are unpacked where those of every other package are.
     fn foreign_import_step(
         &self,
-        (window, account): (WindowId, AccountEpoch),
+        (window, account, aside): (WindowId, AccountEpoch, LaneName),
         dialog: Opened,
         item: ForeignBatchItem,
         runner: ForeignBatchRunner,
     ) -> Job<Self> {
         let (host, clock) = (Arc::clone(&self.host), Arc::clone(&self.clock));
-        let identity = item.identity.clone();
+        let lane = if item.is_plugin() { LaneName::ExtensionIo } else { aside };
         let work = move || {
             let sources = host.lock().unwrap_or_else(PoisonError::into_inner).sources();
             let item = item.read(&sources);
-            let (outcome, look) = act_and_look(&host, |host| match item.is_plugin() {
-                true => host.install_foreign_plugin(&item, account, clock.now_utc()),
-                false => host.install_foreign(&item, clock.now_utc()),
-            });
+            let ready = ForeignEntry::of(&item, &host, account, clock.now_utc());
+            Box::new(move |own: &mut Own<'_, Self>, _: Standing, effects: &mut Effects| {
+                effects.go_on(own.foreign_import_commit((window, account, aside), dialog, (item, ready), runner));
+                None
+            }) as Settle<Self>
+        };
+        Job::on(lane, work).asked_in(window).within(&[Scope::Account]).if_lost(move |own, _, effects| {
+            if let Some(page) = own.window(window) {
+                page.foreign.abort_batch();
+            }
+            effects.look_again(ExtensionsEffect::LookAgain);
+        })
+    }
+
+    /// Commits one chosen foreign entry per serial `Host` job, handing install decisions to
+    /// `ExtensionsHost::install_from_outside` and advancing [`ForeignBatchRunner`].
+    fn foreign_import_commit(
+        &self,
+        (window, account, aside): (WindowId, AccountEpoch, LaneName),
+        dialog: Opened,
+        (item, ready): (ForeignBatchItem, Result<ForeignEntry, ForeignFailure>),
+        runner: ForeignBatchRunner,
+    ) -> Job<Self> {
+        let (host, clock) = (Arc::clone(&self.host), Arc::clone(&self.clock));
+        let work = move || {
+            let commit = |host: &mut ExtensionsHost| {
+                ready.and_then(|ready| host.install_from_outside(&item, ready, clock.now_utc()))
+            };
+            let (outcome, look) = act_and_look(&host, commit);
+            let identity = item.identity;
             Box::new(move |own: &mut Own<'_, Self>, standing: Standing, effects: &mut Effects| {
-                own.show(look);
+                own.changed(look, effects);
                 if !standing.is_current() {
                     if let Some(page) = own.window(window) {
                         page.foreign.abort_batch();
@@ -1071,7 +1153,7 @@ impl ExtensionsScope {
                 }
                 match runner.record_step(identity, outcome) {
                     ForeignBatchProgress::Continue { next, runner } => {
-                        effects.go_on(own.foreign_import_step((window, account), dialog, *next, runner));
+                        effects.go_on(own.foreign_import_step((window, account, aside), dialog, *next, runner));
                     }
                     ForeignBatchProgress::Finished(completion) => {
                         let page = own.window(window)?;
@@ -1262,7 +1344,14 @@ impl Own<'_, ExtensionsScope> {
 impl HostCore {
     pub(super) fn extensions_effect(&mut self, effect: ExtensionsEffect) -> Result<(), HostError> {
         match effect {
-            ExtensionsEffect::LookAgain => self.extensions.look_again(),
+            ExtensionsEffect::LookAgain => {
+                let look = self.extensions.lock().look();
+                self.show_extensions(look);
+            }
+            ExtensionsEffect::OpenSecrets => {
+                self.extensions.opens_due = true;
+                self.flush_opens_due();
+            }
             ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
             ExtensionsEffect::LookOutside(window, queries) => self.look_outside(window, queries),
             ExtensionsEffect::ReadForChat(unread) => self.read_for_chat(*unread)?,
@@ -1289,6 +1378,39 @@ impl HostCore {
             }
         }
         Ok(())
+    }
+
+    /// Shows `look`, and has the key store asked for what of it is sealed.
+    fn show_extensions(&mut self, look: ExtensionsLook) {
+        self.extensions.opens_due |= look.is_sealed;
+        self.extensions.show(look);
+        self.flush_opens_due();
+    }
+
+    /// Has the key store of the system asked for what is sealed of the packages that are on. It may ask the user, so
+    /// that is done on a lane nobody else waits for, once at a time. A full lane is asked again with the next turn.
+    fn flush_opens_due(&mut self) {
+        if !self.extensions.opens_due || self.extensions.is_opening {
+            return;
+        }
+        let host = Arc::clone(&self.extensions.host);
+        let open = Job::on(self.kernel.lanes.source(), move || {
+            ExtensionsHost::open_secrets(&host);
+            let look = host.lock().unwrap_or_else(PoisonError::into_inner).look();
+            let settle: Settle<ExtensionsScope> = Box::new(move |own, _, effects| {
+                own.is_opening = false;
+                own.show(look);
+                if own.opens_due {
+                    effects.look_again(ExtensionsEffect::OpenSecrets);
+                }
+                None
+            });
+            settle
+        });
+        let open = open.within(&[]).lost_untold().if_lost(|own, _, _| own.is_opening = false);
+        if self.submit(open).is_ok() {
+            (self.extensions.opens_due, self.extensions.is_opening) = (false, true);
+        }
     }
 
     fn flush_account_due(&mut self) {
@@ -1390,9 +1512,9 @@ impl HostCore {
         let open = Job::on(LaneName::Host, move || {
             restore.run(&host);
             let look = host.lock().unwrap_or_else(PoisonError::into_inner).look();
-            let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
+            let settle: Settle<ExtensionsScope> = Box::new(move |own, _, effects| {
                 own.is_read = true;
-                own.show(look);
+                own.changed(look, effects);
                 None
             });
             settle
@@ -1422,7 +1544,7 @@ impl HostCore {
 
     /// The data root was emptied: `view` is what is installed there now.
     pub(super) fn extensions_cleared(&mut self, look: ExtensionsLook) {
-        self.extensions.show(look);
+        self.show_extensions(look);
         if self.extensions.lock().has_preinstalled() {
             // It is as new now. A lane that does not take it leaves that to the next start.
             let clock = Arc::clone(&self.extensions.clock);
@@ -1443,9 +1565,9 @@ impl HostCore {
                 put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
             }
             let ((), look) = act_and_look(&host, |host| host.install_preinstalled(clock.now_utc()));
-            let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
+            let settle: Settle<ExtensionsScope> = Box::new(move |own, _, effects| {
                 own.is_read = true;
-                own.show(look);
+                own.changed(look, effects);
                 None
             });
             settle
@@ -1587,6 +1709,7 @@ impl HostCore {
     pub(super) fn sweep_connectors(&mut self) -> bool {
         self.flush_account_due();
         self.flush_configuration_due();
+        self.flush_opens_due();
         self.hand_on_free_name();
         let settled = self.go_by_engine() | self.settle_turned_connectors();
         self.show_open_folders();
@@ -1745,8 +1868,8 @@ impl HostCore {
         self.finish_jobs();
         let (clock, writes) = (Arc::clone(&self.kernel.clock), Arc::clone(&self.kernel.writes));
         let _writing = writes.enter(|_| {});
-        let (result, look) = act_and_look(&self.extensions.host, |host| act(host, clock.as_ref()));
-        self.extensions.show(look);
+        let result = act(&mut self.extensions.lock(), clock.as_ref());
+        self.extensions.look_again();
         self.kernel.redraw();
         result
     }
@@ -1903,7 +2026,7 @@ impl HostCore {
             (page.opened(), page.foreign.take_batch())
         };
         let Some((first, runner)) = batch else { return Ok(()) };
-        let by = (window, self.account.epoch());
+        let by = (window, self.account.epoch(), self.kernel.lanes.source());
         let job = self.extensions.foreign_import_step(by, dialog, first, runner);
         let result = self.submit(job).map_err(HostError::from);
         if result.is_err()
@@ -2127,7 +2250,8 @@ impl DesktopHost {
                 let dialog = page.opened();
                 if let Some((typed, package)) = page.own_connector.ask(classify_base_url) {
                     let press = core.press_in(window)?;
-                    let add = core.extensions.add_connector(press, dialog, typed, package);
+                    let by = (press, core.kernel.lanes.source());
+                    let add = core.extensions.add_connector(by, dialog, typed, package);
                     core.begin_press(press, Awaited::OwnConnector, add)?;
                 }
             }
@@ -2206,7 +2330,8 @@ impl DesktopHost {
             CustomizationAction::SaveOptions(item) => {
                 let (dialog, typed) = (page.opened(), page.option_drafts().clone());
                 let press = core.press_in(window)?;
-                let save = core.extensions.save_options(press, item, dialog, typed);
+                let by = (press, core.kernel.lanes.source());
+                let save = core.extensions.save_options(by, item, dialog, typed);
                 core.begin_press(press, Awaited::Other, save)?;
             }
             CustomizationAction::ChooseImport => {
@@ -2469,8 +2594,8 @@ pub(super) mod tests {
 
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Condvar, OnceLock};
     use std::time::Duration;
 
     use codepuppy_contracts::entities::{
@@ -2528,7 +2653,7 @@ pub(super) mod tests {
     use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, PartPayload, TimelineEvent};
     use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, ToolCallStatus};
     use codepuppy_settings::CapabilityConfigPorts;
-    use codepuppy_storage::packages_db::{ConnectionRecord, TrustDecision};
+    use codepuppy_storage::packages_db::{ConnectionRecord, SealedSecrets, TrustDecision};
     use codepuppy_storage::usage::StoragePlaces;
     use codepuppy_storage::{CredentialSealer, PackagesDb, PackagesDbError, SealError, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
@@ -2563,6 +2688,7 @@ pub(super) mod tests {
     mod found;
     mod freed;
     mod giving_way;
+    mod held_key_store;
     mod made;
     mod own_accounts;
     mod plugin_code;
@@ -3227,9 +3353,49 @@ pub(super) mod tests {
         locked: AtomicBool,
         loads: AtomicUsize,
         on_load: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        user: Mutex<AskedUser>,
+        moved: Condvar,
+    }
+
+    /// The question the system has for the user before it gives a key.
+    #[derive(Default)]
+    struct AskedUser {
+        is_next: bool,
+        waits: bool,
     }
 
     impl ToggleKeyStore {
+        /// Whoever asks next waits until the user [answers](Self::answer). The others do not.
+        fn hold_next(&self) {
+            self.user.lock().unwrap().is_next = true;
+        }
+
+        /// Whether the user is asked and has not answered.
+        fn is_held(&self) -> bool {
+            self.user.lock().unwrap().waits
+        }
+
+        fn until_held(&self) {
+            let user = self.user.lock().unwrap();
+            let (user, waited) = self.moved.wait_timeout_while(user, PATIENCE, |user| !user.waits).unwrap();
+            drop(user);
+            assert!(!waited.timed_out(), "nobody asks the key store");
+        }
+
+        fn answer(&self) {
+            self.user.lock().unwrap().waits = false;
+            self.moved.notify_all();
+        }
+
+        fn ask_user(&self) {
+            let mut user = self.user.lock().unwrap();
+            if std::mem::take(&mut user.is_next) {
+                user.waits = true;
+                self.moved.notify_all();
+                drop(self.moved.wait_timeout_while(user, PATIENCE, |user| user.waits).unwrap());
+            }
+        }
+
         fn set_locked(&self, locked: bool) {
             self.locked.store(locked, Ordering::SeqCst);
         }
@@ -3249,6 +3415,7 @@ pub(super) mod tests {
             if let Some(hook) = self.on_load.lock().unwrap().as_ref() {
                 hook();
             }
+            self.ask_user();
             if self.locked.load(Ordering::SeqCst) {
                 return Err(SealError::Unavailable);
             }
@@ -3256,6 +3423,7 @@ pub(super) mod tests {
         }
 
         fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {
+            self.ask_user();
             if self.locked.load(Ordering::SeqCst) {
                 return Err(SealError::Unavailable);
             }
@@ -4313,7 +4481,8 @@ pub(super) mod tests {
         host(rt).core.borrow_mut().extensions_inline(|host, clock| {
             let now = clock.now_utc();
             let typed = BTreeMap::from([(need, Redacted::new(format!("FAKE-{name}")))]);
-            host.save_options(&key, &typed, now).unwrap();
+            let read = host.read_options(&key, &typed, now).unwrap();
+            assert_eq!(host.save_options(read.seal().unwrap(), now), Ok(true));
             if trusted {
                 host.decide_project_trust(project, path.clone(), TrustDecision::Trusted, now).unwrap();
             }
@@ -4997,7 +5166,9 @@ pub(super) mod tests {
             move || {
                 let need = extensions.lock().unwrap().view().packages[0].options[0].key.clone();
                 let typed = BTreeMap::from([(need, Redacted::new(String::from("FAKE-new")))]);
-                act_and_look(&extensions, |host| host.save_options(&key, &typed, at)).0.unwrap();
+                let read = extensions.lock().unwrap().read_options(&key, &typed, at).unwrap();
+                let sealed = read.seal().unwrap();
+                assert_eq!(extensions.lock().unwrap().save_options(sealed, at), Ok(true));
                 other.send(std::thread::spawn(ask)).unwrap();
                 std::thread::sleep(Duration::from_millis(40));
             }
@@ -7616,7 +7787,9 @@ pub(super) mod tests {
         let (hosted, window) = (host(&rt), rt.state.window());
         let batch = hosted.core.borrow_mut().own::<ExtensionsScope>().window(window).unwrap().foreign.take_batch();
         let item = batch.unwrap().0;
-        let import = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.install_foreign(&item, clock.now_utc());
+        let import = |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+            host.install_foreign(&item, SealedSecrets::default(), clock.now_utc())
+        };
         assert_eq!(hosted.core.borrow_mut().extensions_inline(import), Ok(true));
 
         install_for(&rt, LedgerScope::Global, notes_plugin());

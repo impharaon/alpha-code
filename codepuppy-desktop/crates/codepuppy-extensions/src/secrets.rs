@@ -102,11 +102,11 @@ impl<'a> PackageSecretView<'a> {
         self.entries?.get(entry).map(|held| &held.state)
     }
 
-    /// Whether the page renders `entry` as hidden (opened, or there and not to be had for now) rather
+    /// Whether the page renders `entry` as hidden (opened, or there and not to be had yet or for now) rather
     /// than missing.
     pub fn is_hidden(&self, entry: &str) -> bool {
-        use SecretState::{Closed, Open, WaitingForKeyStore};
-        matches!(self.state(entry), Some(Open(_) | WaitingForKeyStore | Closed))
+        use SecretState::{Closed, Open, ToOpen, WaitingForKeyStore};
+        matches!(self.state(entry), Some(Open(_) | ToOpen | WaitingForKeyStore | Closed))
     }
 
     /// Secret ids that are opened and ready for connectors and the engine.
@@ -163,16 +163,21 @@ impl PackageSecrets {
     /// Returns every enabled secret reference that still needs opening (never opened, waiting on an
     /// unavailable key store or on its file) as one batch, so a look touches the key store at most once.
     pub fn plan(&self) -> Vec<SecretNeed> {
+        use SecretState::{Closed, ToOpen, WaitingForKeyStore};
+        self.needs(|state| matches!(state, ToOpen | WaitingForKeyStore | Closed))
+    }
+
+    /// Of [`Self::plan`] what nobody was asked for: committed or switched on while the key store was asked for
+    /// something else, or for what stood in its place then.
+    pub fn plan_unasked(&self) -> Vec<SecretNeed> {
+        self.needs(|state| *state == SecretState::ToOpen)
+    }
+
+    fn needs(&self, is_due: impl Fn(&SecretState) -> bool) -> Vec<SecretNeed> {
         let mut items = Vec::new();
         for (key, entries) in &self.entries {
-            for (entry, held) in entries {
-                if matches!(held.state, SecretState::ToOpen | SecretState::WaitingForKeyStore | SecretState::Closed) {
-                    items.push(SecretNeed {
-                        key: key.clone(),
-                        entry: entry.clone(),
-                        reference: held.reference.clone(),
-                    });
-                }
+            for (entry, held) in entries.iter().filter(|(_, held)| is_due(&held.state)) {
+                items.push(SecretNeed { key: key.clone(), entry: entry.clone(), reference: held.reference.clone() });
             }
         }
         items
@@ -382,6 +387,7 @@ mod tests {
         assert!(secrets.of(&beta).is_empty());
         assert!(!secrets.has_waiting());
         assert_eq!(secrets.plan(), vec![need(&alpha, "token", "{file:/store/a/tx2/token}")]);
+        assert_eq!(secrets.plan_unasked(), secrets.plan(), "nobody was asked for what took its place");
     }
 
     #[test]
@@ -444,6 +450,7 @@ mod tests {
         let retry_batch = secrets.plan();
         assert_eq!(retry_batch.len(), 3);
         assert!(!retry_batch.contains(&first));
+        assert!(secrets.plan_unasked().is_empty(), "it was asked for all of them");
     }
 
     #[test]

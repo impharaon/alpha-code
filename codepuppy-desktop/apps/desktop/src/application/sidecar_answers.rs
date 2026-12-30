@@ -449,10 +449,7 @@ impl SidecarAnswers {
             return None;
         }
         if let Some(host) = self.packages.host.upgrade() {
-            let plan = host.lock().unwrap_or_else(PoisonError::into_inner).plan_secret_opens();
-            if let Some(plan) = plan {
-                host.lock().unwrap_or_else(PoisonError::into_inner).apply_secret_opens(plan.run());
-            }
+            ExtensionsHost::open_secrets(&host);
             let view = host.lock().unwrap_or_else(PoisonError::into_inner).view();
             (!view.is_unreadable && !view.key_store_unavailable).then_some(())?;
         }

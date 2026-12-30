@@ -238,7 +238,8 @@ pub(super) struct Lanes {
     pub(super) connector_sign_in: HostLane,
     /// The files of the packages that are being installed, and what else a plugin needs of the outside.
     pub(super) extension_io: HostLane,
-    /// What is looked for and fetched outside the catalogue.
+    /// What is looked for and fetched outside the catalogue, and what is sealed of the packages that are on: a question
+    /// of the key store to the user holds up none of the others.
     pub(super) source: [HostLane; SOURCES],
     /// The questions to the providers of models.
     pub(super) models: HostLane,

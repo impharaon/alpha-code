@@ -18,7 +18,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
@@ -61,8 +61,8 @@ pub use ports::{LedgerConsents, LedgerMarks};
 pub use records::{
     ChannelStateRecord, ChannelTarget, ChannelUpdate, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState,
     GrantRecord, HostCodeAttemptRecord, HostCodePhase, LedgerComponent, LedgerComponentKind, LedgerPackage,
-    LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey, ProjectTrustRecord, SkillConsentKey,
-    TrustDecision, content_of,
+    LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey, ProjectTrustRecord, SealedConfig,
+    SkillConsentKey, TrustDecision, content_of,
 };
 pub use schema::PACKAGES_TABLES;
 pub use snapshot::{EntryKey, RuntimeSnapshotInputs};
@@ -593,16 +593,16 @@ fn sweep_package_files(transaction: &Transaction<'_>) -> Result<(), PackagesDbEr
     Ok(())
 }
 
-fn validate_config(config: &PackageConfig) -> Result<(), PackagesDbError> {
+fn validate_config(config: &SealedConfig) -> Result<(), PackagesDbError> {
     config.options.values().try_for_each(|value| require_json(value))?;
-    config.options.keys().chain(config.secrets.keys()).try_for_each(|name| require_text(name))?;
+    config.options.keys().chain(config.secrets.ids()).try_for_each(|name| require_text(name))?;
     Ok(())
 }
 
 fn write_config(
     transaction: &Transaction<'_>,
     pkg: i64,
-    config: &PackageConfig,
+    config: &SealedConfig,
     written: &[(String, String)],
     tx: &str,
 ) -> Result<(), PackagesDbError> {
@@ -943,9 +943,9 @@ impl PackagesDb {
     }
 
     /// Commits one install or update together with optional initial/updated options and sealed
-    /// secrets in a single atomic transaction.
+    /// secrets in a single atomic transaction, for a caller nobody waits for: its secrets are sealed here.
     ///
-    /// Every secret is sealed and written durably into a journaled secret directory before SQLite is
+    /// Every secret is written durably into a journaled secret directory before SQLite is
     /// modified, then the package row, components, grants, options, secret references and `tx_log`
     /// commit together in one `BEGIN IMMEDIATE` transaction. A failure or process kill at any step
     /// leaves either both the package and its secrets committed, or neither (and an existing package
@@ -957,10 +957,12 @@ impl PackagesDb {
         config: Option<&PackageConfig>,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
+        let key = PackageKey { id: install.package_id.clone(), scope: install.scope.install_scope() };
+        let config = config.map(|config| self.sealed(&key, config)).transpose()?;
         self.install_package_with_config_tx_inner(
             prepared,
             install,
-            config,
+            config.as_ref(),
             at,
             #[cfg(test)]
             None,
@@ -971,7 +973,7 @@ impl PackagesDb {
         &self,
         prepared: &PreparedTx,
         install: &PackageInstall,
-        config: Option<&PackageConfig>,
+        config: Option<&SealedConfig>,
         at: UtcTimestamp,
         #[cfg(test)] hooks: Option<CommitHooks<'_>>,
     ) -> Result<CommittedTx, PackagesDbError> {
@@ -982,7 +984,7 @@ impl PackagesDb {
         if let Some(cfg) = config {
             validate_config(cfg)?;
             if let Some(declared) = &declared_secrets
-                && cfg.secrets.keys().any(|id| !declared.contains(id))
+                && cfg.secrets.ids().any(|id| !declared.contains(id))
             {
                 return Err(PackagesDbError::InvalidInput);
             }
@@ -992,7 +994,7 @@ impl PackagesDb {
         }
         let package_key = PackageKey { id: install.package_id.clone(), scope: install.scope.install_scope() };
         let written = match config {
-            Some(cfg) => self.stage_secrets(prepared, &package_key, cfg)?,
+            Some(cfg) => self.stage_secrets(prepared, &package_key, &cfg.secrets)?,
             None => Vec::new(),
         };
         #[cfg(test)]
@@ -1089,11 +1091,26 @@ impl PackagesDb {
     /// Saves what the user set for an installed package, all of it or nothing. What `config` does not name
     /// stays as it is. Its credentials go into a folder of their own, which the journal names before the
     /// first is written: a save that did not commit leaves none behind, and those a save replaced go when
-    /// it is [finished](Self::finish).
+    /// it is [finished](Self::finish). For a caller nobody waits for: its secrets are sealed here.
     pub fn save_package_config(
         &self,
         package: &PackageKey,
         config: &PackageConfig,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        self.save_sealed_config(package, &self.sealed(package, config)?, at)
+    }
+
+    fn sealed(&self, package: &PackageKey, config: &PackageConfig) -> Result<SealedConfig, PackagesDbError> {
+        let secrets = self.secret_seal_plan(package.clone(), config.secrets.clone()).run()?;
+        Ok(SealedConfig { options: config.options.clone(), secrets })
+    }
+
+    /// [`Self::save_package_config`] of what is sealed already: it asks nobody.
+    pub fn save_sealed_config(
+        &self,
+        package: &PackageKey,
+        config: &SealedConfig,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
         validate_config(config)?;
@@ -1111,37 +1128,10 @@ impl PackagesDb {
         SecretOpenPlan { sealer: Arc::clone(&self.sealer), store: self.package_secrets.clone(), items }
     }
 
-    /// Seals a package credential with its purpose, package, scope and entry authenticated inside
-    /// the envelope. Refuses values over [`MAX_PACKAGE_SECRET_BYTES`] or when no key store is
-    /// available; never falls back to plaintext.
-    fn seal_secret(
-        &self,
-        package: &PackageKey,
-        secret_id: &str,
-        value: &Redacted<String>,
-    ) -> Result<Vec<u8>, PackagesDbError> {
-        if value.expose_secret().len() > MAX_PACKAGE_SECRET_BYTES {
-            return Err(PackagesDbError::InvalidInput);
-        }
-        let (scope, scope_key) = scope_columns(&package.scope);
-        let payload = serde_json::json!({
-            "v": SECRET_ENVELOPE_VERSION,
-            "purpose": SECRET_ENVELOPE_PURPOSE,
-            "package": package.id.as_str(),
-            "scope": scope,
-            "scope_key": scope_key,
-            "entry": secret_id,
-            "value": value.expose_secret(),
-        });
-        let bytes = serde_json::to_vec(&payload).map_err(|_| PackagesDbError::InvalidInput)?;
-        let sealed =
-            self.sealer.seal(&bytes).map_err(|_| PackagesDbError::Storage(StorageFailure::KeyStoreUnavailable))?;
-        let envelope = serde_json::json!({
-            "v": SECRET_ENVELOPE_VERSION,
-            "purpose": SECRET_ENVELOPE_PURPOSE,
-            "enc": encode_base64(&sealed),
-        });
-        serde_json::to_vec(&envelope).map_err(|_| PackagesDbError::Storage(StorageFailure::Other))
+    /// The other way round: prepares `secrets`, which `package` is given, to be sealed under its sealer without
+    /// holding the extensions host lock.
+    pub fn secret_seal_plan(&self, package: PackageKey, secrets: BTreeMap<String, Redacted<String>>) -> SecretSealPlan {
+        SecretSealPlan { sealer: Arc::clone(&self.sealer), package, secrets }
     }
 
     /// Opens a sealed package credential file, checking that the authenticated payload belongs to
@@ -1160,47 +1150,46 @@ impl PackagesDb {
             .unwrap_or(Err(SealError::Unreadable))
     }
 
-    /// Seals every secret in `config`, journals the prepared secret folder in `tx_log`, and writes
-    /// every sealed file durably before SQLite commits. A crash after this step leaves only sealed
+    /// Journals the prepared secret folder in `tx_log` and writes every file of `secrets`, which were sealed for
+    /// `package` and no other, durably before SQLite commits. A crash after this step leaves only sealed
     /// bytes on disk, which recovery cleans up without disturbing any earlier committed state.
     fn stage_secrets(
         &self,
         prepared: &PreparedTx,
         package: &PackageKey,
-        config: &PackageConfig,
+        secrets: &SealedSecrets,
     ) -> Result<Vec<(String, String)>, PackagesDbError> {
+        if secrets.is_empty() {
+            return Ok(Vec::new());
+        }
+        if secrets.package.as_ref() != Some(package) {
+            return Err(PackagesDbError::InvalidInput);
+        }
         let tx = prepared.tx_id.as_str();
         let own = self.package_secrets.join(package_folder(package.project(), package.id.as_str())).join(tx);
-        // Seal every secret before creating any directory or writing any file: a missing or
-        // failing key store writes nothing unsealed and leaves the earlier setting intact.
-        let mut sealed_entries = Vec::with_capacity(config.secrets.len());
-        for (id, value) in &config.secrets {
+        let dirs = serde_json::to_string(&[path_text(&own)?]).map_err(|_| PackagesDbError::InvalidInput)?;
+        let changed = self.immediate(|transaction| {
+            Ok(transaction.execute(
+                "UPDATE tx_log SET prepared_secret_dirs_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
+                params![tx, dirs],
+            )?)
+        })?;
+        if changed == 0 {
+            return Err(PackagesDbError::TransactionState);
+        }
+        let mut written = Vec::with_capacity(secrets.secrets.len());
+        for (id, secret) in &secrets.secrets {
             let file = own.join(credential_file(id));
-            let content = self.seal_secret(package, id, value)?;
-            sealed_entries.push((id, file, content));
-        }
-        if !sealed_entries.is_empty() {
-            let dirs = serde_json::to_string(&[path_text(&own)?]).map_err(|_| PackagesDbError::InvalidInput)?;
-            let changed = self.immediate(|transaction| {
-                Ok(transaction.execute(
-                    "UPDATE tx_log SET prepared_secret_dirs_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
-                    params![tx, dirs],
-                )?)
-            })?;
-            if changed == 0 {
-                return Err(PackagesDbError::TransactionState);
-            }
-        }
-        let mut written = Vec::with_capacity(sealed_entries.len());
-        for (id, file, content) in &sealed_entries {
-            write_durable(file, content, Confidentiality::OwnerOnly, self.hardening.as_ref()).map_err(|failure| {
-                PackagesDbError::Storage(match failure {
-                    MutationFailure::Definite { error } => error,
-                    // Nothing names the file yet, so it is written anew under the next save.
-                    MutationFailure::Ambiguous { .. } => StorageFailure::Other,
-                })
-            })?;
-            written.push(((*id).clone(), path_text(file)?.to_owned()));
+            write_durable(&file, &secret.file, Confidentiality::OwnerOnly, self.hardening.as_ref()).map_err(
+                |failure| {
+                    PackagesDbError::Storage(match failure {
+                        MutationFailure::Definite { error } => error,
+                        // Nothing names the file yet, so it is written anew under the next save.
+                        MutationFailure::Ambiguous { .. } => StorageFailure::Other,
+                    })
+                },
+            )?;
+            written.push((id.clone(), path_text(&file)?.to_owned()));
         }
         Ok(written)
     }
@@ -1210,19 +1199,19 @@ impl PackagesDb {
         &self,
         prepared: &PreparedTx,
         package: &PackageKey,
-        config: &PackageConfig,
+        config: &SealedConfig,
     ) -> Result<Vec<(String, String)>, PackagesDbError> {
         if package_row(&self.lock(), package)?.is_none() {
             return Err(PackagesDbError::NotInstalled);
         }
-        self.stage_secrets(prepared, package, config)
+        self.stage_secrets(prepared, package, &config.secrets)
     }
 
     fn save_prepared_config(
         &self,
         prepared: &PreparedTx,
         package: &PackageKey,
-        config: &PackageConfig,
+        config: &SealedConfig,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
         let _claim = self.claim_prepared(prepared)?;
@@ -2460,6 +2449,102 @@ impl SecretOpenPlan {
     pub fn run(self) -> SecretOutcome {
         open_package_secrets(&self.store, self.sealer.as_ref(), &self.items)
     }
+}
+
+/// The credentials a package is given, prepared from [`PackagesDb`] and sealed without holding the extensions host lock.
+pub struct SecretSealPlan {
+    sealer: Arc<dyn CredentialSealer>,
+    package: PackageKey,
+    secrets: BTreeMap<String, Redacted<String>>,
+}
+
+impl SecretSealPlan {
+    /// Whether there is nothing to seal: then nobody is asked.
+    pub fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+    }
+
+    /// Seals all of them or none: a missing or failing key store leaves nothing that could be saved.
+    pub fn run(self) -> Result<SealedSecrets, PackagesDbError> {
+        let Self { sealer, package, secrets } = self;
+        let sealed = secrets.into_iter().map(|(id, value)| {
+            let file = seal_secret(sealer.as_ref(), &package, &id, &value)?;
+            Ok((id, SealedSecret { file, value }))
+        });
+        let secrets = sealed.collect::<Result<_, PackagesDbError>>()?;
+        Ok(SealedSecrets { package: Some(package), secrets })
+    }
+}
+
+/// Credentials that are sealed for the one package they are given to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SealedSecrets {
+    package: Option<PackageKey>,
+    secrets: BTreeMap<String, SealedSecret>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SealedSecret {
+    file: Vec<u8>,
+    value: Redacted<String>,
+}
+
+impl SealedSecrets {
+    pub fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+    }
+
+    /// The ids the definition of the package gives them.
+    pub fn ids(&self) -> impl Iterator<Item = &String> {
+        self.secrets.keys()
+    }
+
+    /// What became of them where the package has the committed `refs`: whoever sealed them has them open, and asks the
+    /// key store for none of them.
+    pub fn opened(&self, refs: &BTreeMap<String, String>) -> SecretOutcome {
+        let opened = self.package.iter().flat_map(|key| {
+            let package = package_folder(key.project(), key.id.as_str());
+            self.secrets.iter().filter_map(move |(entry, secret)| {
+                let reference = refs.get(entry)?;
+                let path = reference.strip_prefix("{file:")?.strip_suffix('}')?.to_owned();
+                let need = SecretNeed { key: key.clone(), entry: entry.clone(), reference: reference.clone() };
+                Some((need, PackageCredential { path, package: package.clone(), value: secret.value.clone() }))
+            })
+        });
+        SecretOutcome { opened: opened.collect(), ..SecretOutcome::default() }
+    }
+}
+
+/// Seals a package credential with its purpose, package, scope and entry authenticated inside
+/// the envelope. Refuses values over [`MAX_PACKAGE_SECRET_BYTES`] or when no key store is
+/// available; never falls back to plaintext.
+fn seal_secret(
+    sealer: &dyn CredentialSealer,
+    package: &PackageKey,
+    secret_id: &str,
+    value: &Redacted<String>,
+) -> Result<Vec<u8>, PackagesDbError> {
+    if value.expose_secret().len() > MAX_PACKAGE_SECRET_BYTES {
+        return Err(PackagesDbError::InvalidInput);
+    }
+    let (scope, scope_key) = scope_columns(&package.scope);
+    let payload = serde_json::json!({
+        "v": SECRET_ENVELOPE_VERSION,
+        "purpose": SECRET_ENVELOPE_PURPOSE,
+        "package": package.id.as_str(),
+        "scope": scope,
+        "scope_key": scope_key,
+        "entry": secret_id,
+        "value": value.expose_secret(),
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|_| PackagesDbError::InvalidInput)?;
+    let sealed = sealer.seal(&bytes).map_err(|_| PackagesDbError::Storage(StorageFailure::KeyStoreUnavailable))?;
+    let envelope = serde_json::json!({
+        "v": SECRET_ENVELOPE_VERSION,
+        "purpose": SECRET_ENVELOPE_PURPOSE,
+        "enc": encode_base64(&sealed),
+    });
+    serde_json::to_vec(&envelope).map_err(|_| PackagesDbError::Storage(StorageFailure::Other))
 }
 
 /// Reads and opens a batch of enabled package credentials from `store` using at most one

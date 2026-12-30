@@ -16,6 +16,7 @@ mod wave2;
 
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as Program;
@@ -253,6 +254,7 @@ fn an_export_that_does_not_finish_says_so_where_it_was_asked_for_and_can_be_aske
 
 /// What was exported may be the very part nobody needs: the user hears that some is missing, on the page by its name
 /// and elsewhere that the archive names it. A file another program put there since they chose the place stays.
+#[cfg(unix)]
 #[test]
 fn an_export_says_which_logs_are_missing_and_replaces_nothing_the_user_was_not_asked_about() {
     let mut desktop = Desktop::new("logs-missing");
@@ -336,6 +338,7 @@ fn the_engine_is_started_anew_when_the_user_says_so_also_while_it_works() {
 
 /// The page 诊断与恢复 (`sections-system.tsx`, `DiagnosticsSection`): a button each, which waits while it works,
 /// and under the name of the row how it ended, in every window that shows the page.
+#[cfg(unix)]
 #[test]
 fn both_are_a_button_of_the_page_which_says_how_it_went() {
     const EXPORT: &str = "settings/logs-export";

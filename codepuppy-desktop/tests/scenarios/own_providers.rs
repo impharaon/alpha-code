@@ -343,6 +343,7 @@ fn an_endpoint_is_added_by_its_name_switched_off_changed_and_removed() {
 
 /// The switch of a service shows what is stored: where nothing can be written it goes back, the window says why,
 /// and the next run finds what this one shows.
+#[cfg(unix)]
 #[test]
 fn a_switch_that_could_not_be_stored_goes_back_and_says_why() {
     let world = World::new("providers-switch");

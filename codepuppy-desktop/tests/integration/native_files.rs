@@ -337,6 +337,7 @@ fn a_folder_is_chosen_in_the_dialog_of_the_system_and_gone_back_to_from_the_list
 /// A folder is the same one whatever it is called, here by way of a link to the user's home. The default one is made
 /// when they type it below `~`, and one that the start named stays closed. Only a process of its own can have another
 /// home, so the test starts itself again.
+#[cfg(unix)]
 #[test]
 fn a_folder_is_the_same_one_whatever_it_is_called() {
     const INNER: &str = "CODEPUPPY_FILES_LINKED_HOME";

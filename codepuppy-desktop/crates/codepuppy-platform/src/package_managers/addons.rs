@@ -151,6 +151,7 @@ mod tests {
         assert!(!belongs(&addon(None, &[""], None), "2025"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_folders_of_an_application_are_looked_for_and_the_first_is_made_when_there_is_none() {
         let base = std::env::temp_dir().join(format!("cp-addons-{}", std::process::id()));
@@ -214,6 +215,7 @@ mod tests {
 
     /// Ruled 2026-12-28: a name lets one guess, and nobody opens by a guess where keys are kept or from where the system
     /// starts something, whichever way leads there. What else is called so stays.
+    #[cfg(unix)]
     #[test]
     fn a_name_is_no_reason_to_open_where_keys_are_kept() {
         let base = std::env::temp_dir().join(format!("cp-addon-keys-{}", std::process::id()));

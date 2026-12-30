@@ -28,7 +28,6 @@
 #[cfg(target_os = "macos")]
 #[path = "../support/candidate.rs"]
 mod candidate;
-#[cfg(target_os = "macos")]
 #[path = "../support/entrypoints.rs"]
 mod entrypoints;
 #[path = "../support/desktop.rs"]

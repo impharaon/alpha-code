@@ -298,16 +298,21 @@ test.if(hasRealWorkspace)("g5-methods: --compact reports all files under 6000 ch
     const baseSha = git("rev-parse", "HEAD")
 
     writeFileSync(join(appBase, "startup.rs"), "use super::*;\nimpl HostCore {\n    fn post_base_fn(&mut self) { self.cloud.ask(1); self.drafts.revision += 1; }\n}\n")
+    // `startup.rs` covers what lies below it, and git is asked for that as well.
+    mkdirSync(join(appBase, "startup"))
+    writeFileSync(join(appBase, "startup/steps.rs"), "use super::*;\nimpl HostCore {\n    fn step_fn(&mut self) { self.cloud.ask(1); self.drafts.revision += 1; }\n}\n")
     git("add", ".")
     git("commit", "-q", "-m", "add post_base_fn in enforced startup.rs")
 
     writeFileSync(join(appBase, "startup.rs"), "use super::*;\n")
-    writeFileSync(join(appBase, "drafts.rs"), HOST_SOURCES["drafts.rs"] + "\nimpl HostCore {\n    fn post_base_fn(&mut self) { self.cloud.ask(1); }\n}\n")
+    writeFileSync(join(appBase, "drafts.rs"), HOST_SOURCES["drafts.rs"] + "\nimpl HostCore {\n    fn post_base_fn(&mut self) { self.cloud.ask(1); }\n    fn step_fn(&mut self) { self.cloud.ask(1); }\n}\n")
+    writeFileSync(join(appBase, "startup/steps.rs"), "use super::*;\n")
     git("add", ".")
     git("commit", "-q", "-m", "move post_base_fn out to unlisted drafts.rs")
 
     const prior = readPriorEnforcedMethods(gitDir, "codepuppy-desktop", baseSha, ["startup.rs"])
     expect(prior.get("post_base_fn")).toBe("startup.rs")
+    expect(prior.get("step_fn")).toBe("startup/steps.rs")
     const files = new Map(Object.entries(HOST_SOURCES).map(([f, c]) => ["apps/desktop/src/application/" + f, c]))
     files.set("apps/desktop/src/application/startup.rs", readFileSync(join(appBase, "startup.rs"), "utf8"))
     files.set("apps/desktop/src/application/drafts.rs", readFileSync(join(appBase, "drafts.rs"), "utf8"))
@@ -317,6 +322,7 @@ test.if(hasRealWorkspace)("g5-methods: --compact reports all files under 6000 ch
       priorEnforced: prior,
     })
     expect(violations).toContainEqual(expect.stringContaining("post_base_fn moved from enforced startup.rs into unlisted drafts.rs"))
+    expect(violations).toContainEqual(expect.stringContaining("step_fn moved from enforced startup/steps.rs into unlisted drafts.rs"))
     expect(readFileSync(join(repoRoot, "scripts/native-architecture/check.ts"), "utf8")).toContain("readPriorEnforcedMethods")
   } finally {
     rmSync(gitDir, { recursive: true, force: true })

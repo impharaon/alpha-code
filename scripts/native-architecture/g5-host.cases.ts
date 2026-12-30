@@ -493,6 +493,20 @@ test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one t
   )(real)
   expect(foundReal(movedReal, { lookedThrough: PARTLY, priorEnforced })).toContainEqual(expect.stringContaining("restore_models moved from enforced startup.rs into unlisted models.rs"))
 
+  // A file that only its parent covers keeps its methods as well: none of them leaves unseen, and the record names it.
+  const covered = "conversation/composer.rs"
+  expect(LOOKED_THROUGH).not.toContain(covered)
+  expect(priorEnforced.get("chat_folder")).toBe(covered)
+  const leftFolder = both(
+    edit(covered, "fn chat_folder(", "fn _removed_chat_folder("),
+    add("models.rs", "impl HostCore {\n    fn chat_folder(&self) {\n        let _ = &self.models;\n    }\n}"),
+  )(real)
+  expect(foundReal(leftFolder, { lookedThrough: PARTLY, priorEnforced })).toContainEqual(expect.stringContaining("chat_folder moved from enforced conversation/composer.rs into unlisted models.rs"))
+  const partly = analyzeHostMethods(leftFolder, { name: "codepuppy-desktop", dir: APP }, { lookedThrough: PARTLY, priorFiles: real })
+  expect(partly.movedFromEnforced).toContainEqual(expect.objectContaining({ method: "chat_folder", from: covered, to: "models.rs" }))
+  expect(partly.enforcedFiles).toContain(covered)
+  expect(partly.enforcedFiles).toHaveLength(partly.counts.enforcedFiles)
+
   // B3 real workspace RED CASE 2: placing a `settings`-only method in unlisted `models.rs` is caught by enforced-scope guard even without priorEnforced.
   const leakedScope = add("models.rs", "impl HostCore {\n    fn moved_from_settings(&mut self) {\n        let _ = &self.settings;\n    }\n}")(real)
   expect(foundReal(leakedScope, { lookedThrough: PARTLY })).toEqual([expect.stringContaining("moved_from_settings")])

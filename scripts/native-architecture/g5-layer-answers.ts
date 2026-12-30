@@ -62,21 +62,26 @@ export const ANSWERS: readonly LayerAnswer[] = [
   { file: "bindings/settings.rs", fn: "memory_scope", found: "MemoryScopeView by project, scope", reason: "MemoryScope is the answer. That the project it names is the one of the window is only said in another word." },
   { file: "composition/computer.rs", fn: "start", found: "waits in a loop", reason: "The driver tells nobody that its endpoint is there. One wait of one start, over with the process or at its deadline; nothing is begun again." },
   { file: "composition/connectors.rs", fn: "listed_of", found: "ListedConnector by listed, listed.state", reason: "One answer of the engine in the words of codepuppy-extensions: a connector that is not listed has no state." },
+  { file: "composition/connectors.rs", fn: "of_the_users", found: "EngineReadError by folder", reason: "Whose the connector is that has the name is what Registrations of codepuppy-extensions says (is_the_users)." },
   { file: "composition/connectors.rs", fn: "run", found: "EngineReadError by is_opening", reason: "Says for the other connectors of a folder what the engine said of that folder for the first." },
   { file: "composition/connectors.rs", fn: "to_sign_in", found: "EngineReadError by found, place, self", reason: "Whose the connector is that has the name is what Registrations of codepuppy-extensions says (is_the_users)." },
   { file: "composition/connectors.rs", fn: "to_sign_in", found: "EngineReadError by name, self", reason: "That the name was given to a connector of the user is what Registrations of codepuppy-extensions says (gives_way)." },
+  { file: "composition/containers.rs", fn: "wait_gone", found: "EndState by left, ours", reason: "Whether one of its own containers is left when the wait for them is over. Whoever keeps what was told to end says so, and what follows is said by whoever asked." },
   { file: "composition/containers.rs", fn: "wait_gone", found: "waits in a loop", reason: "Joins what was given back: it is woken by each that is gone and stays no longer than GONE_WITHIN." },
   { file: "composition/documents/office.rs", fn: "need_office", found: "starts a thread", reason: "One at a time (Now::is_brought). Once every folder that asked is gone it goes no further than the download it is at (Now::needs_office), Documents::close ends it and waits for it to the deadline it is given, and one that does not start is published as Failed." },
+  { file: "composition/launches.rs", fn: "begin_egress", found: "ConnectorLaunchReply by minted, self.proxied", reason: "What the proxy says of the lease. Where there is no proxy there are no variables for one, as ConnectorWayOut itself has it." },
   { file: "composition/pinned_files.rs", fn: "ensure", found: "waits in a loop", reason: "Whoever wants a file that is being given up waits for the end of that, for as long as they want it." },
   { file: "composition/pinned_files.rs", fn: "ensure", found: "waits in a loop (2)", reason: "Whoever wants the file waits with the others for the one download, for as long as they want it. Nothing is fetched again." },
   { file: "composition/pinned_files.rs", fn: "join", found: "starts a thread", reason: "One for each file however many wait for it. The clear gate counts it as a writer, PinnedFiles::stop_and_wait ends it and waits for it, and one that does not start is told to who wanted the file." },
+  { file: "composition/runtimes.rs", fn: "bring", found: "FetchEnd by fetch, files, files+file.id+fetch+here, resources", reason: "What RuntimesPort asks for: how the fetch ended, which PinnedFiles says. A file the installation does not pin is one it does not declare." },
   { file: "composition/runtimes.rs", fn: "on_disk", found: "OnDisk by file, self.files, unpacked", reason: "What RuntimesPort asks for: what lies on the disk. What is done about it codepuppy-settings says." },
   { file: "composition/terminals.rs", fn: "terms", found: "PtyError by answer", reason: "That the folder does not answer is what restat_within says, in the error a shell that does not start has." },
   { file: "recovery.rs", fn: "press", found: "starts a thread", reason: "The window before there is an application, and so before there is a runtime. One press at a time (going), and one that does not start shows as a press that failed." },
   { file: "waiting.rs", fn: "go_on", found: "starts a thread", reason: "The window of a launch that waits for another process, before there is a runtime. One that does not start ends the window with its error." },
 ]
 
-/** Not judged, or judged and not moved. The list only gets shorter: what is found besides fails. */
+/** Not judged, or judged and not moved. What is found besides fails: the list only gets shorter, but for what a rule finds that has
+ *  learned to see more. */
 export const UNSETTLED: LayerList = {
   "bindings/account.rs": [
     "page_props: AccountViewState by is_unread, reading, shown, shown+shown_reads+locale",
@@ -99,6 +104,8 @@ export const UNSETTLED: LayerList = {
     "step: CloudTaskStep by shown.page.step, shown.run",
   ],
   "bindings/models.rs": [
+    // No press asks this: only tests do, and what they prove is not what `conversation/sending.rs` decides of a send.
+    "check_send: SendCheck by draft, models",
     "readiness: Readiness by models.choices, models.engine.facts",
   ],
   "bindings/pictures.rs": [

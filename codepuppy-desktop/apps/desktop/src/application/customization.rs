@@ -3342,6 +3342,8 @@ pub(super) mod tests {
     struct ToggleKeyStore {
         inner: InMemoryMasterKeyStore,
         locked: AtomicBool,
+        /// It has no key any more: what was sealed with one stays sealed.
+        is_lost: AtomicBool,
         loads: AtomicUsize,
         on_load: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
         user: Mutex<AskedUser>,
@@ -3410,7 +3412,7 @@ pub(super) mod tests {
             if self.locked.load(Ordering::SeqCst) {
                 return Err(SealError::Unavailable);
             }
-            self.inner.load_key(label)
+            if self.is_lost.load(Ordering::SeqCst) { Ok(None) } else { self.inner.load_key(label) }
         }
 
         fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {

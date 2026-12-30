@@ -230,6 +230,62 @@ fn a_message_that_did_not_go_out_is_a_text_that_was_not_sent() {
     quit(host, vec![rt]);
 }
 
+/// The first message of a chat waits for an engine that does not come, the user writes on behind it, and the application
+/// ends. The next run has both in the new chat: the message in its row, as one that was not sent, and the text in the
+/// composer. It goes out from there once and begins the chat, and no later run has it again. So it is too for a user who
+/// was in another chat in between, by which this one had a name already. Red before: then both were kept in a chat that
+/// stood in no list, and the user found neither.
+#[test]
+fn the_first_message_of_a_chat_no_engine_began_is_in_the_new_chat_with_what_was_written_behind_it() {
+    for was_elsewhere in [false, true] {
+        let world = World::new(&format!("chat-never-began-{was_elsewhere}"));
+        let host = world.start();
+        let mut rt = window(&host);
+        ready_to_chat(&world, &mut rt, "acct_a");
+        world.clock.advance_millis(11 * 60_000);
+        refresh(&mut rt);
+        until(&mut rt, "the end of the engine nobody uses", |_| world.engine.state().open.is_empty());
+        world.engine.state().stuck = true;
+        fill(&mut rt, COMPOSER, "the first");
+        press(&mut rt, "conversation/send");
+        until(&mut rt, "that it waits", |rt| world.engine.state().stuck_starts == 1 && node(rt, HELD).is_some());
+        if was_elsewhere {
+            let folder = host.chat(id_of(&rt)).unwrap().directory;
+            press(&mut rt, NEW_CHAT_KEY);
+            assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (Vec::new(), ""), "it is with its own chat");
+            let begun = host.session_snapshot().chats_in(&folder, "the first");
+            press(&mut rt, &chat_key(&begun[0].session));
+        }
+        fill(&mut rt, COMPOSER, "and then");
+        quit(host, vec![rt]);
+        assert_eq!(world.engine.prompts(), 0, "no engine had it");
+
+        world.engine.state().stuck = false;
+        let host = world.start();
+        let mut rt = window(&host);
+        let has = |rt: &Runtime<WindowShell>| (waiting(rt), value(rt, COMPOSER));
+        assert_eq!(has(&rt), (vec!["the first".to_owned()], "and then".to_owned()), "elsewhere: {was_elsewhere}");
+        let menu = queued_menu_key(QUEUE, 0);
+        press(&mut rt, &menu);
+        press(&mut rt, &menu_item_key(&menu, 0));
+        until(&mut rt, "the message", |rt| world.engine.prompts_of("the first") == 1 && node(rt, STOP).is_some());
+        assert_eq!(has(&rt), (Vec::new(), "and then".to_owned()), "elsewhere: {was_elsewhere}");
+        let begun = host.chat(id_of(&rt)).unwrap().session.unwrap();
+        world.engine.end_turn(begun.as_str());
+        until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+        quit(host, vec![rt]);
+
+        let host = world.start();
+        let mut rt = window(&host);
+        assert_eq!(has(&rt), (Vec::new(), String::new()), "elsewhere: {was_elsewhere}");
+        go_back_to(&host, &mut rt, begun.as_str());
+        assert_eq!(has(&rt), (Vec::new(), "and then".to_owned()), "elsewhere: {was_elsewhere}");
+        assert_eq!(world.engine.prompts_of("the first"), 1, "elsewhere: {was_elsewhere}");
+        quit(host, vec![rt]);
+        world.nothing_left_this_computer();
+    }
+}
+
 /// Full access was chosen for what is written, and taken back before it was sent, without another word. After a
 /// restart it is sent as it was left.
 #[test]

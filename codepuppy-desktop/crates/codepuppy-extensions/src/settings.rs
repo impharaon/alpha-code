@@ -28,7 +28,8 @@ enum Kept {
 /// One thing the user can set for a package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Setting {
-    /// Tells it from the other settings of its package.
+    /// Tells it from the other settings of its package, and from one of the same name in another version whose value is
+    /// shown where that of this one is not, or the other way round: what was typed for one is never taken for the other.
     pub key: String,
     pub title: String,
     /// More about it; may be empty.
@@ -126,8 +127,9 @@ pub fn settings(options: Option<&Map<String, Value>>, secrets: &[Value]) -> Vec<
                 })
             };
             let title = Some(text(option, "title")).filter(|title| !title.trim().is_empty());
+            let shown = if matches!(kept, Some(Kept::Option(_))) { "option" } else { "hidden" };
             Setting {
-                key: format!("option:{key}"),
+                key: format!("{shown}:{key}"),
                 title: title.unwrap_or_else(|| key.clone()),
                 help: text(option, "description"),
                 kind: match option.get("type").and_then(Value::as_str) {
@@ -156,6 +158,11 @@ pub fn settings(options: Option<&Map<String, Value>>, secrets: &[Value]) -> Vec<
 }
 
 impl Setting {
+    /// It, apart from the words the user knows it by, which change nothing about what is typed for it.
+    pub(crate) fn unworded(&self) -> Self {
+        Self { title: String::new(), help: String::new(), ..self.clone() }
+    }
+
     /// Whether its value is never shown.
     pub const fn is_sensitive(&self) -> bool {
         !matches!(self.kept, Some(Kept::Option(_)))
@@ -255,10 +262,10 @@ mod tests {
         let row = |setting: &Setting| (setting.key.clone(), setting.title.clone(), setting.secret().map(str::to_owned));
         let expected = [
             ("option:address", "address", None),
-            ("option:key", "Key", Some("need_key")),
+            ("hidden:key", "Key", Some("need_key")),
             ("option:limit", "Limit", None),
             ("option:live", "Live", None),
-            ("option:pin/a", "Pin", Some("need_pin")),
+            ("hidden:pin/a", "Pin", Some("need_pin")),
             ("secret:need_own", "need_own", Some("need_own")),
         ];
         let expected = expected.map(|(key, title, id)| (key.to_owned(), title.to_owned(), id.map(str::to_owned)));
@@ -277,10 +284,10 @@ mod tests {
         let read = |rows: &[(&str, &str)]| read_entered(&all, &typed(rows));
         let entered = read(&[
             ("option:address", ""),
-            ("option:key", " k "),
+            ("hidden:key", " k "),
             ("option:limit", " 20 "),
             ("option:live", "true"),
-            ("option:pin/a", "1.5"),
+            ("hidden:pin/a", "1.5"),
             ("secret:need_own", "own"),
         ]);
         let entered = entered.unwrap();
@@ -293,9 +300,9 @@ mod tests {
         }
         assert_eq!(read(&[("option:gone", "x")]), Err(SettingRefusal::Unknown));
         let exact_max = "k".repeat(crate::secrets::MAX_SECRET_BYTES);
-        assert!(read(&[("option:key", &exact_max)]).is_ok());
+        assert!(read(&[("hidden:key", &exact_max)]).is_ok());
         let too_large = "k".repeat(crate::secrets::MAX_SECRET_BYTES + 1);
-        assert_eq!(read(&[("option:key", &too_large)]), Err(SettingRefusal::Invalid("Key".to_owned())));
+        assert_eq!(read(&[("hidden:key", &too_large)]), Err(SettingRefusal::Invalid("Key".to_owned())));
     }
 
     #[test]

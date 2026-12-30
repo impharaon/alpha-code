@@ -66,6 +66,7 @@ use codepuppy_extensions::admission::{
     PackageAdmissionInput,
 };
 use codepuppy_extensions::archive::ArchiveRefusal;
+use codepuppy_extensions::asked::KeysFor;
 use codepuppy_extensions::builtin::{BuiltinEdit, BuiltinPolicy};
 use codepuppy_extensions::catalog::{CatalogPackage, CatalogRefusal};
 use codepuppy_extensions::catalog_files::NotPublished;
@@ -162,6 +163,7 @@ mod chat_installs;
 mod connectors;
 mod foreign_plugins;
 mod hub;
+mod keys;
 mod plugin_code;
 mod project_plugins;
 mod project_trust;
@@ -169,6 +171,7 @@ mod project_trust;
 use self::connectors::LaunchedConnector;
 pub use self::connectors::{ConnectionTest, HeldConnector, TestOutcome};
 pub(super) use self::foreign_plugins::ForeignEntry;
+pub use self::keys::KeysOf;
 use crate::composition::PlatformWriteHardening;
 use crate::runtime::resource_registry::{DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
@@ -240,6 +243,8 @@ pub enum CustomizationError {
     ImportUnfit(LocalFileRefusal),
     #[error(transparent)]
     Setting(SettingRefusal),
+    #[error("what the keys were asked for is not there any more as it was")]
+    Changed,
     #[error("the package's code cannot be prepared on this computer")]
     HostCode(#[from] HostCodeRefusal),
     #[error("the package files could not be written")]
@@ -880,7 +885,7 @@ pub struct PackageFetch {
     definition: Arc<PackageDefinition>,
     source: PackageSource,
     /// The keys it is given, if it comes with any.
-    keys: Option<SecretSealPlan>,
+    keys: Option<KeysOf<SecretSealPlan>>,
     /// Where the trees of the packages and of their code are kept.
     packages: PathBuf,
     runtime: PathBuf,
@@ -891,7 +896,7 @@ pub struct PackageFetch {
 pub struct PackageFiles {
     definition: Arc<PackageDefinition>,
     fetched: Fetched,
-    secrets: SealedSecrets,
+    keys: Option<KeysOf<SealedSecrets>>,
     order: InstallOrder,
 }
 
@@ -912,17 +917,15 @@ impl PackageFetch {
         let here = below(packages.join(definition.content.digest().to_hex()));
         let get = |url: &str, within, most| download(services.http.as_ref(), url, within, most);
         let fetched = source.fetch(&definition, here, &get, (services.code_tools.as_deref(), services.mirrors));
-        let sealed = |fetched| -> Result<_, CustomizationError> {
-            Ok((fetched, keys.map(SecretSealPlan::run).transpose()?.unwrap_or_default()))
-        };
-        let (fetched, secrets) = match fetched.and_then(sealed) {
+        let sealed = |fetched| -> Result<_, CustomizationError> { Ok((fetched, keys.map(KeysOf::seal).transpose()?)) };
+        let (fetched, keys) = match fetched.and_then(sealed) {
             Ok(package) => package,
             Err(error) => {
                 order.answer.failed(error.clone());
                 return Err(error);
             }
         };
-        let package = PackageFiles { definition, fetched, secrets, order };
+        let package = PackageFiles { definition, fetched, keys, order };
         // The commit finds them there. It puts back what a sweep took meanwhile, and says so if it cannot.
         package
             .trees(&packages, &runtime)
@@ -951,25 +954,24 @@ impl PackageFiles {
     }
 }
 
-/// What the user typed for the settings of a package, as it was read for the version that was installed then.
-pub struct TypedOptions<S> {
-    key: PackageKey,
-    version: Option<Sha256Digest>,
+/// What the user typed for the settings of a package, as it was read for the version that was installed then. It is
+/// never read once more: what it was typed for may be something else by then.
+pub struct TypedOptions<K> {
     options: BTreeMap<String, String>,
-    secrets: S,
+    /// The credentials among it.
+    keys: KeysOf<K>,
 }
 
 impl TypedOptions<SecretSealPlan> {
     /// Whether none of it is a credential, so that nobody is asked for a key.
     pub fn is_plain(&self) -> bool {
-        self.secrets.is_empty()
+        self.keys.is_empty()
     }
 
-    /// Seals the credentials among it. The key store of the system may ask the user: never from a frame, nor with the
-    /// extensions host.
+    /// [Seals](KeysOf::seal) the credentials among it.
     pub fn seal(self) -> Result<TypedOptions<SealedSecrets>, CustomizationError> {
-        let Self { key, version, options, secrets } = self;
-        Ok(TypedOptions { key, version, options, secrets: secrets.run()? })
+        let Self { options, keys } = self;
+        Ok(TypedOptions { options, keys: keys.seal()? })
     }
 }
 
@@ -987,6 +989,7 @@ fn taken_over(
 
 fn foreign_failure_of(error: CustomizationError) -> ForeignFailure {
     let kind = match error {
+        CustomizationError::Changed => return ForeignFailure::Changed,
         CustomizationError::Ledger(PackagesDbError::Storage(storage)) => ForeignInstallErrorKind::Storage(storage),
         CustomizationError::Setting(_) | CustomizationError::Place(PlaceRefusal::Key(_)) => {
             ForeignInstallErrorKind::SettingRefusal
@@ -2107,30 +2110,22 @@ impl ExtensionsHost {
         let offered = settings(package.option_defs.as_ref(), &package.secrets);
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
         let (options, secrets) = entered.saved_over(&package.options);
-        let version = self.version_of(key);
-        let secrets = self.db(at)?.secret_seal_plan(key.clone(), secrets);
-        Ok(TypedOptions { key: key.clone(), version, options, secrets })
+        let keys = self.keys_of(key.clone(), KeysFor::Settings(typed.keys().cloned().collect()), secrets)?;
+        Ok(TypedOptions { options, keys })
     }
 
-    /// Saves what was `typed` for a package. A connector of the package starts again with it. Returns `false`, and saves
-    /// nothing, where that is another version by now than it was read for: it is to be read for that one.
+    /// Saves what was `typed` for a package, as long as what it was typed for is [there as it was](Self::given). A
+    /// connector of the package starts again with it.
     pub fn save_options(
         &mut self,
         typed: TypedOptions<SealedSecrets>,
         at: UtcTimestamp,
-    ) -> Result<bool, CustomizationError> {
+    ) -> Result<(), CustomizationError> {
         self.observe(at);
-        let TypedOptions { key, version, options, secrets } = typed;
-        if self.version_of(&key) != version {
-            return Ok(false);
-        }
-        self.save_config(&key, &SealedConfig { options, secrets }, at)?;
-        Ok(true)
-    }
-
-    /// What is installed as `key`, if anything is.
-    fn version_of(&self, key: &PackageKey) -> Option<Sha256Digest> {
-        self.committed.packages.iter().find(|row| row.key == *key).map(|row| row.manifest_digest)
+        let TypedOptions { options, keys } = typed;
+        let key = keys.package().clone();
+        let secrets = self.given(keys)?;
+        self.save_config(&key, &SealedConfig { options, secrets }, at)
     }
 
     fn save_config(
@@ -2498,7 +2493,11 @@ impl ExtensionsHost {
             return Ok(InstallStep::IsThere);
         }
         // The ledger is there before any file is: its next recovery clears what an end in between leaves.
-        let keys = self.db(self.last_seen)?.secret_seal_plan(key.clone(), keys);
+        self.db(self.last_seen)?;
+        let keys = match keys.keys().cloned().collect::<BTreeSet<_>>() {
+            ids if ids.is_empty() => None,
+            ids => Some(self.keys_of(key.clone(), KeysFor::Package(ids), keys)?),
+        };
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let removals = self.removals.stamp(&key);
         self.installs.begin(InstallSubject::of(&definition, scope.project_path()), account, &answer);
@@ -2506,7 +2505,7 @@ impl ExtensionsHost {
             services: self.services.clone(),
             definition,
             source,
-            keys: Some(keys),
+            keys,
             packages: roots.packages.clone(),
             runtime: roots.runtime.clone(),
             order: InstallOrder { scope, consent, removals, account: Some(account), answer },
@@ -2558,13 +2557,13 @@ impl ExtensionsHost {
     /// there by now: its definition is admitted, and the rows land in one ledger transaction. Whoever waits
     /// for this very install hears of it once that is committed and published. Returns whether the package is
     /// installed now: not where the user removed it, or somebody else signed in, while its files were on their way.
-    pub fn install_files(&mut self, package: PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
+    pub fn install_files(&mut self, mut package: PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
         self.observe(at);
         // One of the catalog that nobody pressed for waits for any engine that began while its files were on their way.
         let is_unasked = package.fetched.set.is_some() && package.order.account.is_none();
         let launcher = self.services.launcher.clone().filter(|_| is_unasked);
         let mut installed = Ok(false);
-        let mut commits = || installed = self.commit_files(&package, at);
+        let mut commits = || installed = self.commit_files(&mut package, at);
         let is_there = match launcher {
             Some(launcher) => !launcher.between_engines(&mut commits),
             None => {
@@ -2691,10 +2690,9 @@ impl ExtensionsHost {
     }
 
     /// Returns whether the package is installed now.
-    fn commit_files(&mut self, package: &PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
-        let PackageFiles { definition, fetched: Fetched { set, code, .. }, secrets, order } = package;
-        let config = SealedConfig { options: BTreeMap::new(), secrets: secrets.clone() };
-        let config = Some(&config).filter(|config| !config.secrets.is_empty());
+    fn commit_files(&mut self, package: &mut PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
+        let keys = package.keys.take();
+        let PackageFiles { definition, fetched: Fetched { set, code, .. }, order, .. } = &*package;
         let InstallOrder { scope, consent, removals, account, .. } = order;
         if account.is_some_and(|owner| !self.installs.is_here(owner)) {
             return Ok(false);
@@ -2709,14 +2707,16 @@ impl ExtensionsHost {
         }
         let removed_since = self.removals.removed_since(&key, *removals);
         // A deny-list may have arrived while the files were on their way.
-        match self.decide_now(definition, scope.project_path(), *consent, removed_since)? {
-            InstallDecision::IsThere => {
-                // A key that is another one by now changes nothing else about it.
-                config.map_or(Ok(()), |config| self.save_config(&key, config, at))?;
-                return Ok(true);
-            }
-            InstallDecision::Removed => return Ok(false),
-            _ => {}
+        let decision = self.decide_now(definition, scope.project_path(), *consent, removed_since)?;
+        if decision == InstallDecision::Removed {
+            return Ok(false);
+        }
+        let config = keys.map(|keys| self.given(keys)).transpose()?;
+        let config = config.map(|secrets| SealedConfig { options: BTreeMap::new(), secrets });
+        if decision == InstallDecision::IsThere {
+            // A key that is another one by now changes nothing else about it.
+            config.map_or(Ok(()), |config| self.save_config(&key, &config, at))?;
+            return Ok(true);
         }
         let previous = self.committed.packages.iter().find(|row| row.key == key);
         // The packages of the app itself are of the catalogue and come without a publication.
@@ -2750,7 +2750,7 @@ impl ExtensionsHost {
         };
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let trees = package.trees(&roots.packages, &roots.runtime);
-        self.install_with(&install, &trees, config, at)?;
+        self.install_with(&install, &trees, config.as_ref(), at)?;
         Ok(true)
     }
 
@@ -2813,7 +2813,11 @@ impl ExtensionsHost {
 
     /// The credentials the part `item` of another tool comes with, to be sealed without this host before it is
     /// [installed](Self::install_foreign). None where it is not to be installed.
-    fn keys_of_foreign(&mut self, item: &ForeignBatchItem, at: UtcTimestamp) -> Result<SecretSealPlan, ForeignFailure> {
+    fn keys_of_foreign(
+        &mut self,
+        item: &ForeignBatchItem,
+        at: UtcTimestamp,
+    ) -> Result<KeysOf<SecretSealPlan>, ForeignFailure> {
         self.observe(at);
         let (_, target, key) = taken_over(item)?;
         let keys = match self.decide_foreign(item, target, &key) {
@@ -2821,17 +2825,18 @@ impl ExtensionsHost {
                 .map_err(|_| ForeignFailure::from_install_error(ForeignInstallErrorKind::SettingRefusal))?,
             ForeignInstallDecision::AlreadyCommitted | ForeignInstallDecision::RemovedSinceAsked => Keys::new(),
         };
-        Ok(self.db(at).map_err(foreign_failure_of)?.secret_seal_plan(key, keys))
+        let of = KeysFor::Package(keys.keys().cloned().collect());
+        self.keys_of(key, of, keys).map_err(foreign_failure_of)
     }
 
     /// Installs (or updates) one converted foreign entry, its sealed credentials, and its package
     /// tool limits (`FOREIGN_TOOL_FILTER_OPTION`) through the single ordinary `install_with`
     /// transaction, delegating desired-state, option/secret planning, and failure classification
-    /// to `codepuppy_extensions::foreign_import`. `secrets` are its [keys](Self::keys_of_foreign).
-    pub(super) fn install_foreign(
+    /// to `codepuppy_extensions::foreign_import`. `keys` are [its own](Self::keys_of_foreign).
+    fn install_foreign(
         &mut self,
         item: &ForeignBatchItem,
-        secrets: SealedSecrets,
+        keys: KeysOf<SealedSecrets>,
         at: UtcTimestamp,
     ) -> Result<bool, ForeignFailure> {
         self.observe(at);
@@ -2843,6 +2848,7 @@ impl ExtensionsHost {
             ForeignInstallDecision::RemovedSinceAsked => return Err(ForeignFailure::Removed),
             ForeignInstallDecision::Commit => {}
         }
+        let secrets = self.given(keys).map_err(foreign_failure_of)?;
         let existing_enabled = self.committed.packages.iter().find(|row| row.key == key).map(|row| row.enabled);
         let stored_filter =
             self.committed.runtime(&key).map_or(StoredToolFilter::Absent, |rt| inspect_stored_tool_filter(&rt.options));
@@ -2873,23 +2879,27 @@ impl ExtensionsHost {
     }
 
     /// The keys of the connector the user typed, to be sealed without this host before it is [added](Self::add_own).
-    pub fn keys_of_own(&mut self, own: &OwnPackage, at: UtcTimestamp) -> Result<SecretSealPlan, CustomizationError> {
+    pub fn keys_of_own(
+        &mut self,
+        own: &OwnPackage,
+        at: UtcTimestamp,
+    ) -> Result<KeysOf<SecretSealPlan>, CustomizationError> {
         self.observe(at);
         let key = PackageKey { id: own.definition.id.clone(), scope: InstallScope::Global };
-        Ok(self.db(at)?.secret_seal_plan(key, own.secrets.clone()))
+        self.keys_of(key, KeysFor::Package(own.secrets.keys().cloned().collect()), own.secrets.clone())
     }
 
     /// Adds the connector the user typed, for all their projects, in the place of the one they typed under that name
-    /// before. `secrets` are its [keys](Self::keys_of_own). Returns whether it is on: that one may have been switched
-    /// off.
+    /// before, as long as that is [there as it was](Self::given). `keys` are [its own](Self::keys_of_own). Returns
+    /// whether it is on: that one may have been switched off.
     pub fn add_own(
         &mut self,
         own: &OwnPackage,
-        secrets: SealedSecrets,
+        keys: KeysOf<SealedSecrets>,
         at: UtcTimestamp,
     ) -> Result<bool, CustomizationError> {
         self.observe(at);
-        self.settle(at).ok();
+        let secrets = self.given(keys)?;
         let key = PackageKey { id: own.definition.id.clone(), scope: InstallScope::Global };
         let is_on = self.committed.packages.iter().find(|row| row.key == key).is_none_or(|row| row.enabled);
         let config = SealedConfig { options: BTreeMap::new(), secrets };

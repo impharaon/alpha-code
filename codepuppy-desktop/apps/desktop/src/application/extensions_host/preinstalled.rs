@@ -47,8 +47,8 @@ impl ExtensionsHost {
         let due = package.due(held.as_deref(), self.is_tombstoned(&key.id)?).map_err(CustomizationError::Refused)?;
         let Some(definition) = due else { return Ok(()) };
         let fetched = Fetched::of(&definition, package.files(&definition, below(folder.to_path_buf()))?)?;
-        let (definition, secrets) = (Arc::new(definition), SealedSecrets::default());
-        let package = PackageFiles { definition, fetched, secrets, order: self.own_order(&key) };
+        let definition = Arc::new(definition);
+        let package = PackageFiles { definition, fetched, keys: None, order: self.own_order(&key) };
         self.install_files(package, at).map(drop)
     }
 

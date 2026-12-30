@@ -7,7 +7,7 @@ use super::*;
 pub(in crate::application) enum ForeignEntry {
     /// It is there as it is.
     IsThere,
-    Part(SealedSecrets),
+    Part(Box<KeysOf<SealedSecrets>>),
     Plugin {
         files: Box<PackageFiles>,
         was_there: bool,
@@ -25,7 +25,7 @@ impl ForeignEntry {
     ) -> Result<Self, ForeignFailure> {
         if !item.is_plugin() {
             let keys = lock(host).keys_of_foreign(item, at)?;
-            return keys.run().map(Self::Part).map_err(|error| foreign_failure_of(error.into()));
+            return keys.seal().map(|keys| Self::Part(Box::new(keys))).map_err(foreign_failure_of);
         }
         let Some((fetch, was_there)) = lock(host).foreign_plugin(item, account, at)? else {
             return Ok(Self::IsThere);
@@ -45,7 +45,7 @@ impl ExtensionsHost {
     ) -> Result<bool, ForeignFailure> {
         match ready {
             ForeignEntry::IsThere => Ok(false),
-            ForeignEntry::Part(secrets) => self.install_foreign(item, secrets, at),
+            ForeignEntry::Part(keys) => self.install_foreign(item, *keys, at),
             ForeignEntry::Plugin { files, was_there } => self.install_foreign_plugin(*files, was_there, at),
         }
     }

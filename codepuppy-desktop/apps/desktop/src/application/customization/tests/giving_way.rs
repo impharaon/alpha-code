@@ -497,7 +497,9 @@ fn a_connector_the_user_typed_keeps_its_other_name_and_its_sign_in_as_it_is_save
     let own = typed.package(|_| Ok::<_, ()>(())).unwrap();
     let saves = |rt: &Runtime<WindowShell>| {
         let add = |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
-            host.add_own(&own, SealedSecrets::default(), clock.now_utc())
+            let now = clock.now_utc();
+            let keys = host.keys_of_own(&own, now)?.seal()?;
+            host.add_own(&own, keys, now)
         };
         assert_eq!(host(rt).core.borrow_mut().extensions_inline(add), Ok(true));
     };

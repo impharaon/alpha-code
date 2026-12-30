@@ -930,7 +930,8 @@ impl ExtensionsScope {
     }
 
     /// Saves what the window of `press` typed for the options of `item`. What is secret of it is sealed on `aside` in
-    /// between, for which the key store of the system may ask the user: no other press waits for that.
+    /// between, for which the key store of the system may ask the user: no other press waits for that. Nothing comes of it
+    /// where the window saved something else of them meanwhile.
     fn save_options(
         &self,
         (press, aside): (Press, LaneName),
@@ -947,15 +948,13 @@ impl ExtensionsScope {
                 if read.is_plain() { LaneName::Host } else { aside },
                 move || read.seal(),
                 move |own, sealed, effects| {
+                    if own.window(press.window).is_some_and(|page| page.presses.of(press.number).is_none()) {
+                        return Step::Ends(None);
+                    }
                     let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
                         host.save_options(sealed, clock.now_utc())
                     };
-                    effects.go_on(own.step(press, save, move |own, is_saved, effects| {
-                        if !is_saved {
-                            // What was sealed was for another version of it.
-                            effects.go_on(own.save_options((press, aside), item, dialog, typed));
-                            return Step::GoesOn;
-                        }
+                    effects.go_on(own.step(press, save, move |own, (), _| {
                         if let Some(page) = own.window(press.window) {
                             page.saved_options(&item, &typed, dialog);
                         }
@@ -1027,7 +1026,7 @@ impl ExtensionsScope {
         self.step(press, keys, move |_, keys, effects| {
             effects.go_on(press.outside(
                 if keys.is_empty() { LaneName::Host } else { aside },
-                move || Ok(keys.run()?),
+                move || keys.seal(),
                 move |own, keys, effects| {
                     let add = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
                         host.add_own(&package, keys, clock.now_utc())
@@ -1233,10 +1232,12 @@ impl Own<'_, ExtensionsScope> {
         }
     }
 
-    /// Keeps `text` for the option at index `field` of the entry `window` shows, until it is saved.
-    pub(super) fn type_option(&mut self, window: WindowId, field: usize, text: String) {
+    /// Keeps `text` for the option at index `field` of the entry `window` shows, until it is saved. What was typed into a
+    /// field that `is_secret` is for no option whose value is shown, nor the other way round.
+    pub(super) fn type_option(&mut self, window: WindowId, (field, is_secret): (usize, bool), text: String) {
         let Some((scope, page)) = self.both(window) else { return };
-        if let Some(row) = scope.options_on(page).and_then(|rows| rows.get(field)) {
+        let row = scope.options_on(page).and_then(|rows| rows.get(field));
+        if let Some(row) = row.filter(|row| row.sensitive == is_secret) {
             page.type_option(row.key.clone(), text);
         }
     }
@@ -2319,11 +2320,14 @@ impl DesktopHost {
                 page.type_option(key, on.to_string());
             }
             CustomizationAction::SaveOptions(item) => {
+                let shown = scope.options_on(page).unwrap_or_default();
+                page.follow_options(shown);
                 let (dialog, typed) = (page.opened(), page.option_drafts().clone());
                 let press = core.press_in(window)?;
                 let by = (press, core.kernel.lanes.source());
+                let awaited = Awaited::Settings(key(item.clone()));
                 let save = core.extensions.save_options(by, item, dialog, typed);
-                core.begin_press(press, Awaited::Other, save)?;
+                core.begin_press(press, awaited, save)?;
             }
             CustomizationAction::ChooseImport => {
                 core.windows.ask_system(window, crate::shell::SystemAsk::ChooseImport);
@@ -2644,7 +2648,7 @@ pub(super) mod tests {
     use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, PartPayload, TimelineEvent};
     use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, ToolCallStatus};
     use codepuppy_settings::CapabilityConfigPorts;
-    use codepuppy_storage::packages_db::{ConnectionRecord, SealedSecrets, TrustDecision};
+    use codepuppy_storage::packages_db::{ConnectionRecord, TrustDecision};
     use codepuppy_storage::usage::StoragePlaces;
     use codepuppy_storage::{CredentialSealer, PackagesDb, PackagesDbError, SealError, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
@@ -4475,7 +4479,7 @@ pub(super) mod tests {
             let now = clock.now_utc();
             let typed = BTreeMap::from([(need, Redacted::new(format!("FAKE-{name}")))]);
             let read = host.read_options(&key, &typed, now).unwrap();
-            assert_eq!(host.save_options(read.seal().unwrap(), now), Ok(true));
+            assert_eq!(host.save_options(read.seal().unwrap(), now), Ok(()));
             if trusted {
                 host.decide_project_trust(project, path.clone(), TrustDecision::Trusted, now).unwrap();
             }
@@ -5161,7 +5165,7 @@ pub(super) mod tests {
                 let typed = BTreeMap::from([(need, Redacted::new(String::from("FAKE-new")))]);
                 let read = extensions.lock().unwrap().read_options(&key, &typed, at).unwrap();
                 let sealed = read.seal().unwrap();
-                assert_eq!(extensions.lock().unwrap().save_options(sealed, at), Ok(true));
+                assert_eq!(extensions.lock().unwrap().save_options(sealed, at), Ok(()));
                 other.send(std::thread::spawn(ask)).unwrap();
                 std::thread::sleep(Duration::from_millis(40));
             }
@@ -7780,10 +7784,12 @@ pub(super) mod tests {
         let (hosted, window) = (host(&rt), rt.state.window());
         let batch = hosted.core.borrow_mut().own::<ExtensionsScope>().window(window).unwrap().foreign.take_batch();
         let item = batch.unwrap().0;
-        let import = |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
-            host.install_foreign(&item, SealedSecrets::default(), clock.now_utc())
+        let import = || {
+            let (extensions, at) = (Arc::clone(hosted.core.borrow().extensions.shared()), desk.clock.now_utc());
+            let ready = ForeignEntry::of(&item, &extensions, ACCOUNT, at).unwrap();
+            hosted.core.borrow_mut().extensions_inline(|host, _| host.install_from_outside(&item, ready, at))
         };
-        assert_eq!(hosted.core.borrow_mut().extensions_inline(import), Ok(true));
+        assert_eq!(import(), Ok(true));
 
         install_for(&rt, LedgerScope::Global, notes_plugin());
         let id = PackageId::new(notes_plugin().definition["id"].as_str().unwrap()).unwrap();
@@ -7792,7 +7798,7 @@ pub(super) mod tests {
         let off = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.set_enabled(&other, false, clock.now_utc());
         let off = hosted.core.borrow_mut().extensions_inline(off);
         assert_eq!(off, Err(CustomizationError::SnapshotUnpublished));
-        assert_eq!(hosted.core.borrow_mut().extensions_inline(import), Ok(false));
+        assert_eq!(import(), Ok(false));
         codepuppy_platform::own_files::remove_folder(&list).unwrap();
     }
 

@@ -2,6 +2,7 @@
 //! waits for that, and nobody else does: no page, no other press, no start.
 
 use codepuppy_extensions::standing::PackageTrouble;
+use feature_customization::OptionValue;
 
 use super::*;
 use crate::bindings::problems::Problem;
@@ -29,6 +30,11 @@ fn item(key: &PackageKey) -> ItemRef {
 
 fn act_on(rt: &Runtime<WindowShell>, action: CustomizationAction) {
     host(rt).customization_action(rt.state.window(), action).unwrap();
+}
+
+/// The connector `name` as [`given`] has it with `key`.
+fn has_key(name: &str, key: &str) -> (String, Vec<String>) {
+    (name.to_owned(), vec![key.to_owned()])
 }
 
 /// The connectors that run by now, each with the keys it was given.
@@ -94,7 +100,7 @@ fn the_host_answers_everybody_else_while_an_engine_waits_for_the_key_store() {
     let typed = BTreeMap::from([(need, Redacted::new(String::from("FAKE-new")))]);
     let read = free().read_options(&first, &typed, at).unwrap();
     let sealed = read.seal().unwrap();
-    assert_eq!(free().save_options(sealed, at), Ok(true));
+    assert_eq!(free().save_options(sealed, at), Ok(()));
     desk.keys.answer();
 
     let credentials = asks.join().unwrap().expect("the key store answered");
@@ -129,6 +135,164 @@ fn another_press_is_done_while_the_key_store_asks_about_a_key_that_is_saved() {
     settle(&mut rt);
     assert_eq!((error(&rt), state(&rt, &first)), (None, Some(PackageRuntimeState::Active)));
     assert_eq!(given(&desk), [(String::from("alpha"), vec![String::from("FAKE-new")])]);
+}
+
+/// What the user typed under a hidden option while the key store asks them about it is gone where another version has come
+/// meanwhile that shows the value of that option: nobody reads it as that, and it is on no page and in no ledger.
+#[test]
+fn a_key_that_is_saved_is_never_taken_for_an_option_that_is_shown() {
+    let desk = Desk::new("held-shown");
+    let mut rt = desk.start();
+    press(&mut rt, "app/customize-connectors");
+    let version = |sensitive: bool| {
+        let mut plugin = notes_plugin();
+        // `PluginOption` and `SecretNeed` of the kernel, as `conversion/plugin.rs` writes them.
+        plugin.definition["options"] = json!({
+            "token": { "type": "string", "title": "Token", "description": "", "required": false, "sensitive": sensitive },
+        });
+        plugin.definition["secrets"] = if sensitive {
+            let target = json!({ "file": ".claude-plugin/plugin.json", "pointer": "/userConfig/token/default" });
+            json!([{ "id": "need_token", "componentId": "$package", "label": "Token", "targets": [target], "optional": true }])
+        } else {
+            json!([])
+        };
+        plugin.definition["entries"][0]["entry"]["environment"] = json!({});
+        plugin
+    };
+    install_for(&rt, LedgerScope::Global, version(true));
+    settle(&mut rt);
+    let key = imported(&desk).remove(0);
+    act_on(&rt, CustomizationAction::OpenOptions(item(&key)));
+    settle(&mut rt);
+    type_text(&mut rt, option_input(0), "FAKE-typed");
+    desk.keys.hold_next();
+    press_only(&mut rt, OPTIONS_SAVE);
+    until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
+    install_for(&rt, LedgerScope::Global, version(false));
+
+    desk.keys.answer();
+    settle(&mut rt);
+    settle(&mut rt);
+    let option = host(&rt).core.borrow().extensions.view().package(&key.id, &key.scope).unwrap().options[0].clone();
+    assert_eq!((option.sensitive, option.value), (false, OptionValue::Unset));
+    assert_eq!(
+        (error(&rt), failure(&rt)),
+        (Some(CustomizationError::Changed.into()), Some(Message::AppItemChanged.key()))
+    );
+    assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""), "it is not read out to the user either");
+    assert_no_plaintext_below(&desk.root, "FAKE-typed");
+}
+
+/// Two windows save a key for the same extension. The one that was saved while the key store still asked about the other
+/// stays; and one that was asked for before the extension was removed is not for the one that was installed again.
+#[test]
+fn a_key_that_was_asked_for_earlier_takes_the_place_of_nothing_that_came_since() {
+    for (is_removed, stays) in [(false, "FAKE-other"), (true, "")] {
+        let desk = Desk::new(&format!("held-overtaken-{is_removed}"));
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-connectors");
+        install_for(&rt, LedgerScope::Global, notes_plugin());
+        let key = imported(&desk).remove(0);
+        let (extensions, at) = (Arc::clone(host(&rt).core.borrow().extensions.shared()), desk.clock.now_utc());
+        let read = |text: &str| {
+            let mut host = extensions.lock().unwrap();
+            let need = host.view().package(&key.id, &key.scope).unwrap().options[0].key.clone();
+            host.read_options(&key, &BTreeMap::from([(need, Redacted::new(text.to_owned()))]), at).unwrap()
+        };
+        let asked = read("FAKE-first");
+        desk.keys.hold_next();
+        let sealed = std::thread::spawn(move || asked.seal());
+        desk.keys.until_held();
+        if is_removed {
+            extensions.lock().unwrap().uninstall(&key, at).unwrap();
+            install_for(&rt, LedgerScope::Global, notes_plugin());
+        } else {
+            let other = read("FAKE-other").seal().unwrap();
+            extensions.lock().unwrap().save_options(other, at).unwrap();
+        }
+        desk.keys.answer();
+        let sealed = sealed.join().unwrap().unwrap();
+        assert_eq!(extensions.lock().unwrap().save_options(sealed, at), Err(CustomizationError::Changed));
+        let held = extensions.lock().unwrap().package_credentials().held();
+        let held: Vec<&str> = held.iter().map(|given| given.value.expose_secret().as_str()).collect();
+        assert_eq!(held.concat(), stays);
+    }
+}
+
+/// The user saves the same form twice while the key store asks about the first: the second is what they want of it, and
+/// nothing is said of the first.
+#[test]
+fn a_form_that_is_saved_once_more_is_saved_as_it_is_by_then() {
+    let desk = Desk::new("held-twice");
+    let mut rt = desk.start();
+    press(&mut rt, "app/customize-connectors");
+    let key = with_a_key(&desk, &mut rt, "alpha");
+    act_on(&rt, CustomizationAction::OpenOptions(item(&key)));
+    settle(&mut rt);
+    type_text(&mut rt, option_input(0), "FAKE-new");
+    desk.keys.hold_next();
+    press_only(&mut rt, OPTIONS_SAVE);
+    until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
+    assert!(host(&rt).handle_ime(rt.state.window(), &Ime::Commit(String::from("er")), Some(option_input(0))));
+    act_on(&rt, CustomizationAction::SaveOptions(item(&key)));
+    until(&mut rt, "the second waits for the first", |_| given(&desk) == [has_key("alpha", "FAKE-newer")]);
+    desk.keys.answer();
+    settle(&mut rt);
+    settle(&mut rt);
+    assert_eq!((error(&rt), failure(&rt)), (None, None));
+    assert_eq!(given(&desk), [has_key("alpha", "FAKE-newer")]);
+}
+
+/// A connector of the user's own that is off is replaced, and removed in another window while the key store asks about the
+/// keys of the new one. It stays removed: nothing is installed and nothing runs.
+#[test]
+fn a_connector_that_is_removed_while_its_keys_are_sealed_does_not_come_back() {
+    let desk = Desk::new("held-own");
+    let mut rt = desk.start();
+    press(&mut rt, "app/customize-connectors");
+    let own = |command: &str| {
+        let secrets = Redacted::new(String::from("NOTES_TOKEN=FAKE-typed"));
+        OwnConnector { name: String::from("notes"), command: command.to_owned(), secrets, ..OwnConnector::default() }
+    };
+    let adds = |rt: &Runtime<WindowShell>, typed: OwnConnector| {
+        act_on(rt, CustomizationAction::Open(PageDialog::OwnConnector));
+        *host(rt)
+            .core
+            .borrow_mut()
+            .own::<ExtensionsScope>()
+            .window(rt.state.window())
+            .unwrap()
+            .own_connector
+            .change() = typed;
+        act_on(rt, CustomizationAction::AddConnector);
+    };
+    let installed = |rt: &Runtime<WindowShell>| -> Vec<PackageKey> {
+        let host = host(rt);
+        let core = host.core.borrow();
+        let keys = core.extensions.view().packages.iter().map(|row| row.package.key.clone());
+        keys.filter(|key| key.id.as_str().starts_with("user:")).collect()
+    };
+    adds(&rt, own("npx -y @a/notes"));
+    settle(&mut rt);
+    settle(&mut rt);
+    let key = installed(&rt).remove(0);
+    act_on(&rt, CustomizationAction::ToggleEnabled { item: item(&key), enabled: false });
+    settle(&mut rt);
+    assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::Disabled)));
+
+    desk.keys.hold_next();
+    adds(&rt, own("npx -y @b/notes"));
+    until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
+    act_on(&rt, CustomizationAction::Uninstall(item(&key)));
+    until(&mut rt, "it is not removed", |rt| state(rt, &key).is_none());
+    desk.keys.answer();
+    settle(&mut rt);
+    settle(&mut rt);
+    assert_eq!((installed(&rt), given(&desk)), (Vec::new(), Vec::new()));
+    assert_eq!(
+        (error(&rt), failure(&rt)),
+        (Some(CustomizationError::Changed.into()), Some(Message::AppItemChanged.key()))
+    );
 }
 
 /// The app starts and the key store asks the user about the keys of the extensions. The page shows what is installed at

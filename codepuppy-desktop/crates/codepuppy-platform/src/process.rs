@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 
 mod end_state;
 mod left_behind;
+mod said;
 #[cfg(unix)]
 mod unix_sys;
 #[cfg(windows)]
@@ -50,6 +51,9 @@ mod windows_job;
 
 pub use end_state::{EndState, Ends, LetGo};
 pub(crate) use left_behind::{StartedProcess, end_left_behind, started_with};
+#[cfg(all(test, unix))]
+pub(crate) use said::tests::{Left, within};
+pub(crate) use said::{End, Said};
 /// What the process of the desktop itself ends with, for whoever started it.
 pub use std::process::ExitCode;
 #[cfg(unix)]
@@ -771,6 +775,21 @@ impl ProcessTree for SpawnedWindowsTree {
     }
 }
 
+/// Held while a program is started.
+static STARTS: Mutex<()> = Mutex::new(());
+
+/// Starts `command`, and no other one meanwhile: every program this application starts on a Mac comes from here. That
+/// system makes a pipe first and has it marked as this application's only then. A program that is started in between
+/// takes it along, and whoever reads from that pipe or is fed through it never sees it close while that program runs.
+pub(crate) fn start(command: &mut Command) -> io::Result<Child> {
+    // A drive that does not answer holds up only whoever wants something there.
+    for place in [command.get_current_dir(), Some(Path::new(command.get_program()))].into_iter().flatten() {
+        place.metadata().ok();
+    }
+    let _alone = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+    command.spawn()
+}
+
 /// A child process this application started and owns.
 #[derive(Debug)]
 pub struct ManagedChild {
@@ -817,7 +836,7 @@ impl ManagedChild {
         let (mut child, tracker, tree): (Child, ProcessGroupTracker, Box<dyn ProcessTree>) = {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
-            let child = command.spawn()?;
+            let child = start(&mut command)?;
             let tracker = ProcessGroupTracker::for_unix(child.id(), mark.as_deref());
             let tree = Box::new(SpawnedUnixTree {
                 child,

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::process::{ManagedChild, ProcessSpec, StopOutcome};
+use crate::process::{End, ManagedChild, ProcessSpec, StopOutcome};
 
 /// The revision of the protocol it is spoken to in.
 const PROTOCOL: &str = "2025-06-18";
@@ -43,6 +43,8 @@ pub struct RpcChild {
     child: Mutex<ManagedChild>,
     input: Arc<Mutex<ChildStdin>>,
     waiting: Waiting,
+    /// Until it was seen to have come.
+    end: Mutex<Option<End>>,
     next: AtomicU64,
 }
 
@@ -72,13 +74,15 @@ pub fn let_it_talk(child: &mut ManagedChild) {
 impl RpcChild {
     /// Starts `spec` as a server that is called `client`'s, and waits for its greeting.
     pub fn start(spec: &ProcessSpec, client: &str, within: Duration) -> Result<Self, RpcFailure> {
-        let mut child = ManagedChild::spawn(spec).map_err(|error| RpcFailure::NotStarted(error.kind()))?;
+        let failed = |error: io::Error| RpcFailure::NotStarted(error.kind());
+        let end = End::new().map_err(failed)?;
+        let mut child = ManagedChild::spawn(spec).map_err(failed)?;
         let (Some(input), Some(output)) = (child.take_stdin(), child.take_stdout()) else {
             return Err(RpcFailure::Ended);
         };
         let_it_talk(&mut child);
         let (input, waiting) = (Arc::new(Mutex::new(input)), Waiting::new(Mutex::new(Some(HashMap::new()))));
-        let (answers, back) = (Arc::clone(&waiting), Arc::clone(&input));
+        let (answers, back, output) = (Arc::clone(&waiting), Arc::clone(&input), end.of(output));
         thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
@@ -87,7 +91,8 @@ impl RpcChild {
             // Whoever still waits learns it from its closed end.
             lock(&answers).take();
         });
-        let started = Self { child: Mutex::new(child), input, waiting, next: AtomicU64::new(1) };
+        let (child, end) = (Mutex::new(child), Mutex::new(Some(end)));
+        let started = Self { child, input, waiting, end, next: AtomicU64::new(1) };
         let greeting = json!({
             "protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": { "name": client, "version": "1.0.0" },
         });
@@ -121,7 +126,7 @@ impl RpcChild {
                     Err(RecvTimeoutError::Disconnected) => return Err(RpcFailure::Ended),
                     Err(RecvTimeoutError::Timeout) if !goes_on() => return Err(RpcFailure::Abandoned),
                     Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => return Err(RpcFailure::TimedOut),
-                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Timeout) => self.looks_after_it(),
                 }
             }
         });
@@ -138,8 +143,18 @@ impl RpcChild {
         }
     }
 
+    /// Has who reads what it says told of its end: others may hold its pipe, which does not close then.
+    fn looks_after_it(&self) {
+        let has_ended = |mut child: MutexGuard<'_, ManagedChild>| matches!(child.try_leader_status(), Ok(Some(_)));
+        // Whoever has it is just ending it.
+        if self.child.try_lock().is_ok_and(has_ended) {
+            lock(&self.end).take();
+        }
+    }
+
     /// Whether it can still be asked.
     pub fn answers(&self) -> bool {
+        self.looks_after_it();
         lock(&self.waiting).is_some()
     }
 
@@ -175,6 +190,7 @@ fn hear(mut message: Value, waiting: &Waiting, back: &Mutex<ChildStdin>) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::process::Left;
 
     /// A server in the shell: it greets, asks back whether we are there before it answers `echo`, refuses `no`, is
     /// silent about `wait` and ends at `end`. It writes what it hears into the file it is given.
@@ -223,5 +239,17 @@ mod tests {
         assert!(matches!(server.stop(SOON), StopOutcome::AlreadyExited(_)));
         let nowhere = RpcChild::start(&ProcessSpec::new("/nonexistent/server", "/"), "a test", SOON);
         assert_eq!(nowhere.err(), Some(RpcFailure::NotStarted(io::ErrorKind::NotFound)));
+    }
+
+    /// Its pipe does not close, and nobody waits for that.
+    #[test]
+    fn a_program_that_ended_is_known_to_have_though_somebody_holds_its_pipe() {
+        let left = Left::new("server");
+        let server = format!("{}\n{SERVER}", left.silent(":"));
+        let spec = ProcessSpec::new("/bin/sh", "/").arg("-c").arg(server).arg("server").arg("/dev/null");
+        let server = RpcChild::start(&spec.inherit_env(&["PATH"]), "a test", SOON).unwrap();
+        assert_eq!(server.call("echo", &json!({}), SOON, &|| true), Ok(json!({ "said": "yes" })));
+        assert_eq!(server.call("end", &json!({}), SOON, &|| true), Err(RpcFailure::Ended));
+        assert!(!server.answers());
     }
 }

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::process::{ManagedChild, ProcessSpec};
+use crate::process::{End, ManagedChild, ProcessSpec};
 
 /// How long it may take to say something about a repository.
 const ANSWER: Duration = Duration::from_secs(5);
@@ -52,13 +52,14 @@ impl VersionControl {
         };
         let spec = spec.inherit_env(&PASSED).env("LC_ALL", "C");
         let spec = arguments.iter().fold(spec, |spec, argument| spec.arg(*argument));
+        let end = End::new().map_err(|_| Unanswered)?;
         let mut child = match ManagedChild::spawn(&spec) {
             Ok(child) => child,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(Unanswered),
         };
         drop(child.take_stdin());
-        let mut answer = child.take_stdout().ok_or(Unanswered)?;
+        let mut answer = end.of(child.take_stdout().ok_or(Unanswered)?);
         // It is read as it comes: a long one does not fit the pipe, and then it would never end.
         let heard = thread::Builder::new().spawn(move || {
             let mut said = Vec::new();
@@ -75,6 +76,7 @@ impl VersionControl {
                 }
             }
         };
+        end.has_come();
         let said = heard.map_err(|_| Unanswered)?.join().map_err(|_| Unanswered)?.map_err(|_| Unanswered)?;
         // Somebody ended it.
         status.code().ok_or(Unanswered)?;
@@ -98,6 +100,17 @@ mod tests {
         let waits = ["-c", "alias.waits=!sleep 30", "waits"];
         assert_eq!(VersionControl::Git.says_within(&folder, &waits, Duration::from_millis(200)), Err(Unanswered));
         assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
+    }
+
+    /// What a command of the user leaves behind may keep its pipes, and is not waited for.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_ends_with_whoever_gives_it_though_its_pipe_stays_open() {
+        use crate::process::{Left, within};
+        let left = Left::new("answer");
+        let alias = format!("alias.leaves=!{}; printf said", left.silent(":"));
+        let says = move || VersionControl::Git.says(&std::env::temp_dir(), &["-c", &alias, "leaves"]);
+        assert_eq!(within(says), Some(Ok(Some(String::from("said")))));
     }
 
     /// A repository with hundreds of worktrees says more than a pipe holds.

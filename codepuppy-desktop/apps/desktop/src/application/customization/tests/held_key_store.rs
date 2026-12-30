@@ -5,6 +5,7 @@ use std::sync::mpsc::channel;
 
 use codepuppy_extensions::standing::PackageTrouble;
 use codepuppy_session::SendWaits;
+use feature_conversation::SEND;
 use feature_customization::OptionValue;
 
 use super::*;
@@ -469,12 +470,20 @@ fn another_extension_is_installed_while_the_key_store_asks_about_a_key_in_a_plug
     assert_no_plaintext_below(&desk.root, "FAKE-memos");
 }
 
-/// The user sends a message in the chat of the window.
-fn sends(rt: &Runtime<WindowShell>) {
+/// A start in a folder of `fx` with an engine to be had. Nobody is signed in and no model is known: without one that can
+/// still say which there are, what the user sends stays in the composer.
+fn starts_with_an_engine(desk: &Desk, fx: &ForeignFixture) -> Runtime<WindowShell> {
+    let engine = Arc::new(CountingIdleEngine::default());
+    desk.start_with_foreign_and_engine(&fx.project_a, fx.env(BTreeMap::new()), Some(engine))
+}
+
+/// The user goes to the chat of the window and sends a message there, with the button of the composer.
+fn sends(rt: &mut Runtime<WindowShell>) {
     let (host, window) = (host(rt), rt.state.window());
+    host.set_surface(window, Surface::Conversation);
     host.conversation_action(window, ConversationAction::EditDraft(String::from("hello"))).unwrap();
-    let (slot, folder) = (host.draft_key(window).unwrap(), host.chat(window).unwrap().directory);
-    host.core.borrow_mut().begin_send(&slot, folder);
+    until(rt, "the chat does not come", |rt| rt.find(SEND).is_some());
+    press_only(rt, SEND);
 }
 
 /// What that message waits for.
@@ -495,7 +504,7 @@ fn a_message_waits_for_the_key_that_was_given_before_it() {
         let servers = json!({ "mcpServers": { "theirs": server } });
         fx.put(&fx.home.join(".claude.json"), servers.to_string().as_bytes());
         fx.put(&fx.home.join(".claude/agents/helper.md"), b"---\nname: helper\n---\nHelps.\n");
-        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        let mut rt = starts_with_an_engine(&desk, &fx);
         press(&mut rt, "app/customize-connectors");
         let [first, other] = ["alpha", "beta"].map(|name| with_a_key(&desk, &mut rt, name));
         let window = rt.state.window();
@@ -527,7 +536,7 @@ fn a_message_waits_for_the_key_that_was_given_before_it() {
         };
         desk.keys.hold_next();
         act_on(&rt, pressed);
-        sends(&rt);
+        sends(&mut rt);
         until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
         act_on(&rt, CustomizationAction::ToggleEnabled { item: item(&other), enabled: false });
         until(&mut rt, "another press waits for the key store", |rt| {
@@ -545,8 +554,8 @@ fn a_message_waits_for_the_key_that_was_given_before_it() {
 /// store. The message goes out then: nothing it needs is asked for any more.
 #[test]
 fn a_message_waits_for_no_key_of_an_extension_that_is_switched_off_again() {
-    let desk = Desk::new("held-off-again");
-    let mut rt = desk.start();
+    let (fx, desk) = (ForeignFixture::new("held-off-again"), Desk::new("held-off-again"));
+    let mut rt = starts_with_an_engine(&desk, &fx);
     press(&mut rt, "app/customize-connectors");
     let key = with_a_key(&desk, &mut rt, "alpha");
     let switch = |rt: &Runtime<WindowShell>, enabled| {
@@ -556,7 +565,7 @@ fn a_message_waits_for_no_key_of_an_extension_that_is_switched_off_again() {
     settle(&mut rt);
     desk.keys.hold_next();
     switch(&rt, true);
-    sends(&rt);
+    sends(&mut rt);
     until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
     until(&mut rt, "it is not switched on", |rt| state(rt, &key) != Some(PackageRuntimeState::Disabled));
     assert_eq!(waits(&rt), Some(SendWaits::Extensions));

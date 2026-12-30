@@ -10,7 +10,7 @@ use codepuppy_contracts::entities::InboxItemId;
 use codepuppy_contracts::models::{PreflightBlockReason, ReasoningVariantId, SendBlockReason};
 use codepuppy_models::{ChatChoice, MessageModel, SendPress, SessionBinding};
 use codepuppy_session::outgoing::{
-    OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
+    OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call,
 };
 use codepuppy_session::{
     AttachmentRef, HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, Question, QueuedProbe, StartedChat,
@@ -277,7 +277,7 @@ impl HostCore {
     fn send_composed(&mut self, key: DraftKey, dir: CanonicalDirectory, how: PromptDelivery) -> Result<(), HostError> {
         self.draft_passes(&key)?;
         let (words, asked) = (self.draft_words(&key), self.chat_choice(&key, &self.settings.shared_snapshot()));
-        let ((model, variant), decided) = match self.press_of_send(&key, &words, &asked) {
+        let ((model, variant), decided) = match self.press_of_send(&key, &asked) {
             SendPress::Nothing => return Ok(()),
             SendPress::Goes(model) => (model, true),
             SendPress::Waits(model) => (model, false),
@@ -302,10 +302,10 @@ impl HostCore {
         Ok(())
     }
 
-    /// What becomes of `words`, sent from the composer of `key` now on what was `asked`. A question that was pressed for
-    /// elsewhere has left where it could stay.
-    pub(in crate::application) fn press_of_send(&self, key: &DraftKey, words: &str, asked: &ChatChoice) -> SendPress {
-        if words.trim().is_empty() || self.may_begin() == Err(NotNow::Ending) {
+    /// What becomes of what is in the composer of `key`, sent now on what was `asked`: a file or a comment alone goes as
+    /// words do. A question that was pressed for elsewhere has left where it could stay.
+    pub(in crate::application) fn press_of_send(&self, key: &DraftKey, asked: &ChatChoice) -> SendPress {
+        if !self.conversation.has_a_draft(key) || self.may_begin() == Err(NotNow::Ending) {
             return SendPress::Nothing;
         }
         SendPress::of(self.message_model(Some(key), asked, None), |reason| {
@@ -680,7 +680,7 @@ impl HostCore {
 
     fn verify_outgoing_model(&mut self, id: &MessageId, rec: &OutgoingRecord, ans: bool) -> Option<bool> {
         let asked = self.conversation.host_sends.get(id).map(|h| h.asked.clone()).unwrap_or_default();
-        let nothing = submission_words(&rec.submission).trim().is_empty() || self.may_begin() == Err(NotNow::Ending);
+        let nothing = !rec.says_something() || self.may_begin() == Err(NotNow::Ending);
         let (model, verdict) = self.message_model(Some(&rec.key), &asked, rec.decided_model());
         let (runs, blocked) = verdict.filter(|_| !nothing).map_or((false, None), |said| (said.is_ok(), said.err()));
         let model = runs.then_some(model);

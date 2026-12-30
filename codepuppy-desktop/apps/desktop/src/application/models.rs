@@ -2230,7 +2230,7 @@ mod tests {
             let core = self.host.core.borrow();
             let key = core.draft_key(self.window).unwrap();
             let asked = core.chat_choice(&key, &core.settings.shared_snapshot());
-            core.press_of_send(&key, &core.draft_words(&key), &asked)
+            core.press_of_send(&key, &asked)
         }
 
         /// Whether each endpoint of the user is switched on, in their order.

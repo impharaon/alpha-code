@@ -488,7 +488,7 @@ impl HostCore {
         let snapshot = account.service.snapshot();
         let facts = account_binding::facts(&snapshot);
         // Facts of the account domain's current epoch are never older than the models domain's.
-        self.take_account_facts(facts).ok();
+        self.models.take_account_facts(facts).ok();
         if snapshot.epoch != self.account.published_epoch {
             let owner = self.account.wallet_owner(&snapshot);
             let wiped = self
@@ -616,7 +616,7 @@ impl DesktopHost {
     pub fn account_facts_arrived(&self, facts: AccountFacts) -> Result<ModelsSnapshot, ModelsError> {
         let mut core = self.core.borrow_mut();
         core.kernel.redraw();
-        core.take_account_facts(facts)?;
+        core.models.take_account_facts(facts)?;
         if core.models.is_known() {
             core.follow_waiting_sends();
         }
@@ -1296,7 +1296,7 @@ mod tests {
                 assert!(core.absorb_jobs(ended), "{lane:?}");
             };
             let press = |action| desktop.host.automation_action(desktop.window, action).unwrap();
-            desktop.host.core.borrow_mut().type_automation(
+            desktop.host.core.borrow_mut().own::<AutomationScope>().type_automation(
                 desktop.window,
                 TextInput::Sentence,
                 String::from("每天 9 点总结昨天的新闻"),

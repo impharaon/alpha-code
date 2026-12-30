@@ -367,12 +367,12 @@ impl DesktopHost {
     fn edit_page_text(&self, window: WindowId, field: PageTextField, text: String) {
         let mut core = self.core.borrow_mut();
         match field {
-            PageTextField::CustomProvider(field) => core.type_in_form(window, field, text),
-            PageTextField::PlatformSearch => core.search_platform(window, text),
+            PageTextField::CustomProvider(field) => core.own::<ModelsScope>().type_in_form(window, field, text),
+            PageTextField::PlatformSearch => core.own::<ModelsScope>().search_platform(window, text),
             PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
             PageTextField::LineComment => core.own::<ConversationScope>().type_comment(window, text),
             PageTextField::Attachment => core.own::<ConversationScope>().type_attachment(window, text),
-            PageTextField::Automation(input) => core.type_automation(window, input, text),
+            PageTextField::Automation(input) => core.own::<AutomationScope>().type_automation(window, input, text),
             PageTextField::ChatSearch => core.own::<ConversationScope>().type_chat_search(window, text),
             PageTextField::Elicitation(asked) => {
                 core.fill_elicitation(window, asked, ElicitationEdit::Type(text));

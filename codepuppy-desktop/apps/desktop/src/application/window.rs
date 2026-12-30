@@ -25,7 +25,7 @@ impl HostCore {
         // What is open over the composer closes with the chat.
         state.summary.composer_picker_open &= surface == Surface::Conversation;
         if before == Surface::Models {
-            self.providers_left(window);
+            self.own::<ModelsScope>().leave_providers(window);
         }
         if before != surface {
             self.own::<AutomationScope>().close_run(window);

@@ -13,8 +13,7 @@
 //!    name until that is over ([`ConnectorRegistrations::leave_to_the_user`]), as the engine would do it to theirs.
 //!    Nobody waits for that: what they wrote beside it is on, theirs is [due], and the engine hears of none of it.
 //! 2. The ledger takes the names of all parts that give way ([`give_way`]) in one change or not at all. In every change
-//!    that has a part go by another name or takes it away, whoever brought that about, it takes what is void with that as
-//!    well ([`void`]).
+//!    that has a part go by another name, whoever brought that about, it takes what is void with that as well ([`void`]).
 //! 3. The pages and the engine go by what the ledger says then: the part is one that was just installed under its new
 //!    name. The list the engines read is written last. As long as it has the old name an engine goes by what the user
 //!    wrote.
@@ -107,16 +106,17 @@ pub fn give_way(installed: &[Named<'_>], theirs: &[(LedgerEntryKind, &str)]) -> 
 pub type PartName = (String, String);
 
 /// What of the user's `connected` accounts is another once the parts of `package` that `were` called one thing are called
-/// what they are `now`, or are not there any more. An engine keeps what the user signed in with under the name the
-/// connector had: the one that has that name by now would find it, and this one does not, nor does it for certain where it
-/// is installed again. So nobody is signed in with it any more. Whatever else uses such an account keeps it.
+/// what they are `now`. An engine keeps what the user signed in with under the name the connector had: the one that has
+/// that name by now would find it, and this one does not. So nobody is signed in with it any more. Whatever else uses such
+/// an account keeps it.
 pub fn void(
     package: &PackageKey,
     (were, now): (&[PartName], &[PartName]),
     connected: &Connections,
     at: UtcTimestamp,
 ) -> Vec<ConnectionRecordV1> {
-    let parts: Vec<_> = were.iter().filter(|was| !now.contains(was)).map(|(part, _)| part.as_str()).collect();
+    let is_another = |(part, name): &&PartName| now.iter().any(|(own, now)| own == part && now != name);
+    let parts: Vec<_> = were.iter().filter(is_another).map(|(part, _)| part.as_str()).collect();
     connected.without(package, &parts, at)
 }
 
@@ -207,8 +207,7 @@ mod tests {
         assert_eq!(names.len(), 3, "{renamed:?}");
     }
 
-    /// Whether the user gave the name to one of theirs, its author calls it otherwise, or it went and may be installed
-    /// once more.
+    /// Whether the user gave the name to one of theirs, its author calls it otherwise or it is installed once more.
     #[test]
     fn who_goes_by_another_name_is_signed_out_and_whatever_else_uses_the_account_stays_in() {
         let (kit, other) = (key("git:kit"), key("git:other"));
@@ -246,9 +245,7 @@ mod tests {
         let is = |service: &str, is_in| (service.to_owned(), is_in);
         let renamed = left(&[("mcp:board", "board"), ("mcp:docs", "docs-1")]);
         assert_eq!(renamed, [is("shared", [false, true]), is("own", [false, false])]);
-        // Nobody was signed in to one that came.
-        let went = left(&[("mcp:docs", "docs"), ("mcp:notes", "notes")]);
-        assert_eq!(went, [is("shared", [true, false]), is("board", [false, false])]);
-        assert_eq!(left(&[]), ["shared", "own", "board"].map(|service| is(service, [false, false])));
+        // One that went has no other name, and one that came had none.
+        assert_eq!(left(&[("mcp:docs", "docs"), ("mcp:notes", "notes")]), []);
     }
 }

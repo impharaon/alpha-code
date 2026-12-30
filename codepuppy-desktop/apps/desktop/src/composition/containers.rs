@@ -199,8 +199,9 @@ pub(super) struct Containers {
     host: OnceLock<Crew>,
 }
 
-/// How many run beside each other: more than a computer has room for.
-const MOST_AT_ONCE: usize = 256;
+/// Each start that is held brings the place of whoever hands on its lines and takes it along, so there are never more than
+/// that. How many a user has is up to them and their Docker: no number here refuses one.
+const ONE_FOR_EACH: usize = usize::MAX;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -219,7 +220,7 @@ impl Containers {
             left: Arc::default(),
             held: Mutex::default(),
             fewer: Condvar::new(),
-            crew: Crew::new("codepuppy-container", MOST_AT_ONCE),
+            crew: Crew::new("codepuppy-container", ONE_FOR_EACH),
             host: OnceLock::new(),
         })
     }

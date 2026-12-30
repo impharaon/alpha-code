@@ -750,6 +750,29 @@ fn what_is_cleaned_up_as_the_host_ends_counts_as_its_work_and_comes_back_before_
     docker.change(|state| state.holds = None);
 }
 
+/// Red where a number says how many may run beside each other: the next connector would not start until another one ends,
+/// however much room Docker has.
+#[test]
+fn a_container_starts_however_many_run_already() {
+    let bench = Bench::new("many");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    docker.change(has_image);
+    let reach = bench.reach(|| false);
+    // Each stands for one that runs: its lines are handed on until it ends.
+    let (runs, ends) = mpsc::channel::<()>();
+    let ends = Arc::new(Mutex::new(ends));
+    for _ in 0..256 {
+        let ends = Arc::clone(&ends);
+        assert!(reach.containers.crew.begin(move || _ = lock(&ends).recv(), |_| ()));
+    }
+    let launches = bench.launches(reach);
+    let started = contain(&launches, "one", &Engine::new());
+    drop(runs);
+    assert!(is_started(&started), "{started:?}");
+    assert_eq!(launches.close(), EndState::Ended);
+    assert!(docker.is_empty());
+}
+
 /// Red where a container counts as started before anybody hands its lines on: it would run for good, and its connector would
 /// never answer.
 #[test]

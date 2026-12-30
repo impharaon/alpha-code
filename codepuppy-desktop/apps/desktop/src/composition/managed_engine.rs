@@ -2844,7 +2844,10 @@ pub(crate) mod tests {
     /// for the extension.
     #[test]
     fn a_list_of_packages_that_cannot_be_read_takes_no_skill_from_the_engine() {
-        let root = folder(&own_executable().unwrap().with_extension("unread-list"), "data");
+        let place = own_executable().unwrap().with_extension("unread-list");
+        // What an earlier run of this program left there would be the list the engine has already.
+        sh(r#"rm -rf "$1""#, &place);
+        let root = folder(&place, "data");
         let root_of = DataRoot::new(root.as_str()).unwrap();
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: root_of };
         let config = ManagedEngineConfig::bundled(&resolve_data_layout(&layout).unwrap());

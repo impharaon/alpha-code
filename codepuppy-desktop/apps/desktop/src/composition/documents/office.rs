@@ -190,6 +190,13 @@ impl Documents {
         self.now().office.clone()
     }
 
+    /// Takes back what `location` needed if that is gone: it may have closed while the request of its chat was answered,
+    /// and nothing says so again.
+    pub(super) fn needs_no_more_if_gone(&self, location: &DocumentPlace) {
+        self.now().needs_no_more_if_gone(location);
+        self.moved.notify_all();
+    }
+
     fn bring_office(self: Arc<Self>) {
         let ended = loop {
             let ended = self.office();
@@ -321,8 +328,8 @@ impl Documents {
         }
     }
 
-    /// Waits for a folder that is open and whose chats need the program: it is parked until then, for as long as one of
-    /// them is still to open.
+    /// Waits for a folder that is open and whose chats need the program: it is parked until then, for as long as one that
+    /// asked is still to open.
     fn who_waits(&self) -> Result<(DocumentPlace, String), NoOffice> {
         let mut now = self.now();
         loop {

@@ -409,10 +409,31 @@ fn an_office_program_that_nobody_needs_any_more_is_put_away() {
     // Nor does a chat that asks as its folder is gone have anything wait.
     assert!(engine.environment(bench.caller()).is_err());
     until("it waits for a folder that is gone", || !engine.documents.now().is_brought);
+    // It may have got so far as to say that it unpacks.
+    while engine.told.try_recv().is_ok() {}
 
     engine.opens(&project, "second");
     engine.environment(bench.caller()).unwrap();
     engine.has_it_work(&bench.data("document-runtime").join(PIN));
+}
+
+/// The same where only a check waits for the program, in a folder that is still to open and never does.
+#[test]
+fn an_office_program_that_no_check_waits_for_any_more_is_put_away() {
+    let bench = Bench::new(b"image");
+    let place = bench.has_office();
+    let check = check(&bench);
+    let engine = bench.engine(7);
+    assert_eq!(engine.defers(&check), DocumentAnswer::Done);
+    engine.closes(&check.location, "first");
+    engine.goes_on_in(&check.location);
+    assert_eq!([engine.hears_state(), engine.hears_state()], [EXTRACT, VERIFY]);
+    engine.documents.at_once(&DocumentRequest::ReadyUnregister { location: check.location.clone() });
+    until("it waits for a folder that is gone", || !engine.documents.now().is_brought);
+
+    engine.opens(&check.location, "second");
+    engine.goes_on_in(&check.location);
+    engine.has_it_work(&place);
 }
 
 #[test]

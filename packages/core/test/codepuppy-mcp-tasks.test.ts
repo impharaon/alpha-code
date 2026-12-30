@@ -23,6 +23,7 @@ import { Location } from "@opencode/core/location"
 import { Mcp } from "@opencode/core/mcp/index"
 import { Permission } from "@opencode/core/permission"
 import { McpTasks } from "@opencode/core/mcp/tasks"
+import { activatesIn } from "@opencode/core/plugin/codepuppy-activation"
 import { mcpRuntimes, onMcpRuntimeEvent, type McpRuntimeEvent } from "@opencode/util/codepuppy-mcp-runtime"
 import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -132,6 +133,8 @@ function mcpLayer(url: string, published: Published[], permission?: Layer.Layer<
           yield* registerIntegrationPolicy({ mcp, events: bus.subscribe() })
         }),
       )
+      // No `Plugin` is built here, and a page's call waits until its folder's plugins are active: they are.
+      activatesIn(yield* Location.Service, Effect.void)
     }),
   ).pipe(
     Layer.provideMerge(Mcp.layer()),

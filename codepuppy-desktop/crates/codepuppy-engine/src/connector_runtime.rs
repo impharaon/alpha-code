@@ -4,7 +4,7 @@
 //! and takes them up again by their id after a restart; here is only what it told of them last, and which of them the user
 //! wants ended, which the disk has as well. Who goes and asks it, when and in which order stands in [`work`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{EngineGeneration, SessionId};
@@ -420,7 +420,7 @@ pub enum TaskErrand {
     Keep,
 }
 
-/// After how long an engine that did not say which tasks a chat has is asked once more, by whoever looks at the chat.
+/// After how long it is asked for once more what an engine did not say or do.
 const ASKED_AGAIN: Duration = Duration::from_secs(10);
 
 /// What is to be done now for a task the user wants ended.
@@ -448,6 +448,8 @@ struct Doubt {
 struct KnownTask {
     /// Of the engine that told of it: the next one counts from the start again.
     generation: EngineGeneration,
+    /// What that one calls the folder it has it in, once it said so.
+    directory: Option<String>,
     task: ConnectorTask,
     /// The user wants it ended and its connector does not know, however often that was tried.
     is_to_end: bool,
@@ -533,10 +535,11 @@ pub struct TaskBook {
     kept: KeptEnds,
     /// The engines that were asked for the tasks of a chat, and from when on one that did not say is asked once more.
     read: BTreeMap<(EngineGeneration, String), Option<Instant>>,
-    /// The connectors that were to run for a task of theirs, by the engine and the engine's name for them.
-    reached: BTreeSet<(EngineGeneration, String)>,
-    /// What counts as asked for in these two although nobody could go for it.
-    owed: Vec<TaskErrand>,
+    /// Those of `read` that nobody could go for although they count as asked for.
+    owed: Vec<(EngineGeneration, SessionId)>,
+    /// The connectors that were called for a task of theirs, by the engine and its names for the folder and for them, and
+    /// from when on they are called once more. `None` while somebody is at it.
+    called: BTreeMap<(EngineGeneration, String, String), Option<Instant>>,
 }
 
 impl TaskBook {
@@ -577,6 +580,7 @@ impl TaskBook {
                 tries: known.tries,
                 taker: known.taker,
                 doubt: known.doubt,
+                directory: known.directory.clone().filter(|_| known.generation == generation),
                 generation,
                 task,
             },
@@ -585,6 +589,7 @@ impl TaskBook {
                 let is_to_end = recalled.is_some() && !is_settled;
                 KnownTask {
                     generation,
+                    directory: None,
                     task,
                     is_to_end,
                     end: if is_to_end { TaskEnd::Wanted } else { TaskEnd::Settled },
@@ -623,16 +628,38 @@ impl TaskBook {
         }
     }
 
-    /// Whether the connector of `task` is to run for it now: the engine of `generation` has the task and no connection to
-    /// the connector, which was not asked for yet. A new engine starts a connector only when it is used, and does not
-    /// take the task for a use: without this the user would hear nothing of it before the assistant calls that connector
-    /// again. One the user turned off stays off.
-    pub fn reaches(&mut self, generation: EngineGeneration, task: &ConnectorTask) -> bool {
-        if !task.is_out_of_reach() {
-            return false;
+    /// The engine of `generation` has the task `id` in the folder it calls `directory`.
+    fn is_in(&mut self, id: &str, generation: EngineGeneration, directory: String) {
+        if let Some(known) = self.tasks.get_mut(id).filter(|known| known.generation == generation) {
+            known.directory = Some(directory);
         }
-        self.reached.retain(|(of, _)| *of == generation);
-        self.reached.insert((generation, task.owner.server_key.clone()))
+    }
+
+    /// The connectors that are to run for a task of theirs `now`, each once: the engine that `runs` has the task and no
+    /// connection to the connector. A new engine starts a connector only when it is used, and does not take the task for a
+    /// use: without this the user would hear nothing of it before the assistant calls that connector again. One the user
+    /// turned off stays off. Where it does not come it is called again, for as long as a task of its waits.
+    fn calls(&mut self, runs: Option<EngineGeneration>, now: Instant) -> Vec<TaskErrand> {
+        let Some(engine) = runs else { return Vec::new() };
+        self.called.retain(|(of, ..), _| *of == engine);
+        let mut due = Vec::new();
+        for (id, known) in self.tasks.iter().filter(|(_, known)| known.generation == engine) {
+            let Some(directory) = known.directory.clone().filter(|_| known.task.is_out_of_reach()) else { continue };
+            let server_key = known.task.owner.server_key.clone();
+            let again = self.called.entry((engine, directory.clone(), server_key.clone())).or_insert(Some(now));
+            if again.take_if(|again| *again <= now).is_some() {
+                due.push(TaskErrand::Reach { engine, directory, server_key, id: id.clone() });
+            }
+        }
+        due
+    }
+
+    /// Whoever called the connector `server_key`, which `engine` has in `directory`, is done with it by `now`, whether it came
+    /// or not.
+    fn was_called(&mut self, engine: EngineGeneration, (directory, server_key): (&str, &str), now: Instant) {
+        if let Some(again) = self.called.get_mut(&(engine, directory.to_owned(), server_key.to_owned())) {
+            *again = Some(now + ASKED_AGAIN);
+        }
     }
 
     /// Whether the task `id` was out of reach last ([`ConnectorTask::is_out_of_reach`]).
@@ -693,48 +720,43 @@ impl TaskBook {
         self.end_step(id, runs).map(|step| TaskErrand::End { id: id.to_owned(), step })
     }
 
-    /// What is due without anybody asking for it, while the engine `runs` or none does: what nobody could go for so far, and
-    /// what is to be done for the tasks the user wants ended. An engine that is gone owes nothing: the next one is asked
-    /// anew.
-    pub fn due(&mut self, runs: Option<EngineGeneration>) -> Vec<TaskErrand> {
+    /// What is due without anybody asking for it `now`, while the engine `runs` or none does: what nobody could go for so far
+    /// or went for in vain, and what is to be done for the tasks the user wants ended. An engine that is gone owes nothing:
+    /// the next one is asked anew.
+    pub fn due(&mut self, runs: Option<EngineGeneration>, now: Instant) -> Vec<TaskErrand> {
         let mut due = Vec::new();
-        for errand in std::mem::take(&mut self.owed) {
-            let is_owed = match &errand {
-                TaskErrand::List { engine, .. } => runs == Some(*engine),
-                TaskErrand::Reach { engine, id, .. } => runs == Some(*engine) && self.is_out_of_reach(id),
-                TaskErrand::End { .. } | TaskErrand::Keep => false,
-            };
-            match errand {
-                errand if is_owed => due.push(errand),
+        for (engine, chat) in std::mem::take(&mut self.owed) {
+            if runs == Some(engine) {
+                due.push(TaskErrand::List { engine, chat });
+            } else {
                 // Nobody went for it and nobody has to: it does not count as asked for either.
-                TaskErrand::List { engine, chat } => _ = self.read.remove(&(engine, chat.as_str().to_owned())),
-                TaskErrand::Reach { engine, server_key, .. } => _ = self.reached.remove(&(engine, server_key)),
-                TaskErrand::End { .. } | TaskErrand::Keep => {}
+                self.read.remove(&(engine, chat.as_str().to_owned()));
             }
         }
+        due.extend(self.calls(runs, now));
         let wanted: Vec<_> = self.wanted().into_keys().collect();
         due.extend(wanted.iter().filter_map(|id| self.end_errand(id, runs)));
+        due.extend(self.keep_errand(runs, now));
         due
     }
 
     /// Nobody could go for `errand`: it is due with the next look at that ([`Self::due`]). Returns whether that is news for
     /// the user: who waits for the end of a task hears that it does not work now.
     pub fn nobody_goes(&mut self, errand: TaskErrand) -> bool {
-        let id = match &errand {
-            TaskErrand::End { id, .. } => id,
-            TaskErrand::Keep => {
-                self.kept.is_asked = false;
-                return false;
+        match errand {
+            TaskErrand::List { engine, chat } => self.owed.push((engine, chat)),
+            TaskErrand::Reach { engine, directory, server_key, .. } => {
+                self.called.remove(&(engine, directory, server_key));
             }
-            TaskErrand::List { .. } | TaskErrand::Reach { .. } => {
-                self.owed.push(errand);
-                return false;
+            TaskErrand::Keep => self.kept.is_asked = false,
+            TaskErrand::End { id, .. } => {
+                let end = |book: &Self| book.tasks.get(&id).map(|known| known.end);
+                let said = end(self);
+                self.end_failed(&id);
+                return end(self) != said;
             }
-        };
-        let end = |book: &Self| book.tasks.get(id).map(|known| known.end);
-        let said = end(self);
-        self.end_failed(id);
-        end(self) != said
+        }
+        false
     }
 
     /// What `came` of what [`EndStep::Tell`] asked of `engine`. Once that says that the connector was told, the wish is done
@@ -1007,15 +1029,59 @@ mod tests {
         assert_eq!(book.reads("ses_2", Some(first), now), Some(first));
         assert_eq!(book.reads("ses_1", Some(next), now), Some(next), "the next one has them as well");
 
-        assert!(!book.reaches(first, &seen(1, "connected")));
-        let away = seen(2, "reconnecting");
-        assert_eq!([(); 2].map(|()| book.reaches(first, &away)), [true, false]);
+        let mut calls = |engine: EngineGeneration, directory: &str, task: ConnectorTask| {
+            let id = task.owner.id();
+            assert!(book.put(engine, task));
+            book.is_in(&id, engine, directory.to_owned());
+            book.calls(Some(engine), now).len()
+        };
+        assert_eq!(calls(first, "/work", seen(1, "connected")), 0);
+        assert_eq!([2, 3].map(|at| calls(first, "/work", seen(at, "reconnecting"))), [1, 0]);
         let mut other = view("t2", "ses_2", 1);
         other["transport"] = json!("reconnecting");
-        assert!(!book.reaches(first, &told(other.clone())), "another task of the same connector");
+        assert_eq!(calls(first, "/work", told(other.clone())), 0, "another task of the same connector");
+        other["owner"]["taskId"] = json!("t3");
+        assert_eq!(calls(first, "/else", told(other.clone())), 1, "the engine has it in this folder as well");
         other["owner"]["serverKey"] = json!("other");
-        assert!(book.reaches(first, &told(other)));
-        assert!(book.reaches(next, &away));
+        assert_eq!(calls(first, "/work", told(other)), 1);
+        assert_eq!(calls(next, "/work", seen(0, "reconnecting")), 1);
+    }
+
+    /// The engine does not know the connector yet, or whoever called it broke off. Red where one call is all there is while
+    /// the engine runs: the task would stand still although its connector is there by now.
+    #[test]
+    fn a_connector_that_was_called_in_vain_is_called_again_after_a_while_for_any_task_that_waits_for_it() {
+        let engine = EngineGeneration::new(1);
+        let mut book = TaskBook::default();
+        let called_for = |book: &mut TaskBook, now: Instant| -> Vec<String> {
+            let due = book.calls(Some(engine), now).into_iter();
+            due.map(|due| if let TaskErrand::Reach { id, .. } = due { id } else { panic!("{due:?}") }).collect()
+        };
+        let mut now = Instant::now();
+        for (task, session) in [("t1", "ses_1"), ("t2", "ses_2")] {
+            let mut away = view(task, session, 1);
+            away["transport"] = json!("reconnecting");
+            book.put(engine, told(away));
+            book.is_in(&format!("k/{task}"), engine, String::from("/work"));
+        }
+        let over = ConnectorTask { status: TaskStatus::Completed, ..seen(2, "connected") };
+        for (waits, ends) in [("k/t1", None), ("k/t1", Some(over)), ("k/t2", None)] {
+            assert_eq!(called_for(&mut book, now), [waits]);
+            assert!(called_for(&mut book, now + ASKED_AGAIN).is_empty(), "somebody is at it");
+            book.was_called(engine, ("/work", "k"), now);
+            assert!(called_for(&mut book, now).is_empty(), "not with every look");
+            now += ASKED_AGAIN;
+            ends.map(|ends| book.put(engine, ends));
+        }
+        let mut back = view("t2", "ses_2", 2);
+        back["transport"] = json!("connected");
+        assert!(book.put(engine, told(back)) && called_for(&mut book, now).is_empty(), "nobody waits for it any more");
+    }
+
+    /// What is due of a book the disk has been told of.
+    fn due(book: &mut TaskBook, runs: Option<EngineGeneration>) -> Vec<TaskErrand> {
+        book.recalls(Some(b""), Instant::now());
+        book.due(runs, Instant::now())
     }
 
     /// Red where a chat counts as asked for although nobody went, or although the engine said nothing: its tasks would never
@@ -1030,9 +1096,9 @@ mod tests {
         for _ in 0..2 {
             assert!(!book.nobody_goes(list.clone()), "the user hears nothing of it");
             assert_eq!(book.reads("ses_1", Some(first), now), None, "it is not due twice");
-            assert_eq!(book.due(Some(first)), std::slice::from_ref(&list));
+            assert_eq!(due(&mut book, Some(first)), std::slice::from_ref(&list));
         }
-        assert!(book.due(Some(first)).is_empty(), "somebody goes this time");
+        assert!(due(&mut book, Some(first)).is_empty(), "somebody goes this time");
         book.did_not_say(&chat, first, now);
         let late = now + ASKED_AGAIN;
         assert_eq!(book.reads("ses_1", Some(first), late - Duration::from_millis(1)), None, "not with every frame");
@@ -1040,7 +1106,7 @@ mod tests {
 
         // Another engine runs before anybody could go: that one is asked, and nobody goes for the first any more.
         book.nobody_goes(list);
-        assert!(book.due(Some(next)).is_empty());
+        assert!(due(&mut book, Some(next)).is_empty());
         assert_eq!(book.reads("ses_1", Some(next), late), Some(next));
         book.did_not_say(&chat, first, late);
         assert_eq!(book.reads("ses_1", Some(next), late + ASKED_AGAIN), None, "the first says nothing of it");
@@ -1054,24 +1120,28 @@ mod tests {
         let (id, server_key) = (away.owner.id(), away.owner.server_key.clone());
         let errand = TaskErrand::Reach { engine, directory: String::from("/work"), server_key, id };
         let mut book = TaskBook::default();
-        assert!(book.reaches(engine, &away) && book.put(engine, away.clone()));
+        assert!(book.put(engine, away));
+        book.is_in("k/t1", engine, String::from("/work"));
+        assert_eq!(due(&mut book, Some(engine)), std::slice::from_ref(&errand));
         for _ in 0..2 {
             assert!(!book.nobody_goes(errand.clone()));
-            assert!(!book.reaches(engine, &away), "it is not due twice");
-            assert_eq!(book.due(Some(engine)), std::slice::from_ref(&errand));
+            assert_eq!(due(&mut book, Some(engine)), std::slice::from_ref(&errand));
+            assert!(due(&mut book, Some(engine)).is_empty(), "it is not due twice");
         }
-        assert!(book.due(Some(engine)).is_empty(), "somebody goes this time");
 
         // It comes back by itself before anybody could go, and goes once more: it is called then.
         book.nobody_goes(errand.clone());
         book.put(engine, seen(3, "connected"));
-        assert!(book.due(Some(engine)).is_empty() && book.due(Some(engine)).is_empty());
-        let away = seen(4, "reconnecting");
-        assert!(book.reaches(engine, &away) && book.put(engine, away));
+        assert!(due(&mut book, Some(engine)).is_empty());
+        book.put(engine, seen(4, "reconnecting"));
+        assert_eq!(due(&mut book, Some(engine)), std::slice::from_ref(&errand));
         // Its engine ends before anybody could go. The next one tells of the task itself.
         book.nobody_goes(errand);
-        assert!(book.due(None).is_empty() && book.due(Some(engine.next())).is_empty());
-        assert!(book.reaches(engine.next(), &seen(5, "reconnecting")));
+        assert!(due(&mut book, None).is_empty() && due(&mut book, Some(engine.next())).is_empty());
+        book.put(engine.next(), seen(0, "reconnecting"));
+        assert!(due(&mut book, Some(engine.next())).is_empty(), "it did not say where it has it");
+        book.is_in("k/t1", engine.next(), String::from("/work"));
+        assert_eq!(due(&mut book, Some(engine.next())).len(), 1);
     }
 
     #[test]

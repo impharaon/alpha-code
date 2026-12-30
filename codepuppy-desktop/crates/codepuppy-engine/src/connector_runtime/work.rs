@@ -80,10 +80,7 @@ impl ConnectorWork {
     /// looked at again and again.
     pub fn follow(&self, runs: Option<EngineGeneration>, now: Instant) -> Vec<TaskErrand> {
         self.engine().is(runs, now);
-        let mut tasks = self.tasks();
-        let mut due = tasks.due(runs);
-        due.extend(tasks.keep_errand(runs, now));
-        due
+        self.tasks().due(runs, now)
     }
 
     /// The engine of `generation` tells of `task`, whose connector it has in the folder it calls `directory`, while the
@@ -95,14 +92,11 @@ impl ConnectorWork {
         task: ConnectorTask,
         runs: Option<EngineGeneration>,
     ) -> (bool, Vec<TaskErrand>) {
-        let (id, server_key) = (task.owner.id(), task.owner.server_key.clone());
-        let mut tasks = self.tasks();
-        let reaches = tasks.reaches(generation, &task);
+        let (id, mut tasks) = (task.owner.id(), self.tasks());
         let is_news = tasks.put(generation, task);
+        tasks.is_in(&id, generation, directory);
         let mut due: Vec<_> = tasks.end_errand(&id, runs).into_iter().collect();
-        if reaches {
-            due.push(TaskErrand::Reach { engine: generation, directory, server_key, id });
-        }
+        due.extend(tasks.calls(runs, Instant::now()));
         (is_news, due)
     }
 
@@ -135,8 +129,9 @@ impl ConnectorWork {
     pub fn broke_off(&self, errand: TaskErrand) -> bool {
         match errand {
             TaskErrand::List { engine, chat } => self.tasks().did_not_say(&chat, engine, Instant::now()),
-            // It had its turn.
-            TaskErrand::Reach { .. } => {}
+            TaskErrand::Reach { engine, directory, server_key, .. } => {
+                self.tasks().was_called(engine, (&directory, &server_key), Instant::now());
+            }
             TaskErrand::End { id, step } => {
                 let mut tasks = self.tasks();
                 let is_news = tasks.nobody_goes(TaskErrand::End { id: id.clone(), step: step.clone() });
@@ -165,6 +160,7 @@ impl ConnectorWork {
             }
             TaskErrand::Reach { engine, directory, server_key, id } => {
                 self.reach(*engine, (directory, server_key), id, engines);
+                self.tasks().was_called(*engine, (directory, server_key), Instant::now());
                 Vec::new()
             }
             TaskErrand::End { id, step } => {
@@ -665,6 +661,30 @@ mod tests {
             assert!(work.go(errand, &engines, &nothing).is_empty());
             let rests = engines.rests.get();
             assert_eq!((engines.asked().len(), rests), (2, if is_the_end { 2 } else { 1 }), "{is_the_end}");
+        }
+    }
+
+    /// Whoever calls a connector comes back without it, or not at all. Red where that was its turn: the task would stand
+    /// still for as long as the engine runs, also once the connector could be had.
+    #[test]
+    fn a_connector_that_did_not_come_is_called_again_after_a_while() {
+        for breaks_off in [false, true] {
+            let (work, engines) = (ConnectorWork::default(), Engines::new(Some(FIRST), &|_, _| None));
+            let calls = |now: Instant| -> Vec<TaskErrand> {
+                let due = work.follow(Some(FIRST), now).into_iter();
+                due.filter(|due| matches!(due, TaskErrand::Reach { .. })).collect()
+            };
+            let due = work.told(FIRST, String::from("/work"), told(task("reconnecting")), Some(FIRST)).1;
+            for errand in &due {
+                if breaks_off {
+                    assert!(!work.broke_off(errand.clone()), "the user hears nothing of it");
+                } else {
+                    assert!(work.go(errand, &engines, &nothing).is_empty());
+                }
+            }
+            assert!(calls(Instant::now()).is_empty(), "{breaks_off}: not with every look");
+            let late = Instant::now() + ASKED_AGAIN;
+            assert_eq!((due.len(), calls(late), calls(late)), (1, due, Vec::new()), "{breaks_off}");
         }
     }
 

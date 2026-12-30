@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use codepuppy_contracts::entities::InboxItemId;
 use codepuppy_contracts::models::{PreflightBlockReason, ReasoningVariantId, SendBlockReason};
-use codepuppy_models::{ChatChoice, MessageModel, SessionBinding};
+use codepuppy_models::{ChatChoice, MessageModel, SendPress, SessionBinding};
 use codepuppy_session::outgoing::{
     OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
 };
@@ -277,18 +277,14 @@ impl HostCore {
     fn send_composed(&mut self, key: DraftKey, dir: CanonicalDirectory, how: PromptDelivery) -> Result<(), HostError> {
         self.draft_passes(&key)?;
         let (words, asked) = (self.draft_words(&key), self.chat_choice(&key, &self.settings.shared_snapshot()));
-        if words.trim().is_empty() || self.may_begin() == Err(NotNow::Ending) {
-            return Ok(());
-        }
-        let ((model, variant), verdict) = self.message_model(Some(&key), &asked, None);
-        let is_sent = self.conversation.session.is_sent_by_its_press(&key);
-        let decided = match verdict {
-            Some(Ok(())) => true,
-            Some(Err(r)) if !is_sent && !(an_engine_may_help(r) && self.server.engine().is_some()) => {
+        let ((model, variant), decided) = match self.press_of_send(&key, &words, &asked) {
+            SendPress::Nothing => return Ok(()),
+            SendPress::Goes(model) => (model, true),
+            SendPress::Waits(model) => (model, false),
+            SendPress::Stays(r) => {
                 self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Stopped(SendNotice::Blocked(r))));
                 return Ok(());
             }
-            None | Some(Err(_)) => false,
         };
         if decided
             && self.server.live().is_some_and(|e| !e.fence_taken_back)
@@ -304,6 +300,18 @@ impl HostCore {
         self.note_files(&id);
         self.conversation.host_sends.insert(id, HostSend::new(asked));
         Ok(())
+    }
+
+    /// What becomes of `words`, sent from the composer of `key` now on what was `asked`. A question that was pressed for
+    /// elsewhere has left where it could stay.
+    pub(in crate::application) fn press_of_send(&self, key: &DraftKey, words: &str, asked: &ChatChoice) -> SendPress {
+        if words.trim().is_empty() || self.may_begin() == Err(NotNow::Ending) {
+            return SendPress::Nothing;
+        }
+        SendPress::of(self.message_model(Some(key), asked, None), |reason| {
+            self.conversation.session.is_sent_by_its_press(key)
+                || (an_engine_may_help(reason) && self.server.engine().is_some())
+        })
     }
 
     fn message_model(

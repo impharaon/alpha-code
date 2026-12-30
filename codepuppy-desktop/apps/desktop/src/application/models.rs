@@ -1676,7 +1676,7 @@ mod tests {
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::session::PromptAdmission;
     use codepuppy_models::resolve::ModelCatalog;
-    use codepuppy_models::{EngineModelsSnapshot, ListFailure};
+    use codepuppy_models::{EngineModelsSnapshot, ListFailure, SendPress};
     use codepuppy_platform::{InMemoryMasterKeyStore, SystemBrowserOpener, SystemHttpClient};
     use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
@@ -2225,9 +2225,12 @@ mod tests {
             models_binding::draft_text(core.conversation.snapshot(), &key).to_owned()
         }
 
-        /// What a send of the typed draft would do now.
-        fn check(&self) -> SendCheck {
-            models_binding::check_send(&self.models(), &self.draft())
+        /// What a press of send comes to now, as the send itself has it.
+        fn check(&self) -> SendPress {
+            let core = self.host.core.borrow();
+            let key = core.draft_key(self.window).unwrap();
+            let asked = core.chat_choice(&key, &core.settings.shared_snapshot());
+            core.press_of_send(&key, &core.draft_words(&key), &asked)
         }
 
         /// Whether each endpoint of the user is switched on, in their order.
@@ -2283,7 +2286,7 @@ mod tests {
         page.press("models/picker-option-custom");
         assert_eq!(page.models().selected, Some(lab.clone()));
         page.type_into(feature_models::DRAFT_KEY, "你好");
-        assert_eq!(page.check(), SendCheck::Ready { model: Some(lab.engine_ref()), variant: None });
+        assert_eq!(page.check(), SendPress::Goes((Some(lab.engine_ref()), None)));
         let mut said = std::mem::take(&mut page.said);
         host.shutdown(std::time::Duration::from_secs(5));
         drop((page, host));
@@ -2310,7 +2313,7 @@ mod tests {
         page.press("models/picker-option-custom");
         page.type_into(feature_models::DRAFT_KEY, "你好");
         assert_eq!((page.models().selected, page.models().selected_invalid), (Some(lab.clone()), None));
-        assert_eq!(page.check(), SendCheck::Ready { model: Some(lab.engine_ref()), variant: None });
+        assert_eq!(page.check(), SendPress::Goes((Some(lab.engine_ref()), None)));
 
         // The key was typed, saved and used, and no frame, no node and no document ever held it.
         said.push_str(&page.said);
@@ -2558,7 +2561,7 @@ mod tests {
         page.press("models/picker-option-byok");
         page.type_into(feature_models::DRAFT_KEY, "你好");
         let own = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
-        assert_eq!(page.check(), SendCheck::Ready { model: Some(own.engine_ref()), variant: None });
+        assert_eq!(page.check(), SendPress::Goes((Some(own.engine_ref()), None)));
         let mut said = std::mem::take(&mut page.said);
         host.shutdown(std::time::Duration::from_secs(5));
         drop((page, host));
@@ -2606,7 +2609,7 @@ mod tests {
         // The engine still has the provider registered. Nothing is sent with a key that is gone.
         page.type_into(feature_models::DRAFT_KEY, "再来");
         let gone = SendBlockReason::Selected(SelectedInvalidReason::ProviderGone);
-        assert_eq!(page.check(), SendCheck::Blocked(gone));
+        assert_eq!(page.check(), SendPress::Stays(gone));
         let models = page.models();
         assert_eq!(models.missing_key, Some(ProviderId::new("deepseek").unwrap()));
         assert_eq!(models.selected, Some(model_key(ModelSource::Byok, BYOK, "deepseek-chat")), "the pick stays");
@@ -2618,7 +2621,7 @@ mod tests {
         }
         page.save_key("models/byok-missing#0", API_KEY);
         assert_eq!(engine.starts(), starts + 1);
-        assert_eq!(page.check(), SendCheck::Ready { model: Some(reference(BYOK, "deepseek-chat")), variant: None });
+        assert_eq!(page.check(), SendPress::Goes((Some(reference(BYOK, "deepseek-chat")), None)));
     }
 
     #[test]
@@ -2711,13 +2714,18 @@ mod tests {
                 SendBlockReason::Preflight(PreflightBlockReason::NotReady),
             );
             host.models_action(page.window, ModelsAction::Select(own.clone())).unwrap();
-            assert_eq!((page.check(), page.models().selected), (SendCheck::Blocked(waits), Some(own)), "{order:?}");
+            // No engine said yet what it has. That stops nobody who presses: the message is taken with its model, and one
+            // is started for it.
+            let taken = SendPress::Waits((Some(own.engine_ref()), None));
+            let models = page.models();
+            assert_eq!((page.check(), models.send_target()), (taken, Err(waits)), "{order:?}");
+            assert_eq!(models.selected, Some(own), "{order:?}");
             host.models_action(page.window, ModelsAction::Select(keyless.clone())).unwrap();
             page.settle();
             let models = page.models();
             assert_eq!(models.missing_key, Some(ProviderId::new("zhipuai").unwrap()), "{order:?}");
             let gone = SendBlockReason::Selected(SelectedInvalidReason::ProviderGone);
-            assert_eq!((page.check(), models.selected), (SendCheck::Blocked(gone), Some(keyless)), "{order:?}");
+            assert_eq!((page.check(), models.selected), (SendPress::Stays(gone), Some(keyless)), "{order:?}");
             assert!(page.shows("models/selected-invalid"), "{order:?}");
             assert_eq!(engine.starts(), 0, "{order:?}");
         }
@@ -2805,7 +2813,9 @@ mod tests {
         assert_eq!((models.selected, models.source), (None, None), "and nobody chose it in this run");
         page.type_into(feature_models::DRAFT_KEY, "你好");
         let waits = SendBlockReason::Preflight(PreflightBlockReason::NotReady);
-        assert_eq!(page.check(), SendCheck::Blocked(waits));
+        // Who presses now is not turned away: the message is taken, and an engine started that says what there is.
+        let models = page.models();
+        assert_eq!((page.check(), models.send_target()), (SendPress::Waits((None, None)), Err(waits)));
         assert_eq!(engine.starts(), starts);
     }
 
@@ -2908,7 +2918,7 @@ mod tests {
 
         assert_eq!(row(&page, &fable), Some(None));
         assert!(settings_list(&page).contains(&String::from("codepuppy/fable")));
-        assert_eq!(page.check(), SendCheck::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)));
+        assert_eq!(page.check(), SendPress::Stays(SendBlockReason::Preflight(PreflightBlockReason::NotReady)));
         assert_eq!((page.models().selected, page.models().selected_invalid), (Some(fable), None));
     }
 
@@ -2924,7 +2934,7 @@ mod tests {
         assert_eq!(row(&page, &chat), Some(None));
         assert!(settings_list(&page).contains(&format!("{BYOK}/deepseek-chat")));
         let blocked = SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered);
-        assert_eq!(page.check(), SendCheck::Blocked(blocked));
+        assert_eq!(page.check(), SendPress::Stays(blocked));
         assert_eq!(models_binding::picker_props(&page.models(), "").send_block, Some(blocked));
         assert_eq!(page.models().selected, Some(chat));
     }
@@ -2956,13 +2966,13 @@ mod tests {
         let chosen = model_key(ModelSource::Platform, PLATFORM, dropped);
         host.models_action(page.window, ModelsAction::Select(chosen.clone())).unwrap();
         page.type_into(feature_models::DRAFT_KEY, "你好");
-        assert_eq!(page.check(), SendCheck::Ready { model: Some(chosen.engine_ref()), variant: None });
+        assert_eq!(page.check(), SendPress::Goes((Some(chosen.engine_ref()), None)));
 
         host.apply_platform_catalog_bytes(&catalog_bytes(&[kept])).unwrap();
         page.settle();
         let gone = SendBlockReason::Selected(SelectedInvalidReason::ProviderGone);
         assert_eq!(page.models().selected, Some(chosen.clone()));
-        assert_eq!((page.check(), page.models().executable_target), (SendCheck::Blocked(gone), None));
+        assert_eq!((page.check(), page.models().executable_target), (SendPress::Stays(gone), None));
         assert_eq!(models_binding::picker_props(&page.models(), "").send_block, Some(gone));
         assert_ne!(row(&page, &chosen), Some(None), "it is not offered as if it could run");
         assert_eq!(settings_list(&page).contains(&format!("{PLATFORM}/{dropped}")), row(&page, &chosen).is_some());
@@ -2977,7 +2987,7 @@ mod tests {
             (account(false, false, true), SelectedInvalidReason::NeedsLogin),
         ] {
             host.account_facts_arrived(facts).unwrap();
-            assert_eq!(page.check(), SendCheck::Blocked(SendBlockReason::Selected(reason)));
+            assert_eq!(page.check(), SendPress::Stays(SendBlockReason::Selected(reason)));
             assert_eq!((page.models().selected, row(&page, &chosen)), (Some(chosen.clone()), Some(Some(reason))));
         }
     }
@@ -2997,7 +3007,7 @@ mod tests {
                 page.type_into(feature_models::DRAFT_KEY, "你好");
                 host.models_action(page.window, ModelsAction::Send).unwrap();
                 page.settle();
-                assert_eq!(page.check(), SendCheck::Blocked(SendBlockReason::Selected(reason)));
+                assert_eq!(page.check(), SendPress::Stays(SendBlockReason::Selected(reason)));
                 if open_picker {
                     page.press("models/picker");
                 }

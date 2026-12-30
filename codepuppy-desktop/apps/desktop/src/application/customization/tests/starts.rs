@@ -14,7 +14,6 @@ use codepuppy_ui::components::fold_key;
 use feature_conversation::COMPOSER;
 
 use super::*;
-use crate::bindings::models as models_binding;
 use crate::bindings::sidebar::{NEW_CHAT_KEY, chat_key, project_part_key};
 
 const FOLDER: &str = "/tmp/cp-hub-project";
@@ -270,7 +269,7 @@ fn can_pay(host: &DesktopHost) {
 fn asked(rt: &Runtime<WindowShell>, assistant: &Assistant) -> Vec<PromptSubmissionSnapshot> {
     let models = host(rt).window_models(rt.state.window());
     let sent = assistant.0.lock().unwrap().clone();
-    assert!(!sent.is_empty(), "{:?} {:?} {:?}", error(rt), draft(rt), models_binding::check_send(&models, "goes out"));
+    assert!(!sent.is_empty(), "{:?} {:?} {:?}", error(rt), draft(rt), models.send_target());
     sent
 }
 

@@ -357,9 +357,9 @@ for (const selected of ["standard", "none"] as const)
     }),
   )
 
-// #366: 连接器页面的调用没有工具调用。修复前:没列出的工具由引擎默认放行(红),列出的在 standard 下被改问成拒绝(红)。
+// #366: 连接器页面的调用没有工具调用。修复前没列出的工具由引擎默认放行(红);已列出的照旧拒绝。
 for (const selected of ["standard", "none"] as const)
-  it.effect(`${selected} 连接器页面调用引擎没列出的工具按不认识具名拒绝,已列出的与模型的调用同一结论,零 Asked`, () =>
+  it.effect(`${selected} 连接器页面的调用没人能确认就拒绝,引擎没列出的工具与已列出的一样,零 Asked`, () =>
     Effect.gen(function* () {
       const host = yield* setup(selected)
       const permission = yield* Permission.Service
@@ -375,15 +375,12 @@ for (const selected of ["standard", "none"] as const)
             })
             .pipe(Effect.exit),
         )
-      const unknown = yield* page("unattended_redraw")
-      expect(unknown).not.toBe("asked")
-      expect(Exit.isFailure(unknown)).toBe(true)
-      expect((Cause.squash(unknown.cause) as Error).message).toContain("unattended_redraw (unknown-tool-identity)")
-      const model = yield* host.immediate()
-      const listed = yield* page("unattended_write")
-      expect([model, listed]).not.toContain("asked")
-      const runs = selected === "standard"
-      expect({ model: Exit.isSuccess(model), page: Exit.isSuccess(listed) }).toEqual({ model: runs, page: runs })
+      for (const action of ["unattended_write", "unattended_redraw"]) {
+        const result = yield* page(action)
+        expect(result).not.toBe("asked")
+        expect(Exit.isFailure(result)).toBe(true)
+        expect((Cause.squash(result.cause) as Error).message).toContain("需要确认")
+      }
       expect(yield* permission.list()).toEqual([])
     }),
   )

@@ -1838,19 +1838,20 @@ describe("E6: a subtask command passes the same decision as the subagent tool", 
   )
 })
 
-// #366: a connector's page calls a tool of its server without a tool call and names no agent (core mcp/index.ts
-// `apps.callTool`), and the engine takes such a call before it lists the server's tools. The rules of each tier are the ones
-// codepuppy-config-injection.ts gives its agent; where the user is asked is a hand-written literal.
-describe("#366: what a connector's page calls is decided as the model's call of it", () => {
+// #366: a connector's page calls a tool of its server without a tool call (core mcp/index.ts `apps.callTool`), and the engine
+// takes such a call before it lists the server's tools. A third party wrote the page, so no tier answers for it as it does for
+// the model. The rules of each tier are the ones codepuppy-config-injection.ts gives its agent.
+describe("#366: what a connector's page calls is asked about, also before the engine lists the tool", () => {
   const ALIAS_REDRAW = "policy_redraw"
   const ID_REDRAW = "mcp:policy:redraw"
   const REDRAW = { server: "policy", name: "redraw", description: "redraw", inputSchema: { type: "object", properties: {} }, codemode: false }
   const ASK_TIER: Rule[] = [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "ask" }]
-  const TIERS: { agent: string; rules: Rule[]; isAsked: boolean }[] = [
-    { agent: "codepuppy-ask", rules: ASK_TIER, isAsked: true },
-    { agent: "codepuppy-readonly", rules: [ALLOW_ALL, { action: "mcp:*", resource: "*", effect: "ask" }], isAsked: true },
-    { agent: "build", rules: [ALLOW_ALL], isAsked: false },
-    { agent: UNSANDBOXED_AGENT, rules: [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "allow" }], isAsked: false },
+  const READONLY_TIER: Rule[] = [ALLOW_ALL, { action: "mcp:*", resource: "*", effect: "ask" }]
+  const TIERS: [agent: string, rules: Rule[]][] = [
+    ["codepuppy-ask", ASK_TIER],
+    ["codepuppy-readonly", READONLY_TIER],
+    ["build", [ALLOW_ALL]],
+    [UNSANDBOXED_AGENT, [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "allow" }]],
   ]
   /** A chat of `agent`. The server `policy` is configured; what it lists is `paid_action` and `free_action`. */
   const chatOf = (agent: string, rules: Rule[], options: Setup = {}) =>
@@ -1923,38 +1924,40 @@ describe("#366: what a connector's page calls is decided as the model's call of 
     }),
   )
 
-  // Red without the repair: in the tiers that ask, the tool that is not listed runs unasked; in the others, the listed one is asked about.
-  for (const { agent, rules, isAsked } of TIERS)
-    it.live(`${agent}: a page's call ${isAsked ? "is asked about" : "runs unasked"} as the model's does, whether the engine lists the tool or never does`, () =>
+  // Red without the repair: the tool the engine never lists runs unasked. A listed one is asked about as it was before.
+  for (const [agent, rules] of TIERS)
+    it.live(`${agent}: a page's call of a tool the engine never lists is asked about like that of a tool it lists`, () =>
       Effect.gen(function* () {
         const sessionID = yield* chatOf(agent, rules)
-        const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
-        const model = yield* answered(
-          snapshot.execute({ sessionID, agent, messageID: "msg_1", call: { type: "tool-call", id: "call_model", name: ALIAS_PAID, input: {} } } as never).pipe(Effect.exit),
-        )
         const listed = yield* answered(pageCalls(sessionID, ALIAS_PAID))
         const unlisted = yield* answered(pageCalls(sessionID, ALIAS_REDRAW))
-        expect({ model: !!model.request, listed: !!listed.request, unlisted: !!unlisted.request }).toEqual({ model: isAsked, listed: isAsked, unlisted: isAsked })
-        expect([model, listed, unlisted].map(({ exit }) => Exit.isSuccess(exit))).toEqual([true, true, true])
-        if (!isAsked) return
-        expect(unlisted.request?.metadata).toMatchObject({ identity: { source: "mcp", origin: "policy", name: "redraw" }, policy: { canonical: ID_REDRAW } })
+        expect(listed.request?.metadata?.policy).toMatchObject({ canonical: ID_MCP_PAID, askedBy: "policy", bindingDigest: POLICY_DIGEST })
+        expect(unlisted.request?.metadata).toMatchObject({ identity: { source: "mcp", origin: "policy", name: "redraw" }, policy: { canonical: ID_REDRAW, askedBy: "policy" } })
         // Nothing is known yet of what the tool is bound to, so the card has nothing it could allow for good.
         expect(unlisted.request?.metadata?.policy).not.toHaveProperty("bindingDigest")
+        expect([listed, unlisted].map(({ exit }) => Exit.isSuccess(exit))).toEqual([true, true])
       }),
     )
 
-  // Red without the repair by its first chat: the tool is not listed, and nobody is asked.
-  it.live("a saved 「始终允许」 answers a page's call once the engine lists the tool and not before, and brings no card into 全部批准", () =>
+  // Red without the repair by its first call: the tool is not listed, and nobody is asked.
+  it.live("a saved 「始终允许」 answers a page's call once the engine lists the tool, and not before", () =>
     Effect.gen(function* () {
-      const records = [{ selector: { level: "tool", canonical: ID_REDRAW }, state: "enabled", bindingDigest: POLICY_DIGEST }]
-      const asking = yield* chatOf("codepuppy-ask", ASK_TIER, { records })
-      const early = yield* answered(pageCalls(asking, ALIAS_REDRAW))
+      const sessionID = yield* chatOf("codepuppy-ask", ASK_TIER, { records: [{ selector: { level: "tool", canonical: ID_REDRAW }, state: "enabled", bindingDigest: POLICY_DIGEST }] })
+      const early = yield* answered(pageCalls(sessionID, ALIAS_REDRAW))
       expect(early.request?.metadata?.policy).toMatchObject({ canonical: ID_REDRAW, askedBy: "policy" })
-      const known = yield* listedLate(answered(pageCalls(asking, ALIAS_REDRAW)))
+      const known = yield* listedLate(answered(pageCalls(sessionID, ALIAS_REDRAW)))
       expect({ isAsked: !!known.request, runs: Exit.isSuccess(known.exit) }).toEqual({ isAsked: false, runs: true })
-      const approving = yield* chatOf(UNSANDBOXED_AGENT, [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "allow" }], { records })
-      const unasked = yield* answered(pageCalls(approving, ALIAS_REDRAW))
-      expect({ isAsked: !!unasked.request, runs: Exit.isSuccess(unasked.exit) }).toEqual({ isAsked: false, runs: true })
+    }),
+  )
+
+  // Red without the repair by the tool that is not listed: the engine knows no rule against it and lets it run.
+  it.live("a tool the chat's own agent has no right to is refused to its page without a card, listed or not", () =>
+    Effect.gen(function* () {
+      const sessionID = yield* chatOf("codepuppy-readonly", [...READONLY_TIER, { action: "mcp:policy:*", resource: "*", effect: "deny" }])
+      for (const action of [ALIAS_PAID, ALIAS_REDRAW]) {
+        const { request, exit } = yield* answered(pageCalls(sessionID, action))
+        expect({ action, isAsked: !!request, runs: Exit.isSuccess(exit) }).toEqual({ action, isAsked: false, runs: false })
+      }
     }),
   )
 

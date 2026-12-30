@@ -36,7 +36,7 @@ import { catalogRules, createCatalog } from "./catalog"
 import { attachConnectorCall } from "./connector-call"
 import { mcpRuntimes } from "../../../util/src/codepuppy-mcp-runtime"
 import { attachCutOffInstalls, attachDirectoryDisplay, attachFailureGrounding, attachInstallOutcome, attachUnattendedDenial, attachNetFailure, attachTerminal, backgroundShellEnd, displaySnapshot, groundRefusal, installNotes, refusedWriteNote, refusedWriteTargets, shellEnd, withDisplay, wrapForDisplay, type RefusedWriteCall, type WriteDecision } from "./display"
-import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, evaluate, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, namedDeny, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
+import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
 import {
   codeModeFacts,
   CODE_MODE_TOOL,
@@ -49,7 +49,7 @@ import {
   type ToolFacts,
 } from "./identity"
 import type { PermissionRule } from "./managed"
-import { createToolPolicyStore, defaultPolicyBaseDir, withoutBoundEnables, type McpEntry, type ToolPolicySnapshot, type ToolPolicyWriter } from "./resolver"
+import { createToolPolicyStore, defaultPolicyBaseDir, type McpEntry, type ToolPolicySnapshot, type ToolPolicyWriter } from "./resolver"
 import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
 import { approvedInstallCommands, declaredAddonResources, installsHere, isSoftwareInstall, sameInstall } from "./software-install"
 import { approvedBefore, recordInstallApproval, settleInstall } from "./install-approval"
@@ -565,33 +565,28 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   }
 
   /**
-   * #366: a connector's page calls a tool of its server without a tool call and names no agent (core mcp/index.ts
-   * `apps.callTool`). It gets what the model's call of that tool gets in this chat: the chat's own agent judges it, and what
-   * that agent's tier does not ask the model about is not asked here. The engine takes a page's calls before it lists the
-   * server's tools (core tool/mcp.ts does 100 ms after the server last announced any; only the model's request has it done
-   * first), so the decision waits for the tool, `PAGE_TOOL_LOOKS` looks at most and no longer than the call. A tool that is still
-   * not listed is judged by its server and name; where nobody can be asked it is refused, as a tool call of an unknown tool is.
-   * Returns the facts the call was judged by, for the rest of the hook.
+   * #366: a connector's page calls a tool of its server without a tool call (core mcp/index.ts `apps.callTool`). A third party
+   * wrote the page, so no tier answers for what it calls: the user is asked, unless they saved a choice for the tool. The engine
+   * takes such a call before it lists the server's tools (core tool/mcp.ts does 100 ms after the server last announced any; only
+   * the model's request has it done first), so the decision waits for the tool, `PAGE_TOOL_LOOKS` looks at most and no longer
+   * than the call. A tool that is still not listed is judged by its server and name and gets the answer a listed one gets; its
+   * facts are returned, since the rest of the hook cannot look them up.
    */
   const gatePageCall = async (event: import("@opencode/plugin/promise/permission").PermissionEvaluation, selected: UnattendedProfile | undefined, signal: AbortSignal): Promise<ToolFacts | undefined> => {
-    if (event.effect === "deny") return
     const look = async () => (await allFacts()).find((item) => item.permission === event.action)
     let listed = await look()
     for (let left = PAGE_TOOL_LOOKS; !listed && left > 0 && !signal.aborted; left--) {
       await new Promise((resolve) => setTimeout(resolve, PAGE_TOOL_LOOK_MS))
       listed = await look()
     }
-    if (!listed && selected !== undefined) {
-      event.effect = "deny"
-      event.message = namedDeny(event.action, undefined, "unknown-tool-identity").message
-      return
-    }
+    if (!listed && event.effect === "deny") return
     const facts = listed ?? unlistedToolFacts(event.action, mcp)
+    await gateWithoutToolCall(deps, event as never, facts, "build", selected)
+    if (listed) return
+    // What the rules of the chat's own agent deny, the engine refuses before it asks here, but only of a tool it lists (catalog.ts).
     const agent = event.agent ?? (await context.session.get({ sessionID: event.sessionID })).agent ?? "build"
-    const [rules, snapshot] = await Promise.all([sessionRules(event.sessionID, agent, selected), store.snapshot()])
-    const { effect } = evaluate(canonicalToolIdentity(facts.identity), "*", rules, catalogRules(rules, [facts], listed ? snapshot : withoutBoundEnables(snapshot), packageAgents.get(agent)))
-    await gateWithoutToolCall(deps, event as never, facts, agent, selected, effect === "allow")
-    if (effect === "deny") event.effect = "deny"
+    const rules = catalogRules(await sessionRules(event.sessionID, agent, selected), [facts], await store.snapshot(), packageAgents.get(agent))
+    if (rules.some((rule) => rule.action === event.action && rule.effect === "deny")) event.effect = "deny"
     return facts
   }
 
@@ -616,12 +611,12 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     // A tool's permission action asserted without a tool call (a subtask command, review R1 #2) is decided like the
     // tool's call; a tool call's own assert already passed confirm() in execute.before. Of a page's call the engine says so.
     const isPageCall = event.source === undefined && event.metadata?.codepuppyMcpApp !== undefined
-    const pageFacts = isPageCall ? await gatePageCall(event, selected, signal) : undefined
+    const unlisted = isPageCall ? await gatePageCall(event, selected, signal) : undefined
     if (event.source === undefined && !isPageCall) {
       const facts = (await allFacts()).find((item) => item.permission === event.action)
       if (facts) await gateWithoutToolCall(deps, event as never, facts, "build", selected)
     }
-    const sourceFacts = pageFacts ?? (await allFacts()).find(item => item.permission === event.action || canonicalToolIdentity(item.identity) === event.action)
+    const sourceFacts = unlisted ?? (await allFacts()).find(item => item.permission === event.action || canonicalToolIdentity(item.identity) === event.action)
     if (sourceFacts) {
       const rules = invocationRules(event.sessionID, sourceFacts, undefined, event.resources)
       const bound = event.source?.type === "tool" ? packageHooks.get(toolCallKey({ sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id })) : undefined

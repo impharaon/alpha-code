@@ -204,18 +204,6 @@ export interface ToolPolicySnapshot {
   readonly revision: string
 }
 
-/**
- * #366: what the user saved, as it reads for a tool the registry does not list. Its binding is not known, so an enable that is
- * bound to one is neither a yes for this tool nor out of date; every other record holds.
- */
-export function withoutBoundEnables(snapshot: ToolPolicySnapshot): ToolPolicySnapshot {
-  const unbound = (layer: ToolPolicyUserLayer): ToolPolicyUserLayer =>
-    layer.status === "ok"
-      ? { ...layer, records: layer.records.filter((record) => record.state !== "enabled" || record.bindingDigest === undefined) }
-      : layer
-  return { ...snapshot, user: unbound(snapshot.user), ...(snapshot.fallback ? { fallback: unbound(snapshot.fallback) } : {}) }
-}
-
 export function policyRevision(load: PolicyLoadResult): string {
   return load.status === "ok" ? canonicalJsonDigest(load.doc.records) : load.status
 }

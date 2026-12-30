@@ -1164,6 +1164,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ── the activator ────────────────────────────────────────────────────────────────────────────
 
+/// What the engine was handed by a projection that came to `outcome`.
+fn handed(outcome: &ProjectionOutcome) -> Result<HandOver, StartFailure> {
+    match outcome {
+        ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
+        ProjectionOutcome::Written => Ok(HandOver::Changed),
+        ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => Ok(HandOver::Same),
+    }
+}
+
 /// Starts the engines of one data root as processes of their own, on [`ManagedEngineSupervisor`].
 pub struct ManagedEngineActivator {
     supervisor: ManagedEngineSupervisor,
@@ -1659,31 +1668,30 @@ impl ManagedEngineActivator {
         self.instructions.materialize(&plan, None).map(drop).map_err(|_| unwritten())
     }
 
-    /// Hands the user's own configuration to the engine, which reads a copy of it: with the skills and the
-    /// commands the application comes with and the skills in `installed` below it, and `builtin` above it,
-    /// which is what the user decided on the pages. One that is broken leaves what the last one that was not
-    /// said.
-    fn hand_over_user_config(
-        &self,
-        installed: BTreeSet<String>,
-        builtin: Map<String, Value>,
-    ) -> Result<HandOver, StartFailure> {
+    /// What the engine reads around the user's own configuration: the skills and the commands the application comes with
+    /// and the skills in `installed` below it, and `builtin` above it, which is what the user decided on the pages.
+    fn layers(&self, installed: BTreeSet<String>, builtin: Map<String, Value>) -> Result<ConfigLayers, StartFailure> {
         let factory = self.config.install.factory_skills().iter().map(|skills| text(skills)).collect::<Vec<_>>();
         let factory = factory.into_iter().collect::<Result<Vec<_>, _>>()?;
         let skills: Vec<_> = factory.into_iter().chain(installed).chain([PROJECT_SKILLS.to_owned()]).collect();
         let commands = Value::Object(factory_commands());
         let below = [(String::from("skills"), Value::from(skills)), (String::from("commands"), commands)];
-        let layers = ConfigLayers { below: below.into_iter().collect(), above: builtin };
-        match project_user_engine_config(&self.user_config, Some(&layers)).outcome {
-            ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
-            ProjectionOutcome::Written => Ok(HandOver::Changed),
-            ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => Ok(HandOver::Same),
-        }
+        Ok(ConfigLayers { below: below.into_iter().collect(), above: builtin })
     }
 
-    /// The same with what is installed now. While nobody can say what that is, the engine keeps what it has.
+    /// Hands the user's own configuration as it is now to the engine, which reads a copy of it, with `layers` around it.
+    /// One that is broken leaves what the last one that was not said.
+    fn hand_over_user_config(&self, layers: &ConfigLayers) -> Result<HandOver, StartFailure> {
+        handed(&project_user_engine_config(&self.user_config, Some(layers)).outcome)
+    }
+
+    /// Hands the engine what is installed now, around what it has of the user's configuration: whose the names are that
+    /// they wrote since is for the host to settle first, which has it handed over then
+    /// ([`EngineActivatorPort::hand_over_configuration`]). While nobody can say what is installed, the engine keeps what
+    /// it has.
     fn hand_over_packages(&self, builtin: Map<String, Value>) -> Result<HandOver, StartFailure> {
-        self.hand_over_user_config(live_packages(&self.layout)?.skill_folders(), builtin)
+        let layers = self.layers(live_packages(&self.layout)?.skill_folders(), builtin)?;
+        handed(&self.user_config.renew_layers(&layers))
     }
 
     /// Has `engine` load its configuration again for `change`, once that was `handed` over. When it was not, the
@@ -2283,7 +2291,7 @@ impl ManagedEngineActivator {
         let listed = live_packages(&self.layout);
         let is_unlisted = listed.is_err();
         let packages = listed.unwrap_or_default();
-        self.hand_over_user_config(packages.skill_folders(), builtin)?;
+        self.hand_over_user_config(&self.layers(packages.skill_folders(), builtin)?)?;
         known.launches.ways_to(|| self.connector_addresses(), |_, ways| spec.connector_ways = ways);
         self.write_instructions(SessionCapabilities {
             web_search_killed: spec.bootstrap.web_search_kill_switch,
@@ -2490,7 +2498,8 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if lock(&self.desk.engines).is_empty() {
             return HandOver::NoneRuns;
         }
-        self.hand_over_packages(builtin).unwrap_or(HandOver::Failed)
+        let layers = live_packages(&self.layout).and_then(|packages| self.layers(packages.skill_folders(), builtin));
+        layers.and_then(|layers| self.hand_over_user_config(&layers)).unwrap_or(HandOver::Failed)
     }
 
     /// The engine reads the platform's credential for every call. The keys of the providers it reads
@@ -2862,6 +2871,18 @@ pub(crate) mod tests {
             (whole, unread, (has_failed, after), damaged),
             ((HandOver::Changed, true), (HandOver::Failed, true), (true, true), (HandOver::Changed, false))
         );
+
+        // Red where a change of the packages hands over the file of the user too, before the host knows whose the names of
+        // the connectors in it are.
+        let named =
+            |name: &str| std::fs::read_to_string(activator.user_config.last_good_path()).unwrap().contains(name);
+        published(&list.to_string());
+        let written = r#"{ "mcp": { "servers": { "written-since": { "url": "https://mcp.example.test" } } } }"#;
+        sh(&format!("cat > \"$1\" <<'EOF'\n{written}\nEOF"), activator.layout.path(LayoutKey::Config));
+        activator.load_packages(Map::new(), false);
+        assert_eq!((seen(), named("written-since")), (true, false));
+        assert!(activator.user_config.is_written_since(), "the next message is answered by an engine that reads it");
+        assert_eq!((activator.hand_over_configuration(Map::new()), named("written-since")), (HandOver::Changed, true));
     }
 
     /// AC-09: the engine hears of all the folders of one request in one revision, or of none.

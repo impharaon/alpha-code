@@ -60,7 +60,7 @@ use super::launches::ConnectorPrograms;
 use crate::application::SidecarAnswers;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{
-    ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorTurn, ListedConnectors,
+    ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorTurn, ListedConnectors, PackageCredential,
 };
 use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -70,16 +70,27 @@ use crate::runtime::{StartContext, StartFailure, StopReport};
 pub(super) struct PackagedCredentials(pub(super) SidecarAnswers);
 
 impl ConnectorCredentials for PackagedCredentials {
-    /// Whoever is signed in: a package is installed for everybody who uses this data root. One that the
-    /// table cannot name is left out, and its connector says that it is missing.
+    /// Whoever is signed in: a package is installed for everybody who uses this data root.
     fn entries(&self, _epoch: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
-        let held = self.0.package_credentials().ok_or(ConnectorCredentialsUnavailable)?;
-        let named = held.into_iter().filter_map(|credential| {
-            let given_to = CredentialUse::Package { key: credential.package };
-            CredentialRefEntry::new(credential.path, credential.value, given_to).ok()
-        });
-        Ok(named.collect())
+        self.0.package_credentials().map(named).ok_or(ConnectorCredentialsUnavailable)
     }
+
+    fn entries_at_a_start(
+        &self,
+        _epoch: AccountEpoch,
+    ) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
+        self.0.package_credentials_at_a_start().map(named).ok_or(ConnectorCredentialsUnavailable)
+    }
+}
+
+/// What is `held`, as the table of an engine names it. One that it cannot name is left out, and its connector says that it
+/// is missing.
+fn named(held: Vec<PackageCredential>) -> Vec<CredentialRefEntry> {
+    let named = held.into_iter().filter_map(|credential| {
+        let given_to = CredentialUse::Package { key: credential.package };
+        CredentialRefEntry::new(credential.path, credential.value, given_to).ok()
+    });
+    named.collect()
 }
 
 /// The authorizer the ledger's connection records name for the engine's own sign-ins.

@@ -355,6 +355,13 @@ impl CredentialSources {
         self.connectors.get().ok_or(ConnectorCredentialsUnavailable)?.entries(epoch)
     }
 
+    fn connectors_at_a_start(
+        &self,
+        epoch: AccountEpoch,
+    ) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
+        self.connectors.get().ok_or(ConnectorCredentialsUnavailable)?.entries_at_a_start(epoch)
+    }
+
     /// Whose rules an engine of `epoch` goes by.
     fn policy_account(&self, epoch: AccountEpoch) -> Result<AccountPartition, StartFailure> {
         let account = self.account.get().ok_or_else(|| StartFailure::clean("engine-not-wired"))?;
@@ -1889,7 +1896,7 @@ impl ManagedEngineActivator {
         ));
         bootstrap.launchers = launches.launchers().cloned();
         // As late as can be: the engine is told of a change only once it is known.
-        let connectors = sources.connectors(start.account_epoch).ok();
+        let connectors = sources.connectors_at_a_start(start.account_epoch).ok();
         let (credentials, given) = EngineCredentials::at_start(&sources.names, models, connectors)
             .ok_or_else(|| StartFailure::clean("engine-credentials-refused"))?;
         bootstrap.platform.model_proxy_base_url = given.endpoint().map(ToString::to_string);

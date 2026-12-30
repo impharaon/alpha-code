@@ -1,10 +1,13 @@
 //! The key store of the system may ask the user before it gives a key, and they have not answered yet. Whoever asked it
 //! waits for that, and nobody else does: no page, no other press, no start.
 
+use std::sync::mpsc::channel;
+
 use codepuppy_extensions::standing::PackageTrouble;
 use feature_customization::OptionValue;
 
 use super::*;
+use crate::application::extensions_host::PackageCredential;
 use crate::bindings::problems::Problem;
 
 /// Imports a connector called `name` that needs a key, and enters `FAKE-<name>` as that.
@@ -71,6 +74,23 @@ fn lacks_a_key(rt: &mut Runtime<WindowShell>, key: &PackageKey) -> [bool; 5] {
         ending(rt, ":fill").is_some(),
         told.contains("needs_api_key") || told.contains("needs_config"),
     ]
+}
+
+/// A plugin with an option of its own, `sensitive` or not, that its connector is told of as it starts and can do without.
+fn with_an_option(sensitive: bool) -> ConvertedPlugin {
+    let mut plugin = notes_plugin();
+    // `PluginOption` and `SecretNeed` of the kernel, as `conversion/plugin.rs` writes them.
+    plugin.definition["options"] = json!({
+        "token": { "type": "string", "title": "Token", "description": "", "required": false, "sensitive": sensitive },
+    });
+    plugin.definition["secrets"] = if sensitive {
+        let target = json!({ "file": ".claude-plugin/plugin.json", "pointer": "/userConfig/token/default" });
+        json!([{ "id": "need_token", "componentId": "$package", "label": "Token", "targets": [target], "optional": true }])
+    } else {
+        json!([])
+    };
+    plugin.definition["entries"][0]["entry"]["environment"] = json!({});
+    plugin
 }
 
 /// An engine asks for the credentials after a start at which the key store was away. The host answers everybody else
@@ -144,22 +164,7 @@ fn a_key_that_is_saved_is_never_taken_for_an_option_that_is_shown() {
     let desk = Desk::new("held-shown");
     let mut rt = desk.start();
     press(&mut rt, "app/customize-connectors");
-    let version = |sensitive: bool| {
-        let mut plugin = notes_plugin();
-        // `PluginOption` and `SecretNeed` of the kernel, as `conversion/plugin.rs` writes them.
-        plugin.definition["options"] = json!({
-            "token": { "type": "string", "title": "Token", "description": "", "required": false, "sensitive": sensitive },
-        });
-        plugin.definition["secrets"] = if sensitive {
-            let target = json!({ "file": ".claude-plugin/plugin.json", "pointer": "/userConfig/token/default" });
-            json!([{ "id": "need_token", "componentId": "$package", "label": "Token", "targets": [target], "optional": true }])
-        } else {
-            json!([])
-        };
-        plugin.definition["entries"][0]["entry"]["environment"] = json!({});
-        plugin
-    };
-    install_for(&rt, LedgerScope::Global, version(true));
+    install_for(&rt, LedgerScope::Global, with_an_option(true));
     settle(&mut rt);
     let key = imported(&desk).remove(0);
     act_on(&rt, CustomizationAction::OpenOptions(item(&key)));
@@ -168,7 +173,7 @@ fn a_key_that_is_saved_is_never_taken_for_an_option_that_is_shown() {
     desk.keys.hold_next();
     press_only(&mut rt, OPTIONS_SAVE);
     until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
-    install_for(&rt, LedgerScope::Global, version(false));
+    install_for(&rt, LedgerScope::Global, with_an_option(false));
 
     desk.keys.answer();
     settle(&mut rt);
@@ -352,37 +357,71 @@ fn a_key_that_is_being_read_is_not_said_to_be_missing() {
     }
 }
 
-/// A connector can do without its key, and the user entered one. Switched on again it waits until that is read: an engine
-/// that was told of it before would run it without.
+/// A connector can do without its key, and the user entered one: its own, or an option of its package, which it is told of
+/// as well. Switched on again it waits until that is read: an engine that was told of it before would run it without. Red
+/// before for the option: only the keys of the connector itself were waited for.
 #[test]
 fn a_connector_does_not_run_without_a_key_that_is_still_being_read() {
-    let desk = Desk::new("held-optional");
-    let mut rt = desk.start();
-    desk.launcher.is_replaced();
-    press(&mut rt, "app/customize-connectors");
     let server = json!({ "command": "npx", "args": ["-y", "@example/alpha-mcp"], "env": { "A_TOKEN": "FAKE" } });
-    let servers = json!({ "mcpServers": { "alpha": server } });
-    let mut plugin = convert("/home/me/alpha.json", LocalFile::Servers(servers)).unwrap();
-    plugin.definition["secrets"][0]["optional"] = json!(true);
-    let id = PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap();
-    let key = PackageKey { id, scope: InstallScope::Global };
-    install_for(&rt, LedgerScope::Global, plugin);
-    settle(&mut rt);
-    act_on(&rt, CustomizationAction::OpenOptions(item(&key)));
-    settle(&mut rt);
-    type_text(&mut rt, option_input(0), "FAKE-alpha");
-    press(&mut rt, OPTIONS_SAVE);
+    let servers = json!({ "mcpServers": { "notes": server } });
+    let mut own = convert("/home/me/alpha.json", LocalFile::Servers(servers)).unwrap();
+    own.definition["secrets"][0]["optional"] = json!(true);
+    for (of, plugin) in [("connector", own), ("package", with_an_option(true))] {
+        let desk = Desk::new(&format!("held-optional-{of}"));
+        let mut rt = desk.start();
+        desk.launcher.is_replaced();
+        press(&mut rt, "app/customize-connectors");
+        let id = PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap();
+        let key = PackageKey { id, scope: InstallScope::Global };
+        install_for(&rt, LedgerScope::Global, plugin);
+        settle(&mut rt);
+        act_on(&rt, CustomizationAction::OpenOptions(item(&key)));
+        settle(&mut rt);
+        type_text(&mut rt, option_input(0), "FAKE-alpha");
+        press(&mut rt, OPTIONS_SAVE);
+        act_on(&rt, CustomizationAction::ToggleEnabled { item: item(&key), enabled: false });
+        settle(&mut rt);
+        assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::Disabled)), "{of}");
+
+        desk.keys.hold_next();
+        act_on(&rt, CustomizationAction::ToggleEnabled { item: item(&key), enabled: true });
+        until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
+        assert_eq!((state(&rt, &key), given(&desk)), (Some(PackageRuntimeState::PendingReload), Vec::new()), "{of}");
+
+        desk.keys.answer();
+        settle(&mut rt);
+        settle(&mut rt);
+        assert_eq!(given(&desk), [has_key("notes", "FAKE-alpha")], "{of}");
+    }
+}
+
+/// The app starts, and the key store asks the user about the one extension that needs a key. An engine that starts waits
+/// a moment for that and goes without. They switch the extension off and leave the question where it is: whoever waited
+/// for the answer goes on, and nobody waits for it from then on. Red before: all of them waited until it was answered.
+#[test]
+fn nobody_waits_for_a_key_that_nothing_needs_any_more_and_a_start_only_for_a_moment() {
+    let desk = Desk::new("held-for-nothing");
+    let mut rt = desk.start();
+    press(&mut rt, "app/customize-connectors");
+    let key = with_a_key(&desk, &mut rt, "alpha");
+    drop(rt);
+
+    let mut rt = started_asking(&desk, &key);
+    let answers = host(&rt).sidecar_answers();
+    let asks = |ask: fn(&SidecarAnswers) -> Option<Vec<PackageCredential>>| {
+        let ((tells, told), answers) = (channel(), answers.clone());
+        std::thread::spawn(move || tells.send(ask(&answers).map(|given| given.len())).ok());
+        told
+    };
+    assert_eq!(asks(SidecarAnswers::package_credentials_at_a_start).recv_timeout(PATIENCE), Ok(None));
+    let waits = asks(SidecarAnswers::package_credentials);
     act_on(&rt, CustomizationAction::ToggleEnabled { item: item(&key), enabled: false });
-    settle(&mut rt);
-    assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::Disabled)));
-
-    desk.keys.hold_next();
-    act_on(&rt, CustomizationAction::ToggleEnabled { item: item(&key), enabled: true });
-    until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
-    assert_eq!((state(&rt, &key), given(&desk)), (Some(PackageRuntimeState::PendingReload), Vec::new()));
-
+    until(&mut rt, "it is not switched off", |rt| state(rt, &key) == Some(PackageRuntimeState::Disabled));
+    let begin = [SidecarAnswers::package_credentials, SidecarAnswers::package_credentials_at_a_start].map(asks);
+    for told in begin.into_iter().chain([waits]) {
+        assert_eq!(told.recv_timeout(PATIENCE), Ok(Some(0)));
+    }
+    assert!(desk.keys.is_held(), "nobody has answered it");
     desk.keys.answer();
     settle(&mut rt);
-    settle(&mut rt);
-    assert_eq!(given(&desk), [(String::from("alpha"), vec![String::from("FAKE-alpha")])]);
 }

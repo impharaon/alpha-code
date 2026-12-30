@@ -171,6 +171,7 @@ mod project_trust;
 use self::connectors::LaunchedConnector;
 pub use self::connectors::{ConnectionTest, HeldConnector, TestOutcome};
 pub(super) use self::foreign_plugins::ForeignEntry;
+use self::keys::KeyQuestion;
 pub use self::keys::KeysOf;
 use crate::composition::PlatformWriteHardening;
 use crate::runtime::resource_registry::{DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
@@ -1133,8 +1134,8 @@ pub struct ExtensionsHost {
     searches: Searches,
     /// How often [`Self::look`] was asked.
     looks: u64,
-    /// Held by whoever waits for the key store of the system, which may ask the user: one at a time does.
-    asks: Arc<Mutex<()>>,
+    /// What the key store of the system is asked, for whoever needs what is sealed.
+    asks: Arc<KeyQuestion>,
     /// The ledger was opened with something sealed, and nobody has asked for that yet: what comes on with the first
     /// answer was on from the start.
     opens_with_start: bool,
@@ -1376,22 +1377,6 @@ impl ExtensionsHost {
         Ok(Committed { packages, trust, host_code_granted, connections, snapshot: Some(snapshot), secrets, builtin })
     }
 
-    /// Has the key store of the system open what is sealed of the packages that are on. It may ask the user, so `host`
-    /// is nobody's meanwhile, and no two ask at once: whoever comes second finds what the first was told. An answer
-    /// counts for what it was asked about, so what was committed or switched on since is asked for anew. Never from a
-    /// frame, nor from work that others wait for.
-    pub(super) fn open_secrets(host: &Mutex<Self>) {
-        let asks = Arc::clone(&lock(host).asks);
-        let _asks = lock(&asks);
-        let mut due = lock(host).sealed(PackageSecrets::plan);
-        while let Some(plan) = due {
-            let answer = plan.run();
-            let mut host = lock(host);
-            host.take_opened(answer);
-            due = host.sealed(PackageSecrets::plan_unasked);
-        }
-    }
-
     /// Prepares what is `due` of the sealed credentials for whoever asks for them without this host.
     fn sealed(&self, due: impl FnOnce(&PackageSecrets) -> Vec<SecretNeed>) -> Option<SecretOpenPlan> {
         let Ok(Some(db)) = self.store.existing() else { return None };
@@ -1625,6 +1610,7 @@ impl ExtensionsHost {
     fn note_turned(&mut self) {
         let may_run = self.committed.packages.iter().filter(|package| self.standing(package).may_run());
         self.usable = may_run.map(|package| package.key.clone()).collect();
+        self.asks.follow(&self.committed.secrets);
         self.keep_credentials();
         if let Some(launcher) = &self.services.launcher {
             launcher.serve(self.services_on());

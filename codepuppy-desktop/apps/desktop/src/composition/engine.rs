@@ -306,6 +306,12 @@ pub(super) trait ConnectorCredentials: Send + Sync {
     /// Those that count now for the account of `epoch`, each under the path a connector names it by. Also
     /// asked for on the UI thread, so they come from memory.
     fn entries(&self, epoch: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable>;
+
+    /// The same for an engine that starts now. Nobody waits for the user here, so what only they can give is unavailable.
+    fn entries_at_a_start(
+        &self,
+        epoch: AccountEpoch,
+    ) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable>;
 }
 
 /// The credentials of the connectors cannot be told now. An engine that loads a folder is then told of

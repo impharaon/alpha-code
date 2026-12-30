@@ -255,6 +255,11 @@ impl InstalledPackages {
 /// seconds (`DEFAULT_TIMEOUT_MS` of `packages/ext/src/hub-bridge.ts`). What was read last counts then.
 const CATALOG_ANSWER: Duration = Duration::from_secs(10);
 
+/// For how long an engine that starts waits for the credentials of its connectors where the key store of the system is
+/// asked for them already. That has them in a moment where nobody is asked. Where somebody is the engine starts without:
+/// it is given them as soon as they are there.
+const OPENS_WITHIN: Duration = Duration::from_secs(2);
+
 /// The domains of this host. Each answers its own questions, and none knows of another.
 struct HostDomains {
     packages: InstalledPackages,
@@ -448,11 +453,25 @@ impl SidecarAnswers {
     /// The credentials of the installed packages as they count now. `None` while a staged start has
     /// not read them, the ledger is unreadable, or an enabled package secret still waits on the key store.
     pub fn package_credentials(&self) -> Option<Vec<PackageCredential>> {
+        self.credentials_once(|host| {
+            ExtensionsHost::open_secrets(host);
+            true
+        })
+    }
+
+    /// The same for an engine that starts, whose chat waits for it. It asks the key store nothing, and waits only a moment
+    /// for the answer to what is asked already: the user may take minutes over that. `None` where something is sealed
+    /// still, and the engine goes without until it is told.
+    pub fn package_credentials_at_a_start(&self) -> Option<Vec<PackageCredential>> {
+        self.credentials_once(|host| ExtensionsHost::is_open_within(host, OPENS_WITHIN))
+    }
+
+    fn credentials_once(&self, is_open: impl FnOnce(&Mutex<ExtensionsHost>) -> bool) -> Option<Vec<PackageCredential>> {
         if self.packages.restore.due.try_lock().map_or(true, |due| *due) {
             return None;
         }
         if let Some(host) = self.packages.host.upgrade() {
-            ExtensionsHost::open_secrets(&host);
+            is_open(&host).then_some(())?;
             let view = host.lock().unwrap_or_else(PoisonError::into_inner).view();
             (!view.is_unreadable && !view.key_store_unavailable).then_some(())?;
         }

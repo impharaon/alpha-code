@@ -218,10 +218,15 @@ impl ConnectorNeeds {
     }
 }
 
-/// The ids of those of the `secrets` of a package that are for its connector `entry`, also of the ones it can do without.
+/// The ids of those of the `secrets` of a package that its connector `entry` is started with, also of the ones it can do
+/// without: its own, and those of the package as a whole, which every process of the package is told of
+/// (`CLAUDE_PLUGIN_OPTION_*`, [`crate::process`]).
 pub fn secrets_for<'a>(secrets: &'a [Value], entry: &'a str) -> impl Iterator<Item = &'a str> {
-    let own = secrets.iter().filter(move |need| need.get("componentId").and_then(Value::as_str) == Some(entry));
-    own.filter_map(|need| need.get("id").and_then(Value::as_str))
+    let reaches = move |need: &&Value| {
+        let part = need.get("componentId").and_then(Value::as_str);
+        part.is_some_and(|part| part == entry || part == "$package")
+    };
+    secrets.iter().filter(reaches).filter_map(|need| need.get("id").and_then(Value::as_str))
 }
 
 /// One connector a package contributes.

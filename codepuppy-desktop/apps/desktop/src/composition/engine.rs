@@ -37,9 +37,7 @@ use codepuppy_contracts::primitives::{
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
-use codepuppy_contracts::session::{
-    ElicitationOwner, ElicitationResolution, PromptAdmission, PromptSubmissionSnapshot,
-};
+use codepuppy_contracts::session::{ElicitationOwner, PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_engine::configuration::HandOver;
@@ -2435,17 +2433,13 @@ impl EngineControlPort for LazyEngine {
         if self.account().is_err() { answer.and(Err(ControlFailure::Unconfirmed)) } else { answer }
     }
 
-    /// A question is of the engine that asked it, so none is started to hear the answer. Once the one of
-    /// this application has ended nobody waits for it any more: there is nothing left to take back, while
-    /// an answer goes nowhere, which the user has to know. Any other engine may only be out of reach.
+    /// A question is of the engine that asked it, so none is started to hear the answer. Only of one of this application it
+    /// is known that it has ended ([`ElicitationReply::unheard`]).
     fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
         let demand = EngineDemand::user("conversation.question");
         let answer = self.at_running(demand, |engine| engine.control.settle_elicitation(reply));
-        answer.unwrap_or_else(|| {
-            let taken_back = matches!(reply.resolution, ElicitationResolution::Cancelled { .. });
-            let ended = self.owner == ServerOwner::Managed && self.running_generation().is_none();
-            if taken_back && ended { Ok(()) } else { Err(ControlFailure::EngineOffline) }
-        })
+        answer
+            .unwrap_or_else(|| reply.unheard(self.owner == ServerOwner::Managed && self.running_generation().is_none()))
     }
 }
 

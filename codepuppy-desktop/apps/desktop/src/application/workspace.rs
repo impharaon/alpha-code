@@ -350,6 +350,11 @@ impl WorkspaceScope {
         Some((view_id.clone(), pane.native.placement.map(|placed| placed.bounds)))
     }
 
+    /// Whether `window` has something typed into `file`.
+    fn is_edited(&self, window: WindowId, file: &DraftKey) -> bool {
+        self.service.with_work(window, |work| work.drafts.contains_key(file))
+    }
+
     /// What hands files to other applications, if anything here can.
     pub(super) fn system_files(&self) -> Option<Arc<dyn codepuppy_platform::system::files::SystemFilesPort>> {
         self.folders.system()
@@ -1422,7 +1427,7 @@ impl HostCore {
         let is_covered = self.windows.get(&window).is_none_or(|state| state.parts.workspace().is_covered);
         let is_on_page = is_there && !is_covered;
         let file = self.file_shown_in(window).filter(|_| is_on_page);
-        let shown = is_on_page && !file.is_some_and(|file| self.is_edited(window, &file));
+        let shown = is_on_page && !file.is_some_and(|file| self.workspace.is_edited(window, &file));
         let previews = &self.workspace.previews.service;
         if previews.shows_region(window) != shown && previews.pane(window).is_some() {
             self.preview(codepuppy_preview::Command::ShowRegion { window, shown }).ok();
@@ -1437,14 +1442,10 @@ impl HostCore {
         }
     }
 
-    fn is_edited(&self, window: WindowId, file: &DraftKey) -> bool {
-        self.workspace.service.with_work(window, |work| work.drafts.contains_key(file))
-    }
-
     /// Whether the page beside the chat of `window` is on a file that is edited.
     pub(super) fn is_edited_beside(&self, window: WindowId) -> bool {
         let is_there = self.rail_page(window) == Some(WorkspaceTab::Preview);
-        self.file_shown_in(window).filter(|_| is_there).is_some_and(|file| self.is_edited(window, &file))
+        self.file_shown_in(window).filter(|_| is_there).is_some_and(|file| self.workspace.is_edited(window, &file))
     }
 
     /// Brings the native view of every window to what its preview pane says now. A view that could not be

@@ -53,6 +53,25 @@ pub(crate) fn unless_it_fails<T>(place: Place, step: Step, makes: impl FnOnce() 
     drawn.ok()
 }
 
+/// What `makes` gives of `step` of the page `at` its place; `None` when that is one of `broken`, or is now. What was
+/// written down of it `diagnostics` has.
+pub(crate) fn unless_broken<T>(
+    diagnostics: &RuntimeDiagnostics,
+    broken: &mut BrokenPages,
+    at: (Surface, Place),
+    step: Step,
+    makes: impl FnOnce() -> T,
+) -> Option<T> {
+    if broken.contains_key(&at) {
+        return None;
+    }
+    let made = unless_it_fails(at.1, step, makes);
+    if made.is_none() {
+        broken.insert(at, diagnostics.take_failure());
+    }
+    made
+}
+
 impl SystemWindow {
     /// The pages that failed while the window showed `surface`.
     pub(crate) fn broken_on(&self, surface: Surface) -> BrokenPages {
@@ -61,24 +80,6 @@ impl SystemWindow {
 }
 
 impl HostCore {
-    /// What `makes` gives of `step` of the page `at` its place; `None` when that is one of `broken`, or is now.
-    pub(in crate::application) fn unless_broken<T>(
-        &self,
-        broken: &mut BrokenPages,
-        at: (Surface, Place),
-        step: Step,
-        makes: impl FnOnce() -> T,
-    ) -> Option<T> {
-        if broken.contains_key(&at) {
-            return None;
-        }
-        let made = unless_it_fails(at.1, step, makes);
-        if made.is_none() {
-            broken.insert(at, self.kernel.diagnostics.take_failure());
-        }
-        made
-    }
-
     /// `broken` are the pages that failed of what `window` shows now. Those it left are drawn again when it comes back.
     pub(in crate::application) fn found_broken(&mut self, window: WindowId, broken: &BrokenPages) {
         let Some(state) = self.windows.get(&window) else { return };

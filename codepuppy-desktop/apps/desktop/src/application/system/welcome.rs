@@ -62,7 +62,7 @@ impl DesktopHost {
         let account = {
             let core = self.core.borrow();
             let locale = core.windows.get(&window).ok_or(HostError::UnknownWindow)?.summary.locale;
-            core.account_props_from(&core.account_frame(), locale)
+            core.account_props_from(&core.account.frame(), locale)
         };
         match guide::intent_action(&account, intent) {
             Some(GuideAction::Account(action)) => self.account_action(window, action),

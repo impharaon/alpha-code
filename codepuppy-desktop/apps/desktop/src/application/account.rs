@@ -154,6 +154,17 @@ impl AccountScope {
         *self.after_read.borrow_mut() = Some(Box::new(after));
     }
 
+    /// What the account is at this moment, read once for a whole frame or press.
+    pub(super) fn frame(&self) -> AccountFrame {
+        let reading = self.service().map(|service| service.reading());
+        #[cfg(test)]
+        if let Some(after) = self.after_read.borrow_mut().as_mut() {
+            after();
+        }
+        let epoch = reading.as_ref().map_or(self.published_epoch, |r| r.snapshot.epoch);
+        AccountFrame { epoch, reading }
+    }
+
     /// Whether what was asked under `epoch` is for whoever is signed in now. What was asked before the stored
     /// sign-in was read is.
     pub(super) fn is_still(&self, epoch: AccountEpoch) -> bool {
@@ -454,17 +465,6 @@ impl HostCore {
             && self.kernel.lanes.cloud.pending() > 0
     }
 
-    /// Atomic point-in-time reading of the account state for one frame or press.
-    pub(in crate::application) fn account_frame(&self) -> AccountFrame {
-        let reading = self.account.service().map(|service| service.reading());
-        #[cfg(test)]
-        if let Some(after) = self.account.after_read.borrow_mut().as_mut() {
-            after();
-        }
-        let epoch = reading.as_ref().map_or(self.account.published_epoch, |r| r.snapshot.epoch);
-        AccountFrame { epoch, reading }
-    }
-
     pub(in crate::application) fn account_props_from(
         &self,
         frame: &AccountFrame,
@@ -478,7 +478,7 @@ impl HostCore {
     fn pressed_account_page(&self, window: WindowId) -> Result<feature_account::ViewProps, HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         let drawn = state.pressed(|drawn| drawn.page.as_ref()?.account()).cloned();
-        Ok(drawn.unwrap_or_else(|| self.account_props_from(&self.account_frame(), state.summary.locale)))
+        Ok(drawn.unwrap_or_else(|| self.account_props_from(&self.account.frame(), state.summary.locale)))
     }
 
     /// Tells every subscriber about the account domain's current state: the models domain its
@@ -1474,7 +1474,7 @@ mod tests {
         // Before `poll_background` / `publish_account` runs, page, menu and wallet must ALREADY show loading for B, never A's ¥88.00 or trouble!
         {
             let core = desktop.host.core.borrow();
-            let frame = core.account_frame();
+            let frame = core.account.frame();
             let AccountViewState::SignedIn(view) = core.account_props_from(&frame, Locale::ZhCn).state else {
                 panic!()
             };

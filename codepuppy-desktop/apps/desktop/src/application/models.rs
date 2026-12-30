@@ -924,23 +924,7 @@ impl HostCore {
 
     fn edit_provider_key(&mut self, edit: KeyEdit, command: codepuppy_account::Command) -> Result<(), HostError> {
         let (window, tell) = (edit.window, move |stored| ModelsEffect::KeyEdited { edit, stored });
-        Ok(self.submit(self.keys_job(self.account.epoch(), command, tell)?.asked_in(window))?)
-    }
-
-    /// `command` to the keys of the user and to where they are stored, unless all were removed since it was `asked` for.
-    fn keys_job(
-        &self,
-        asked: AccountEpoch,
-        command: codepuppy_account::Command,
-        tell: impl FnOnce(Result<(), HostError>) -> ModelsEffect + Clone + Send + 'static,
-    ) -> Result<Job<ModelsScope>, HostError> {
-        let account = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
-        let store = move || {
-            let done = account.apply_to_keys(asked, command).ok_or(HostError::Interrupted)?;
-            let stored = done.and_then(|done| done.persisted.map_err(codepuppy_account::DomainError::CredentialStore));
-            stored.map_err(HostError::Account)
-        };
-        Ok(told(LaneName::Account, store, Err(HostError::Interrupted), tell))
+        Ok(self.submit(keys_job(self.account.service(), self.account.epoch(), command, tell)?.asked_in(window))?)
     }
 
     fn provider_key_edited(&mut self, edit: &KeyEdit, ended: Result<(), HostError>) -> Result<(), HostError> {
@@ -1075,7 +1059,7 @@ impl HostCore {
         let (service, fingerprint) = (save.service.clone(), save.typed.pair_digest());
         let cmd = codepuppy_account::Command::StageServiceKey { op, service, fingerprint, api_key, move_from };
         let tell = move |stored| ModelsEffect::FormKeyed { save: Box::new(save), stored };
-        Ok(self.submit(self.keys_job(asked, cmd, tell)?.asked_in(window))?)
+        Ok(self.submit(keys_job(self.account.service(), asked, cmd, tell)?.asked_in(window))?)
     }
 
     fn custom_form_keyed(&mut self, save: FormSave, stored: Result<(), HostError>) -> Result<(), HostError> {
@@ -1102,7 +1086,7 @@ impl HostCore {
                 let replaced = replaced_address.map(|address| ServiceAt { provider, address });
                 let (asked, commit) = (save.asked, codepuppy_account::Command::CommitStagedServiceKey { op, replaced });
                 let tell = move |stored| ModelsEffect::FormCommitted { save: Box::new(save), saved, stored };
-                self.go_on(self.keys_job(asked, commit, tell)?)
+                self.go_on(keys_job(self.account.service(), asked, commit, tell)?)
             }
             ServiceKeySettlement::Abort { op } => {
                 self.abort_staged_op(ServiceKeySettlement::Abort { op });
@@ -1426,6 +1410,23 @@ impl HostCore {
             Unsent::Refused(_) => None,
         }
     }
+}
+
+/// `command` to the keys `account` has of the user and to where they are stored, unless all were removed since it was
+/// `asked` for.
+fn keys_job(
+    account: Option<&Arc<AccountService>>,
+    asked: AccountEpoch,
+    command: codepuppy_account::Command,
+    tell: impl FnOnce(Result<(), HostError>) -> ModelsEffect + Clone + Send + 'static,
+) -> Result<Job<ModelsScope>, HostError> {
+    let account = account.cloned().ok_or(HostError::AccountUnavailable)?;
+    let store = move || {
+        let done = account.apply_to_keys(asked, command).ok_or(HostError::Interrupted)?;
+        let stored = done.and_then(|done| done.persisted.map_err(codepuppy_account::DomainError::CredentialStore));
+        stored.map_err(HostError::Account)
+    };
+    Ok(told(LaneName::Account, store, Err(HostError::Interrupted), tell))
 }
 
 pub(super) fn saved_default(settings: &SettingsSnapshot) -> SavedDefault {

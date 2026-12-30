@@ -2,7 +2,7 @@
 
 use codepuppy_ui::{Columns, I18nCatalog, PageRoom};
 
-use super::system::broken::{BrokenPages, Step, holds_a_page, instead_of};
+use super::system::broken::{BrokenPages, Step, holds_a_page, instead_of, unless_broken};
 use super::*;
 use crate::bindings::gone;
 use crate::shell::SystemAsk;
@@ -13,20 +13,20 @@ impl HostCore {
     /// from. All of it is of that one revision, which whoever asks has read.
     fn places(&self, window: WindowId, settings: &SettingsSnapshot) -> Option<Places> {
         let state = self.windows.get(&window)?;
-        let account = self.account_frame();
+        let account = self.account.frame();
         let models = self.window_models(window, settings);
         let surface = state.summary.surface;
         // A page that failed is left alone until the user wants it again.
-        let mut broken = state.parts.system().broken_on(surface);
+        let (mut broken, failures) = (state.parts.system().broken_on(surface), &self.kernel.diagnostics);
         let of_workspace = if surface == Surface::Workspace { Place::Page } else { Place::Rail };
         let workspace = state.shows(Surface::Workspace).then(|| {
             let workspace = state.chat.as_ref().map(|chat| chat.workspace.clone());
             let props = || self.workspace_page_props(window, state);
-            let props = self.unless_broken(&mut broken, (surface, of_workspace), Step::Facts, props)?;
+            let props = unless_broken(failures, &mut broken, (surface, of_workspace), Step::Facts, props)?;
             Some(PresentedWorkspace { workspace, props })
         });
         let workspace = workspace.flatten();
-        let page = self.unless_broken(&mut broken, (surface, Place::Page), Step::Facts, || match surface {
+        let page = unless_broken(failures, &mut broken, (surface, Place::Page), Step::Facts, || match surface {
             Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
                 rules: state.parts.approvals().saved_rules().cloned(),
                 tools: state.parts.tool_rules().of().cloned(),
@@ -67,7 +67,7 @@ impl HostCore {
         for place in Place::ALL {
             let (at, draws) = ((surface, place), || self.draw(place, &drawing, settings));
             let drawn = if holds_a_page(place) {
-                self.unless_broken(&mut broken, at, Step::Page, draws)
+                unless_broken(failures, &mut broken, at, Step::Page, draws)
             } else {
                 Some(draws())
             };

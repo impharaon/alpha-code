@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_account::{EndpointUrl, ModelAccess};
+use codepuppy_account::ModelAccess;
 use codepuppy_cloud::{CallUnderWay, RunReturn};
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, MessageId, ServerOwner, SessionId,
@@ -1682,7 +1682,6 @@ impl ManagedEngineActivator {
         install: &EngineInstall,
         prepared: &Prepared,
         proxy_port: Option<u16>,
-        endpoint: Option<&EndpointUrl>,
         account: &AccountPartition,
     ) -> Result<BootstrapInput, StartFailure> {
         let at = |key| text(self.layout.path(key));
@@ -1712,7 +1711,8 @@ impl ManagedEngineActivator {
                     .names
                     .platform()
                     .ok_or_else(|| StartFailure::clean("engine-path-not-unicode"))?,
-                model_proxy_base_url: endpoint.map(ToString::to_string),
+                // Said once it is known what it calls models with.
+                model_proxy_base_url: None,
                 direct_model_proxy_base_url: None,
                 route_file: None,
                 default_model_override: None,
@@ -1786,14 +1786,11 @@ impl ManagedEngineActivator {
             login_shell::ask(&self.layout, shell, || !start.cancel.is_cancelled(), self.crew());
         }
         let models = self.models_of(start.account_epoch)?;
-        let connectors = sources.connectors(start.account_epoch).ok();
-        let (credentials, given) = EngineCredentials::at_start(&sources.names, models, connectors)
-            .ok_or_else(|| StartFailure::clean("engine-credentials-refused"))?;
         // Without a fence every tool writes where it always did.
         let tools = fence.as_ref().map(|_| tool_variables(&prepared.data_root, &prepared.home)).unwrap_or_default();
         let tools = tools.into_iter().chain(program_folders(&self.layout)).collect();
         let tools = PackageManagerEnvironment::new(tools).map_err(|_| refused())?;
-        let mut bootstrap = self.bootstrap(start, install, &prepared, proxy_port, given.endpoint(), &account)?;
+        let mut bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &account)?;
         let services = install.services();
         let services =
             services.and_then(|own| Services::of(own, &self.files, &prepared.data_root, &prepared.home, tools.clone()));
@@ -1818,6 +1815,11 @@ impl ManagedEngineActivator {
             Arc::clone(&self.reach),
         ));
         bootstrap.launchers = launches.launchers().cloned();
+        // As late as can be: the engine is told of a change only once it is known.
+        let connectors = sources.connectors(start.account_epoch).ok();
+        let (credentials, given) = EngineCredentials::at_start(&sources.names, models, connectors)
+            .ok_or_else(|| StartFailure::clean("engine-credentials-refused"))?;
+        bootstrap.platform.model_proxy_base_url = given.endpoint().map(ToString::to_string);
         let mut known = KnownEngine {
             generation: start.generation,
             account_epoch: start.account_epoch,

@@ -35,6 +35,8 @@ const fresh = (name: string) => {
 
 const [IDENTITY, NAME, VERSION] = [`Developer ID Application: A Company (${APPLE_TEAM_ID})`, appBundle("prod"), "0.4.0"]
 const COMMIT = TOOLS.run("git", "-C", repository, "rev-parse", "HEAD").out.trim()
+/** Another commit, which holds the same (`git` in `world`). */
+const FORMER = "0123456789".repeat(4)
 const MARK = "\n#signed "
 const OK: Said = { exitCode: 0, out: "", err: "" }
 const refusal = (err: string): Said => ({ exitCode: 1, out: "", err })
@@ -82,7 +84,7 @@ function world(differs: Differs = {}) {
   const times = new Map<string, number>()
   const tickets = new Set<string>()
   let clock = Date.parse("2026-12-30T12:00:00Z")
-  let release: { isDraft: boolean; files: Map<string, Buffer> } | undefined = differs.there && { isDraft: differs.there.isDraft, files: new Map((differs.there.holds ?? []).map((name) => [name, Buffer.from(name)])) }
+  let release: { isDraft: boolean; commit: string; files: Map<string, Buffer> } | undefined = differs.there && { isDraft: differs.there.isDraft, commit: COMMIT, files: new Map((differs.there.holds ?? []).map((name) => [name, Buffer.from(name)])) }
 
   function signing(path: string, identity: string, flags: string[], entitlements: string, timestamp: boolean, identifier: string) {
     const { file, body, seal } = signedPart(path)
@@ -132,16 +134,22 @@ function world(differs: Differs = {}) {
     return OK
   }
   function gh([, what, , ...rest]: string[]): Said {
-    if (what === "create") release = { isDraft: rest.includes("--draft"), files: new Map() }
+    const target = rest[rest.indexOf("--target") + 1]!
+    if (what === "create") release = { isDraft: rest.includes("--draft"), commit: target, files: new Map() }
     if (!release) return refusal("release not found")
-    if (what === "view") return { ...OK, out: JSON.stringify({ isDraft: release.isDraft }) }
+    if (what === "edit") release.commit = target
+    if (what === "delete") release = undefined
+    if (!release) return OK
+    // What it was made with, whatever is put into it later.
+    if (what === "view") return { ...OK, out: JSON.stringify({ isDraft: release.isDraft, targetCommitish: release.commit }) }
     if (what === "upload") for (const path of rest.slice(0, rest.indexOf("--repo"))) release.files.set(basename(path), readFileSync(path))
     if (what === "download") for (const [name, bytes] of release.files) writeFileSync(join(rest.at(-1)!, name), differs.back?.(name, bytes) ?? bytes)
     return OK
   }
+  const git = (args: string[]) => TOOLS.run("git", ...args.map((arg) => arg.replace(FORMER, COMMIT)))
   const spctl = (args: string[]): Said => (hasTicket(args.at(-1)!) ? { ...OK, err: `${args.at(-1)}: accepted\nsource=Notarized Developer ID` } : refusal(`${args.at(-1)}: rejected`))
 
-  const played: Record<string, (args: string[]) => Said> = { codesign, xcrun, hdiutil, gh, spctl }
+  const played: Record<string, (args: string[]) => Said> = { codesign, xcrun, hdiutil, gh, git, spctl }
   const tools: Tools = {
     run(command, ...args) {
       asked.push([command, ...args])
@@ -157,7 +165,7 @@ type World = ReturnType<typeof world>
 
 const PROGRAMS = [ENGINE_FILES.node, ENGINE_FILES.fence, ENGINE_FILES.packages, WATCHER_MODULE, ...Object.values(SERVICE_PROGRAMS)]
 /** A built candidate: what a step reads of one, and no more. */
-function built(entry = "the entry", { origin = "release" } = {}) {
+function built(entry = "the entry", { commit = COMMIT, origin = "release" } = {}) {
   const candidate = fresh("candidate")
   const app = join(candidate, NAME)
   const put = (path: string, content: string | Buffer) => {
@@ -176,7 +184,7 @@ function built(entry = "the entry", { origin = "release" } = {}) {
   for (const file of ["server.js", "speech-worker.js"]) put(inEngine(`video-mcp/${file}`), file)
   put(inEngine(ENGINE_FILES.office), JSON.stringify({ formats: { video: {}, "codepuppy-computer-use": { codeSha256: {} } } }))
   const repaired = [{ path: WATCHER_MODULE, from: "@parcel/watcher@2.5.1", patch: "a patch", sha256: "of the built one" }]
-  const facts = { version: VERSION, buildId: "native267", sdkMode: "ts", node: "24.24.0", engine: "2.6.7", sourceCommit: COMMIT }
+  const facts = { version: VERSION, buildId: "native267", sdkMode: "ts", node: "24.24.0", engine: "2.6.7", sourceCommit: commit }
   writeFileSync(join(candidate, "candidate.json"), JSON.stringify({ ...facts, platform: "macOS-arm64", channel: "prod", origin, modified: [], bundleSha256: digestOf(app) }))
   mkdirSync(join(candidate, "release"))
   writeFileSync(join(candidate, "release", releaseFile("dmg")), "the image of the built one")
@@ -541,4 +549,36 @@ onMac("the release steps upload nothing without the word, and with it fill a dra
   expect(spoiled.ended).toContain("codepuppy-mac-arm64.zip came back as")
   expect(recordOf(spoiled.release, "publish").result).toBe("failed")
   for (const { one } of [silent, well, left, seen, spoiled]) expect(one.of("gh").flat().filter((word) => /draft=|--latest|edit/.test(word))).toEqual([])
+}, LIMIT)
+
+onMac("the release steps put nothing into a draft of another commit: they say which one it is of and how it is removed, and remove nothing", async () => {
+  const differs: Differs = {}
+  const one = world(differs)
+  const checked = async (commit: string) => {
+    const release = fresh("release")
+    await packed(release, one, built(`of ${commit}`, { commit }))
+    await verify({ release }, one.tools, TRUST)
+    return release
+  }
+  const [former, now] = [await checked(FORMER), await checked(COMMIT)]
+  // The upload is broken off once the draft is there. Then the same version is built from another commit, and uploaded.
+  differs.before = (command, args) => (command === "gh" && args[1] === "upload" ? refusal("the connection was lost") : undefined)
+  await expect(publish({ release: former, go: true }, one.tools)).rejects.toThrow("the connection was lost")
+  differs.before = undefined
+  const asked = one.of("gh").length
+  const said = await publish({ release: now, go: true }, one.tools).then(() => "done", (error: Error) => error.message)
+  expect(said).toContain(`there is a draft v0.4.0 already, of ${FORMER}, and this package is of ${COMMIT}. Nothing was uploaded`)
+  const removes = `gh release delete v0.4.0 --repo ${DEFAULT_RELEASE_REPO}`
+  expect(said.split("\n").at(-1)?.trim()).toBe(removes)
+  expect(one.of("gh").slice(asked).map(([, what]) => what)).toEqual(["view"])
+  expect(recordOf(now, "publish")).toMatchObject({ result: "failed" })
+
+  // It is there as it was, for the package it is of. Once somebody removed it, the other one is uploaded.
+  expect(await publish({ release: former, go: true }, one.tools)).toMatchObject({ result: "done", facts: { targetCommitish: FORMER } })
+  const [command, ...args] = removes.split(" ") as [string, ...string[]]
+  one.tools.run(command, ...args)
+  expect(await publish({ release: now, go: true }, one.tools)).toMatchObject({ result: "done", facts: { targetCommitish: COMMIT } })
+  // A draft that is led to another commit while it is filled is not of this package either.
+  differs.before = (name, given) => void (name === "gh" && given[1] === "download" && one.tools.run("gh", "release", "edit", "v0.4.0", "--target", FORMER))
+  await expect(publish({ release: now, go: true }, one.tools)).rejects.toThrow(`v0.4.0 is of ${FORMER}, and the package of ${COMMIT}`)
 }, LIMIT)

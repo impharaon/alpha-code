@@ -99,6 +99,8 @@ pub(super) struct WorkspaceScope {
     app_state: AppStateFileStore,
     /// The folders whatever works for the user writes in.
     projects: UserProjects,
+    /// The user went there, and it is still to become one of those.
+    taken: BTreeSet<CanonicalDirectory>,
     folders: user_files::UserFolders,
     previews: PreviewScope,
     /// The blocks of answers that are open in them.
@@ -467,6 +469,7 @@ impl WorkspaceScope {
             pty,
             app_state,
             projects,
+            taken: BTreeSet::new(),
             folders: user_files::UserFolders::new(user_files),
             previews: PreviewScope {
                 service: previews,
@@ -837,6 +840,7 @@ impl HostCore {
     /// The data root was emptied: facts, local listings and open previews go.
     pub(super) fn workspaces_cleared(&mut self) {
         self.workspace.facts.clear();
+        self.workspace.taken.clear();
         self.workspace.folders.forget();
         self.workspace.reviews.clear();
         self.workspace.produced.clear();
@@ -1604,16 +1608,29 @@ impl HostCore {
     /// The user goes to a chat of the folder `window` is in, which makes it a project of theirs whoever took the
     /// window there.
     pub(super) fn takes_folder(&mut self, window: WindowId) {
-        let Ok(ChatSlot { directory, .. }) = self.chat_of(window) else { return };
-        let projects = self.workspace.projects.clone();
-        let open = move || -> Settle<WorkspaceScope> {
-            projects.open(&directory);
-            Box::new(move |_, _, effects| {
-                effects.look_again(WorkspaceEffect::ProjectOpened(directory));
-                None
-            })
-        };
-        self.submit(folder_job(open).draws_what_it_says()).ok();
+        if let Ok(ChatSlot { directory, .. }) = self.chat_of(window) {
+            self.workspace.taken.insert(directory);
+            self.open_taken_folders();
+        }
+    }
+
+    /// Makes the folders the user went to projects of theirs. What the lane does not take is opened at the next look:
+    /// until then whoever works there may write nothing without asking.
+    pub(super) fn open_taken_folders(&mut self) {
+        while let Some(directory) = self.workspace.taken.pop_first() {
+            let (projects, folder) = (self.workspace.projects.clone(), directory.clone());
+            let open = move || -> Settle<WorkspaceScope> {
+                projects.open(&folder);
+                Box::new(move |_, _, effects| {
+                    effects.look_again(WorkspaceEffect::ProjectOpened(folder));
+                    None
+                })
+            };
+            if self.submit(folder_job(open).draws_what_it_says()).is_err() {
+                self.workspace.taken.insert(directory);
+                return;
+            }
+        }
     }
 
     /// Closes a file of another workspace than `workspace` in `window`: it has no tab in this one.
@@ -1714,6 +1731,7 @@ impl HostCore {
             self.workspace.service.folder_closed(&chat.directory);
         }
         if !self.workspace.service.is_attached(&closed) {
+            self.workspace.taken.remove(&chat.directory);
             self.workspace.projects.close(chat.directory);
         }
         // At once: an engine that starts before the next poll would still have the project open.
@@ -3514,6 +3532,29 @@ mod tests {
                 "is_ended: {is_ended}",
             );
         }
+    }
+
+    /// The lane has no place as the user goes to a chat of a folder that is no project any more. It is one again at the
+    /// next look: until then whoever works there may write nothing without asking.
+    #[test]
+    fn a_folder_the_user_goes_back_to_is_their_project_once_the_lane_has_a_place() {
+        let (data, folder) = (Arc::new(Folder::new("taken-late", &[])), Folder::new("project-taken", &[]));
+        let host = host_over(&data, None, |_| {});
+        let window = host.open_window(Surface::Workspace).window();
+        let path = folder.directory().as_str().to_owned();
+        host.workspace_action(window, WorkspaceAction::OpenDirectory { path }).unwrap();
+        settle(&host);
+        let projects = host.core.borrow().workspace.projects.clone();
+        projects.close(folder.directory());
+        let is_project = || projects.holds(&folder.directory());
+        let held = host.core.borrow_mut().fill_lane(LaneName::Folder);
+        host.core.borrow_mut().takes_folder(window);
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Folder);
+        assert!(!is_project(), "there was no place");
+        host.poll_background();
+        host.core.borrow_mut().empty_lane(LaneName::Folder);
+        assert!(is_project());
     }
 
     #[test]

@@ -25,11 +25,17 @@ export const ANSWERS: readonly LayerAnswer[] = [
   { file: "application/customization.rs", fn: "catch_up", found: "drops what submit says", reason: "The host stays behind (is_behind): the next look offers it again." },
   { file: "application/customization.rs", fn: "drop_unseen_consents", found: "drops what submit says", reason: "The questions of closed windows stay in the view: the next look offers them again." },
   { file: "application/customization.rs", fn: "extensions_cleared", found: "drops what submit says", reason: "What comes with the application is installed by the next start as well." },
+  { file: "application/customization.rs", fn: "follow_plugin_code", found: "drops what queue says", reason: "The next look finds both again: an engine that is to go for as long as it runs, and what is not on record yet (look_at_code)." },
   { file: "application/customization.rs", fn: "go_by_engine", found: "drops what submit says", reason: "own_updates_go_on stays true: the next turn or the next catalog goes on with them." },
   { file: "application/customization.rs", fn: "reread_unread", found: "drops what reread_extensions says", reason: "The page says that it could not be read, and it is read again whenever the user comes there." },
   { file: "application/data_clear/host.rs", fn: "ask_to_clear", found: "drops what submit says", reason: "How much would go is only said beside the question, which can be answered without it." },
   { file: "application/input.rs", fn: "handle_key", found: "drops what models_action says", reason: "A refused edit leaves the draft as it was, and that is what the window shows." },
   { file: "application/input.rs", fn: "replace_text", found: "drops what conversation_action says", reason: "A refused edit leaves the text as it was, and that is what the window shows." },
+  { file: "application/models.rs", fn: "abort_staged_op", found: "drops what submit says", reason: "The staged key is given to nobody, and the next look at the own services takes it away (needs_service_reconcile)." },
+  { file: "application/models.rs", fn: "engine_registered", found: "drops what queue says", reason: "The next engine is asked again, and a start takes no record of anything else than an engine would register for now." },
+  { file: "application/models.rs", fn: "hand_over_keys", found: "drops what submit says", reason: "An engine that started with other keys is behind (Aspect::Account): the next message goes to one that has them." },
+  { file: "application/models.rs", fn: "look_at_endpoints", found: "drops what submit says", reason: "What is known stays on the page, and opening it looks again." },
+  { file: "application/models.rs", fn: "look_at_endpoints", found: "drops what submit says (2)", reason: "What is known stays on the page, and opening it looks again." },
   { file: "application/settings.rs", fn: "observe_capability", found: "drops what submit says", reason: "What was read stays on the page, and opening the section reads it again." },
   { file: "application/settings/editors.rs", fn: "look_for_editors", found: "drops what submit says", reason: "The editors that are listed stay, and opening the page looks again." },
   { file: "application/settings_writer.rs", fn: "read_again", found: "drops what submit says", reason: "A look at what another program wrote: what is known stays, and coming back to the page looks again." },
@@ -76,26 +82,6 @@ export const ANSWERS: readonly LayerAnswer[] = [
 
 /** Not judged, or judged and not moved. The list only gets shorter: what is found besides fails. */
 export const UNSETTLED: LayerList = {
-  "application/cloud.rs": [
-    "cloud_effect: drops what follow_account_cloud says",
-  ],
-  "application/customization.rs": [
-    "follow_plugin_code: drops what queue says",
-  ],
-  "application/models.rs": [
-    "carry_models_outcome: drops what keep_catalog_file says",
-    "models_effect: drops what queue says",
-    "models_cleared: drops what queue says",
-    "engine_registered: drops what queue says",
-    "hand_over_keys: drops what submit says",
-    "abort_staged_op: drops what submit says",
-    "register_own_models: drops what submit says",
-    "look_at_endpoints: drops what submit says",
-    "look_at_endpoints: drops what submit says (2)",
-  ],
-  "application/workspace.rs": [
-    "takes_folder: drops what submit says",
-  ],
   "bindings/account.rs": [
     "page_props: AccountViewState by is_unread, reading, shown, shown+shown_reads+locale",
     "menu_props: MenuAccount by is_unread, reading, shown, snapshot.summary",

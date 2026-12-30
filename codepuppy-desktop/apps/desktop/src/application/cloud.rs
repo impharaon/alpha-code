@@ -923,6 +923,8 @@ pub(super) struct CloudScope {
     admissions: AdmissionCache,
     /// When its tasks are looked after, and what of that is on its way.
     follower: TaskFollower,
+    /// The account was looked at, and no lane took what follows from that ([`HostCore::follow_account_cloud`]).
+    is_account_due: bool,
 }
 
 /// What the cloud does for others, and for its own receipts.
@@ -980,6 +982,7 @@ impl CloudScope {
             answering,
             admissions: AdmissionCache::default(),
             follower: TaskFollower::default(),
+            is_account_due: false,
         }
     }
 
@@ -1036,7 +1039,8 @@ impl HostCore {
     pub(super) fn cloud_effect(&mut self, effect: CloudEffect) -> Result<(), HostError> {
         match effect {
             CloudEffect::FollowAccount => {
-                self.follow_account_cloud().ok();
+                self.cloud.is_account_due = true;
+                self.follow_seen_account();
                 // The account was looked at because something about it may have changed.
                 self.cloud.admissions.invalidate_all();
                 self.end_jobs_of_runs();
@@ -1335,6 +1339,15 @@ impl HostCore {
         self.kernel.redraw();
         let epoch = self.account.epoch();
         self.cloud.host.held().consents.grant(epoch, digest);
+    }
+
+    /// Follows the account that was looked at. What the lane does not take is followed at the next look: until then no
+    /// word is barred, and what is said in the chats is in no archive.
+    pub(super) fn follow_seen_account(&mut self) {
+        if self.cloud.is_account_due {
+            let followed = self.follow_account_cloud();
+            self.cloud.is_account_due = matches!(followed, Err(HostError::Busy(_)));
+        }
     }
 
     /// Follows the account's unfinished runs and reads its moderation keywords.
@@ -3405,6 +3418,23 @@ pub(super) mod tests {
         }
         send(&host, window, "别的话").unwrap();
         assert_eq!(sent(), ["前一个合成词后", "别的话"]);
+    }
+
+    /// The lane has no place as the account was looked at. Its words are read at the next look, also when nobody looks at
+    /// the account again.
+    #[test]
+    fn the_words_of_an_account_are_read_once_the_lane_has_a_place() {
+        let cloud = Cloud::start(|line| if line == KEYWORDS { (200, keyword_list()) } else { (404, Vec::new()) });
+        let (host, _engine) = application("followed-late", connected(&cloud));
+        let passes = || host.core.borrow().text_passes("前一个合成词后");
+        let held = host.core.borrow_mut().fill_lane(LaneName::Cloud);
+        host.core.borrow_mut().cloud_effect(CloudEffect::FollowAccount).unwrap();
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Cloud);
+        assert!(passes(), "there was no place");
+        host.poll_background();
+        host.flush_background();
+        assert!(!passes(), "its words were never read");
     }
 
     /// The engine reports one event of `session`.

@@ -163,6 +163,9 @@ impl DesktopHost {
             core.stop_calls_of_gone_chats();
             core.tell_again();
             core.keep_guide_left();
+            core.offer_models_again();
+            core.follow_seen_account();
+            core.open_taken_folders();
             core.follow_tool_rules();
             core.follow_calls();
             core.follow_sites();

@@ -13,7 +13,7 @@ impl HostCore {
     /// from. All of it is of that one revision, which whoever asks has read.
     fn places(&self, window: WindowId, settings: &SettingsSnapshot) -> Option<Places> {
         let state = self.windows.get(&window)?;
-        let account = self.account.frame();
+        let account = self.account_frame();
         let models = self.window_models(window, settings);
         let surface = state.summary.surface;
         // A page that failed is left alone until the user wants it again.
@@ -46,7 +46,7 @@ impl HostCore {
                 Some(PresentedPage::Conversation(Box::new(self.chat_page(window, state, &models))))
             }
             Surface::Account => {
-                Some(PresentedPage::Account(Box::new(self.account_props_from(&account, state.summary.locale))))
+                Some(PresentedPage::Account(Box::new(self.account.props_from(&account, state.summary.locale))))
             }
             Surface::Conversation | Surface::Workspace => None,
         });

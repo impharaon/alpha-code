@@ -129,7 +129,7 @@ impl HostCore {
             Place::Rail => drawing.shows(Surface::Workspace),
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
             Place::Account => {
-                Some(feature_account::menu::view(&self.account_menu_from(drawing.account, drawing.state, settings)))
+                Some(feature_account::menu::view(&self.account.menu_from(drawing.account, drawing.state, settings)))
             }
             Place::Notices => {
                 let state = drawing.state;

@@ -54,7 +54,7 @@ pub use sealing::{CredentialSealer, SealError, UnavailableSealer};
 pub use service::{
     AccountOrigin, AccountReading, AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange,
     PlatformModels, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount,
-    SignInChange, SignInGrant, SignInLeft, SignInOutcome, StoredAuth, StoredKeysReader,
+    SignInChange, SignInGrant, SignInLeft, SignInOutcome, SignInStanding, StoredAuth, StoredKeysReader,
 };
 
 /// Authentication state of the current identity.

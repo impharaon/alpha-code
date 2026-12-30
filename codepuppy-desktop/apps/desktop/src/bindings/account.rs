@@ -9,7 +9,7 @@ pub use codepuppy_account::{
 };
 use codepuppy_account::{
     AccountOverview, AccountReading, ActivePlan, AuthState, Edition, EndpointKey, EnvSecretName, EnvironmentKey,
-    MembershipState, ProcessEndpointOverrides, Snapshot as AccountSnapshot,
+    MembershipState, ProcessEndpointOverrides, SignInStanding, Snapshot as AccountSnapshot,
 };
 use codepuppy_cloud::{LedgerAmount, LedgerKind, LedgerTransaction, SpendSource, daily_spend, spend_sources};
 use codepuppy_contracts::entities::AccountEpoch;
@@ -67,34 +67,17 @@ pub fn account_name(snapshot: &AccountSnapshot) -> Option<String> {
     contact.filter(|contact| !contact.is_empty()).map(str::to_owned)
 }
 
-/// Translates one atomic `reading` and `reads` into [`ViewProps`].
-pub(crate) fn page_props(
-    reading: Option<&AccountReading>,
-    known: bool,
-    is_unread: bool,
-    reads: &AccountReads,
-    locale: Locale,
-) -> ViewProps {
-    let shown = reading.filter(|_| known);
-    let shown_reads = reads.shown(shown.map(|r| r.snapshot.epoch));
-    let state = if reading.is_some() && shown.is_none() {
-        AccountViewState::Reading
-    } else {
-        match state(shown.map(|r| &r.snapshot), shown.and_then(|r| r.pending_nonce.as_deref()), shown_reads, locale) {
-            AccountViewState::SignedOut if is_unread => AccountViewState::Unread,
-            state => state,
-        }
-    };
+/// Translates one atomic `reading` and `reads` into [`ViewProps`]. In a build without an account service nobody is
+/// signed in.
+pub(crate) fn page_props(reading: Option<&AccountReading>, reads: &AccountReads, locale: Locale) -> ViewProps {
+    let state = reading.map_or(AccountViewState::SignedOut, |reading| state(reading, reads, locale));
     let edition = reading.map(|r| choice_of(r.chosen_edition)).unwrap_or_default();
     ViewProps { state, edition }
 }
 
 /// Translates one atomic `reading` and `reads` into [`MenuProps`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn menu_props(
     reading: Option<&AccountReading>,
-    known: bool,
-    is_unread: bool,
     epoch: AccountEpoch,
     reads: &AccountReads,
     locale: Locale,
@@ -102,50 +85,56 @@ pub(crate) fn menu_props(
     is_open: bool,
     is_copied: bool,
 ) -> MenuProps {
-    let shown = reading.filter(|_| known).map(|r| &r.snapshot);
-    let shown_reads = reads.shown(shown.map(|s| s.epoch));
-    let account = match shown {
-        None if reading.is_some() => MenuAccount::Reading,
-        Some(snapshot) if snapshot.summary.is_some() => MenuAccount::SignedIn,
-        _ if is_unread => MenuAccount::Unread,
-        _ => MenuAccount::SignedOut,
-    };
+    let account = reading.map_or(MenuAccount::SignedOut, |reading| menu_account(&reading.standing));
+    let shown = reading.filter(|_| account != MenuAccount::Reading).map(|reading| &reading.snapshot);
     MenuProps {
         is_open,
         account,
         epoch,
         edition: reading.map(|r| choice_of(r.chosen_edition)).unwrap_or_default(),
         name: shown.and_then(account_name),
-        summary: shown_reads.overview.said.as_ref().map(|said| menu_summary(said, locale)),
+        summary: reads.shown(shown.map(|s| s.epoch)).overview.said.as_ref().map(|said| menu_summary(said, locale)),
         scheme,
         version: version_label(locale),
         is_copied,
     }
 }
 
-/// What the account page shows of the published snapshot, the short code of a pending sign-in and what the
-/// account service said. Without a snapshot nobody is signed in.
-pub(crate) fn state(
-    snapshot: Option<&AccountSnapshot>,
-    state_hint: Option<&str>,
-    reads: &AccountReads,
-    locale: Locale,
-) -> AccountViewState {
-    match snapshot {
-        Some(snapshot) if snapshot.summary.is_some() => AccountViewState::SignedIn(Box::new(SignedInView {
-            epoch: snapshot.epoch,
-            name: account_name(snapshot),
-            reauth_required: snapshot.auth_state == AuthState::ReauthRequired,
-            overview: loaded(&reads.overview, locale, |said| overview(said, locale)),
-            overview_old: not_refreshed(&reads.overview, locale),
-            spend: loaded(&reads.ledger, locale, spend),
-            bills: loaded(&reads.ledger, locale, |said| bills(said, locale, BILL_LINES)),
-            ledger_old: not_refreshed(&reads.ledger, locale),
-        })),
-        Some(snapshot) if snapshot.sign_in_pending => AccountViewState::SigningInPkce {
-            state_hint: state_hint.map(|nonce| nonce.chars().take(STATE_HINT_CHARS).collect()).unwrap_or_default(),
-        },
-        _ => AccountViewState::SignedOut,
+/// Who the menu is about. It says nothing of a sign-in that is open in the browser.
+const fn menu_account(standing: &SignInStanding) -> MenuAccount {
+    match standing {
+        SignInStanding::Reading => MenuAccount::Reading,
+        SignInStanding::SignedIn => MenuAccount::SignedIn,
+        SignInStanding::Unread | SignInStanding::Pending { is_unread: true, .. } => MenuAccount::Unread,
+        SignInStanding::Nobody | SignInStanding::Pending { is_unread: false, .. } => MenuAccount::SignedOut,
+    }
+}
+
+/// What the account page shows of who is signed in, with the short code of a sign-in that is open in the browser.
+fn state(reading: &AccountReading, reads: &AccountReads, locale: Locale) -> AccountViewState {
+    match &reading.standing {
+        SignInStanding::Reading => AccountViewState::Reading,
+        SignInStanding::Nobody => AccountViewState::SignedOut,
+        SignInStanding::Unread => AccountViewState::Unread,
+        SignInStanding::Pending { nonce, .. } => {
+            AccountViewState::SigningInPkce { state_hint: nonce.chars().take(STATE_HINT_CHARS).collect() }
+        }
+        SignInStanding::SignedIn => AccountViewState::SignedIn(Box::new(signed_in(&reading.snapshot, reads, locale))),
+    }
+}
+
+/// What the page shows of the account of `snapshot`, with what the account service said to it.
+fn signed_in(snapshot: &AccountSnapshot, reads: &AccountReads, locale: Locale) -> SignedInView {
+    let reads = reads.shown(Some(snapshot.epoch));
+    SignedInView {
+        epoch: snapshot.epoch,
+        name: account_name(snapshot),
+        reauth_required: snapshot.auth_state == AuthState::ReauthRequired,
+        overview: loaded(&reads.overview, locale, |said| overview(said, locale)),
+        overview_old: not_refreshed(&reads.overview, locale),
+        spend: loaded(&reads.ledger, locale, spend),
+        bills: loaded(&reads.ledger, locale, |said| bills(said, locale, BILL_LINES)),
+        ledger_old: not_refreshed(&reads.ledger, locale),
     }
 }
 

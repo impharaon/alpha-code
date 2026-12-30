@@ -1517,11 +1517,18 @@ impl ExtensionsHost {
         let revision = match LedgerComponentKind::of_word(entry.entry.get("kind")?.as_str()?)? {
             // Whatever is said under that name is about the user's own, and this one is on once it has another.
             LedgerComponentKind::Mcp if self.gives_way(entry) => return Some(Works::Loading),
+            LedgerComponentKind::Mcp if self.waits_for_the_key_store(key, package, id) => return Some(Works::Loading),
             LedgerComponentKind::Mcp => package.setup_of(entry),
             LedgerComponentKind::HostPlugin => entry.code()?,
             _ => return None,
         };
         Some(self.heard.works(&(key.clone(), id.to_owned()), &revision, self.present()))
+    }
+
+    /// Whether a key the connector `id` of `package` needs is being read. It is on once that is there.
+    fn waits_for_the_key_store(&self, key: &PackageKey, package: &RuntimePackage, id: &str) -> bool {
+        let (own, secrets) = (package.connectors_among(|entry| entry.id() == Some(id)), self.committed.secrets.of(key));
+        own.iter().flat_map(|connector| &connector.needs.secrets).any(|id| secrets.is_being_read(id))
     }
 
     /// How `package` stands.
@@ -1544,7 +1551,7 @@ impl ExtensionsHost {
         Standing {
             is_on: package.enabled,
             allowed: self.committed.allows(package, quarantine),
-            waits: self.unmet(key).iter().map(|(_, needs)| ConnectorWait::from(needs)).min(),
+            waits: self.left_to_the_user(key).iter().map(|(_, needs)| ConnectorWait::from(needs)).min(),
             is_signed_in: connectors.iter().flatten().any(|one| is_signed_in(one, &connected, self.last_seen)),
             works: Works::of_package(self.loads.read(key, self.present()), parts),
         }

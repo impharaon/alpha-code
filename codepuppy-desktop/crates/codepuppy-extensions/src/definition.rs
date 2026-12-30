@@ -208,6 +208,14 @@ impl ConnectorNeeds {
     pub fn is_empty(&self) -> bool {
         self.secrets.is_empty() && self.login.is_none()
     }
+
+    /// What of it the user has to do something about. A key that `is_being_read` is none of that: nobody knows yet
+    /// whether it is missing.
+    #[must_use]
+    pub fn of_the_user(mut self, is_being_read: impl Fn(&str) -> bool) -> Self {
+        self.secrets.retain(|id| !is_being_read(id));
+        self
+    }
 }
 
 /// One connector a package contributes.

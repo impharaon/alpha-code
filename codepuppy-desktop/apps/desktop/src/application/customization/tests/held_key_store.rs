@@ -1,7 +1,10 @@
 //! The key store of the system may ask the user before it gives a key, and they have not answered yet. Whoever asked it
 //! waits for that, and nobody else does: no page, no other press, no start.
 
+use codepuppy_extensions::standing::PackageTrouble;
+
 use super::*;
+use crate::bindings::problems::Problem;
 
 /// Imports a connector called `name` that needs a key, and enters `FAKE-<name>` as that.
 fn with_a_key(desk: &Desk, rt: &mut Runtime<WindowShell>, name: &str) -> PackageKey {
@@ -31,6 +34,37 @@ fn act_on(rt: &Runtime<WindowShell>, action: CustomizationAction) {
 /// The connectors that run by now, each with the keys it was given.
 fn given(desk: &Desk) -> Vec<(String, Vec<String>)> {
     desk.launcher.on.lock().unwrap().clone()
+}
+
+/// The app starts, and the key store asks the user about the key of the extension `key`.
+fn started_asking(desk: &Desk, key: &PackageKey) -> Runtime<WindowShell> {
+    desk.keys.hold_next();
+    let started = desk.staged();
+    started.connect_customization(desk.services()).unwrap();
+    let mut rt = draws(&started, Surface::Customization);
+    until(&mut rt, "the page waits for the key store", |rt| state(rt, key).is_some());
+    until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
+    rt
+}
+
+/// Whether the extension `key` is said to lack a key by its own state, by that of its connector, by the list of what does
+/// not work, by its page, which offers to enter one, and by what the assistant is told.
+fn lacks_a_key(rt: &mut Runtime<WindowShell>, key: &PackageKey) -> [bool; 5] {
+    host(rt).show_package(rt.state.window(), item(key));
+    until(rt, "its page does not come", |rt| rt.find("customization/detail:menu").is_some());
+    let told = diagnosis(rt).to_string();
+    let host = host(rt);
+    let core = host.core.borrow();
+    let view = core.extensions.view().package(&key.id, &key.scope).unwrap();
+    let [connector] = &view.connectors[..] else { panic!("one connector") };
+    let is_about_it = |of: &Problem| matches!(of, Problem::Package { trouble: PackageTrouble::NeedsKey, .. });
+    [
+        view.standing.state() == PackageRuntimeState::NeedsAuth(ConnectorWait::Key),
+        connector.standing.needs() == Some(ConnectorWait::Key),
+        core.problems(core.windows.get(&rt.state.window()).unwrap()).iter().any(is_about_it),
+        ending(rt, ":fill").is_some(),
+        told.contains("needs_api_key") || told.contains("needs_config"),
+    ]
 }
 
 /// An engine asks for the credentials after a start at which the key store was away. The host answers everybody else
@@ -107,15 +141,49 @@ fn a_start_shows_what_is_installed_while_the_key_store_asks() {
     let key = with_a_key(&desk, &mut rt, "alpha");
     drop(rt);
 
-    desk.keys.hold_next();
-    let started = desk.staged();
-    started.connect_customization(desk.services()).unwrap();
-    let mut rt = draws(&started, Surface::Customization);
-    until(&mut rt, "the page waits for the key store", |rt| state(rt, &key).is_some());
-    until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
-    assert_ne!(state(&rt, &key), Some(PackageRuntimeState::Active), "its key is not there yet");
+    let mut rt = started_asking(&desk, &key);
+    assert_eq!(state(&rt, &key), Some(PackageRuntimeState::PendingReload), "its key is not there yet");
 
     desk.keys.answer();
     settle(&mut rt);
     assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::Active)));
+}
+
+/// Nobody calls a key missing that is still being read, and nothing asks for it: whoever shows the extension says that it
+/// is on its way. Once the key store has answered it runs with its key, or lacks one that is lost.
+#[test]
+fn a_key_that_is_being_read_is_not_said_to_be_missing() {
+    for is_lost in [false, true] {
+        let desk = Desk::new(&format!("held-word-{is_lost}"));
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-connectors");
+        let key = with_a_key(&desk, &mut rt, "alpha");
+        drop(rt);
+
+        let mut rt = started_asking(&desk, &key);
+        press_only(&mut rt, "app/customize-connectors");
+        assert_eq!(
+            (cards(&rt, "customization/installed/").len(), ending(&rt, ":fill")),
+            (1, None),
+            "nor does the list"
+        );
+        assert_eq!(lacks_a_key(&mut rt, &key), [false; 5]);
+        assert_eq!(status(&rt), says(Message::CustomizationWordApplies));
+        let extensions = Arc::clone(host(&rt).core.borrow().extensions.shared());
+        let test = extensions.lock().unwrap().connection_test(&key, None, rt.state.window(), None);
+        let found = test.expect("it waits for nothing the user has to do").run(&extensions);
+        assert_eq!(extensions.lock().unwrap().record_test(found), Err(CustomizationError::Untestable));
+        let signs_in = extensions.lock().unwrap().authorization(&SignInTo::Package(key.clone(), None), false);
+        assert_eq!(signs_in.err(), Some(CustomizationError::NothingToAuthorize));
+
+        desk.keys.is_lost.store(is_lost, Ordering::SeqCst);
+        desk.keys.answer();
+        settle(&mut rt);
+        assert_eq!(lacks_a_key(&mut rt, &key), [is_lost; 5]);
+        if !is_lost {
+            choose(&mut rt, Message::CustomizationTestConnection);
+            assert_eq!((error(&rt), status(&rt)), (None, says(Message::CustomizationWordReady)));
+            assert_eq!(*desk.launcher.given.lock().unwrap(), [[String::from("FAKE-alpha")]]);
+        }
+    }
 }

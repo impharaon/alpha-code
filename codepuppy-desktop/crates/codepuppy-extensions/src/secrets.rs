@@ -109,6 +109,12 @@ impl<'a> PackageSecretView<'a> {
         matches!(self.state(entry), Some(Open(_) | ToOpen | WaitingForKeyStore | Closed))
     }
 
+    /// Whether `entry` is there and the key store has not answered yet: it is not to be used, and nobody can call it
+    /// missing.
+    pub fn is_being_read(&self, entry: &str) -> bool {
+        self.state(entry) == Some(&SecretState::ToOpen)
+    }
+
     /// Secret ids that are opened and ready for connectors and the engine.
     pub fn open_ids(&self) -> impl Iterator<Item = &'a String> + Clone + use<'a> {
         self.entries
@@ -268,13 +274,14 @@ mod tests {
 
         secrets.follow([CommittedSecrets { key: alpha.clone(), is_on: true, refs: &refs_a }]);
         assert_eq!(secrets.of(&alpha).state("token"), Some(&SecretState::ToOpen));
+        assert!(secrets.of(&alpha).is_being_read("token") && !secrets.of(&alpha).is_being_read("other"));
         let batch = secrets.plan();
         assert_eq!(batch, vec![need(&alpha, "token", "{file:/store/a/tx1/token}")]);
 
         let opened = cred("{file:/store/a/tx1/token}", "a", "FAKE-val-1");
         secrets.settle(SecretOutcome { opened: vec![(batch[0].clone(), opened.clone())], ..Default::default() });
         assert_eq!(secrets.of(&alpha).state("token"), Some(&SecretState::Open(opened.clone())));
-        assert!(secrets.of(&alpha).is_hidden("token"));
+        assert!(secrets.of(&alpha).is_hidden("token") && !secrets.of(&alpha).is_being_read("token"));
         assert!(secrets.plan().is_empty(), "already-opened reference must not be planned again");
 
         // Following the exact same committed reference keeps the opened credential without replanning.
@@ -327,6 +334,7 @@ mod tests {
         assert!(secrets.has_waiting());
         assert!(secrets.of(&beta).is_hidden("token"), "waiting key stays hidden on the page");
         assert!(!secrets.of(&beta).is_hidden("bad"), "unreadable key shows as missing");
+        assert!(["token", "bad"].iter().all(|id| !secrets.of(&beta).is_being_read(id)), "both were asked for");
         assert_eq!(secrets.of(&beta).open_ids().count(), 0, "waiting key is not yet open for connectors");
 
         // Another follow with the same refs preserves alpha Open and beta WaitingForKeyStore.

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { COMPUTER_USE_DECLARATION_ID } from "../../packages/ext/host/shared/computer-use-service.ts"
 import { VIDEO_DECLARATION_ID } from "../../packages/ext/host/shared/video-service.ts"
-import { MERMAID_SAYS } from "../../packages/ext/scripts/build-drawing-page"
+import { MERMAID_SAYS, packedInMermaid } from "../../packages/ext/scripts/build-drawing-page"
 import { OFFICE_WORKERS, WORKER_SAYS } from "../../packages/ext/scripts/build-office-page"
 import { bundledServices, servicesOnSharedNode } from "../../packages/ext/scripts/bundled-runtimes.manifest.ts"
 import { asPackedIn } from "../../packages/ext/scripts/packed"
@@ -104,12 +104,18 @@ test("what the application fetches later is named as it is pinned for the system
   expect(named(file("pinned-files.json", read("packages/ext/resources/pinned-files.json"))).map(([name]) => name)).toEqual(["fetched:cpython", "fetched:libreoffice", "video:whisper-cpp.txt", "video:openai-whisper.txt", "video:ffmpeg-LGPL2.1.txt", "video:OpenH264.txt"])
 })
 
-test("the files a page has from their publishers say which version of a library is in them, whatever is installed", () => {
+test("the files a page has from their publishers say which version of a library is in them, whatever is installed", async () => {
   const packages = join(repository, "packages/ext/node_modules")
   const files = [...OFFICE_WORKERS.map(([from]) => [from, WORKER_SAYS] as const), ["mermaid/dist/mermaid.min.js", MERMAID_SAYS] as const]
   const said = files.map(([from, says]) => Object.fromEntries(asPackedIn(join(packages, from), Object.keys(says).map((name) => ({ name, version: "none" })), says).map(({ name, version }) => [name, version])))
   // Another version of the file may have others in it.
-  expect(said).toEqual([{ jszip: "3.10.1" }, { jszip: "3.10.1" }, { dompurify: "3.4.12", cytoscape: "3.34.0" }])
+  expect(said).toEqual([{ jszip: "3.10.1" }, { jszip: "3.10.1" }, { dompurify: "3.4.12" }])
+  // Mermaid has a source map beside it, and that one names all of them: also what was packed into its parser before, and what nobody has to install.
+  const packed = new Map((await packedInMermaid()).map((one) => [`${one.name}@${one.version}`, one]))
+  for (const name of ["mermaid@11.17.2", "@mermaid-js/parser@1.2.1", "dompurify@3.4.12", "cytoscape@3.34.0", "d3-axis@3.0.0", "js-yaml@4.3.0", "langium@4.2.1", "chevrotain@11.1.2", "vscode-jsonrpc@8.2.0", "points-on-path@0.2.1"]) expect([name, packed.has(name)]).toEqual([name, true])
+  expect([...packed.values()].filter((one) => !one.license)).toEqual([])
+  // It asks for this one to be installed for a program of its own, and it is not in the file.
+  expect([...packed.values()].map(({ name }) => name)).not.toContain("commander")
 })
 
 test("both packages carry the same services, and the one with a Node of its own leaves out only the second", () => {

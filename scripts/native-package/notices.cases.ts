@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { realEnv } from "../test-isolation/env"
-import { asPackedIn, packagesOf, packedByBun, packedByRollup } from "../../packages/ext/scripts/packed"
+import { asPackedIn, packagesOf, packedByBun, packedByRollup, packedBySources } from "../../packages/ext/scripts/packed"
 import { ENGINE_DIRECTORY } from "./candidate"
 import { applicationNotice, KEPT, noticeProblems, otherCrates, programNotices, WITH_SOURCE, type Crate } from "./notices"
 import type { License } from "./sbom"
@@ -118,7 +118,8 @@ const unpack = (at: string, name: string, files: Record<string, string>, more: o
   for (const [file, text] of Object.entries({ "package.json": JSON.stringify({ name, version: "1.0.0", ...more }), ...files })) write(join(at, file), text)
 }
 let stores = 0
-type Made = [name: string, licence: License | undefined, files: Record<string, string>, at?: string, more?: { version?: string; installed?: string; optionalDependencies?: object }]
+/** Of one that nobody installed there are no files. */
+type Made = [name: string, licence: License | undefined, files: Record<string, string> | null, at?: string, more?: { version?: string; installed?: string; optionalDependencies?: object }]
 /** An engine, and beside it the store its packed packages came from: `parts` are of the bill, each with what was unpacked of it. */
 const application = (...parts: Made[]) => applicationOf({ kept: {}, withSource: [] }, ...parts)
 /** The same, with what was looked up by hand for some of its parts. */
@@ -130,7 +131,7 @@ function applicationOf(lookedUp: Pick<NonNullable<Parameters<typeof applicationN
   const made = parts.map(([name, licence, files, at, more]): Part => {
     const version = more?.version ?? "1.0.0"
     // As bun names the folder of a package that was installed beside others it wants.
-    unpack(at ? join(engine, at) : join(store, `${name.replace("/", "+")}@${more?.installed ?? version}+0123456789abcdef/node_modules`, name), name, files, more)
+    if (files) unpack(at ? join(engine, at) : join(store, `${name.replace("/", "+")}@${more?.installed ?? version}+0123456789abcdef/node_modules`, name), name, files, more)
     return { component: { type: "library", "bom-ref": `pkg:npm/${name}@${version}`, name, version, licenses: licence ? [licence] : [] }, ...(at ? { at } : {}), ...(more?.installed ? { installed: more.installed } : {}) }
   })
   const facts = { node: "24.24.0", engine: "2.6.7", components: made.map(({ component }) => component) }
@@ -182,7 +183,7 @@ test("a library that its publisher had packed in is named in the version it has 
   const { notice, problems, finished } = application(["jszip", { expression: "(MIT OR GPL-3.0-or-later)" }, { "LICENSE.markdown": `${MIT} of jszip` }, undefined, { version: "3.10.1", installed: "3.10.2" }])
   expect(problems).toEqual([])
   expect(told(notice)).toContainEqual([["jszip@3.10.1"], `${MIT} of jszip`])
-  expect(told(notice)).toContainEqual([["jszip@3.10.1"], "This version is in a file that its publisher had packed before. The text of its licence is given as jszip@3.10.2 has it."])
+  expect(told(notice)).toContainEqual([["jszip@3.10.1"], "This version is in a file that its publisher had packed before. The text of its licence is given as another version of it has it."])
   expect(finished()).toEqual([])
 })
 
@@ -218,11 +219,12 @@ test("a library without the text of its licence ends the build with its name, an
   ])
 })
 
+const keptFor = (...names: string[]) => Object.fromEntries(names.map((name) => [name, KEPT[name]!]))
 test("a package that brings no text has the one that is kept for it, with where that is from, and a text nobody needs ends the build with the name", () => {
   const system: Made = ["@ff-labs/fff-bin-darwin-arm64", id("MIT"), {}, undefined, { version: "0.10.5" }]
   const fff = (files: Record<string, string>, version = "0.10.5"): Made => ["@ff-labs/fff-node", id("MIT"), files, undefined, { version, optionalDependencies: { "@ff-labs/fff-bin-darwin-arm64": "0.10.5" } }]
   const agent: Made = ["@npmcli/agent", id("ISC"), { "README.md": "# agent" }, undefined, { version: "4.0.2" }]
-  const looked = { kept: KEPT, withSource: [] }
+  const looked = { kept: keptFor("@ff-labs/fff-node@0.10.5", "@npmcli/agent@4.0.2"), withSource: [] }
   const { notice, problems, finished } = applicationOf(looked, fff({}), system, agent)
   expect(problems).toEqual([])
   expect(told(notice)).toContainEqual([["@ff-labs/fff-bin-darwin-arm64@0.10.5", "@ff-labs/fff-node@0.10.5"], expect.stringMatching(/^From https:\/\/github\.com\/dmtrKovalenko\/fff\/blob\/459ebcdbdba094843fe5339a1a7f7dae4ced2d82\/LICENSE, .*v0\.10\.5\.\n\nMIT License\n\nCopyright \(c\) 2025 Dmitriy Kovalenko\n/)])
@@ -234,6 +236,25 @@ test("a package that brings no text has the one that is kept for it, with where 
   expect(own.notice).not.toContain("Dmitriy Kovalenko")
   // The text of another version is not known, and is not taken for it.
   expect(applicationOf(looked, fff({}, "0.10.6"), agent).problems).toEqual(["@ff-labs/fff-node@0.10.5 needs the text no more that is kept for it in licences/fff.txt", "@ff-labs/fff-node@0.10.6 is under MIT, and comes without the text of it"])
+})
+
+test("what a publisher packed that nobody installed has the text that is kept for it, and what has no version of its own is named with the library it is in", () => {
+  const parser = (version: string): Made => ["@mermaid-js/parser", id("MIT"), { LICENSE: `${MIT} of the parser` }, undefined, { version }]
+  const within = "vscode-uri, in @mermaid-js/parser@1.2.1"
+  const looked = { kept: keptFor("langium@4.2.1", within), withSource: [] }
+  // The text of the last one names nobody.
+  const others: Made[] = [["langium", id("MIT"), null, undefined, { version: "4.2.1" }], ["chevrotain", id("Apache-2.0"), null, undefined, { version: "11.1.2" }]]
+  const { notice, problems, finished } = applicationOf(looked, parser("1.2.1"), ...others)
+  expect(problems).toEqual([])
+  expect(told(notice)).toContainEqual([["langium@4.2.1"], expect.stringMatching(/^Its files name these holders[^]*Copyright 2021-2024 TypeFox GmbH\n[^]*Permission is hereby granted, free of charge/)])
+  expect(told(notice)).toContainEqual([[within], expect.stringMatching(/^From the file License\.txt of [^]*Copyright \(c\) Microsoft Corporation\n[^]*Permission is hereby granted, free of charge/)])
+  expect(told(notice).find(([names, text]) => names!.includes("chevrotain@11.1.2") && text === APACHE)).toBeDefined()
+  expect(finished()).toEqual([])
+  // Another version of the library may hold others, and what nobody kept a text for has none.
+  expect(applicationOf(looked, parser("1.2.2"), ...others, ["js-yaml", id("MIT"), null, undefined, { version: "4.3.0" }]).problems).toEqual([
+    "js-yaml@4.3.0 is under MIT, and comes without the text of it",
+    `${within} needs the text no more that is kept for it in licences/vscode.txt`,
+  ])
 })
 
 test("what is under the LGPL, the GPL or the MPL stands in the notice with its text and with where its source is, and is looked up again in another version", () => {
@@ -336,6 +357,20 @@ test("of what a publisher had packed before, a library is of the version the fil
   expect(asPackedIn(file, installed, says)).toEqual(installed)
   write(file, "/* a new form of it */")
   expect(() => asPackedIn(file, installed, says)).toThrow("viewer.worker.js does not say any more which jszip is in it")
+})
+
+test("the source map of a packed file names what is in it by the version the publisher had, and a source of nobody ends the build", () => {
+  const at = (folder: string, file: string) => `../../../node_modules/.pnpm/${folder}/node_modules/${file}`
+  const installed = [{ name: "@some/shapes", version: "3.0.1", license: "ISC" }, { name: "array", version: "2.12.1", license: "BSD-3-Clause" }, { name: "array", version: "3.2.5", license: "ISC" }, { name: "asked-for", version: "1.0.0", license: "MIT" }]
+  const sources = ["../src/diagram.ts", "../../../src/language/ast.ts", at("@some+shapes@3.0.0_array@3.2.4", "@some/shapes/src/line.js"), at("@some+shapes@3.0.0_array@3.2.4", "@some/shapes/src/arc.js"), at("array@2.12.1", "array/max.js"), at("array@3.2.4", "array/max.js"), at("own-tool@4.3.0", "own-tool/index.js")]
+  expect(packedBySources(sources, installed, { "own-tool": "MIT" })).toEqual([
+    { name: "@some/shapes", version: "3.0.0", license: "ISC", installed: "3.0.1" },
+    installed[1]!,
+    { name: "array", version: "3.2.4", license: "ISC", installed: "3.2.5" },
+    { name: "own-tool", version: "4.3.0", license: "MIT" },
+  ])
+  expect(() => packedBySources(sources, installed, {})).toThrow("own-tool/index.js was packed before, and nobody says whose it is and under what licence")
+  expect(() => packedBySources(["webpack://LIB/src/uri.ts"], installed, {})).toThrow("webpack://LIB/src/uri.ts was packed before")
 })
 
 test.if(Boolean(Bun.which("cargo")))("what is linked is what the program needs on its system as it is released, and nothing that only builds or tests it", () => {

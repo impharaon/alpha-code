@@ -87,6 +87,25 @@ export function asPackedIn(file: string, packages: readonly PackedPackage[], say
   })
 }
 
+/** A source of a package in the folder pnpm unpacked it into, whose name has the version. */
+const UNPACKED = /\/\.pnpm\/[^/]+?@(\d[^/_(]*)[^/]*\/node_modules\/((?:@[^/]+\/)?[^/]+)\//
+
+/**
+ * The packages `sources` are of, which a publisher names in the source map of a file he packed. What he asks for is `installed` here, maybe in
+ * another version by now, and that one has the text of the licence. What he had for himself alone is in `others`, with its licence. What lies
+ * in a `src` is his own, and a source of nobody ends the build.
+ */
+export function packedBySources(sources: readonly string[], installed: readonly PackedPackage[], others: Readonly<Record<string, string>>): PackedPackage[] {
+  return sorted(sources.filter((source) => !/^(\.\.\/)+src\//.test(source)).map((source): PackedPackage => {
+    const [, version = "", name = ""] = source.match(UNPACKED) ?? []
+    const here = installed.filter((one) => one.name === name)
+    const one = here.find((one) => one.version === version) ?? here.at(-1)
+    if (one) return one.version === version ? one : { ...one, version, installed: one.version }
+    if (!Object.hasOwn(others, name)) throw new Error(`${source} was packed before, and nobody says whose it is and under what licence`)
+    return { name, version, license: others[name]! }
+  }))
+}
+
 /** The folder of `name` as whatever lies in `from` finds it when it runs. */
 function installedFrom(name: string, from: string) {
   for (let at = realpathSync(from); ; at = dirname(at)) {

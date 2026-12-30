@@ -97,7 +97,14 @@ export interface KeptText {
   file: string
   from: string
 }
-/** By the package, in the version it was looked up for. */
+const [VSCODE, TYPEFOX] = [
+  { file: "licences/vscode.txt", from: "From the file License.txt of vscode-languageserver-protocol 3.17.5, which is of the same holder. Its files speak of that licence." },
+  { file: "licences/typefox.txt", from: "Its files name these holders, and say that they are under the terms of the MIT License. This is the text of that licence in its standard form." },
+]
+/**
+ * By the package, in the version it was looked up for. What a package holds of another one whose version nobody says is named with that
+ * package, `<what>, in <package>`.
+ */
 export const KEPT: Readonly<Record<string, KeptText>> = {
   // What it has for one system only is a package of its own, and has the text from here.
   "@ff-labs/fff-node@0.10.5": {
@@ -108,6 +115,16 @@ export const KEPT: Readonly<Record<string, KeptText>> = {
     file: "licences/npmcli-agent.txt",
     from: "Neither the package nor its repository (npm/agent at db7852869c) has a licence file. Its package.json says ISC, author GitHub Inc. This is\nthe text of that licence in its standard form, with that holder.",
   },
+  // What the publisher of Mermaid packed into it, and asks nobody to install (`packages/ext/scripts/build-drawing-page.ts`).
+  "js-yaml@4.3.0": { file: "licences/js-yaml.txt", from: "From the file LICENSE of js-yaml 4.3.2, which is the same in 4.1.1." },
+  "langium@4.2.1": TYPEFOX!,
+  "chevrotain-allstar@0.3.1": TYPEFOX!,
+  "vscode-jsonrpc@8.2.0": VSCODE!,
+  "vscode-languageserver-protocol@3.17.5": VSCODE!,
+  "vscode-languageserver-textdocument@1.0.12": VSCODE!,
+  "vscode-languageserver-types@3.17.5": VSCODE!,
+  "vscode-uri, in @mermaid-js/parser@1.2.1": VSCODE!,
+  "path-browserify, in @mermaid-js/parser@1.2.1": { file: "licences/path-browserify.txt", from: "From the head of its index.js." },
 }
 
 /** An archive with source, as whoever made it offers it, and as it is offered beside the application. */
@@ -376,6 +393,10 @@ interface From {
 }
 const FROM = (): From => ({ toolchain: compilerOf(workspace), store: STORE, kept: KEPT, withSource: WITH_SOURCE })
 
+/** What is said beside the text of a library whose own version nobody unpacked. */
+const PACKED_BEFORE = "This version is in a file that its publisher had packed before. The text of its licence is given as another version of it has it."
+const keptText = ({ file, from }: KeptText) => `${from}\n\n${readFileSync(join(import.meta.dir, file), "utf8")}`
+
 /** Which parts come without what their licence asks for, and where in the application each text lies that is not one of `texts`. */
 function partNotices(texts: Texts, engine: string, parts: readonly Part[], { toolchain, store, kept, withSource }: From) {
   const installed = readdirSync(store)
@@ -390,9 +411,9 @@ function partNotices(texts: Texts, engine: string, parts: readonly Part[], { too
   type Said = { text: string; file?: string }
   const said = (part: Part, licence: string, ofWhole = false): Said[] => {
     if (Array.isArray(part.at)) return part.at.map((file) => join(engine, file)).filter((file) => existsSync(file)).map((file) => ({ file, text: readFileSync(file, "utf8") }))
-    const folder = folderOf(part)
-    if (!folder) return []
-    const files = filesOf(folder)
+    // What its publisher had for himself alone is unpacked nowhere.
+    const folder = folderOf(part) ?? ""
+    const files = folder ? filesOf(folder) : []
     const found: Said[] = files.filter((file) => isLicence(file) || /(^|\/)licen[sc]es\//i.test(relative(folder, file))).map((file) => ({ file, text: readFileSync(file, "utf8") }))
     const ids = licence.match(/[\w.-]+/g) ?? []
     const more: (() => Said[])[] = [
@@ -408,7 +429,7 @@ function partNotices(texts: Texts, engine: string, parts: readonly Part[], { too
         const ours = Object.hasOwn(kept, name) && kept[name]
         if (!ours) return []
         needed.add(name)
-        return [{ text: `${ours.from}\n\n${readFileSync(join(import.meta.dir, ours.file), "utf8")}` }]
+        return [{ text: keptText(ours) }]
       },
       () => ids.flatMap((id) => (Object.hasOwn(STANDARD, id) ? [{ text: STANDARD[id]!(toolchain) }] : [])),
     ]
@@ -420,7 +441,7 @@ function partNotices(texts: Texts, engine: string, parts: readonly Part[], { too
   const problems = parts.flatMap((part) => {
     const [name, licence] = [partName(part.component), licenceOf(part.component)]
     const found = said(part, licence)
-    if (part.installed) texts.add(name, `This version is in a file that its publisher had packed before. The text of its licence is given as ${partName({ ...part.component, version: part.installed })} has it.`)
+    if (part.installed) texts.add(name, PACKED_BEFORE)
     for (const { file, text } of found) {
       if (part.at === undefined || !file?.startsWith(`${engine}/`)) texts.add(name, text)
       else {
@@ -436,6 +457,12 @@ function partNotices(texts: Texts, engine: string, parts: readonly Part[], { too
     if (more) return [licence ? `${more}. WITH_SOURCE in scripts/native-package/notices.ts has to say how it is met: with the text of that licence, and with the place of the source` : more]
     return isCovered(licence, found.map(({ text }) => text)) ? [] : [without(name, licence)]
   })
+  for (const [name, ours] of Object.entries(kept)) {
+    const holder = name.split(", in ")[1]
+    if (!parts.some(({ component }) => partName(component) === holder)) continue
+    texts.add(name, keptText(ours))
+    needed.add(name)
+  }
   for (const [name, { file }] of Object.entries(kept)) if (!needed.has(name)) problems.push(`${name} needs the text no more that is kept for it in ${file}`)
   const lines = (later: boolean) => [...places].filter(([, place]) => place.later === later).map(([name, { files }]) => `${name}: ${[...files].sort().join(", ")}`).sort().join("\n")
   return { problems: [...new Set(problems)].sort(), here: lines(false), later: lines(true) }

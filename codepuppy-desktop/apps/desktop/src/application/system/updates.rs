@@ -48,7 +48,7 @@ impl HostCore {
         if !self.system.updates.course.is_replaced() {
             return Err(HostError::OperationRefused(Message::UpdateUnsupported));
         }
-        self.listen(window);
+        self.own::<SystemScope>().listen(window);
         if let Some(step) = self.system.updates.course.ask() {
             // Where the lane takes none now, the next one comes by itself.
             self.take_update_step(step, Some(window)).ok();
@@ -73,7 +73,7 @@ impl HostCore {
 
     /// Takes `step`, which looks for the newest release: it is put in place then, as the user of `window` wants it.
     fn look_and_install(&mut self, window: WindowId, step: Option<UpdateStep>) {
-        self.listen(window);
+        self.own::<SystemScope>().listen(window);
         if let Some(step) = step {
             self.take_update_step(step, Some(window)).ok();
         }
@@ -83,21 +83,6 @@ impl HostCore {
     pub(super) fn install_newest(&mut self, window: WindowId) {
         let step = self.system.updates.course.want_newest(window);
         self.look_and_install(window, step);
-    }
-
-    /// `window` has seen what the check it asked for came to.
-    pub(in crate::application) fn dismiss_update(&mut self, window: WindowId) {
-        if let Some(own) = self.own::<SystemScope>().window(window) {
-            own.listens = false;
-        }
-        self.windows.redraw(window);
-    }
-
-    fn listen(&mut self, window: WindowId) {
-        if let Some(own) = self.own::<SystemScope>().window(window) {
-            (own.asked, own.listens) = (true, true);
-        }
-        self.windows.redraw(window);
     }
 
     /// Looks for what is due, and how far a download is. Returns whether a window looks different now.
@@ -280,6 +265,22 @@ fn hand_over(
 }
 
 impl Own<'_, SystemScope> {
+    /// `window` has seen what the check it asked for came to.
+    pub(in crate::application) fn dismiss_update(&mut self, window: WindowId) {
+        if let Some(own) = self.window(window) {
+            own.listens = false;
+        }
+        self.redraw(window);
+    }
+
+    /// What the next check comes to is said in `window`: the user asks for it there.
+    fn listen(&mut self, window: WindowId) {
+        if let Some(own) = self.window(window) {
+            (own.asked, own.listens) = (true, true);
+        }
+        self.redraw(window);
+    }
+
     /// A check begins: the windows that asked for it say what it comes to, and nobody speaks of one nobody asked for.
     fn check_begins(&mut self) {
         for window in self.windows() {

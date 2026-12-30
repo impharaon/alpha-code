@@ -389,7 +389,7 @@ impl DesktopHost {
                 core.own::<ExtensionsScope>().type_option(window, (field, secret), text);
             }
             PageTextField::CloudTask { field, .. } => core.type_in_task(window, field, text),
-            PageTextField::ChatName => core.type_chat_name(window, text),
+            PageTextField::ChatName => core.own::<ShellScope>().type_chat_name(window, text),
             PageTextField::Palette => core.type_palette(window, text),
             PageTextField::ToolSearch => core.own::<ToolRulesScope>().type_search(window, text),
             PageTextField::PackageTools => core.own::<ExtensionsScope>().type_tool_search(window, text),

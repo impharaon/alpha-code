@@ -306,6 +306,16 @@ impl AutomationScope {
         &self.host
     }
 
+    /// The automations as they are after their last change.
+    pub(super) const fn view(&self) -> &AutomationView {
+        &self.view
+    }
+
+    /// Whether an automation that is switched on has a schedule.
+    pub(super) fn has_schedule(&self) -> bool {
+        self.lock().has_enabled_schedule()
+    }
+
     /// The text of the report `resource`, while at least one window and its task and run still keep it.
     pub(super) fn report(&self, resource: &PreviewResourceRef) -> Option<&str> {
         self.reports.get(resource, self.view.service())
@@ -315,11 +325,24 @@ impl AutomationScope {
         self.host.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Shows the automations as the ledger has them.
-    fn read_back(&mut self) {
+    /// Shows the automations as the ledger has them, read on this thread.
+    pub(super) fn read_back(&mut self) {
         let view = self.lock().view();
         self.view = view;
         self.prune_cached_reports();
+    }
+
+    /// [`HostCore::open_stored_automations`] on this thread. Off the frame only.
+    pub(super) fn open_here(&mut self) {
+        self.lock().restore(self.ids.as_ref(), self.clock.as_ref());
+        self.read_back();
+    }
+
+    /// The data root was emptied, and the ledger with it.
+    pub(super) fn cleared(&mut self, view: AutomationView) {
+        self.view = view;
+        self.reports.clear();
+        self.unrecorded = Unrecorded::default();
     }
 
     pub(super) fn prune_cached_reports(&mut self) {
@@ -510,17 +533,6 @@ impl HostCore {
         self.queue(open.within(&[]).if_lost(|_, _, effects| effects.look_again(AutomationEffect::ReadBack)))
     }
 
-    /// [`Self::open_stored_automations`] on this thread. Off the frame only.
-    pub(super) fn open_automations_here(&mut self) {
-        self.automation.lock().restore(self.automation.ids.as_ref(), self.automation.clock.as_ref());
-        self.read_automations_here();
-    }
-
-    /// Shows the automations as the ledger has them, read on this thread. Off the frame only.
-    pub(super) fn read_automations_here(&mut self) {
-        self.own::<AutomationScope>().read_back();
-    }
-
     /// `window` was asked for the automation `id` and for what became of `run`, which waits until the
     /// automations are read.
     pub(super) fn show_automation(&mut self, window: WindowId, id: Option<AutomationId>, run: Option<AutomationRunId>) {
@@ -534,23 +546,6 @@ impl HostCore {
         } else if let Err(error) = self.automation_effect(AutomationEffect::ShowRun { window, run }) {
             self.windows.tell(window, error);
         }
-    }
-
-    /// The automations as they are after their last change.
-    pub(super) const fn automations(&self) -> &AutomationView {
-        &self.automation.view
-    }
-
-    /// Whether an automation that is switched on has a schedule.
-    pub(super) fn has_schedule(&self) -> bool {
-        self.automation.lock().has_enabled_schedule()
-    }
-
-    /// The data root was emptied, and the ledger with it.
-    pub(super) fn automations_cleared(&mut self, view: AutomationView) {
-        self.automation.view = view;
-        self.automation.reports.clear();
-        self.automation.unrecorded = Unrecorded::default();
     }
 
     /// Runs an automation change on the UI thread after the worker finished, and publishes it.
@@ -5317,7 +5312,7 @@ mod tests {
         press(&mut rt, "automation/notify");
         drive(&host, "the schedule", |_| task().schedule == ScheduleSpec::cron("0 9 * * *").unwrap());
         rest(&host);
-        let notify = || host.core.borrow().automations().service().unwrap().options(&hourly()).notify;
+        let notify = || host.core.borrow().automation.view().service().unwrap().options(&hourly()).notify;
         assert!(!notify());
         assert_eq!((host.job_error(window), task().id), (None, hourly()));
 
@@ -5461,7 +5456,7 @@ mod tests {
         let host = world.start();
         host.schedule_l2_restore();
         host.flush_background();
-        assert!(!host.core.borrow().automations().service().unwrap().options(&hourly()).notify);
+        assert!(!host.core.borrow().automation.view().service().unwrap().options(&hourly()).notify);
         assert_eq!(world.disk.automations.lock().unwrap().clone(), Some(stored));
     }
 
@@ -5639,6 +5634,27 @@ mod tests {
         assert_eq!(stands(), CloudJobState::Completed);
     }
 
+    /// What the windows show is outdated, and the lane of the ledger takes nothing any more. Whoever waits for what is owed
+    /// reads the ledger where they are.
+    #[test]
+    fn what_the_ledger_has_is_shown_though_its_lane_takes_nothing_any_more() {
+        let world = World::new("read-here").with_hourly();
+        let host = world.start_for_schedule();
+        rest(&host);
+        let name = || host.automation_snapshot().unwrap().tasks[0].name.clone();
+        {
+            let core = &mut *host.core.borrow_mut();
+            let edit = TaskEdit { name: Some(String::from("evening brief")), ..TaskEdit::default() };
+            let scope = &core.automation;
+            scope.lock().update(&hourly(), edit, scope.ids.as_ref(), scope.clock.as_ref()).unwrap();
+            core.kernel.lane(LaneName::Automation).close();
+            core.outdate_ledgers();
+        }
+        assert_eq!(name(), "brief", "nobody read it yet");
+        host.flush_background();
+        assert_eq!(name(), "evening brief");
+    }
+
     /// All that still runs of it is in the cloud, and costs the user. What a chat has there goes on.
     #[test]
     fn a_run_that_is_stopped_takes_its_cloud_jobs_along() {
@@ -5705,7 +5721,7 @@ mod tests {
         let (_, _rt) = open(&host);
         rest(&host);
         assert_eq!(says(&host), None);
-        assert_eq!(host.core.borrow().automations().known(), automation_host::Known::Unreadable);
+        assert_eq!(host.core.borrow().automation.view().known(), automation_host::Known::Unreadable);
     }
 
     #[test]
@@ -5779,7 +5795,7 @@ mod tests {
         rest(&host);
         let now = world.clock.now_utc();
         assert_eq!(
-            host.core.borrow().automations().zone().unwrap().offset_minutes(now),
+            host.core.borrow().automation.view().zone().unwrap().offset_minutes(now),
             480,
             "a damaged ledger must not leave the host zone at UTC+0"
         );
@@ -5794,10 +5810,10 @@ mod tests {
                 automation_host.reload();
                 automation_host.view()
             };
-            core.automations_cleared(view);
+            core.automation.cleared(view);
         }
         assert_eq!(
-            host.core.borrow().automations().zone().unwrap().offset_minutes(now),
+            host.core.borrow().automation.view().zone().unwrap().offset_minutes(now),
             -300,
             "reload must refresh the real timezone instead of keeping UTC+0 or a stale offset"
         );
@@ -6003,7 +6019,7 @@ mod tests {
         press(&mut rt, "automation/new-create");
         drive(&host, "the task", |host| !tasks(host).is_empty());
         let task_id = tasks(&host)[0].id.clone();
-        let stored_model = host.core.borrow().automations().service().unwrap().options(&task_id).model;
+        let stored_model = host.core.borrow().automation.view().service().unwrap().options(&task_id).model;
         assert_eq!(stored_model, None, "plan created on 自动 must stay None in the ledger: {stored_model:?}");
 
         // Run the plan and check what reached the engine.
@@ -6018,7 +6034,7 @@ mod tests {
 
         // Even a pre-existing stored plan with options.model = None (自动) must not stage None or Platform.
         host.upsert_automation(world.hourly()).unwrap();
-        assert_eq!(host.core.borrow().automations().service().unwrap().options(&hourly()).model, None);
+        assert_eq!(host.core.borrow().automation.view().service().unwrap().options(&hourly()).model, None);
         host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
         drive(&host, "second run", |host| runs(host).len() == 2 && runs_now(host));
         let staged = world.inbox().models.lock().unwrap().clone();
@@ -6112,7 +6128,7 @@ mod tests {
         drive(&host, "the task", |host| !tasks(host).is_empty());
         let task_id = tasks(&host)[0].id.clone();
         assert_eq!(
-            host.core.borrow().automations().service().unwrap().options(&task_id).model,
+            host.core.borrow().automation.view().service().unwrap().options(&task_id).model,
             None,
             "自动 chosen by user must stay None in the ledger"
         );
@@ -6120,7 +6136,7 @@ mod tests {
         // Editing the plan keeps model = None.
         let edit = TaskEdit { prompt: Some(String::from("整理今日笔记并列出待办")), ..TaskEdit::default() };
         host.core.borrow_mut().automation_inline(|h, ids, clock| h.update(&task_id, edit, ids, clock)).unwrap();
-        assert_eq!(host.core.borrow().automations().service().unwrap().options(&task_id).model, None);
+        assert_eq!(host.core.borrow().automation.view().service().unwrap().options(&task_id).model, None);
 
         // First run while credit holds -> resolves to platform_model for that run only.
         host.automation_action(window, AutomationAction::RunNow(task_id.clone())).unwrap();
@@ -6661,7 +6677,7 @@ mod tests {
             tasks(&host).len(),
         );
         assert_eq!((runs_started, posts, jobs_stopped, plans_left), (0, 0, 0, 1));
-        assert_eq!(host.core.borrow().automations().service().unwrap().options(&id).model, None);
+        assert_eq!(host.core.borrow().automation.view().service().unwrap().options(&id).model, None);
         assert!(
             rt.elements().iter().any(|e| e.text.as_deref() == Some(&said(Message::AutomationLocalHint)))
                 && !rt.elements().iter().any(|e| e.text.as_deref() == Some(&said(Message::AutomationLocalHintQuota))),
@@ -6888,7 +6904,7 @@ mod tests {
             }))
             .unwrap();
         done_rx.recv_timeout(PATIENCE).unwrap();
-        assert!(!host.core.borrow().automations().service().unwrap().cloud_place(&cloud_id).unwrap().is_gone());
+        assert!(!host.core.borrow().automation.view().service().unwrap().cloud_place(&cloud_id).unwrap().is_gone());
 
         host.automation_action(window, AutomationAction::SetEnabled { id: cloud_id.clone(), enabled: true }).unwrap();
         rest(&host);
@@ -7006,7 +7022,7 @@ mod tests {
         );
         *world.cloud.fired_override.lock().unwrap() =
             Some(Ok(vec![(String::from("sch_2"), String::from("job_new_2"), 1_765_000_020_000)]));
-        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow().automation.view().look_at_schedules_now();
         host.core.borrow_mut().follow_cloud_schedules();
         rest(&host);
 
@@ -7159,7 +7175,7 @@ mod tests {
             "enabled": true, "next_fire_at": 1_784_700_000_000_i64, "last_job_id": null,
             "consecutive_failures": 0, "disabled_reason": null, "created_at": 1, "updated_at": 1,
         })]));
-        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow().automation.view().look_at_schedules_now();
         host.core.borrow_mut().follow_cloud_schedules();
         rest(&host);
 
@@ -7226,7 +7242,7 @@ mod tests {
         let summary_next = |host: &DesktopHost, id: &AutomationId| {
             let core = host.core.borrow();
             let now = core.kernel.clock.now_utc();
-            core.automations().summary().unwrap().task(id).unwrap().next_run(now)
+            core.automation.view().summary().unwrap().task(id).unwrap().next_run(now)
         };
 
         // 1. Open `MoveToCloud` wish (answer unknown): must hide local 09:00 next time and show "待确认".
@@ -7377,7 +7393,7 @@ mod tests {
         world.cloud.moves(job("job_cloud_9"), "completed");
         world.clock.advance_millis(70_000);
         world.cloud.fail_next_schedules.store(0, Ordering::SeqCst);
-        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow().automation.view().look_at_schedules_now();
         host.core.borrow_mut().follow_cloud_schedules();
         rest(&host);
 
@@ -7483,7 +7499,7 @@ mod tests {
                 }
             }));
         }
-        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow().automation.view().look_at_schedules_now();
         host.core.borrow_mut().follow_cloud_schedules();
         rest(&host);
         let reloaded = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
@@ -7634,7 +7650,7 @@ mod tests {
 
         // Now network recovers for `look()` under `acct_a`: all four paid answers from 09:00 MUST be fetched!
         *world.cloud.fired_override.lock().unwrap() = saved_fired;
-        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow().automation.view().look_at_schedules_now();
         host.core.borrow_mut().follow_cloud_schedules();
         rest(&host);
 
@@ -7709,7 +7725,7 @@ mod tests {
             (String::from("sch_made_2"), String::from("job_sb_9"), slot_0900),
         ]));
         world.cloud.fail_next_schedules.store(0, Ordering::SeqCst);
-        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow().automation.view().look_at_schedules_now();
         host.core.borrow_mut().follow_cloud_schedules();
         rest(&host);
 
@@ -7808,7 +7824,7 @@ mod tests {
         *world.cloud.fired_override.lock().unwrap() =
             Some(Ok(vec![(String::from("sch_made_1"), String::from("job_p1"), slot_0900)]));
         world.clock.advance_millis(55_000);
-        host.core.borrow().automations().look_at_schedules_now();
+        host.core.borrow().automation.view().look_at_schedules_now();
         host.core.borrow_mut().follow_cloud_schedules();
         rest(&host);
 

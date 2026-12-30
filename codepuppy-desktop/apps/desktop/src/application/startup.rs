@@ -386,7 +386,7 @@ impl HostCore {
         self.restore_extensions().ok();
         if self.start.schedule_due {
             self.start.schedule_due = false;
-            self.open_automations_here();
+            self.automation.open_here();
         }
         if self.start.extensions_due {
             self.start.extensions_due = false;
@@ -409,7 +409,7 @@ impl HostCore {
         self.kernel.has_ended = true;
         let mut left = LeftWork::default();
         self.end_settings(&mut left);
-        let waiting = self.end_look_ups();
+        let waiting = self.kernel.look_ups.end();
         left.count(&waiting);
         self.absorb_jobs(waiting);
         for lane in LaneName::all() {
@@ -489,9 +489,9 @@ impl DesktopHost {
         core.absorb_jobs(ended);
         if std::mem::take(&mut core.start.schedule_due) {
             // The lane did not take it, and it may be all this process is there for.
-            core.open_automations_here();
+            core.automation.open_here();
         }
-        let scheduled = core.has_schedule();
+        let scheduled = core.automation.has_schedule();
         if scheduled {
             core.finish_jobs();
             core.start.resumed.insert(plan.id.clone(), plan.revision);
@@ -533,7 +533,7 @@ impl DesktopHost {
                 return true;
             }
             let core = self.core.borrow();
-            let view = core.automations();
+            let view = core.automation.view();
             if view.has_unfinished() {
                 worked.set(clock.monotonic());
             }

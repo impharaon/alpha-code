@@ -209,7 +209,7 @@ impl DesktopHost {
         core.tell_of_approvals();
         core.tell_of_jobs();
         core.tell_plugins();
-        core.forget_outcomes();
+        core.own::<SystemScope>().forget_outcomes();
         changed |= core.follow_runtimes();
         changed |= core.follow_activity();
         core.follow_pictures();

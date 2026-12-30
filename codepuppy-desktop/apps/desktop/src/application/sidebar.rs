@@ -96,8 +96,8 @@ impl DesktopHost {
                 return self.settings_intent(window, section.intent());
             }
             SidebarTarget::Back => {
-                let before = self.core.borrow().before_settings(window);
-                self.set_surface(window, before);
+                let before = self.core.borrow().windows.get(&window).map(|state| state.parts.shell().before_settings());
+                self.set_surface(window, before.ok_or(HostError::UnknownWindow)?);
             }
             SidebarTarget::NewChat(None) => return self.go_home(window),
             SidebarTarget::NewChat(folder) => return self.go_to_chat_in(window, folder, None),
@@ -110,7 +110,9 @@ impl DesktopHost {
             SidebarTarget::Rename(session) => return self.core.borrow_mut().ask_for_name(window, session),
             SidebarTarget::Copy(session) => return self.core.borrow_mut().copy_chat(window, session),
             SidebarTarget::Delete(session) => return self.core.borrow_mut().ask_to_delete(window, session),
-            SidebarTarget::ShowAll(folder) => return self.core.borrow_mut().show_all_chats(window, folder),
+            SidebarTarget::ShowAll(folder) => {
+                return self.core.borrow_mut().own::<ShellScope>().show_all_chats(window, folder);
+            }
             SidebarTarget::Arrange(change) => self.core.borrow_mut().arrange(change),
             SidebarTarget::Retry => return self.core.borrow_mut().retry_chats(window),
             SidebarTarget::Channel(channel) => {
@@ -160,7 +162,8 @@ impl DesktopHost {
 
     /// Shows the chat `window` was in before the one it is in, or after it. Without any it stays.
     pub(super) fn go_along(&self, window: WindowId, step: TrailStep) -> Result<(), HostError> {
-        let Some((folder, session)) = self.core.borrow_mut().stop_beside(window, step) else { return Ok(()) };
+        let beside = self.core.borrow_mut().own::<ShellScope>().stop_beside(window, step);
+        let Some((folder, session)) = beside else { return Ok(()) };
         self.set_surface(window, Surface::Conversation);
         self.enter_chat_in(window, Some(folder), session, false)
     }

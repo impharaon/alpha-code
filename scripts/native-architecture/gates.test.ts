@@ -274,11 +274,11 @@ test.if(hasRealWorkspace)("g5-methods: --compact reports all files under 6000 ch
   expect(parsed.scopes.missingScope).toEqual([])
   expect(parsed.topHints.length + parsed.omitted).toBe(parsed.counts.totalHints)
 
-  // D: `shell.rs::chat_is_there` must NOT count edits to the next method's (`write_arrangement`) doc comments.
+  // D: `runtimes.rs::runtimes_effect` must NOT count edits to the next method's (`follow_runtimes`) doc comments.
   const full = spawnSync(process.execPath, [script], { encoding: "utf8" })
   expect(full.status).toBe(0)
   const fullJson = JSON.parse(full.stdout)
-  expect(fullJson.hints.find((h: { file: string; method: string }) => h.file === "shell.rs" && h.method === "chat_is_there")?.changes).toBe(0)
+  expect(fullJson.hints.find((h: { file: string; method: string }) => h.file === "runtimes.rs" && h.method === "runtimes_effect")?.changes).toBe(0)
 
   // B: nonexistent workspace exits non-zero loudly.
   const badWs = spawnSync(process.execPath, [script, "--workspace", join(tmpdir(), "missing-ws-g5-" + Date.now()), "--compact"], { encoding: "utf8" })

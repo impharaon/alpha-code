@@ -83,7 +83,7 @@ impl HostCore {
     /// Runs the automation `id` once more. A run `window` looks at stays what it is. Joins the automations with the
     /// engine a run needs.
     pub(super) fn run_again(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
-        let newest = self.automations().service().and_then(|service| service.newest_run(&id)).cloned();
+        let newest = self.automation.view().service().and_then(|service| service.newest_run(&id)).cloned();
         self.run_automation(window, id)?;
         self.own::<AutomationScope>().on_page(window, |part| {
             part.sheet.iter_mut().for_each(|sheet| sheet.asked_for_another(newest.clone()));

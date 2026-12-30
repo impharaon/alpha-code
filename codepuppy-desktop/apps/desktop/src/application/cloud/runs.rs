@@ -237,7 +237,7 @@ impl HostCore {
 
     /// Has the jobs end whose automation runs nobody wants any more. One that has heard that already is left alone.
     pub(super) fn end_jobs_of_runs(&mut self) {
-        let given_up = self.automations().unwanted_cloud_jobs();
+        let given_up = self.automation.view().unwanted_cloud_jobs();
         let runs = self.cloud.host.read().zip(self.cloud_account()).filter(|_| !given_up.is_empty());
         for job in runs.map(|(jobs, account)| jobs.given_up(&account, &given_up)).unwrap_or_default() {
             self.stop_job(job).ok();

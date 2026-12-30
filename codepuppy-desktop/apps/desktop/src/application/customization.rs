@@ -2857,7 +2857,7 @@ pub(super) mod tests {
         /// How the next ones end instead, in order.
         ends: Mutex<VecDeque<AuthorizationFailure>>,
         /// How the next ways out end instead, in order.
-        outs: Mutex<VecDeque<Result<bool, SignInFailure>>>,
+        outs: Mutex<VecDeque<Result<bool, AuthorizationFailure>>>,
         /// Whoever signs in had another account there, and the service does not confirm that it took that back.
         is_unconfirmed: std::sync::atomic::AtomicBool,
         /// What was wanted of them, in order.
@@ -2932,7 +2932,7 @@ pub(super) mod tests {
             Ok(SignedIn { account, is_confirmed: !self.is_unconfirmed.load(Ordering::SeqCst) })
         }
 
-        fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, SignInFailure> {
+        fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, AuthorizationFailure> {
             std::thread::sleep(ENDS_WITHIN);
             self.hears("signed out");
             self.outs.lock().unwrap().pop_front().unwrap_or(Ok(true))
@@ -4617,7 +4617,7 @@ pub(super) mod tests {
             (vec![ConnectionState::Ready], None, None, says(Message::CustomizationStatusEnabled))
         );
         // What could not be left stays, and the page says so.
-        let outs = [Err(SignInFailure::new(SignInFault::OutOfReach)), Ok(false), Ok(true)];
+        let outs = [Err(SignInFault::OutOfReach.into()), Ok(false), Ok(true)];
         desk.user.outs.lock().unwrap().extend(outs);
         let row = menu.strip_suffix(":account").unwrap();
         let about = |rt: &Runtime<WindowShell>| page(rt).component::<SettingRow>(row).unwrap().description.clone();

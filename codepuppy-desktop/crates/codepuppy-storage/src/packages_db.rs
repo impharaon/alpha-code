@@ -33,9 +33,10 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
+use codepuppy_extensions::connection::{ConnectionRecordV1, Connections};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
-use codepuppy_extensions::giving_way::Renamed;
+use codepuppy_extensions::giving_way::{PartName, Renamed, void};
 use codepuppy_extensions::key::package_folder;
 use codepuppy_extensions::published::Contents;
 use codepuppy_extensions::receiver::goes_to_the_same;
@@ -498,20 +499,67 @@ fn require_package(transaction: &Transaction<'_>, key: &PackageKey) -> Result<i6
     package_row(transaction, key)?.map(|(pkg, _)| pkg).ok_or(PackagesDbError::NotInstalled)
 }
 
-fn require_connection(record: &ConnectionRecord) -> Result<(), PackagesDbError> {
-    require_text(&record.connection_id)?;
-    require_json(&record.record_json)
+/// Every connector authorization record, ordered by id.
+fn read_connections(connection: &Connection) -> Result<Vec<ConnectionRecord>, PackagesDbError> {
+    let mut statement = connection.prepare(
+        "SELECT c.connection_id, c.record_json, p.package_id, p.scope, p.scope_key
+         FROM connections c LEFT JOIN packages p ON p.pkg = c.pkg ORDER BY c.connection_id",
+    )?;
+    type Row = (String, String, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<Row> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
+        .collect::<Result<_, _>>()?;
+    rows.into_iter()
+        .map(|(connection_id, record_json, id, scope, scope_key)| {
+            let package = match (id, scope, scope_key) {
+                (Some(id), Some(scope), Some(scope_key)) => Some(PackageKey {
+                    id: PackageId::new(id).map_err(|_| PackagesDbError::Integrity)?,
+                    scope: install_scope(&scope, scope_key)?,
+                }),
+                _ => None,
+            };
+            Ok(ConnectionRecord { connection_id, package, record_json })
+        })
+        .collect()
 }
 
-/// Inserts `record`, or puts it in the place of the one that is there of the same connection.
-fn put_connection(transaction: &Transaction<'_>, record: &ConnectionRecord) -> Result<(), PackagesDbError> {
-    let pkg = record.package.as_ref().map(|key| require_package(transaction, key)).transpose()?;
+/// What the user is connected with as the ledger has it at this point of `transaction`.
+fn connected(transaction: &Transaction<'_>) -> Result<Connections, PackagesDbError> {
+    Ok(Connections::read(read_connections(transaction)?.into_iter().map(|row| (row.package, row.record_json))))
+}
+
+/// Inserts `record` for the package of the row `pkg`, or puts it in the place of the one that is there of the same
+/// connection. Without a row it is of a package that was removed.
+fn put_connection(
+    transaction: &Transaction<'_>,
+    pkg: Option<i64>,
+    record: &ConnectionRecordV1,
+) -> Result<(), PackagesDbError> {
     transaction.execute(
         "INSERT INTO connections (connection_id, pkg, record_json) VALUES (?1, ?2, ?3)
          ON CONFLICT (connection_id) DO UPDATE SET pkg = excluded.pkg, record_json = excluded.record_json",
-        params![record.connection_id, pkg, record.record_json],
+        params![record.id(), pkg, record.to_json()],
     )?;
     Ok(())
+}
+
+/// What the parts of the package of the row `pkg` go by.
+fn names_of(transaction: &Transaction<'_>, pkg: i64) -> Result<Vec<PartName>, PackagesDbError> {
+    let mut statement = transaction.prepare("SELECT entry_id, name FROM components WHERE pkg = ?1")?;
+    let names = statement.query_map(params![pkg], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(names.collect::<Result<_, _>>()?)
+}
+
+/// Every change after which a part of `package` may go by another name ends with this: it `were` called so before.
+fn void_what_was_renamed(
+    transaction: &Transaction<'_>,
+    (package, pkg): (&PackageKey, i64),
+    were: &[PartName],
+    at: UtcTimestamp,
+) -> Result<(), PackagesDbError> {
+    let now = names_of(transaction, pkg)?;
+    let void = void(package, (were, &now), &connected(transaction)?, at);
+    void.iter().try_for_each(|record| put_connection(transaction, Some(pkg), record))
 }
 
 fn tombstoned(connection: &Connection, id: &PackageId) -> Result<bool, PackagesDbError> {
@@ -966,9 +1014,12 @@ impl PackagesDb {
                 return Err(PackagesDbError::Tombstoned);
             }
             let before = definition_of(transaction, install)?;
+            let installed = package_row(transaction, &package_key)?;
+            let were = installed.map(|(pkg, _)| names_of(transaction, pkg)).transpose()?.unwrap_or_default();
             let pkg = write_package(transaction, install, &now)?;
             write_components(transaction, pkg, install, &now)?;
             check_component_conflicts(transaction)?;
+            void_what_was_renamed(transaction, (&package_key, pkg), &were, at)?;
             sweep_package_files(transaction)?;
             if let Some(declared) = &declared_secrets {
                 // What the user typed was for who got it then. What comes with this change is for who gets it now.
@@ -1440,25 +1491,24 @@ impl PackagesDb {
         })
     }
 
-    /// Has each of the `renamed` components go by its other name from now on, whichever packages they are of, and
-    /// stores the `connections` that are others with that. All of it is there after that, or nothing.
-    pub fn rename_components_tx(
-        &self,
-        renamed: &[Renamed],
-        connections: &[ConnectionRecord],
-        at: UtcTimestamp,
-    ) -> Result<CommittedTx, PackagesDbError> {
-        connections.iter().try_for_each(require_connection)?;
+    /// Has each of the `renamed` components go by its other name from now on, whichever packages they are of, with
+    /// nobody signed in to them. All of it is there after that, or nothing.
+    pub fn rename_components_tx(&self, renamed: &[Renamed], at: UtcTimestamp) -> Result<CommittedTx, PackagesDbError> {
         self.commit_with_projection(TxOp::SetState, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
-            for Renamed { package, part, name } in renamed {
+            for renamed in renamed.chunk_by(|one, next| one.package == next.package) {
+                let package = &renamed[0].package;
                 let pkg = require_package(transaction, package)?;
-                let set = "UPDATE components SET name = ?3 WHERE pkg = ?1 AND entry_id = ?2";
-                if transaction.execute(set, params![pkg, part, name])? == 0 {
-                    return Err(PackagesDbError::NotInstalled);
+                let were = names_of(transaction, pkg)?;
+                for Renamed { part, name, .. } in renamed {
+                    let set = "UPDATE components SET name = ?3 WHERE pkg = ?1 AND entry_id = ?2";
+                    if transaction.execute(set, params![pkg, part, name])? == 0 {
+                        return Err(PackagesDbError::NotInstalled);
+                    }
                 }
                 transaction.execute("UPDATE packages SET updated_at = ?2 WHERE pkg = ?1", params![pkg, iso_utc(at)])?;
+                void_what_was_renamed(transaction, (package, pkg), &were, at)?;
             }
-            connections.iter().try_for_each(|record| put_connection(transaction, record))
+            Ok(())
         })
     }
 
@@ -1524,11 +1574,22 @@ impl PackagesDb {
         })
     }
 
-    /// Inserts or replaces one connector authorization record (local app endpoint, container
-    /// connector, ...). The record outlives the package it is bound to.
-    pub fn upsert_connection_tx(&self, record: &ConnectionRecord, at: UtcTimestamp) -> Result<(), PackagesDbError> {
-        require_connection(record)?;
-        self.commit_done(TxOp::SaveConfig, at, |transaction| put_connection(transaction, record))
+    /// Stores what `change` makes of the user's connections, all of it or nothing. It is given those the ledger has in
+    /// this very transaction, with what the `part` of `package` is called there, if that is installed: what somebody read
+    /// before says nothing of either. A record outlives the package it is of.
+    pub fn change_connections_tx(
+        &self,
+        (package, part): (&PackageKey, &str),
+        at: UtcTimestamp,
+        change: impl FnOnce(&Connections, Option<&str>) -> Vec<ConnectionRecordV1>,
+    ) -> Result<(), PackagesDbError> {
+        self.commit_done(TxOp::SaveConfig, at, |transaction| {
+            let pkg = package_row(transaction, package)?.map(|(pkg, _)| pkg);
+            let names = pkg.map(|pkg| names_of(transaction, pkg)).transpose()?.unwrap_or_default();
+            let named = names.iter().find(|(own, _)| own == part).map(|(_, name)| name.as_str());
+            let changed = change(&connected(transaction)?, named);
+            changed.iter().try_for_each(|record| put_connection(transaction, pkg, record))
+        })
     }
 
     /// Takes back every credential the packages were given and every authorization of their connectors. The
@@ -1879,27 +1940,7 @@ impl PackagesDb {
 
     /// Every connector authorization record, ordered by id.
     pub fn connections(&self) -> Result<Vec<ConnectionRecord>, PackagesDbError> {
-        let connection = self.lock();
-        let mut statement = connection.prepare(
-            "SELECT c.connection_id, c.record_json, p.package_id, p.scope, p.scope_key
-             FROM connections c LEFT JOIN packages p ON p.pkg = c.pkg ORDER BY c.connection_id",
-        )?;
-        type Row = (String, String, Option<String>, Option<String>, Option<String>);
-        let rows: Vec<Row> = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
-            .collect::<Result<_, _>>()?;
-        rows.into_iter()
-            .map(|(connection_id, record_json, id, scope, scope_key)| {
-                let package = match (id, scope, scope_key) {
-                    (Some(id), Some(scope), Some(scope_key)) => Some(PackageKey {
-                        id: PackageId::new(id).map_err(|_| PackagesDbError::Integrity)?,
-                        scope: install_scope(&scope, scope_key)?,
-                    }),
-                    _ => None,
-                };
-                Ok(ConnectionRecord { connection_id, package, record_json })
-            })
-            .collect()
+        read_connections(&self.lock())
     }
 
     /// The durable mark of one catalog trust document.

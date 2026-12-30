@@ -110,14 +110,17 @@ fn the_user_signs_in_to_a_connector_of_their_own_on_its_row_and_sees_to_the_acco
     assert_eq!((card_says(&rt, &row()), offers(&rt).len()), (ready.clone(), 4));
     desk.user.stays.store(false, Ordering::SeqCst);
 
-    // Nobody can be reached: they stay signed in, and the window says so. Then its service does not confirm that they are
-    // out, which stands in the row until they are in again, and then it does.
-    let outs = [Err(SignInFailure::new(SignInFault::OutOfReach)), Ok(false), Ok(true)];
+    // It is not the one any more that they pressed for, or nobody can be reached: they stay signed in, and the window says
+    // which it is. Then its service does not confirm that they are out, which stands in the row until they are in again,
+    // and then it does.
+    let outs = [Err(AuthorizationFailure::Gone), Err(SignInFault::OutOfReach.into()), Ok(false), Ok(true)];
     desk.user.outs.lock().unwrap().extend(outs);
-    chooses(&mut rt, Message::AccountSignOut);
-    settle(&mut rt);
-    assert_eq!(failure(&rt), Some(Message::ConnectorAccountNotLeft.key()));
-    assert_eq!((card_says(&rt, &row()), offers(&rt).len()), (ready.clone(), 4));
+    for why in [Message::AppItemChanged, Message::ConnectorAccountNotLeft] {
+        chooses(&mut rt, Message::AccountSignOut);
+        settle(&mut rt);
+        assert_eq!(failure(&rt), Some(why.key()));
+        assert_eq!((card_says(&rt, &row()), offers(&rt).len()), (ready.clone(), 4));
+    }
     for line in [Some(Message::ConnectorAccountUnconfirmed), None] {
         is_by_now(&desk, Works::NeedsSignIn, false);
         chooses(&mut rt, Message::AccountSignOut);

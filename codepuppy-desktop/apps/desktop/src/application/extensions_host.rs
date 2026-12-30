@@ -95,7 +95,7 @@ use codepuppy_extensions::foreign_import::{
     ForeignInstallErrorKind, ForeignTargetScope, decide_foreign_install, plan_foreign_install_config,
     project_existing_entries,
 };
-use codepuppy_extensions::giving_way::{Named, Room, give_way, names_beside};
+use codepuppy_extensions::giving_way::{Named, give_way, names_beside};
 use codepuppy_extensions::governance::{
     HeldPackage, InstallConsent, InstallDecision, InstallInputs, InstallSubject, McpSkillConsentState,
     ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
@@ -142,9 +142,9 @@ use codepuppy_preview::PreviewReadError;
 use codepuppy_settings::storage::{StorageFound, StorageStep};
 pub use codepuppy_storage::packages_db::LedgerRecovery;
 use codepuppy_storage::packages_db::{
-    CommittedLedgerRead, ComponentRecord, ConnectionRecord, DesiredState, GrantRecord, HostCodeAttemptRecord,
-    HostCodePhase, LedgerComponentKind, LedgerConsents, LedgerMarks, LedgerPackage, LedgerScope, LedgerStoreError,
-    Materialization, PackageCommitError, PackageConfig, PackageInstall, PackageKey, PackageTree, PackagesLedgerStore,
+    CommittedLedgerRead, ComponentRecord, DesiredState, GrantRecord, HostCodeAttemptRecord, HostCodePhase,
+    LedgerComponentKind, LedgerConsents, LedgerMarks, LedgerPackage, LedgerScope, LedgerStoreError, Materialization,
+    PackageCommitError, PackageConfig, PackageInstall, PackageKey, PackageTree, PackagesLedgerStore,
     ProjectTrustRecord, PublishError, RecoveredLedger, SecretOpenPlan, TrustDecision, content_of, write_tree,
 };
 use codepuppy_storage::{
@@ -610,9 +610,10 @@ pub trait ConnectorLauncher: Send + Sync {
         HandOver::NoneRuns
     }
 
-    /// The user has connectors of their own under `names` now: what ends under one of them ends nothing of theirs. Waits
-    /// for nothing.
-    fn leave_to_the_user(&self, _names: BTreeSet<String>) {}
+    /// The connectors that are `written`, by name, each with all that is written of it, are the user's own from now on:
+    /// what ends under one of these names ends nothing of theirs. No name changes hands while an engine is told something
+    /// of whoever has it, so where one does this waits until the engine has answered, and for nothing else.
+    fn leave_to_the_user(&self, _written: BTreeMap<String, Sha256Digest>) {}
 
     /// Whether what runs in `folder` under the name of `turn` is that connector, and not one of the user's own
     /// or of another package. Waits for nothing.
@@ -2079,6 +2080,7 @@ impl ExtensionsHost {
         let engines = move || launcher.as_ref()?.upgrade().map(|launcher| launcher.engines());
         self.store.go_by(move || engines().unwrap_or_default());
         self.services = services;
+        self.hand_over_names();
         self.runtime = runtime;
         self.note_turned();
     }
@@ -2460,10 +2462,15 @@ impl ExtensionsHost {
             let its: Vec<_> = starts.of(&turn.name).filter(is_its).map(|start| start.of.attempt.clone()).collect();
             self.written.outdate(&turn.name, its);
         }
-        if let Some(launcher) = &self.services.launcher {
-            launcher.leave_to_the_user(self.written.names().map(|(_, name)| name.to_owned()).collect());
-        }
+        self.hand_over_names();
         self.note_turned();
+    }
+
+    /// Whoever tells the engines of connectors goes by which are the user's own now.
+    fn hand_over_names(&self) {
+        if let Some(launcher) = &self.services.launcher {
+            launcher.leave_to_the_user(self.written.on().clone());
+        }
     }
 
     /// Has every part of a package that goes by a name of theirs go by another, for everybody who knows it by that.
@@ -2479,18 +2486,33 @@ impl ExtensionsHost {
             self.settle(at)?;
         }
         let theirs: Vec<_> = self.written.names().collect();
-        let Room { renamed, void } = give_way(&self.named(), &theirs, &self.committed.connections, at);
+        let renamed = give_way(&self.named(), &theirs);
         if renamed.is_empty() {
             return Ok(());
         }
         self.save_loads(at);
-        let void = void.into_iter().map(|(package, record)| ConnectionRecord {
-            connection_id: record.id().to_owned(),
-            package: Some(package),
-            record_json: record.to_json(),
-        });
-        self.db(at)?.rename_components_tx(&renamed, &void.collect::<Vec<_>>(), at)?;
+        self.db(at)?.rename_components_tx(&renamed, at)?;
         self.settle(at)
+    }
+
+    /// What the parts of `definition` go by as it is installed as `key` beside the `others`, now that the user has the names
+    /// of what they wrote. One that is installed keeps its name for as long as it can.
+    fn names_in(
+        &self,
+        (key, definition): (&PackageKey, &PackageDefinition),
+        is_listed: bool,
+        others: &[Named<'_>],
+    ) -> Vec<String> {
+        let previous = self.committed.packages.iter().find(|row| row.key == *key);
+        let held = |id: &str| previous?.components.iter().find(|part| part.entry_id == id).map(|part| &*part.name);
+        let parts = definition.entries.iter().map(|part| Part {
+            id: &part.id,
+            kind: part.kind,
+            name: &part.name,
+            held: held(&part.id),
+        });
+        let theirs: Vec<_> = self.written.names().collect();
+        names_beside(&Named { key, is_listed, parts: parts.collect() }, others, &theirs)
     }
 
     /// Whether something is left to do that nobody pressed for, so that nobody does it again either. Without a ledger
@@ -2533,15 +2555,7 @@ impl ExtensionsHost {
         let previous = self.committed.packages.iter().find(|row| row.key == key);
         // The packages of the app itself are of the catalogue and come without a publication.
         let is_listed = set.is_some() || account.is_none();
-        let held = |id: &str| previous?.components.iter().find(|part| part.entry_id == id).map(|part| &*part.name);
-        let parts = definition.entries.iter().map(|part| Part {
-            id: &part.id,
-            kind: part.kind,
-            name: &part.name,
-            held: held(&part.id),
-        });
-        let theirs: Vec<_> = self.written.names().collect();
-        let names = names_beside(&Named { key: &key, is_listed, parts: parts.collect() }, &self.named(), &theirs);
+        let names = self.names_in((&key, definition), is_listed, &self.named());
         let (runtime, source_key) = code.as_ref().map(|code| (&code.runtime, code.source.clone())).unzip();
         let grants = source_key.iter().filter(|_| *consent == InstallConsent::Definition).map(|source| GrantRecord {
             capability: HOST_CODE_CAPABILITY.to_owned(),
@@ -2699,6 +2713,9 @@ impl ExtensionsHost {
         config: Option<&PackageConfig>,
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
+        let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
+        // The user chose what it is called. The ledger takes no two packages under one name, and what they wrote has it first.
+        let names = self.names_in((&key, definition), true, &[]);
         let install = PackageInstall {
             package_id: definition.id.clone(),
             manifest_json: definition.json.clone(),
@@ -2707,7 +2724,7 @@ impl ExtensionsHost {
             desired_state: if is_on { DesiredState::Enabled } else { DesiredState::Disabled },
             install_metadata_json: None,
             preinstalled: false,
-            components: ComponentRecord::all_of(definition, Vec::new(), None),
+            components: ComponentRecord::all_of(definition, names, None),
             grants: Vec::new(),
             source_key: None,
             scope,

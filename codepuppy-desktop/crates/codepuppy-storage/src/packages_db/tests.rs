@@ -12,7 +12,8 @@ use codepuppy_account::{
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, EngineGeneration, HostCodeAttemptId};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
-use codepuppy_extensions::definition::PackageDefinition;
+use codepuppy_extensions::connection::AuthorizedAccount;
+use codepuppy_extensions::definition::{LoginNeed, PackageDefinition};
 use codepuppy_extensions::host_code::HostCodeRuntime;
 use codepuppy_settings::storage::{StorageFound, StorageStep};
 use serde_json::Value;
@@ -124,6 +125,33 @@ fn install(id: &str, scope: LedgerScope, manifest: u8) -> PackageInstall {
 
 fn key(id: &str, scope: &LedgerScope) -> PackageKey {
     PackageKey { id: PackageId::new(id).unwrap(), scope: scope.install_scope() }
+}
+
+/// The user signs in to each of the `parts` of the package `id` with the one account they have at one service.
+fn signs_in(db: &PackagesDb, id: &str, parts: &[&str]) {
+    let package = key(id, &LedgerScope::Global);
+    for part in parts {
+        let account = AuthorizedAccount {
+            handler_id: String::from("mcp-oauth"),
+            service_id: String::from("notes"),
+            account_label: String::from("someone"),
+            reuse_key: String::from("notes"),
+            expires_at: None,
+        };
+        let record = ConnectionRecordV1::ready(account, (&package.id, &package.scope), part, AT).unwrap();
+        db.change_connections_tx((&package, part), AT, |connected, _| {
+            vec![connected.of(&package).iter().fold(record, ConnectionRecordV1::renewing)]
+        })
+        .unwrap();
+    }
+}
+
+/// Whether they are signed in to each of the `parts` by what the ledger has.
+fn are_in<const N: usize>(db: &PackagesDb, id: &str, parts: [&str; N]) -> [bool; N] {
+    let login = LoginNeed { service_id: String::from("notes"), server_url: String::new() };
+    let rows = db.connections().unwrap().into_iter().map(|row| (row.package, row.record_json));
+    let connected = Connections::read(rows).of(&key(id, &LedgerScope::Global));
+    parts.map(|part| connected.iter().any(|record| record.authorizes(part, &login, AT)))
 }
 
 fn open(name: &str) -> (Root, ResolvedDataLayout, Arc<Counting>, PackagesDb) {
@@ -450,8 +478,8 @@ fn a_component_is_switched_and_its_package_as_it_is_told() {
     assert_eq!((absent, read(&db).0), (Err(PackagesDbError::NotInstalled), true));
 }
 
-/// The components of two packages get their names together with the connection that is another with that, or nothing
-/// happens, whichever of the writes the ledger refuses. Nothing else of the packages changes.
+/// The components of two packages get their names, and nobody is signed in any more to the one they were signed in to, or
+/// nothing happens, whichever of the writes the ledger refuses. Nothing else of the packages changes.
 #[test]
 fn components_go_by_the_names_they_are_given_all_of_them_or_none() {
     let (_root, _layout, _hardening, db) = open("db-component-rename");
@@ -463,13 +491,11 @@ fn components_go_by_the_names_they_are_given_all_of_them_or_none() {
         rows.iter_mut().for_each(|row| row.components.sort_by(|one, other| one.entry_id.cmp(&other.entry_id)));
         (rows, db.connections().unwrap(), db.owed().unwrap().len())
     };
-    let connection = |text: &str| ConnectionRecord {
-        connection_id: String::from("c-1"),
-        package: Some(packages[0].clone()),
-        record_json: format!(r#"{{"state":"{text}"}}"#),
-    };
-    db.upsert_connection_tx(&connection("ready"), AT).unwrap();
+    let connector = "pkg.alpha-mcp-entry";
+    signs_in(&db, "pkg.alpha", &[connector, "another"]);
+    let is_in = |db: &PackagesDb| are_in(db, "pkg.alpha", [connector, "another"]);
     let before = read(&db);
+    assert_eq!((before.1.len(), is_in(&db)), (1, [true; 2]));
     let named = |package: &PackageKey, part: &str, name: &str| Renamed {
         package: package.clone(),
         part: part.to_owned(),
@@ -480,9 +506,8 @@ fn components_go_by_the_names_they_are_given_all_of_them_or_none() {
         named(package, &format!("{id}-mcp-entry"), &format!("{id}-another"))
     });
 
-    let void = [connection("disconnected")];
     for absent in [named(&packages[1], "skill:absent", "none"), named(&key("absent", &project()), "x", "none")] {
-        let renamed = db.rename_components_tx(&[connectors[0].clone(), absent], &void, AT);
+        let renamed = db.rename_components_tx(&[connectors[0].clone(), absent], AT);
         assert_eq!(renamed, Err(PackagesDbError::NotInstalled));
         assert_eq!(read(&db), before);
     }
@@ -494,22 +519,82 @@ fn components_go_by_the_names_they_are_given_all_of_them_or_none() {
     ] {
         let run = |sql: &str| db.with_connection(|connection| connection.execute_batch(sql).unwrap());
         run(&format!("CREATE TRIGGER refuses BEFORE {write} WHEN {of} BEGIN SELECT RAISE(ABORT, 'no'); END"));
-        assert!(db.rename_components_tx(&connectors, &void, AT).is_err(), "{write}");
+        assert!(db.rename_components_tx(&connectors, AT).is_err(), "{write}");
         run("DROP TRIGGER refuses");
         assert_eq!(read(&db), before, "{write}");
     }
 
-    let committed = db.rename_components_tx(&connectors, &void, AT).unwrap();
+    let committed = db.rename_components_tx(&connectors, AT).unwrap();
     assert_eq!(committed.after_commit(), AfterCommit { runtime_snapshot: true, collect_garbage: false });
     db.finish(committed, AT).unwrap();
     let (mut rows, connections, owed) = read(&db);
-    assert_eq!((connections, owed), (void.to_vec(), before.2));
+    assert_eq!(
+        (connections.len(), is_in(&db), owed),
+        (1, [false, true], before.2),
+        "what else uses the account keeps it"
+    );
     for (row, was) in rows.iter_mut().zip(&before.0) {
         let part = row.components.iter_mut().find(|part| part.kind == LedgerComponentKind::Mcp).unwrap();
         assert_eq!(part.name, format!("{}-another", row.key.id.as_str()));
         part.name = was.components.iter().find(|own| own.entry_id == part.entry_id).unwrap().name.clone();
     }
     assert_eq!(rows, before.0);
+}
+
+/// The version that takes the place of the one before may give a part another name, as where the user has a connector of
+/// that name by now. It comes with nobody signed in to that part, or not at all.
+#[test]
+fn a_part_an_update_gives_another_name_is_signed_out_of_in_the_same_change() {
+    let (_root, _layout, _hardening, db) = open("db-update-renames");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let (connector, other) = ("pkg.alpha-mcp-entry", "another");
+    signs_in(&db, "pkg.alpha", &[connector, other]);
+    let is_in = |db: &PackagesDb| are_in(db, "pkg.alpha", [connector, other]);
+    let update = |name: &str| {
+        let mut update = install("pkg.alpha", LedgerScope::Global, 7);
+        let part = update.components.iter_mut().find(|part| part.entry_id == connector).unwrap();
+        part.name = name.to_owned();
+        let prepared = db.begin(TxOp::Update, AT).unwrap();
+        db.install_package_tx(&prepared, &update, AT).map(|committed| db.finish(committed, AT).unwrap())
+    };
+    update("pkg.alpha-mcp").unwrap();
+    assert_eq!(is_in(&db), [true; 2], "it goes by the name it had");
+
+    let run = |sql: &str| db.with_connection(|connection| connection.execute_batch(sql).unwrap());
+    run("CREATE TRIGGER refuses BEFORE UPDATE ON connections BEGIN SELECT RAISE(ABORT, 'no'); END");
+    let before = db.installed_packages().unwrap();
+    assert!(update("pkg.alpha-other").is_err());
+    run("DROP TRIGGER refuses");
+    assert_eq!((db.installed_packages().unwrap(), is_in(&db)), (before, [true; 2]));
+
+    update("pkg.alpha-other").unwrap();
+    assert_eq!(is_in(&db), [false, true], "what else uses the account keeps it");
+}
+
+/// Whoever changes an account is told what the ledger has right then, and not what they read of it before.
+#[test]
+fn an_account_is_changed_from_what_the_ledger_has_in_that_very_change() {
+    let (_root, _layout, _hardening, db) = open("db-account-now");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let (package, connector) = (key("pkg.alpha", &LedgerScope::Global), "pkg.alpha-mcp-entry");
+    signs_in(&db, "pkg.alpha", &[connector, "another"]);
+    let told = |part: &str| {
+        let mut told = None;
+        let look = |connected: &Connections, named: Option<&str>| {
+            told = Some((connected.of(&package).len(), named.map(str::to_owned)));
+            Vec::new()
+        };
+        db.change_connections_tx((&package, part), AT, look).unwrap();
+        told.unwrap()
+    };
+    assert_eq!(told(connector), (1, Some(String::from("pkg.alpha-mcp"))));
+    assert_eq!(told("another"), (1, None));
+    let other = String::from("pkg.alpha-other");
+    let renamed = Renamed { package: package.clone(), part: connector.to_owned(), name: other.clone() };
+    db.finish(db.rename_components_tx(&[renamed], AT).unwrap(), AT).unwrap();
+    assert_eq!((told(connector), are_in(&db, "pkg.alpha", [connector])), ((1, Some(other)), [false]));
+    db.finish(db.uninstall_package_tx(&package, AT).unwrap(), AT).unwrap();
+    assert_eq!(told(connector), (1, None), "the record outlives it");
 }
 
 #[test]
@@ -1050,8 +1135,7 @@ fn the_credentials_of_all_packages_go_together_and_their_options_stay() {
         let package = key(id, &LedgerScope::Global);
         let entered = config(&[("limit", "3")], &[("need_a", "one")]);
         db.finish(db.save_package_config(&package, &entered, AT).unwrap(), AT).unwrap();
-        let (connection_id, record_json) = (format!("sign-in:{id}"), String::from("{}"));
-        db.upsert_connection_tx(&ConnectionRecord { connection_id, package: Some(package), record_json }, AT).unwrap();
+        signs_in(&db, id, &["mcp"]);
     }
     assert_eq!((credential_files(&layout), db.connections().unwrap().len()), (2, 2));
     let committed = db.forget_credentials_tx(AT).unwrap();
@@ -1186,25 +1270,24 @@ fn trust_consents_connections_and_attempts_round_trip() {
     assert_eq!(db.mcp_skill_consent(&global).unwrap(), None, "a project consent is not global");
 
     installed(&db, "pkg.alpha", &LedgerScope::Global);
-    let local_app = ConnectionRecord {
-        connection_id: String::from("conn-local"),
-        package: Some(key("pkg.alpha", &LedgerScope::Global)),
-        record_json: String::from(r#"{"kind":"local-app","bundle":"/Applications/Tool.app","endpoint":"stdio"}"#),
-    };
-    let docker = ConnectionRecord {
+    signs_in(&db, "pkg.alpha", &["pkg.alpha-mcp-entry"]);
+    let [signed_in] = &db.connections().unwrap()[..] else { panic!("one account") };
+    assert_eq!(signed_in.package, Some(key("pkg.alpha", &LedgerScope::Global)));
+    // One this build cannot read authorizes nothing, and stays as it is.
+    let unread = ConnectionRecord {
         connection_id: String::from("conn-docker"),
         package: None,
         record_json: String::from(r#"{"kind":"container","image":"ghcr.io/acme/mcp:1"}"#),
     };
-    db.upsert_connection_tx(&local_app, AT).unwrap();
-    db.upsert_connection_tx(&docker, AT).unwrap();
-    assert_eq!(db.connections().unwrap(), vec![docker.clone(), local_app.clone()]);
-    let bad = ConnectionRecord { record_json: String::from("{not json"), ..docker.clone() };
-    assert_eq!(db.upsert_connection_tx(&bad, AT), Err(PackagesDbError::InvalidInput));
+    db.with_connection(|connection| {
+        let row = params![unread.connection_id, unread.record_json];
+        connection.execute("INSERT INTO connections (connection_id, record_json) VALUES (?1, ?2)", row).unwrap();
+    });
+    assert_eq!(db.connections().unwrap(), vec![signed_in.clone(), unread.clone()]);
     // A connection outlives the package bound to it.
     db.finish(db.uninstall_package_tx(&key("pkg.alpha", &LedgerScope::Global), AT).unwrap(), AT).unwrap();
-    let unbound = ConnectionRecord { package: None, ..local_app };
-    assert_eq!(db.connections().unwrap(), vec![docker, unbound]);
+    let unbound = ConnectionRecord { package: None, ..signed_in.clone() };
+    assert_eq!(db.connections().unwrap(), vec![unbound, unread]);
 
     installed(&db, "pkg.host", &LedgerScope::Global);
     db.record_host_code_attempt_tx(&load_of("pkg.host", "attempt-1", HostCodePhase::Importing)).unwrap();

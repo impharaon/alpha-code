@@ -15,10 +15,10 @@
 //! What an engine connects its conversations use, so it stays. A connector that was switched off is
 //! switched on for whoever uses it here, and off again when nobody does any more.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -108,6 +108,9 @@ pub struct EngineConnectors {
     /// The connectors engines were told of here; [`ConnectorRegistrations`] owns the decision on
     /// whether one is already registered, connects, looks again, or stays unclear.
     registrations: Mutex<ConnectorRegistrations>,
+    /// The turn in which a name changes hands. Whoever [tells](Self::tell) an engine something of a connector has it as
+    /// well, from the look at whose the name is until the engine has answered.
+    names: RwLock<()>,
     reach: Mutex<Reach>,
     /// What lets connections through to where the connectors reach; `None` where nothing is asked about.
     egress: Option<Arc<EgressDesk>>,
@@ -298,6 +301,7 @@ impl EngineConnectors {
             turn: AtomicU64::new(0),
             switched_on: Mutex::default(),
             registrations: Mutex::default(),
+            names: RwLock::default(),
             reach: Mutex::default(),
             egress,
         }
@@ -360,8 +364,9 @@ impl EngineConnectors {
             ..EngineDemand::user("customization.connector")
         };
         let is_off = self.engine.on_connection_of(switched.generation, demand, |engine| {
-            match engine.disconnect_connector(&switched.connector) {
+            match self.tell_of_ours(&listing.name, || engine.disconnect_connector(&switched.connector)) {
                 Ok(()) => true,
+                Err(EngineReadError::Refused) if self.registrations().gives_way(&listing.name) => true,
                 // One the engine does not have any more is off as well.
                 Err(EngineReadError::Refused) => {
                     let found = engine.connector(&listing.name, listing.project.as_ref());
@@ -418,6 +423,35 @@ impl EngineConnectors {
 
     fn registrations(&self) -> MutexGuard<'_, ConnectorRegistrations> {
         self.registrations.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has `tell` tell an engine something of a connector, which an engine does to whatever goes by its name then. So
+    /// whose that is, is looked at once more right before, and nobody else gets it until the engine has answered. `Refused`,
+    /// and nothing is told, where it `is_still` that one no more. `tell` waits for nothing but the engine.
+    fn tell<T, E: From<EngineReadError>>(
+        &self,
+        is_still: impl FnOnce(&ConnectorRegistrations) -> bool,
+        tell: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let _turn = self.names.read().unwrap_or_else(PoisonError::into_inner);
+        let is_still = is_still(&self.registrations());
+        if is_still { tell() } else { Err(EngineReadError::Refused.into()) }
+    }
+
+    /// The same of the connector of a package that goes by `name` for as long as the user has none of that name.
+    fn tell_of_ours<T>(
+        &self,
+        name: &str,
+        tell: impl FnOnce() -> Result<T, EngineReadError>,
+    ) -> Result<T, EngineReadError> {
+        self.tell(|known| !known.gives_way(name), tell)
+    }
+
+    /// Has `engine` connect the `connector` of a package, unless its name is the user's by now. An engine answers that once
+    /// the start is over, and asks here for what it needs on the way. So nobody waits for it who gives the name away: one
+    /// of theirs that is on is connected anyway.
+    fn start(&self, engine: &EngineConnectionHandle, name: &str, connector: &EngineConnector) -> SendOutcome {
+        outcome_of(&self.tell_of_ours(name, || Ok(())).and_then(|()| engine.connect_connector(connector)))
     }
 
     fn resolve_target(
@@ -506,16 +540,13 @@ impl EngineConnectors {
             EnableAction::Unclear => return Ok(FollowUp::Unclear),
             EnableAction::Connect => {
                 let Some(connector) = listed else { return Ok(FollowUp::Done) };
-                let sent = engine.connect_connector(&connector);
-                return Ok(self.registrations().record_connect(&place, outcome_of(&sent)));
+                let sent = self.start(engine, name, &connector);
+                return Ok(self.registrations().record_connect(&place, sent));
             }
             EnableAction::Put { clean_before } => clean_before,
             EnableAction::TakeOffAndPut => {
                 if let Some(connector) = listed.as_ref() {
-                    if connector.state != ConnectorState::Disabled {
-                        engine.disconnect_connector(connector)?;
-                    }
-                    engine.remove_connector(connector)?;
+                    self.take_off(engine, name, connector)?;
                 }
                 match engine.connector(name, Some(folder)) {
                     Ok(None) => {
@@ -534,13 +565,15 @@ impl EngineConnectors {
             }
         };
         let outcome = match &target {
-            ResolvedTarget::Remote(address) => outcome_of(&engine.add_remote_connector(name, address, Some(folder))),
+            ResolvedTarget::Remote(address) => {
+                outcome_of(&self.tell_of_ours(name, || engine.add_remote_connector(name, address, Some(folder))))
+            }
             ResolvedTarget::Local(process) => {
                 if self.engine.keeps_out_of_the_fence_of(engine.generation()) {
                     // It could still write there. The engine that follows is told of it.
                     SendOutcome::NotSent
                 } else {
-                    outcome_of(&engine.add_local_connector(name, process, folder))
+                    outcome_of(&self.tell_of_ours(name, || engine.add_local_connector(name, process, folder)))
                 }
             }
             ResolvedTarget::Skip | ResolvedTarget::MissingLocal => return Ok(FollowUp::Done),
@@ -558,8 +591,8 @@ impl EngineConnectors {
                         AfterPut::AskAgain => Ok(FollowUp::AskAgain),
                         AfterPut::Connect => {
                             let Some(connector) = found else { return Ok(FollowUp::Done) };
-                            let sent = engine.connect_connector(&connector);
-                            Ok(self.registrations().record_connect(&place, outcome_of(&sent)))
+                            let sent = self.start(engine, name, &connector);
+                            Ok(self.registrations().record_connect(&place, sent))
                         }
                     }
                 }
@@ -572,6 +605,21 @@ impl EngineConnectors {
         }
     }
 
+    /// Has `engine` end the `connector` of a package it has under `name`, and forget what it was added with.
+    fn take_off(
+        &self,
+        engine: &EngineConnectionHandle,
+        name: &str,
+        connector: &EngineConnector,
+    ) -> Result<(), EngineReadError> {
+        self.tell_of_ours(name, || {
+            if connector.state != ConnectorState::Disabled {
+                engine.disconnect_connector(connector)?;
+            }
+            engine.remove_connector(connector)
+        })
+    }
+
     /// Ends the process `engine` was told to run at `place`, and has it forget the credentials it got with it.
     fn take_back(
         &self,
@@ -580,10 +628,7 @@ impl EngineConnectors {
         listed: Option<&EngineConnector>,
     ) -> Result<(), EngineReadError> {
         if let Some(connector) = listed {
-            if connector.state != ConnectorState::Disabled {
-                engine.disconnect_connector(connector)?;
-            }
-            engine.remove_connector(connector)?;
+            self.take_off(engine, &place.name, connector)?;
         }
         self.registrations().remove(place);
         Ok(())
@@ -600,11 +645,15 @@ impl EngineConnectors {
             self.registrations().remove(place);
             return Ok(());
         };
-        if connector.signs_in() {
-            engine.point_connector(connector, NOWHERE)?;
-        } else if connector.state != ConnectorState::Disabled {
-            engine.disconnect_connector(connector)?;
-        }
+        self.tell_of_ours(&place.name, || {
+            if connector.signs_in() {
+                engine.point_connector(connector, NOWHERE)
+            } else if connector.state != ConnectorState::Disabled {
+                engine.disconnect_connector(connector)
+            } else {
+                Ok(())
+            }
+        })?;
         self.registrations().record_off(place);
         Ok(())
     }
@@ -736,17 +785,22 @@ impl EngineConnectors {
         let Some(is_remote) = self.registrations().active_is_remote(&place, project) else {
             return Ok(());
         };
-        if self.registrations().gives_way(name) {
-            engine.leave_connector(name, NOWHERE, folder)?;
-            self.registrations().remove(&place);
-            return Ok(());
+        let gives_way = || self.registrations().gives_way(name);
+        if !gives_way() {
+            let listed = engine.connector(name, Some(folder))?;
+            let ended = if is_remote {
+                self.turn_off(engine, &place, listed.as_ref())
+            } else {
+                self.take_back(engine, &place, listed.as_ref())
+            };
+            // The user may have given the name to one of theirs since.
+            if ended.is_ok() || !gives_way() {
+                return ended;
+            }
         }
-        let listed = engine.connector(name, Some(folder))?;
-        if !is_remote {
-            self.take_back(engine, &place, listed.as_ref())
-        } else {
-            self.turn_off(engine, &place, listed.as_ref())
-        }
+        engine.leave_connector(name, NOWHERE, folder)?;
+        self.registrations().remove(&place);
+        Ok(())
     }
 
     /// Has `engine` run in `folder` what of `on` [counts](counts) there, and nothing it was told of here that is
@@ -779,7 +833,7 @@ impl EngineConnectors {
                 PrepareAction::Skip => {}
                 PrepareAction::Replace => {
                     if let Some(over) = listed.get(name) {
-                        engine.remove_connector(over).ok();
+                        self.tell_of_ours(name, || engine.remove_connector(over)).ok();
                     }
                     self.add(engine, launch, folder, EnableReason::Automatic).ok();
                 }
@@ -862,7 +916,7 @@ impl EngineConnectors {
         for folder in self.folders(engine).unwrap_or_default() {
             let place = place_of(engine, name, &folder);
             if self.registrations().is_off_for(&place, project.as_ref()) {
-                engine.add_remote_connector(name, url, Some(&folder))?;
+                self.tell_of_ours(name, || engine.add_remote_connector(name, url, Some(&folder)))?;
                 self.registrations().record_confirmed(place.clone(), spec);
                 let found = engine.connector(name, Some(&folder))?;
                 return Ok((found.ok_or(EngineReadError::Refused)?, Some(place)));
@@ -876,11 +930,18 @@ impl EngineConnectors {
         if let Some(found) = found.filter(EngineConnector::signs_in) {
             return Ok((found, None));
         }
-        engine.add_remote_connector(name, url, project.as_ref())?;
+        self.tell_of_ours(name, || engine.add_remote_connector(name, url, project.as_ref()))?;
         if let Some(place) = place {
             self.registrations().record_confirmed(place, spec);
         }
         Ok((find()?.ok_or(EngineReadError::Refused)?, None))
+    }
+
+    /// Why nothing came of `request`, which ended with this `error`: what it was asked of may have lost its name to somebody
+    /// else meanwhile.
+    fn unanswered(&self, request: &AuthorizationRequest, error: &EngineReadError) -> AuthorizationFailure {
+        let is_still = self.registrations().is_still(&request.name, &request.of);
+        if is_still { unanswered(error) } else { AuthorizationFailure::Gone }
     }
 
     /// The connector the user wrote themselves as `name`, as `engine` has it from the configuration: nothing of it is told to
@@ -940,7 +1001,7 @@ impl EngineConnectors {
                 }
                 None => {}
             }
-            match engine.sign_in_state(sign_in).map_err(unanswered)? {
+            match engine.sign_in_state(sign_in).map_err(|error| unanswered(&error))? {
                 SignInState::Pending => {}
                 SignInState::Complete => return Ok(()),
                 SignInState::Failed(words) => return Err(ended(&words)),
@@ -982,7 +1043,7 @@ impl EngineConnectors {
     }
 }
 
-fn unanswered(error: EngineReadError) -> AuthorizationFailure {
+fn unanswered(error: &EngineReadError) -> AuthorizationFailure {
     SignInFailure::saying(SignInFault::OutOfReach, &error.to_string()).into()
 }
 
@@ -992,17 +1053,16 @@ fn ended(words: &str) -> AuthorizationFailure {
 }
 
 impl ConnectorAuthorizerPort for EngineConnectors {
-    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, SignInFailure> {
+    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, AuthorizationFailure> {
         let is_out = self.on_engine(|engine| {
             let (connector, was_off_at) = self.to_sign_in(engine, request)?;
-            let is_out = engine.sign_out(&connector);
+            let is_out = self.tell(|known| known.is_still(&request.name, &request.of), || engine.sign_out(&connector));
             if let Some(place) = was_off_at {
-                self.turn_off(engine, &place, Some(&connector)).ok();
+                self.end(engine, &request.name, request.project.as_ref(), &place.folder).ok();
             }
             is_out
         });
-        let is_out = is_out.ok_or(SignInFailure::new(SignInFault::OutOfReach))?;
-        is_out.map_err(|error| SignInFailure::saying(SignInFault::OutOfReach, &error.to_string()))
+        is_out.ok_or(SignInFault::OutOfReach)?.map_err(|error| self.unanswered(request, &error))
     }
 
     fn take_turn(&self) -> u64 {
@@ -1019,9 +1079,12 @@ impl ConnectorAuthorizerPort for EngineConnectors {
             return Err(AuthorizationFailure::Cancelled);
         }
         let ended = self.on_engine(|engine| {
-            let (connector, was_off_at) = self.to_sign_in(engine, request).map_err(unanswered)?;
-            let sign_in = engine.start_sign_in(&connector, course.now().is_anew()).map_err(|refused| match refused {
-                SignInRefusal::Read(error) => unanswered(error),
+            let (connector, was_off_at) =
+                self.to_sign_in(engine, request).map_err(|error| self.unanswered(request, &error))?;
+            let start = || engine.start_sign_in(&connector, course.now().is_anew());
+            let sign_in = self.tell(|known| known.is_still(&request.name, &request.of), start);
+            let sign_in = sign_in.map_err(|refused| match refused {
+                SignInRefusal::Read(error) => self.unanswered(request, &error),
                 SignInRefusal::Said(words) => ended(&words),
             });
             let ended = sign_in.and_then(|sign_in| {
@@ -1035,7 +1098,7 @@ impl ConnectorAuthorizerPort for EngineConnectors {
             });
             if let Some(place) = was_off_at {
                 // A sign-in switches nothing on for good: its package does that once it may run.
-                self.turn_off(engine, &place, Some(&connector)).ok();
+                self.end(engine, &request.name, request.project.as_ref(), &place.folder).ok();
             }
             ended
         });
@@ -1105,7 +1168,7 @@ impl ConnectorLauncher for EngineConnectorLauncher {
                     self.0.engine.contains_in(engine.generation(), folder.as_str(), &listing.name)
                 })
             };
-            connect(engine, &listing, &|| context.cancel.is_cancelled(), &is_made)
+            connect(&self.0, engine, &listing, &|| context.cancel.is_cancelled(), &is_made)
         });
         // The engine does not know it yet, or cannot be asked: that says nothing about it.
         let Some(Ok(Some((found, just_now)))) = ended else { return Err(out_of_reach()) };
@@ -1176,8 +1239,12 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         self.0.engine.hand_over_configuration(builtin)
     }
 
-    fn leave_to_the_user(&self, names: BTreeSet<String>) {
-        self.0.registrations().leave_to_the_user(names);
+    fn leave_to_the_user(&self, written: BTreeMap<String, Sha256Digest>) {
+        if self.0.registrations().has_left(&written) {
+            return;
+        }
+        let _turn = self.0.names.write().unwrap_or_else(PoisonError::into_inner);
+        self.0.registrations().leave_to_the_user(written);
     }
 
     fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
@@ -1229,22 +1296,28 @@ impl Patience {
 
 /// Has `engine` start the connector now and waits until it answered or could not; says whether that switched it on.
 /// While its container is made (`is_made`) it is waited for: an image and a Docker that is opened take minutes.
-/// `None` when the engine does not have it, or nobody here saw how it ended. One with a service to sign in with is
-/// the engine's from then on: switching it off would sign the user out.
+/// `None` when the engine does not have it, when its name is the user's by now, or when nobody here saw how it ended. One
+/// with a service to sign in with is the engine's from then on: switching it off would sign the user out.
 fn connect(
+    connectors: &EngineConnectors,
     engine: &EngineConnectionHandle,
     listing: &Listing,
     withdrawn: &dyn Fn() -> bool,
     is_made: &dyn Fn() -> bool,
 ) -> Result<Option<(SwitchedOn, bool)>, EngineReadError> {
-    let find = || engine.connector(&listing.name, listing.project.as_ref());
+    let find = || {
+        let found = engine.connector(&listing.name, listing.project.as_ref())?;
+        // How theirs is says nothing about this one.
+        Ok(found.filter(|_| !connectors.registrations().gives_way(&listing.name)))
+    };
     let generation = engine.generation();
     let Some(connector) = find()? else { return Ok(None) };
     let was_off = connector.state == ConnectorState::Disabled && !connector.signs_in();
     // One that waits for its first use is listed as connected too, by what it offered when it last ran: that it
     // works now only shows once it was started, which is what the engine answers after, or once it was seen on the
     // way. A container takes longer than an answer is waited for.
-    let mut is_started = connector.state == ConnectorState::Pending || engine.connect_connector(&connector).is_ok();
+    let mut is_started = connector.state == ConnectorState::Pending
+        || connectors.start(engine, &listing.name, &connector) == SendOutcome::Ok;
     let mut patience = Patience(Instant::now());
     loop {
         let is_over = patience.is_over(Instant::now(), is_made());
@@ -1255,7 +1328,7 @@ fn connect(
             let is_unseen = is_connecting || connector.state == ConnectorState::Connected && !is_started;
             if is_unseen && was_off {
                 // Nobody waits for it any more.
-                engine.disconnect_connector(&connector).ok();
+                connectors.tell_of_ours(&listing.name, || engine.disconnect_connector(&connector)).ok();
             }
             return Ok((!is_unseen).then_some((SwitchedOn { generation, connector }, was_off)));
         }

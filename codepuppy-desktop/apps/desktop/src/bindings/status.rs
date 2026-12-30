@@ -389,6 +389,7 @@ const fn customization_error(error: &CustomizationError) -> Message {
         | CustomizationError::NotOffered
         | CustomizationError::RequestGone
         | CustomizationError::NothingToAuthorize
+        | CustomizationError::Authorization(AuthorizationFailure::Gone)
         | CustomizationError::Setting(SettingRefusal::Unknown)
         | CustomizationError::Supervisor(
             SupervisorError::DuplicateAttempt
@@ -851,6 +852,7 @@ mod tests {
             (ApprovalError::ComputerUse(ComputerUseError::NoGrant).into(), Message::ApprovalNotTaken),
             (ApprovalError::ComputerUse(ComputerUseError::Expired).into(), Message::ApprovalNotTaken),
             (CustomizationError::Ledger(PackagesDbError::Tombstoned).into(), Message::AppItemChanged),
+            (CustomizationError::Authorization(AuthorizationFailure::Gone).into(), Message::AppItemChanged),
             (CustomizationError::Ledger(PackagesDbError::InvalidInput).into(), Message::AppRecordRefused),
             (CustomizationError::Ledger(PackagesDbError::Constraint).into(), Message::AppRecordRefused),
             (CustomizationError::Domain(ExtensionsError::HostCodeSupervised).into(), Message::AppRecordRefused),

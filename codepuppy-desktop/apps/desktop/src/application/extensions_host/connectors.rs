@@ -203,19 +203,22 @@ impl ExtensionsHost {
     pub fn record_account(&mut self, done: AccountDone, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.observe(at);
         let now = self.now_in_use();
-        let Some(change) = self.accounts.book(done, &now, &self.committed.connections, at)? else { return Ok(()) };
+        let booked = if let ConnectorOf::Package { package, entry, .. } = done.of().clone() {
+            self.db(at)?;
+            let ledger = self.store.existing().map_err(CustomizationError::LedgerUnavailable)?;
+            let ledger = ledger.ok_or(CustomizationError::SnapshotUnpublished)?;
+            let (accounts, mut booked) = (&mut self.accounts, Ok(None));
+            ledger.change_connections_tx((&package, &entry), at, |connected, named| {
+                booked = accounts.book(done, &now, (connected, named), at);
+                booked.iter().flatten().flat_map(|change| change.records.clone()).collect()
+            })?;
+            booked
+        } else {
+            self.accounts.book(done, &now, (&Connections::default(), None), at)
+        };
+        let Some(change) = booked? else { return Ok(()) };
         self.written.account_changed(&change, self.present());
         let ConnectorOf::Package { package: key, entry, .. } = &change.of else { return Ok(()) };
-        // Its package may have gone meanwhile, and the ledger keeps the row without it.
-        let package = self.committed.packages.iter().any(|package| package.key == *key).then(|| key.clone());
-        for record in &change.records {
-            let row = ConnectionRecord {
-                connection_id: record.id().to_owned(),
-                package: package.clone(),
-                record_json: record.to_json(),
-            };
-            self.db(at)?.upsert_connection_tx(&row, at)?;
-        }
         // Whatever was observed of the connector was observed with the account before.
         self.forget_connectors(|own, part| own == key && part == entry);
         if let Some(connector) = self.connector_of(key, entry).filter(|connector| change.leaves(connector))

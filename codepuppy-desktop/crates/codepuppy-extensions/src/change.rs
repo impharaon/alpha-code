@@ -10,6 +10,8 @@ use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, Sessio
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::admission::LedgerEntryKind;
+use crate::connection::ConnectorOf;
+use crate::host_names::is_ours;
 use crate::key::PackageKey;
 use crate::standing::Works;
 
@@ -472,8 +474,8 @@ pub enum PrepareAction {
 #[derive(Debug, Default)]
 pub struct ConnectorRegistrations {
     held: BTreeMap<ConnectorPlace, HeldRegistration>,
-    /// The names the user has given to connectors they wrote themselves.
-    theirs: BTreeSet<String>,
+    /// The connectors the user wrote themselves, by name, each with all that is written of it.
+    theirs: BTreeMap<String, Sha256Digest>,
 }
 
 impl ConnectorRegistrations {
@@ -746,15 +748,31 @@ impl ConnectorRegistrations {
         !listed.is_free() && !self.held.get(place).is_some_and(is_ours)
     }
 
-    /// The user has connectors of their own under `names` now, and under no other.
-    pub fn leave_to_the_user(&mut self, names: BTreeSet<String>) {
-        self.theirs = names;
+    /// The connectors that are `written`, by name, each with all that is written of it, are the user's own now, and no
+    /// others.
+    pub fn leave_to_the_user(&mut self, written: BTreeMap<String, Sha256Digest>) {
+        self.theirs = written;
+    }
+
+    /// Whether it is these that are the user's own already.
+    pub fn has_left(&self, written: &BTreeMap<String, Sha256Digest>) -> bool {
+        self.theirs == *written
     }
 
     /// Whether what was registered under `name` ends without a word to what an engine lists there: that is the user's, or
-    /// will be once the engine has read what they wrote.
+    /// will be once the engine has read what they wrote. What is called as ours stays ours.
     pub fn gives_way(&self, name: &str) -> bool {
-        self.theirs.contains(name)
+        self.theirs.contains_key(name) && !is_ours(LedgerEntryKind::Mcp, name)
+    }
+
+    /// Whether what goes by `name` still is the connector `of` that somebody meant by it. An engine is told of one by its
+    /// name alone, and does that to whatever goes by it. A package's has the name until the user gives it to one of theirs,
+    /// and one of theirs is that one for as long as it is written as it was.
+    pub fn is_still(&self, name: &str, of: &ConnectorOf) -> bool {
+        match of {
+            ConnectorOf::Package { .. } => !self.gives_way(name),
+            ConnectorOf::Written { written, .. } => self.theirs.get(name) == Some(written),
+        }
     }
 
     /// Whether a connector of `project` that was switched off still remains active in any of `folders`.
@@ -892,6 +910,7 @@ mod tests {
     use codepuppy_contracts::entities::{InstallScope, PackageId};
 
     use super::*;
+    use crate::definition::LoginNeed;
 
     fn digest(name: &str) -> Sha256Digest {
         Sha256Digest::hash_bytes(name.as_bytes())
@@ -930,9 +949,32 @@ mod tests {
             if is_off {
                 regs.record_off(&place);
             }
-            regs.leave_to_the_user(BTreeSet::from([theirs.to_owned()]));
+            regs.leave_to_the_user(BTreeMap::from([(theirs.to_owned(), digest(theirs))]));
             assert_eq!(regs.is_the_users(&place, ListedConnector::Connected), expected, "{is_off} {theirs}");
             assert!(!regs.is_the_users(&place, ListedConnector::Absent), "nothing is there");
+        }
+    }
+
+    /// What was asked of a connector is about that one alone, whoever goes by its name when it is that far.
+    #[test]
+    fn a_name_is_what_was_meant_by_it_until_somebody_else_goes_by_it() {
+        let package = PackageKey { id: PackageId::new("git:kit").unwrap(), scope: InstallScope::Global };
+        let login = LoginNeed { service_id: String::from("docs"), server_url: String::from("https://docs.example") };
+        let of_package = ConnectorOf::Package { package, entry: String::from("mcp:docs"), login };
+        let written = |text| ConnectorOf::Written { name: String::from("docs"), written: digest(text) };
+        let is_still = |theirs: &[(&str, &str)], name: &str, of: &ConnectorOf| {
+            let theirs: BTreeMap<_, _> = theirs.iter().map(|(name, text)| ((*name).to_owned(), digest(text))).collect();
+            let mut regs = ConnectorRegistrations::default();
+            regs.leave_to_the_user(theirs.clone());
+            assert!(regs.has_left(&theirs));
+            regs.is_still(name, of)
+        };
+        assert!(is_still(&[], "docs", &of_package) && is_still(&[("notes", "1")], "docs", &of_package));
+        assert!(!is_still(&[("docs", "1")], "docs", &of_package));
+        assert!(is_still(&[("codepuppy-word", "1")], "codepuppy-word", &of_package), "that is ours whoever writes it");
+        assert!(is_still(&[("docs", "1")], "docs", &written("1")));
+        for theirs in [&[][..], &[("docs", "2")], &[("notes", "1")]] {
+            assert!(!is_still(theirs, "docs", &written("1")), "{theirs:?}");
         }
     }
 

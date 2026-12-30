@@ -15,7 +15,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { checkSummary } from "./evidence/runner"
+import { casesIn, summaryProblems, wholeRun } from "./evidence/runner"
 import { subjectOf } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import {
@@ -116,46 +116,15 @@ export const testsOf = (program: string) =>
     ),
   ].map((found) => found[1]!)
 
-/** Strips the outer runner's trailing `failures:` / `test result:` summary without truncating nested child test output. */
-function testLinesBody(out: string): string {
-  const lastSummary = out.lastIndexOf("\ntest result: ")
-  const beforeSummary = lastSummary >= 0 ? out.slice(0, lastSummary) : out
-  const failures = /\r?\nfailures:\r?\n(?:\r?\n---- [^\n]+ stdout ----[\s\S]*?)?(?:\r?\nfailures:\r?\n)?(?:\s+\S+\r?\n)*\s*$/.exec(
-    beforeSummary,
-  )
-  return failures ? beforeSummary.slice(0, failures.index) : beforeSummary
-}
-
-const TEST_LINE = /^test (\S+)(?: - should panic)? \.\.\. /gm
-
-/** What the test program says of `test`, ending strictly before the next different `test … ...` line. */
+/** What the test program says of `test`, with every run inside it: the reading all evidence has (`evidence/runner.ts`). */
 export function verdict(test: string, out: string): CaseVerdict {
-  const escaped = test.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const body = testLinesBody(out)
-  const start = new RegExp(`^test ${escaped}(?: - should panic)? \\.\\.\\. `, "m").exec(body)
-  if (!start) return { status: "failed", reason: "not played" }
-  const rest = body.slice(start.index + start[0].length)
-  TEST_LINE.lastIndex = 0
-  let nextIndex: number | undefined
-  for (let match = TEST_LINE.exec(rest); match; match = TEST_LINE.exec(rest)) {
-    if (match[1] !== test) {
-      nextIndex = match.index
-      break
-    }
-  }
-  const slice = (nextIndex !== undefined ? rest.slice(0, nextIndex) : rest).trimEnd()
-  const firstLine = slice.split(/\r?\n/, 1)[0] ?? ""
-  const ignored = /^ignored(?:,\s*(.*))?$/.exec(firstLine)
-  if (ignored) {
-    const reason = ignored[1]?.trim()
-    return reason && !/^todo\b/i.test(reason)
-      ? { status: "environment-blocked", reason }
-      : { status: "skipped", ...(reason ? { reason } : {}) }
-  }
-  const finished = /(?:^|\s)(ok|FAILED)$/.exec(slice)?.[1]
-  if (finished === "ok") return { status: "passed" }
-  if (finished === "FAILED") return { status: "failed" }
-  return { status: "failed", reason: "did not finish" }
+  const said = casesIn(out).find(({ name }) => name === test)
+  if (!said) return { status: "failed", reason: "not played" }
+  const why = said.why?.trim()
+  const reason = why ? { reason: why } : {}
+  if (said.became === "ignored") return { status: why && !/^todo\b/i.test(why) ? "environment-blocked" : "skipped", ...reason }
+  if (said.became === "incomplete") return { status: "failed", reason: why ?? "did not finish" }
+  return { status: said.became === "ok" ? "passed" : "failed", ...reason }
 }
 
 export function suiteStatus(
@@ -330,8 +299,10 @@ export async function diagnoseScenes(options: DiagnoseOptions): Promise<RunSumma
           cases[`codepuppy-desktop/tests/scenarios/${plan.program}.rs::${test}`] = verdict(test, out)
         }
         let status = suiteStatus(plan.tests.length, cases, exitCode, signal, suiteProblems)
-        if (status === "passed" && !checkSummary(out, plan.tests.length, exitCode)) {
-          suiteProblems.push("missing or inconsistent test summary")
+        // A run that does not hold together says nothing, also where some of its scenes were left out.
+        const wrong = status === "failed" ? [] : status === "passed" ? summaryProblems(out, plan.tests.length, exitCode) : wholeRun(out).problems
+        if (wrong.length > 0) {
+          suiteProblems.push(...wrong)
           status = "invalid"
         }
         suiteReceipts.push({

@@ -9,9 +9,10 @@ import { registeredTests } from "../native-architecture/ts-tests"
 import { permissionSummary, scenesNamed } from "./verify-permissions"
 import { repository } from "./engine-runtime"
 import { hash } from "./evidence/journal"
-import { checkSummary, outcomes, summaryProblems } from "./evidence/runner"
-import { isKept, judged, keep, type Kept, replay, sceneSummary } from "./permission-scenes"
+import { checkSummary, outcomes, summaryProblems, wholeRun } from "./evidence/runner"
+import { boundTo, isKept, itemsOfScene, judged, keep, type Kept, replay, type SceneRecord, SCENES_FILE, sceneSummary } from "./permission-scenes"
 import { differences, EXPECTATIONS, factsOf, itemsOf, keyOf, MATRIX, missing, type Observation, type Package, type Report, recordOf, reportOf, reportProblems } from "./permissions"
+import { testsOf, verdict } from "./verify-scenes"
 
 const CANDIDATE = {
   platform: "macOS-arm64", engine: "2.6.7", buildId: "native267", sdkMode: "ts", sourceCommit: "a".repeat(40), bundleSha256: "b".repeat(64), node: "24.24.0",
@@ -139,6 +140,12 @@ const exchanged = (text: string, was: string, now: string) => {
   return text.replace(was, () => now)
 }
 
+/** `GREEN`, in which the installation inside has come to `word` and its run ends with `summary`. */
+const within = (word: string, summary = INNER) => exchanged(GREEN, `ok\n\n${INNER}`, `${word}\n\n${summary}`)
+/** `GREEN`, in which the run inside begins with `cases` and says nothing of any, and ends with `summary`. */
+const without = (cases: string, summary = INNER) => exchanged(GREEN, GREEN.slice(GREEN.indexOf("running 1 test\n"), GREEN.indexOf(INNER) + INNER.length), `running ${cases}\n\n${summary}`)
+const INNER_RED = INNER.replace("ok. 1 passed; 0 failed", "FAILED. 0 passed; 1 failed")
+
 // Red before: any one summary was a run. The green one here was refused for its second summary, and what is cut or has no beginning passed.
 test("one whole run is told from the runs inside it, and nothing else is a green one", () => {
   expect(summaryProblems(GREEN, 2, 0)).toEqual([])
@@ -146,9 +153,9 @@ test("one whole run is told from the runs inside it, and nothing else is a green
   const cut = GREEN.slice(0, GREEN.indexOf(INNER) + INNER.length)
   const refused: [string, number, number | null, string][] = [
     [GREEN + GREEN, 2, 0, "2 runs one after the other"],
-    [exchanged(GREEN, INNER, INNER.replace("ok. 1 passed; 0 failed", "FAILED. 0 passed; 1 failed")), 2, 0, `the run inside ${INSTALL} is not green`],
-    [exchanged(GREEN, INNER, INNER.replace("1 passed; 0 failed; 0 ignored", "0 passed; 0 failed; 1 ignored")), 2, 0, `the run inside ${INSTALL} is not green`],
-    [exchanged(exchanged(GREEN, "running 1 test\n", "running 0 tests\n"), INNER, INNER.replace("1 passed", "0 passed")), 2, 0, `the run inside ${INSTALL} is not green`],
+    [within("FAILED", INNER_RED), 2, 0, `the run inside ${INSTALL} is not green`],
+    [within("ignored", INNER.replace("1 passed; 0 failed; 0 ignored", "0 passed; 0 failed; 1 ignored")), 2, 0, `the run inside ${INSTALL} is not green`],
+    [without("0 tests", INNER.replace("1 passed", "0 passed")), 2, 0, `the run inside ${INSTALL} is not green`],
     [exchanged(GREEN, INNER, ""), 2, 0, "the run did not come to its end"],
     // What was printed until then has one summary, of the one case that was asked for.
     [cut, 1, 0, "the run did not come to its end"],
@@ -168,15 +175,48 @@ test("one whole run is told from the runs inside it, and nothing else is a green
   }
 })
 
+// Red before: only the numbers of a summary were added up, so a child that says nothing of its case, or that it failed, was green by its summary.
+test("every run is held to its own cases, also one inside another", () => {
+  const [inner, outer] = [`the run inside ${INSTALL} says something else of its cases than its summary`, "the run says something else of its cases than its summary"]
+  const refused: [string, string, string][] = [
+    [without("1 test"), inner, "incomplete"],
+    [within("FAILED"), inner, "FAILED"],
+    [within("ignored"), inner, "incomplete"],
+    [within(""), inner, "incomplete"],
+    [within("ok", INNER_RED), inner, "FAILED"],
+    [within("FAILED", INNER.replace("1 passed; 0 failed", "0 passed; 1 failed")), inner, "FAILED"],
+    [exchanged(GREEN, `test ${ONCE} ... ok`, ""), outer, "ok"],
+    [exchanged(GREEN, `test ${ONCE} ... ok`, `test ${ONCE} ... FAILED`), outer, "ok"],
+  ]
+  for (const [out, because, became] of refused) {
+    expect(wholeRun(out).problems).toEqual([because])
+    expect(checkSummary(out, 2, 0)).toBeFalse()
+    // The case around it is none that passed, for everybody who asks for it by its name.
+    expect(outcomes(out).get(INSTALL)).toBe(became)
+    expect(verdict(INSTALL, out).status).toBe(became === "ok" ? "passed" : "failed")
+  }
+  expect(wholeRun(exchanged(GREEN, `test ${ONCE} ... ok`, `test ${INSTALL} ... ok`)).problems).toEqual([outer])
+  // A run inside that belongs to no case is nobody's proof.
+  expect(wholeRun(exchanged(GREEN, `test ${ONCE} ... ok`, `test ${ONCE} ... ok\nrunning 1 test\ntest other ... ok\n\n${INNER}`)).problems).toEqual(["the run has a run inside it that is of no case"])
+  expect([INSTALL, ONCE].map((scene) => verdict(scene, GREEN))).toEqual([{ status: "passed" }, { status: "passed" }])
+})
+
 const counted = (item: string, scene: string): Observation => ({
   ...OBSERVED.find((one) => one.item === item)!, scene: `codepuppy-desktop/tests/scenarios/packaged_permissions.rs::${scene}`,
 })
 const GREEN_RUN: Kept = {
   candidate: CANDIDATE, run: { id: RUN.id, testProgramSha256: RUN.testProgramSha256, exit: 0, problems: [] }, scenes: [ONCE, INSTALL],
-  observations: [counted("install", INSTALL), counted("once", ONCE)], said: GREEN,
+  observations: [counted("install", INSTALL), counted("once", ONCE)], printed: { stdout: GREEN, stderr: "" },
 }
-const RED_RUN: Kept = { ...GREEN_RUN, run: { ...GREEN_RUN.run, exit: 101 }, scenes: [ONCE, STALE, INSTALL], observations: [counted("staleChild", STALE)], said: RED }
+const RED_RUN: Kept = { ...GREEN_RUN, run: { ...GREEN_RUN.run, exit: 101 }, scenes: [ONCE, STALE, INSTALL], observations: [counted("staleChild", STALE)], printed: { stdout: RED, stderr: "" } }
 const verdicts = (kept: Kept) => Object.fromEntries(judged(kept).scenes.map(({ scene, verdict }) => [scene, verdict]))
+/** What is said of `GREEN_RUN` once `change` was made to it: of all, of the installation, and why. */
+const says = (change: (kept: Kept) => void) => {
+  const kept = structuredClone(GREEN_RUN)
+  change(kept)
+  const { status, scenes, problems, lacks } = judged(kept)
+  return [status, scenes.find(({ scene }) => scene === INSTALL)?.verdict, [...problems, ...lacks, ...scenes.flatMap(({ because }) => because)].join("; ")]
+}
 
 // Red before: nobody but a reader told these two runs apart.
 test("scenes played by their names are judged by what was printed, how it ended and what they counted", () => {
@@ -185,38 +225,56 @@ test("scenes played by their names are judged by what was printed, how it ended 
   expect([green.outer?.summary?.passed, green.inner.map(({ within, summary }) => [within, summary?.passed])]).toEqual([2, [[INSTALL, 1]]])
   expect([judged(RED_RUN).status, verdicts(RED_RUN)]).toEqual(["failed", { [ONCE]: "failed", [STALE]: "passed", [INSTALL]: "failed" }])
 
-  const says = (change: (kept: Kept) => void) => {
-    const kept = structuredClone(GREEN_RUN)
-    change(kept)
-    const { status, scenes, problems, lacks } = judged(kept)
-    return [status, scenes.find(({ scene }) => scene === INSTALL)?.verdict, [...problems, ...lacks, ...scenes.flatMap(({ because }) => because)].join("; ")]
+  // Its own case says ok, and what it started says otherwise, or two things at once.
+  expect(says((kept) => (kept.printed.stdout = within("FAILED", INNER_RED)))).toEqual(["failed", "failed", "a run inside it failed"])
+  for (const stdout of [within("FAILED"), without("1 test")]) {
+    expect(says((kept) => (kept.printed.stdout = stdout))).toEqual(["invalid", "unknown", expect.stringContaining(`the run inside ${INSTALL} says something else of its cases than its summary`)])
   }
-  // Its own case says ok, and what it started says otherwise.
-  expect(says((kept) => (kept.said = exchanged(GREEN, INNER, INNER.replace("ok. 1 passed; 0 failed", "FAILED. 0 passed; 1 failed"))))).toEqual(["failed", "failed", "a run inside it failed"])
   expect(says((kept) => (kept.observations[0]!.facts["install.runs"] = 2))).toEqual(["failed", "failed", expect.stringContaining("install.runs：应为 1，实为 2")])
   // Nothing is known of a run that was not whole, was of other scenes or ended otherwise.
-  expect(says((kept) => (kept.said = exchanged(GREEN, OUTER, "")))).toEqual(["invalid", "unknown", expect.stringContaining("the run did not come to its end")])
+  expect(says((kept) => (kept.printed.stdout = exchanged(GREEN, OUTER, "")))).toEqual(["invalid", "unknown", expect.stringContaining("the run did not come to its end")])
   expect(says((kept) => kept.scenes.push(STALE))).toEqual(["invalid", "unknown", expect.stringContaining("were asked for")])
   expect(says((kept) => (kept.run.exit = 101))).toEqual(["invalid", "unknown", expect.stringContaining("it ended with 101, and its summary says ok")])
-  expect(says((kept) => (kept.said = exchanged(GREEN, `test ${ONCE} ... ok`, `test ${ONCE} ... `)))).toEqual(["invalid", "unknown", expect.stringContaining("does not come to its summary")])
+  expect(says((kept) => (kept.printed.stdout = exchanged(GREEN, `test ${ONCE} ... ok`, `test ${ONCE} ... `)))).toEqual(["invalid", "unknown", expect.stringContaining("the run says something else of its cases than its summary")])
   // Facts of another run, none at all, and what went wrong beside the scenes.
   expect(says((kept) => (kept.observations[0]!.run = "run-0"))).toEqual(["invalid", "unknown", expect.stringContaining("install/ask-ask was counted in another run")])
-  expect(says((kept) => kept.observations.shift())).toEqual(["partial", "unknown", expect.stringContaining("it left no facts")])
+  expect(says((kept) => kept.observations.shift())).toEqual(["partial", "unknown", expect.stringContaining("it did not count once for install/ask-ask")])
   expect(says((kept) => kept.run.problems.push("opened a file of the developer"))).toEqual(["invalid", "passed", "opened a file of the developer"])
   // A scene that items name has to have counted for each of them.
   const steps = OBSERVED.filter(({ item }) => item === "steps")
   const ofSteps = (observations: Observation[]): Kept => {
     const scene = steps[0]!.scene.split("::")[1]!
-    return { ...GREEN_RUN, scenes: [scene], observations, said: ["running 1 test", `test ${scene} ... ok`, "", INNER, ""].join("\n") }
+    return { ...GREEN_RUN, scenes: [scene], observations, printed: { stdout: ["running 1 test", `test ${scene} ... ok`, "", INNER, ""].join("\n"), stderr: "" } }
   }
   expect(steps.length).toBeGreaterThan(1)
   expect(judged(ofSteps(steps)).status).toBe("passed")
-  expect(judged(ofSteps(steps.slice(1)))).toMatchObject({ status: "partial", scenes: [{ verdict: "unknown", because: [`it left no facts ${keyOf(steps[0]!)}`] }] })
+  expect(judged(ofSteps(steps.slice(1)))).toMatchObject({ status: "partial", scenes: [{ verdict: "unknown", because: [`it did not count once for ${keyOf(steps[0]!)}`] }] })
   // A run of no certain package is no pass, whatever it says.
   for (const name of ["sourceCommit", "bundleSha256", "platform"] as const) expect(says((kept) => delete kept.candidate[name])).toEqual(["partial", "passed", name])
   expect(says((kept) => delete kept.run.testProgramSha256)).toEqual(["partial", "passed", "testProgramSha256"])
   expect(says((kept) => delete kept.run.exit)).toEqual(["partial", "unknown", expect.stringContaining("exit")])
-  expect(says((kept) => delete kept.said)).toEqual(["partial", "unknown", expect.stringContaining("output")])
+  expect(says((kept) => delete kept.printed.stdout)).toEqual(["partial", "unknown", expect.stringContaining("stdout")])
+  expect(says((kept) => delete kept.printed.stderr)).toEqual(["partial", "passed", "stderr"])
+})
+
+// Red before: an observation counted as soon as some scene that was asked for had left it, as often as it was there and for whatever item.
+test("an observation counts once, and only in the scene of its item", () => {
+  expect(says((kept) => kept.observations.push(kept.observations[0]!))).toEqual(["invalid", "unknown", expect.stringContaining("install/ask-ask was counted twice")])
+  const exchangedScenes = says((kept) => {
+    const [install, once] = kept.observations as [Observation, Observation]
+    ;[install.scene, once.scene] = [once.scene, install.scene]
+  })
+  expect(exchangedScenes).toEqual(["invalid", "unknown", expect.stringContaining(`install/ask-ask was counted by codepuppy-desktop/tests/scenarios/packaged_permissions.rs::${ONCE}, which is not its scene`)])
+  expect(exchangedScenes[2]).toContain(`once/unsandboxed-unsandboxed was counted by codepuppy-desktop/tests/scenarios/packaged_permissions.rs::${INSTALL}, which is not its scene`)
+  // Of another scene of this program, and of a pair of modes nobody asks of this one.
+  expect(says((kept) => kept.observations.push(counted("staleChild", ONCE)))).toEqual(["invalid", "passed", expect.stringContaining("staleChild/unsandboxed-read was counted by")])
+  expect(says((kept) => (kept.observations[0]!.to = "read"))).toEqual(["invalid", "unknown", expect.stringContaining("install/ask-read was counted by")])
+  // Every scene that counts for something is found with its items, also where the expectations name none for it.
+  expect(testsOf("packaged_permissions").filter((scene) => itemsOfScene(scene).length === 0)).toEqual(["a_connector_in_a_real_docker_container_isolates_loopback_from_host"])
+  for (const [id, { scene }] of Object.entries(EXPECTATIONS.scenes)) {
+    const [file, name] = scene?.split("::") ?? []
+    if (file?.endsWith("/packaged_permissions.rs")) expect([...new Set(itemsOfScene(name!).map((item) => item.scene.id))]).toEqual([id])
+  }
 })
 
 const inAFolder = <T>(use: (folder: string) => T): T => {
@@ -230,8 +288,8 @@ const inAFolder = <T>(use: (folder: string) => T): T => {
 
 // Red before: what a program printed was kept only where the run was not green, and then inside the record.
 test("a run is kept as it was printed, and judged again without a change to what was kept", () => inAFolder((folder) => {
-  const { said, ...run } = GREEN_RUN
-  const printed = { stdout: said!, stderr: "a warning\n" }
+  const { printed: _, ...run } = GREEN_RUN
+  const printed = { stdout: GREEN, stderr: "a warning\n" }
   const record = keep(folder, run, printed)
   expect([record.status, record.candidate.sourceCommit, record.run.exit]).toEqual(["passed", CANDIDATE.sourceCommit, 0])
   // Whether an item names these scenes by now is said as it is.
@@ -249,19 +307,71 @@ test("a run is kept as it was printed, and judged again without a change to what
   expect(again.map((one) => [one.record.status, one.record.replayOf?.["permission-scenes.json"]])).toEqual(Array(2).fill(["passed", hash(readFileSync(join(folder, "permission-scenes.json")))]))
   expect(new Set(again.map((one) => one.file)).size).toBe(2)
   for (const [file, digest] of kept) expect(hash(readFileSync(join(folder, file!)))).toBe(digest!)
-
-  // What was printed is no longer what the record was made from, and then it is gone.
-  writeFileSync(join(folder, record.output!.stdout.file), `${said}\n`)
-  expect(replay(folder).record).toMatchObject({ status: "invalid", problems: ["permission-scenes.stdout.txt is not what the record was made from"] })
-  rmSync(join(folder, record.output!.stdout.file))
-  expect(replay(folder).record).toMatchObject({ status: "partial", lacks: ["output"] })
 }))
+
+/** What a replay says of `GREEN_RUN` once `change` was made to what was kept of it, held to `candidate` where that is given. */
+const changed = (change: (record: SceneRecord, folder: string) => void, candidate?: typeof CANDIDATE) => inAFolder((folder) => {
+  const { printed: _, ...run } = GREEN_RUN
+  const file = join(folder, SCENES_FILE)
+  const record: SceneRecord = structuredClone(keep(folder, run, { stdout: GREEN, stderr: "a warning\n" }))
+  change(record, folder)
+  writeFileSync(file, JSON.stringify(record))
+  const { status, problems, lacks } = replay(folder, candidate).record
+  return { status, problems, lacks }
+})
+/** The same of a record that is whole in itself all the same. */
+const changedWhole = (change: (record: SceneRecord) => void, candidate?: typeof CANDIDATE) => changed((record) => {
+  change(record)
+  record.bound = boundTo(record)
+}, candidate)
+
+// Red before: only the digest of `stdout` was looked at. The fields of the package had to be there and could say anything, and the package named
+// in the command was read by nobody.
+test("a run that is judged again is still the one of its package, with all it printed", () => {
+  expect(changed(() => {})).toEqual({ status: "passed", problems: [], lacks: [] })
+  const isAnother: ReturnType<typeof changed> = { status: "invalid", problems: ["the record is not that of its run: something in it is another than it was"], lacks: [] }
+  for (const name of ["bundleSha256", "sourceCommit", "platform", "buildId", "node"] as const) expect(changed((record) => Object.assign(record.candidate, { [name]: "another" }))).toEqual(isAnother)
+  expect(changed((record) => (record.run.testProgramSha256 = "0".repeat(64)))).toEqual(isAnother)
+  expect(changed((record) => (record.observations[0]!.facts["install.runs"] = 2)).status).toBe("invalid")
+  expect(changed((record) => delete record.candidate.bundleSha256)).toEqual({ ...isAnother, lacks: ["bundleSha256"] })
+  expect(changed((record) => delete record.bound)).toEqual({ status: "partial", problems: [], lacks: ["bound"] })
+
+  for (const stream of ["stdout", "stderr"] as const) {
+    const file = `permission-scenes.${stream}.txt`
+    expect(changed((_, folder) => writeFileSync(join(folder, file), "something else\n"))).toEqual({ status: "invalid", problems: [`${file} is not what the record was made from`], lacks: [stream] })
+    expect(changed((_, folder) => rmSync(join(folder, file)))).toEqual({ status: "partial", problems: [], lacks: [stream] })
+  }
+
+  // What it was judged by.
+  expect(changedWhole((record) => (record.inputs.expectations = "0".repeat(64)))).toEqual({ status: "invalid", problems: ["the run was made with another expectations"], lacks: [] })
+  expect(changedWhole((record) => delete record.inputs.matrix)).toEqual({ status: "partial", problems: [], lacks: ["inputs"] })
+
+  // The package somebody holds it to.
+  expect(changed(() => {}, CANDIDATE)).toEqual({ status: "passed", problems: [], lacks: [] })
+  const [bundleSha256, engineManifestSha256] = ["2".repeat(64), "3".repeat(64)]
+  expect(changed(() => {}, { ...CANDIDATE, bundleSha256, engineManifestSha256 })).toEqual({ status: "invalid", lacks: [], problems: [
+    `the run is of another package: bundleSha256 ${CANDIDATE.bundleSha256}, not ${bundleSha256}`,
+    `the run is of another package: engineManifestSha256 ${CANDIDATE.engineManifestSha256}, not ${engineManifestSha256}`,
+  ] })
+  expect(changedWhole((record) => delete record.candidate.engineManifestSha256, CANDIDATE)).toEqual({ status: "partial", problems: [], lacks: ["engineManifestSha256"] })
+})
+
+// Red before: what the player says of any red run stood among the problems, so a contradiction could not come before a scene that failed.
+test("a red run is kept as one that failed, and as an invalid one once something else went wrong", () => {
+  const kept = (...problems: string[]) => inAFolder((folder) => {
+    const { printed: _, ...run } = RED_RUN
+    return keep(folder, { ...run, run: { ...run.run, problems } }, { stdout: RED, stderr: "" })
+  })
+  const told = `packaged_permissions ended with 101 (it ended with 101; the run is not green):\n${RED}`
+  expect(kept(told)).toMatchObject({ status: "failed", problems: [], run: { problems: [] } })
+  expect(kept(told, "opened a file of the developer")).toMatchObject({ status: "invalid", problems: ["opened a file of the developer"] })
+})
 
 // Red before: the record of a run by names said `revision: null`, and it was a pass once somebody had read it.
 test("a run that names no revision says so when it is judged again, and is no pass", () => {
-  const byName = ({ run, scenes, observations, said }: Kept) => ({
+  const byName = ({ run, scenes, observations, printed }: Kept) => ({
     schemaVersion: 1, evidence: "permission-scenes-by-name", buildId: "native267", revision: null, run: run.id, scenes, facts: observations,
-    problems: [`packaged_permissions ended with ${run.exit}:\n${said}`],
+    problems: [`packaged_permissions ended with ${run.exit}:\n${printed.stdout}`],
   })
   const judgedAgain = (kept: Kept, problems = byName(kept).problems, facts = kept.observations) => inAFolder((folder) => {
     mkdirSync(join(folder, "facts"))
@@ -271,14 +381,14 @@ test("a run that names no revision says so when it is judged again, and is no pa
     expect(Object.keys(record.replayOf!)).toHaveLength(1 + facts.length)
     return record
   })
-  const missing = ["platform", "sourceCommit", "bundleSha256", "testProgramSha256"]
+  const missing = ["platform", "sourceCommit", "bundleSha256", "testProgramSha256", "bound", "inputs"]
   expect(judgedAgain(GREEN_RUN)).toMatchObject({ status: "partial", lacks: missing, problems: [], scenes: [{ scene: ONCE, verdict: "passed" }, { scene: INSTALL, verdict: "passed" }] })
   expect(sceneSummary(judgedAgain(GREEN_RUN))).toContain(`lacks ${missing.join(", ")}`)
   expect(judgedAgain(RED_RUN)).toMatchObject({
     status: "failed", lacks: missing, problems: [], scenes: [{ scene: ONCE, verdict: "failed" }, { scene: STALE, verdict: "passed" }, { scene: INSTALL, verdict: "failed" }],
   })
   // It kept what was printed only where the player had something to say.
-  expect(judgedAgain(GREEN_RUN, [])).toMatchObject({ status: "partial", lacks: expect.arrayContaining(["output", "exit"]) })
+  expect(judgedAgain(GREEN_RUN, [])).toMatchObject({ status: "partial", lacks: expect.arrayContaining(["stdout", "stderr", "exit"]) })
   expect(judgedAgain(GREEN_RUN, undefined, [])).toMatchObject({ status: "invalid", problems: ["the facts beside the record are not those in it"] })
 })
 

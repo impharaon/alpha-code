@@ -182,6 +182,21 @@ test("one selected test can only prove its diagnosis and needs the real runner s
   expect(bad.status).not.toBe("passed")
 })
 
+// Red before: the summary was asked for only where every scene had passed. This run was `partial`, and its one pass counted.
+test("a run that was cut is no result, also where one of its scenes was left out", async () => {
+  const dir = tempDir("cut-run-")
+  const says = ["running 2 tests", "test left_out ... ignored, pyenv is not installed on this machine", "test played ... ok"]
+  const play = (...lines: string[]) => diagnoseScenes({
+    evidence: join(dir, "evidence"), only: "installs", testsOfProgram: () => ["left_out", "played"], watchSuite: false,
+    machine: { platform: "darwin" }, candidate: { channel: "dev" },
+    prepareApp: async () => ({ folder: dir, app: join(dir, "Fake.app"), cleanup: () => {} }),
+    buildProgram: async () => writeProgram(dir, "cut.sh", lines.map((line) => `echo '${line}'`).join("\n")),
+    say: () => {},
+  })
+  expect((await play(...says)).status).toBe("invalid")
+  expect((await play(...says, "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out")).status).toBe("partial")
+})
+
 test("a scene that asks somebody outside is played only when it is told whom, and hears it then", async () => {
   const dir = tempDir("scenes-outside-")
   const evidence = join(dir, "evidence")

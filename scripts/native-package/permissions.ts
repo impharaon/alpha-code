@@ -137,6 +137,12 @@ export function differences(wanted: unknown, found: unknown, name = ""): string[
   return isDeepStrictEqual(wanted, found) ? [] : [`${name}：应为 ${JSON.stringify(wanted)}，实为 ${JSON.stringify(found) ?? "没有数到"}`]
 }
 
+/** In what `one` names another package than `candidate`, down to its Node and the list of its engine. */
+export const anotherPackage = (one: Partial<Package>, candidate: Package) => [
+  ...otherPackage(one, candidate),
+  ...(["node", "engineManifestSha256"] as const).filter((name) => one[name] !== candidate[name]).map((name) => ({ name, is: one[name], not: candidate[name] })),
+]
+
 /** The package in one line, by everything that tells it from another. */
 const candidateLine = ({ platform, sourceCommit, engine, engineManifestSha256, buildId, sdkMode, node, bundleSha256 }: Package) =>
   JSON.stringify({ platform, sourceCommit, engine, engineManifestSha256, buildId, sdkMode, node, bundleSha256 })
@@ -197,11 +203,7 @@ const named = (record: Evidence | undefined) => (record ? `${record.caseId}/${re
 
 /** Everything because of which `report` says nothing of `candidate`. What failed is no such thing: that is what a record is for. */
 export function reportProblems(report: Report, candidate: Package, matrix = MATRIX, schema = SCHEMA, expectations = EXPECTATIONS): string[] {
-  const others = [
-    ...otherPackage(report.candidate, candidate),
-    ...(["node", "engineManifestSha256"] as const).filter((name) => report.candidate[name] !== candidate[name]).map((name) => ({ name, is: report.candidate[name], not: candidate[name] })),
-  ]
-  const problems = [...others.map(({ name, is, not }) => `the records are of another package: ${name} ${is}, not ${not}`), ...report.run.problems]
+  const problems = [...anotherPackage(report.candidate, candidate).map(({ name, is, not }) => `the records are of another package: ${name} ${is}, not ${not}`), ...report.run.problems]
   const inputs: Record<string, string> = inputsOf(matrix, schema, expectations)
   for (const name of Object.keys(inputs)) if (report.inputs?.[name] !== inputs[name]) problems.push(`the records were made with another ${name}`)
 

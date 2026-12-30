@@ -4,7 +4,7 @@
 //   bun scripts/native-package/verify-permissions.ts --bundle "<…/Code Puppy.app>" --evidence <folder> [--missing]
 //   bun scripts/native-package/verify-permissions.ts --check <permission-evidence.json> --bundle "<…/Code Puppy.app>"
 //   bun scripts/native-package/verify-permissions.ts --bundle "<…/Code Puppy.app>" --evidence <folder> --scene <name> [--scene <name>]
-//   bun scripts/native-package/verify-permissions.ts --replay <folder of a run by names>
+//   bun scripts/native-package/verify-permissions.ts --replay <folder of a run by names> [--bundle "<…/Code Puppy.app>"]
 //   bun scripts/native-package/verify-permissions.ts --plan
 //
 // A scene writes what it counted for an item into the folder it is given (`CODEPUPPY_PERMISSION_FACTS`), as one JSON file; the file says the
@@ -12,7 +12,7 @@
 // items have no scene yet: their records say `unverified`. Without it, and with `--check`, every item needs its scene. `--plan` runs nothing.
 //
 // `--scene` plays only the scenes it names, whether an item names them or not, and leaves one record of them (`permission-scenes.ts`).
-// `--replay` judges such a run again by what is kept of it, and starts nothing.
+// `--replay` judges such a run again by what is kept of it, and starts nothing. With `--bundle` it has to be a run of that application.
 //
 // Docker, the applications, the proxies and every server are played on this computer; nothing of the user is touched.
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -99,6 +99,15 @@ async function playOn(opened: Opened, evidence: string, programs: Map<string, st
   }
 }
 
+/** The application at `bundle`, and all that tells it from another one. */
+function packageAt(bundle: string) {
+  const opened = openCandidate(bundle)
+  const { candidate, runtime } = opened
+  const engineManifestSha256 = sha256(readFileSync(join(bundle, ENGINE_DIRECTORY, RUNTIME_MANIFEST)))
+  const subject: Package = { ...subjectOf(candidate, runtime, madeFrom(candidate)), node: runtime.node, engineManifestSha256 }
+  return { opened, subject }
+}
+
 async function main() {
   const { values } = parseArgs({
     options: {
@@ -109,17 +118,14 @@ async function main() {
   })
   if (values.plan) return plan()
   if (values.replay) {
-    const { file, record } = replay(resolve(values.replay))
+    const { file, record } = replay(resolve(values.replay), values.bundle ? packageAt(values.bundle).subject : undefined)
     console.log(`${file}\n${sceneSummary(record)}`)
     if (record.status !== "passed") process.exitCode = 1
     return
   }
   const scenes = scenesNamed(values.scene ?? [])
   if (!values.bundle) throw new Error("--bundle names the application the records are of")
-  const opened = openCandidate(values.bundle)
-  const { candidate, runtime } = opened
-  const engineManifestSha256 = sha256(readFileSync(join(values.bundle, ENGINE_DIRECTORY, RUNTIME_MANIFEST)))
-  const subject: Package = { ...subjectOf(candidate, runtime, madeFrom(candidate)), node: runtime.node, engineManifestSha256 }
+  const { opened, subject } = packageAt(values.bundle)
   const without = values.missing ? [] : missing().map((item) => `${keyOf(item)} has no scene`)
 
   if (values.check) {
@@ -132,7 +138,7 @@ async function main() {
   }
   if (!values.evidence) throw new Error("--evidence names the folder the records go to")
   const evidence = resolve(values.evidence)
-  const foreign = [...sourceProblems(candidate), ...(scenes.length > 0 ? [] : without)]
+  const foreign = [...sourceProblems(opened.candidate), ...(scenes.length > 0 ? [] : without)]
   if (foreign.length > 0) throw new Error(foreign.join("\n"))
 
   if (scenes.length > 0) {

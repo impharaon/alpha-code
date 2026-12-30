@@ -43,11 +43,11 @@ export function checkG12() {
   confirm("identity-checked", identities === 5)
   const report = permissionIssues({run:{problems:["exit 101"]},records:[{compatibility:"pass",correctness:"pass"}]})
   check(!report.valid && report.failed===0, "G12 invalid permission receipt accepted")
-  const parsed = outcomes("test a ... ignored, locked\ntest b ... ok\ntest c ... FAILED\ntest d ... ok")
+  const parsed = outcomes("running 4 tests\ntest a ... ignored, locked\ntest b ... ok\ntest c ... FAILED\ntest d ... ok")
   check(parsed.get("a")==="ignored" && parsed.get("b")==="ok" && parsed.get("c")==="FAILED","G12 result borrowed")
-  const ok = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+  const ok = "running 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
   check(checkSummary(ok,1,0) && !checkSummary(ok,1,101) && !checkSummary("",0,0)
-    && !checkSummary(ok.replace("0 ignored","1 ignored"),1,0), "G12 runner summary")
+    && !checkSummary(ok.replace("1 test","2 tests").replace("0 ignored","1 ignored"),1,0), "G12 runner summary")
   const root = mkdtempSync(join(tmpdir(), "g12-"))
   try {
     const initial = record(root,"control",row,target,run)

@@ -351,12 +351,15 @@ impl HostCore {
         Ok(())
     }
 
+    /// Asks what became of the messages without an answer whose chat has something new. A question the lane does not
+    /// take is asked at the next look: the chat may never have anything new again.
     pub(in crate::application) fn look_for_lost(&mut self) {
         let Some(prompts) = self.server.prompts().cloned() else { return };
         for id in self.conversation.session.take_lost() {
             let snapshot = self.conversation.snapshot();
-            if let Some(r) = snapshot.submissions.get(&id) {
-                self.submit(probe_job(Arc::clone(&prompts), (snapshot, r), None, false)).ok();
+            let Some(r) = snapshot.submissions.get(&id) else { continue };
+            if self.submit(probe_job(Arc::clone(&prompts), (snapshot, r), None, false)).is_err() {
+                self.conversation.session.is_still_lost(id);
             }
         }
     }
@@ -858,11 +861,11 @@ impl HostCore {
         &mut self,
         window: WindowId,
         message: &MessageId,
-        admission: codepuppy_contracts::session::PromptAdmission,
+        receipt: impl Into<PromptReceipt>,
     ) {
         let (_, done) = self.with_own::<ConversationScope, _>(|own, effects| {
             let sent_in = SendCtx(Some(window), None);
-            own.prompt_ended(sent_in, message, PromptReceipt::from(admission), Standing::Current, effects);
+            own.prompt_ended(sent_in, message, receipt.into(), Standing::Current, effects);
         });
         done.unwrap_or_else(|failed| unreachable!("{failed}"));
     }

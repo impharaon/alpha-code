@@ -157,8 +157,16 @@ impl DesktopHost {
         // the application none of it begins either.
         if core.may_begin().is_ok() {
             core.restore_after_frame();
-            // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
+            // What a lane refused earlier is offered again first.
             core.submit_due_fence();
+            core.look_for_lost();
+            core.stop_calls_of_gone_chats();
+            core.tell_again();
+            core.keep_guide_left();
+            core.offer_models_again();
+            core.follow_seen_account();
+            core.offer_ended_turns();
+            core.open_taken_folders();
             core.follow_tool_rules();
             core.follow_calls();
             core.follow_sites();

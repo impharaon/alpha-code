@@ -486,6 +486,10 @@ impl DesktopHost {
         core.restore_schedule().ok();
         let ended = core.kernel.lanes.automation.finish();
         core.absorb_jobs(ended);
+        if std::mem::take(&mut core.start.schedule_due) {
+            // The lane did not take it, and it may be all this process is there for.
+            core.open_automations_here();
+        }
         let scheduled = core.has_schedule();
         if scheduled {
             core.finish_jobs();
@@ -658,7 +662,8 @@ impl DesktopHost {
         // what ended last, and what the end of that work left unsent is written, too. So is what a write that was on its
         // way did not get onto the disk.
         core.kept_is_due();
-        if core.tell_when_to_wake() | core.tell_of_ended_runs() | core.store_kept() {
+        let is_late = core.tell_again() | core.keep_guide_left();
+        if is_late | core.tell_when_to_wake() | core.tell_of_ended_runs() | core.store_kept() {
             core.finish_lanes(deadline);
         }
         let unwiped = core.finish_epoch_wipe(deadline);

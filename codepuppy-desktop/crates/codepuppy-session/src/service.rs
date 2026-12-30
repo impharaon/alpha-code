@@ -474,6 +474,11 @@ impl SessionService {
         std::mem::take(&mut self.lost).into_iter().collect()
     }
 
+    /// Nobody took the question what became of `message`: it is to be looked for as before.
+    pub fn is_still_lost(&mut self, message: MessageId) {
+        self.lost.insert(message);
+    }
+
     pub fn apply(&mut self, command: Command) -> Result<&Snapshot, DomainError> {
         match command {
             Command::EditDraft { key, text } => self.edit_draft(key, |draft| draft.text = text),

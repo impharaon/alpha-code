@@ -100,6 +100,18 @@ pub(super) struct ModelsScope {
     registers: Option<WindowId>,
     custom_error: Option<HostError>,
     is_asked: bool,
+    refused: RefusedWork,
+}
+
+/// What no lane had a place for when it was due. It is offered again at every look until one takes it.
+#[derive(Default)]
+struct RefusedWork {
+    /// The window whose own models an engine is to register.
+    register: Option<WindowId>,
+    /// The offer of the platform as it was kept last is to be read.
+    kept_offer: Option<StoredCatalogTicket>,
+    /// The list of the providers to write down. Nobody fetches the same list again.
+    provider_list: Option<Vec<u8>>,
 }
 
 pub(super) struct ModelsStart {
@@ -357,6 +369,7 @@ impl ModelsScope {
             registers: None,
             custom_error: None,
             is_asked: false,
+            refused: RefusedWork::default(),
         }
     }
 
@@ -563,7 +576,7 @@ impl HostCore {
             self.restore_endpoints_now();
         }
         if let Some(bytes) = outcome.keep_byok_bytes {
-            self.keep_catalog_file(LayoutKey::ByokCatalog, bytes, true).ok();
+            self.keep_provider_list(bytes);
         }
         let persist =
             outcome.keep_platform_bytes.map_or(Ok(()), |b| self.keep_catalog_file(LayoutKey::LiveModels, b, false));
@@ -656,7 +669,7 @@ impl HostCore {
                     self.forget_loose_keys();
                 }
                 if let Some(cat) = catalog {
-                    self.queue(self.models.stored_catalog_job(self.data_clear.root(), cat)).ok();
+                    self.read_kept_offer(cat);
                 }
             }
             // This application alone writes the switches: they are taken from a look only while they are not known.
@@ -692,9 +705,10 @@ impl HostCore {
         );
         (self.models.custom_error, self.models.registers) = (None, None);
         self.models.keys = ByokKeyStatus::default();
+        self.models.refused = RefusedWork::default();
         let (ticket, cat) = (self.models.endpoints_restore_ticket(), self.models.stored_catalog_ticket());
         self.restore_endpoints(ticket, (Some(BTreeSet::new()), custom));
-        self.queue(self.models.stored_catalog_job(self.data_clear.root(), cat)).ok();
+        self.read_kept_offer(cat);
         self.apply_models_event(ModelsEvent::EngineRegistered { epoch, found: engine });
         self.apply_models_event(ModelsEvent::KeepProviderList { now });
         self.models_known();
@@ -1220,7 +1234,7 @@ impl HostCore {
             let started = engine.request_blocking(LeaseOwner::Application, demand).map(|held| engine.give_back(held));
             Box::new(move |_, _, _| started.err().map(|error| not_started(&error)))
         });
-        self.submit(register.asked_in(window)).ok();
+        self.models.refused.register = self.submit(register.asked_in(window)).is_err().then_some(window);
     }
 
     pub(super) fn toggle_custom(
@@ -1305,6 +1319,27 @@ impl HostCore {
             let now = self.kernel.clock.monotonic();
             self.apply_models_event(ModelsEvent::BeginProviderList { now });
         }
+    }
+
+    /// Offers the lanes again what they refused.
+    pub(super) fn offer_models_again(&mut self) {
+        let RefusedWork { register, kept_offer, provider_list } = std::mem::take(&mut self.models.refused);
+        provider_list.into_iter().for_each(|bytes| self.keep_provider_list(bytes));
+        kept_offer.into_iter().for_each(|ticket| self.read_kept_offer(ticket));
+        register.into_iter().for_each(|window| self.register_own_models(window));
+    }
+
+    /// Reads what the platform offered when that was kept last.
+    fn read_kept_offer(&mut self, ticket: StoredCatalogTicket) {
+        let read = self.queue(self.models.stored_catalog_job(self.data_clear.root(), ticket));
+        self.models.refused.kept_offer = read.is_err().then_some(ticket);
+    }
+
+    /// Writes the newest list of the providers down, for the engines and the next start. One that waited to be written is
+    /// older, and does not come after it.
+    fn keep_provider_list(&mut self, bytes: Vec<u8>) {
+        let kept = self.keep_catalog_file(LayoutKey::ByokCatalog, bytes.clone(), true);
+        self.models.refused.provider_list = kept.is_err().then_some(bytes);
     }
 
     fn keep_catalog_file(&mut self, key: LayoutKey, bytes: Vec<u8>, check_unchanged: bool) -> Result<(), HostError> {
@@ -3081,6 +3116,72 @@ mod tests {
         let catalog = host.core.borrow().models.service.catalog_facts().catalog.clone().unwrap();
         let ids: Vec<&str> = catalog.platform_models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["qwen4-max"]);
+    }
+
+    /// The lane has no place as the list of the providers is to be written down. The same list is not fetched again, so
+    /// it is written at the next look: the engines and the next start go by what is there.
+    #[test]
+    fn the_list_of_the_providers_is_written_down_once_its_lane_has_a_place() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
+        let path = root.0.join(codepuppy_storage::relative_path(LayoutKey::ByokCatalog));
+        let held = host.core.borrow_mut().fill_lane(LaneName::Host);
+        let newer = ModelsOutcome { keep_byok_bytes: Some(direct_catalog()), ..ModelsOutcome::default() };
+        host.core.borrow_mut().carry_models_outcome(newer).unwrap();
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Host);
+        assert_eq!(read(&path), None, "there was no place");
+        host.poll_background();
+        host.flush_background();
+        assert_eq!(read(&path), Some(direct_catalog()), "it is on the disk of no later start");
+    }
+
+    /// The lane has no place as what the platform offered last is to be read. It is read at the next look: without a
+    /// network nothing else says it.
+    #[test]
+    fn what_the_platform_offered_last_is_read_once_its_lane_has_a_place() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
+        write(&root.catalog_path(), &kept_bytes(&["glm-5.3"]));
+        let offered = || {
+            let facts = host.core.borrow().models.service.catalog_facts().catalog.clone().unwrap_or_default();
+            facts.platform_models.into_iter().map(|model| model.id.as_str().to_owned()).collect::<Vec<_>>()
+        };
+        let held = host.core.borrow_mut().fill_lane(LaneName::Host);
+        {
+            let mut core = host.core.borrow_mut();
+            let (ticket, kept) = (core.models.endpoints_restore_ticket(), core.models.stored_catalog_ticket());
+            let found = (switched_off(&core.models.app_state), core.models.endpoint_store.read_document());
+            core.models_effect(ModelsEffect::Restored((ticket, Some(kept)), found)).unwrap();
+        }
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Host);
+        assert!(offered().is_empty(), "there was no place");
+        host.poll_background();
+        host.flush_background();
+        assert_eq!(offered(), ["glm-5.3"]);
+    }
+
+    /// The lane has no place as an engine is to register what the user added. It does at the next look, and nobody saves
+    /// the same once more for that.
+    #[test]
+    fn own_models_are_registered_once_the_lane_of_the_engine_has_a_place() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
+        let window = host.open_window(Surface::Settings).window();
+        let held = host.core.borrow_mut().fill_lane(LaneName::Engine);
+        host.core.borrow_mut().register_own_models(window);
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Engine);
+        let before = engine.starts();
+        for look in ["the first", "the second"] {
+            host.poll_background();
+            host.flush_background();
+            assert_eq!((before, engine.starts()), (0, 1), "{look} look");
+        }
     }
 
     #[test]

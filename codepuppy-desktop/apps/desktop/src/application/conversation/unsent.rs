@@ -21,6 +21,7 @@ impl ConversationScope {
             pictures: codepuppy_preview::PictureShelf::default(),
             unsent: BTreeMap::new(),
             unsent_by_session: BTreeMap::new(),
+            stops: VecDeque::new(),
             became: Vec::new(),
         };
         if let Some(look) = scope.kept.look().filter(|_| !is_staged) {

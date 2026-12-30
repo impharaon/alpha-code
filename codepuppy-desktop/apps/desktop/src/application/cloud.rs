@@ -923,6 +923,10 @@ pub(super) struct CloudScope {
     admissions: AdmissionCache,
     /// When its tasks are looked after, and what of that is on its way.
     follower: TaskFollower,
+    /// The account was looked at, and no lane took what follows from that ([`HostCore::follow_account_cloud`]).
+    is_account_due: bool,
+    /// Turns ended, and no lane took them for the archive yet ([`HostCore::offer_ended_turns`]).
+    is_archive_due: bool,
 }
 
 /// What the cloud does for others, and for its own receipts.
@@ -980,6 +984,8 @@ impl CloudScope {
             answering,
             admissions: AdmissionCache::default(),
             follower: TaskFollower::default(),
+            is_account_due: false,
+            is_archive_due: false,
         }
     }
 
@@ -1036,7 +1042,8 @@ impl HostCore {
     pub(super) fn cloud_effect(&mut self, effect: CloudEffect) -> Result<(), HostError> {
         match effect {
             CloudEffect::FollowAccount => {
-                self.follow_account_cloud().ok();
+                self.cloud.is_account_due = true;
+                self.follow_seen_account();
                 // The account was looked at because something about it may have changed.
                 self.cloud.admissions.invalidate_all();
                 self.end_jobs_of_runs();
@@ -1135,9 +1142,7 @@ impl HostCore {
     /// chat archive, off the frame. No failure of that shows in the conversation; a turn the archive
     /// did not take is offered again when the next one ends.
     pub(super) fn archive_turns(&mut self, session: &SessionId) {
-        let epoch = self.account.epoch();
-        let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch);
-        let Some(desk) = desk.ok().filter(|desk| desk.line.archive_account().is_some()) else { return };
+        let Some(desk) = self.archive_desk() else { return };
         let snapshot = self.conversation.snapshot();
         let Some(timeline) = snapshot.timeline(session) else { return };
         let completed_at = self.cloud.host.clock.now_utc();
@@ -1159,10 +1164,33 @@ impl HostCore {
         }
         drop(held);
         if ended {
-            let cloud = Arc::clone(&self.cloud.host);
-            // A lane that is full leaves the turns to the next one that ends.
-            self.submit_cloud::<CloudScope, _>(None, desk, move |desk| desk.archive_due(&cloud), |_, _, ()| None).ok();
+            self.offer_turns(desk);
         }
+    }
+
+    /// Offers the turns that ended again, which no lane took. They are of whoever is signed in: those of an account that
+    /// has gone went with it.
+    pub(super) fn offer_ended_turns(&mut self) {
+        if std::mem::take(&mut self.cloud.is_archive_due)
+            && let Some(desk) = self.archive_desk()
+        {
+            self.offer_turns(desk);
+        }
+    }
+
+    /// Has `desk` offer the turns that ended to the archive. What the lane does not take is due at the next look: no other
+    /// turn may ever end after the last one of a chat.
+    fn offer_turns(&mut self, desk: CloudDesk) {
+        let cloud = Arc::clone(&self.cloud.host);
+        let offer = move |desk: &CloudDesk| desk.archive_due(&cloud);
+        let offered = self.submit_cloud::<CloudScope, _>(None, desk, offer, |_, _, ()| None);
+        self.cloud.is_archive_due = offered.is_err();
+    }
+
+    /// The desk of whoever is signed in now, when the archive keeps their turns.
+    fn archive_desk(&self) -> Option<CloudDesk> {
+        let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), self.account.epoch());
+        desk.ok().filter(|desk| desk.line.archive_account().is_some())
     }
 
     /// Starts the transcript `key` of the file at `url`, off the frame. The cloud takes videos, from
@@ -1335,6 +1363,15 @@ impl HostCore {
         self.kernel.redraw();
         let epoch = self.account.epoch();
         self.cloud.host.held().consents.grant(epoch, digest);
+    }
+
+    /// Follows the account that was looked at. What the lane does not take is followed at the next look: until then no
+    /// word is barred, and what is said in the chats is in no archive.
+    pub(super) fn follow_seen_account(&mut self) {
+        if self.cloud.is_account_due {
+            let followed = self.follow_account_cloud();
+            self.cloud.is_account_due = matches!(followed, Err(HostError::Busy(_)));
+        }
     }
 
     /// Follows the account's unfinished runs and reads its moderation keywords.
@@ -2493,6 +2530,44 @@ pub(super) mod tests {
         assert_eq!(links, ["codepuppy://extensions"]);
     }
 
+    /// The lane that shows notices has no place as something ends. The user hears of it at the next look, and once. Of a
+    /// question that nobody waits for by then they hear nothing.
+    #[test]
+    fn what_the_user_is_to_hear_of_waits_for_a_place_in_its_lane() {
+        use codepuppy_platform::system::notifications::{Notice, NotificationPage, NotificationTarget};
+        use feature_settings::AlertKind;
+
+        use crate::application::system::alerts::Alert;
+
+        let cloud = Cloud::start(|_| (404, Vec::new()));
+        let (host, _engine) = application("told-late", connected(&cloud));
+        let center = Center::with(NotificationPermission::Allowed);
+        host.notify_by(center.notices());
+        let tells = |id: &str, kind| {
+            let notice = Notice {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                body: String::new(),
+                group: None,
+                sound: false,
+                target: NotificationTarget::Page(NotificationPage::Settings),
+            };
+            host.tell(Alert { kind, notice, is_always_shown: true });
+        };
+        let held = host.core.borrow_mut().fill_lane(LaneName::Host);
+        tells("done", AlertKind::Agent);
+        tells("per_1", AlertKind::Permissions);
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Host);
+        assert_eq!(center.shown(), [], "there was no place");
+        for look in ["the first", "the second"] {
+            host.poll_background();
+            host.flush_background();
+            let told: Vec<_> = center.shown().into_iter().map(|notice| notice.id).collect();
+            assert_eq!(told, ["done"], "{look} look");
+        }
+    }
+
     /// The files of a job may come much later than its end, also after a restart; the user heard of the end when it was.
     #[test]
     fn a_job_that_ended_in_an_earlier_run_of_the_application_is_not_told_of_again() {
@@ -3369,6 +3444,23 @@ pub(super) mod tests {
         assert_eq!(sent(), ["前一个合成词后", "别的话"]);
     }
 
+    /// The lane has no place as the account was looked at. Its words are read at the next look, also when nobody looks at
+    /// the account again.
+    #[test]
+    fn the_words_of_an_account_are_read_once_the_lane_has_a_place() {
+        let cloud = Cloud::start(|line| if line == KEYWORDS { (200, keyword_list()) } else { (404, Vec::new()) });
+        let (host, _engine) = application("followed-late", connected(&cloud));
+        let passes = || host.core.borrow().text_passes("前一个合成词后");
+        let held = host.core.borrow_mut().fill_lane(LaneName::Cloud);
+        host.core.borrow_mut().cloud_effect(CloudEffect::FollowAccount).unwrap();
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Cloud);
+        assert!(passes(), "there was no place");
+        host.poll_background();
+        host.flush_background();
+        assert!(!passes(), "its words were never read");
+    }
+
     /// The engine reports one event of `session`.
     fn report(host: &DesktopHost, session: &SessionId, seq: u64, event: TimelineEvent) {
         let event = LiveEvent { generation: GENERATION, seq: EventSeq::new(seq), event };
@@ -3507,6 +3599,36 @@ pub(super) mod tests {
         let kept: Vec<_> = cloud.bodies(TURNS).iter().map(|body| turn_of(body)["messages"][0].clone()).collect();
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!((&kept[0]["text"], &kept[0]["model_id"]), (&"look".into(), &"fable".into()));
+    }
+
+    /// The lane has no place as the last turn of a chat ends. It goes to the archive at the next look, and once: no other
+    /// turn may ever end after it.
+    #[test]
+    fn the_last_turn_of_a_chat_is_archived_once_the_lane_has_a_place() {
+        let cloud = Cloud::start(|line| match line {
+            KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
+            _ => (200, b"{}".to_vec()),
+        });
+        let clock = clock();
+        let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
+        let (host, engine) = application("archived-late", connected);
+        let window = host.open_window(Surface::Conversation).window();
+        host.core.borrow_mut().follow_account_cloud().unwrap();
+        host.flush_background();
+        clock.advance_millis(1_000);
+        send(&host, window, "look").unwrap();
+        let prompt = engine.0.lock().unwrap()[0].clone();
+        // What it has done takes its places until somebody takes it back, which nobody does before the turn has ended.
+        drop(host.core.borrow_mut().fill_lane(LaneName::Cloud));
+        said(&host, &prompt, "msg_z1", 1, &[]);
+        assert_eq!(cloud.bodies(TURNS), Vec::<String>::new(), "there was no place");
+        for look in ["the first", "the second"] {
+            host.poll_background();
+            host.flush_background();
+            let kept: Vec<_> =
+                cloud.bodies(TURNS).iter().map(|body| turn_of(body)["messages"][0]["text"].clone()).collect();
+            assert_eq!(kept, ["look"], "{look} look");
+        }
     }
 
     #[test]

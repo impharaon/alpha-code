@@ -297,16 +297,20 @@ fn names(folder: &Path) -> Vec<String> {
     entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
 }
 
-#[test]
-fn the_office_program_is_tried_out_by_the_engine_before_anybody_hears_of_it() {
+/// What the office program comes on.
+fn office_image() -> Vec<u8> {
     let made = Bench::new(b"");
     write(&made.root.join("image/LibreOffice.app/Contents/MacOS/soffice"), "office");
     let image = made.root.join("office.dmg");
     let create = ["create", "-quiet", "-fs", "HFS+", "-volname", "cp-documents-test", "-srcfolder"];
     let hdiutil = Command::new("/usr/bin/hdiutil").args(create).arg(made.root.join("image")).arg(&image).status();
     assert!(hdiutil.unwrap().success());
-    let bench = Bench::new(&fs::read(&image).unwrap());
+    fs::read(&image).unwrap()
+}
 
+#[test]
+fn the_office_program_is_tried_out_by_the_engine_before_anybody_hears_of_it() {
+    let bench = Bench::new(&office_image());
     let engine = bench.engine(7);
     let environment = engine.environment(bench.caller()).unwrap();
     assert!(matches!(environment.render_state, DocumentRuntimeState::Preparing { .. }), "{environment:?}");
@@ -383,6 +387,32 @@ fn a_folder_that_closes_leaves_the_trial_to_another() {
         refused,
         DocumentAnswer::Failed(String::from("document Python environment requires a live Location registration"))
     );
+}
+
+/// The only folder that needs the program closes while it is tried out, and the engine lives on. Nothing waits for another
+/// folder then: what was unpacked goes, and the next that asks has it brought anew.
+#[test]
+fn an_office_program_that_nobody_needs_any_more_is_put_away() {
+    let bench = Bench::new(&office_image());
+    let engine = bench.engine(7);
+    let project = bench.place("project");
+    engine.environment(bench.caller()).unwrap();
+    assert_eq!([engine.hears_state(), engine.hears_state()], [EXTRACT, VERIFY]);
+    let trial = engine.is_to_try();
+    let left = [&trial.runtime_root, &trial.job_root].map(PathBuf::from);
+    assert!(left.iter().all(|folder| folder.is_dir()));
+    engine.closes(&project, "first");
+    assert_eq!(engine.hears(), DocumentNotice::VerifyCancelled(trial.reference.clone()));
+    engine.failed(&trial);
+    until("it waits for a folder that nobody opens", || !engine.documents.now().is_brought);
+    assert!(!left.iter().any(|folder| folder.exists()));
+    // Nor does a chat that asks as its folder is gone have anything wait.
+    assert!(engine.environment(bench.caller()).is_err());
+    until("it waits for a folder that is gone", || !engine.documents.now().is_brought);
+
+    engine.opens(&project, "second");
+    engine.environment(bench.caller()).unwrap();
+    engine.has_it_work(&bench.data("document-runtime").join(PIN));
 }
 
 #[test]

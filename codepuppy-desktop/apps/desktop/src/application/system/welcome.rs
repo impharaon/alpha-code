@@ -42,8 +42,17 @@ impl HostCore {
 
     /// The user leaves the guide, in all windows at once.
     fn leave_guide(&mut self) {
-        if !self.system.welcome.leave() {
-            return;
+        if self.system.welcome.leave() {
+            self.keep_guide_left();
+            self.kernel.redraw();
+        }
+    }
+
+    /// Keeps that the user left the guide. As long as no lane takes that it is due at the next look, or the guide would
+    /// be there again at the next start. Returns whether it was due.
+    pub(in crate::application) fn keep_guide_left(&mut self) -> bool {
+        if !self.system.welcome.is_left() {
+            return false;
         }
         let store = self.system.news.app_state().clone();
         let keep = move || -> Settle<SystemScope> {
@@ -51,8 +60,10 @@ impl HostCore {
             store.update_or_defer(AppStateCommand::CompleteOnboarding).ok();
             nothing()
         };
-        self.submit(Job::on(LaneName::Host, keep).within(&[]).lost_untold()).ok();
-        self.kernel.redraw();
+        if self.submit(Job::on(LaneName::Host, keep).within(&[]).lost_untold()).is_ok() {
+            self.system.welcome.kept();
+        }
+        true
     }
 }
 
@@ -82,5 +93,35 @@ impl DesktopHost {
             }
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+
+    use super::*;
+
+    /// The lane has no place as the user leaves the guide. That is kept at the next look, or the guide would be there
+    /// again at the next start.
+    #[test]
+    fn a_guide_that_was_left_is_kept_as_left_once_the_lane_has_a_place() {
+        let name = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let root = DataRoot::new(std::env::temp_dir().join(format!("cp-guide-left-{}", name.as_str()))).unwrap();
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, None).unwrap();
+        let store = host.core.borrow().system.news.app_state().clone();
+        let was_left = || store.read().is_ok_and(|document| document.state().onboarding_completed);
+        host.core.borrow_mut().system.welcome = Welcome::Due;
+        let held = host.core.borrow_mut().fill_lane(LaneName::Host);
+        host.core.borrow_mut().leave_guide();
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Host);
+        assert!(!was_left(), "there was no place");
+        host.poll_background();
+        host.core.borrow_mut().empty_lane(LaneName::Host);
+        assert!(was_left(), "the next start would lead the user again");
     }
 }

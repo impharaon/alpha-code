@@ -216,6 +216,10 @@ mod tests {
         let count = |what: &str| heard_all.lines().filter(|line| line.contains(what)).count();
         assert_eq!((count("notifications/initialized"), count("notifications/cancelled")), (1, 2), "{heard_all}");
         assert_eq!(count(r#""id":"back""#), 1, "{heard_all}");
+        // Its output is closed before anybody can learn that it has ended.
+        while lock(&server.child).try_leader_status().unwrap().is_none() {
+            thread::yield_now();
+        }
         assert!(matches!(server.stop(SOON), StopOutcome::AlreadyExited(_)));
         let nowhere = RpcChild::start(&ProcessSpec::new("/nonexistent/server", "/"), "a test", SOON);
         assert_eq!(nowhere.err(), Some(RpcFailure::NotStarted(io::ErrorKind::NotFound)));

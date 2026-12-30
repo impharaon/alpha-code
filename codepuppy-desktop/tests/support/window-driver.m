@@ -610,9 +610,13 @@ static id perform(NSDictionary *ask) {
     return @[ @(at.x), @(CGDisplayBounds(CGMainDisplayID()).size.height - at.y) ];
   }
   if ([what isEqual:@"leave"]) {
-    // The keyboard goes back to the program that had it.
-    [NSApp deactivate];
-    return @YES;
+    // The keyboard goes back to the program that had it. This one stays in front when it only lets go of it.
+    NSRunningApplication *to = [NSRunningApplication runningApplicationWithProcessIdentifier:[ask[@"to"] intValue]];
+    if (@available(macOS 14.0, *)) {
+      [NSApp yieldActivationToApplication:to];
+      return @([to activateFromApplication:NSRunningApplication.currentApplication options:0]);
+    }
+    return @([to activateWithOptions:0]);
   }
   if ([what isEqual:@"click notice"]) return click_notice(ask[@"id"]);
   if ([what isEqual:@"menu"]) {

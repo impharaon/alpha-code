@@ -16,7 +16,7 @@
 //
 // It writes a line for each check, `ok`, `red` or `not run` and why, the pictures and what the programs said. It ends with 0 only when every
 // check ran on the screen and passed, with 1 when one is red and with 2 when one did not run.
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -420,8 +420,8 @@ async function main() {
     console.log(`${text}, in ${seconds} s${values.unseen ? ", on no screen: this counts for nothing" : ""}: ${file}`)
     return code
   } finally {
-    // The system is not to know an application that is gone.
-    for (const app of new Bun.Glob("**/*.app").scanSync({ cwd: folder, onlyFiles: false })) execFileSync(REGISTER, ["-u", join(folder, app)], { stdio: "ignore" })
+    // The system is not to know an application that is gone. It has nothing to forget about one it never heard of, and says so with an error.
+    for (const app of new Bun.Glob("**/*.app").scanSync({ cwd: folder, onlyFiles: false })) spawnSync(REGISTER, ["-u", join(folder, app)], { stdio: "ignore" })
     rmSync(folder, { recursive: true, force: true })
   }
 }

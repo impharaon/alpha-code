@@ -273,7 +273,7 @@ mod tests {
         fn connector(&self) -> Option<(ListedConnector, Option<String>)> {
             self.a_second_passes();
             let now = self.is.borrow_mut().next()?;
-            Some((now, Some(String::from("[codepuppy:needs_auth] sign in"))))
+            Some((now, Some(String::from("[codepuppy:auth] sign in"))))
         }
 
         fn now(&self) -> MonotonicInstant {

@@ -14,7 +14,7 @@ import { readPriorEnforcedMethods } from "./g5-methods"
 import { HOST_SOURCES } from "./g5-host.cases"
 import { checkG5, checkManifests, checkPolicy, readWorkspaceSources } from "./rules"
 // G11 reads this checkout and asks scripts/adr.py, T08 replays the engine's reader over a folder, a candidate is unpacked and started,
-// and a program that is no Node is asked which one it is.
+// a program that is no Node is asked which one it is, and a small package goes through the steps of a release.
 import "./g11-checkout.cases"
 import "./t08-reader.cases"
 import "../native-package/detached.cases"
@@ -24,6 +24,7 @@ import "../native-package/notices.cases"
 import "../native-package/place.cases"
 import "../native-package/verify-on-screen.cases"
 import "../native-package/verify-upgrade.cases"
+import "../native-release/release.cases"
 import "../native-sdk-probe/live/packaged.cases"
 
 const repoRoot = join(import.meta.dir, "../..")

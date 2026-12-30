@@ -337,45 +337,68 @@ Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/offi
 
 ## 6. 原生客户端（0.4.0 起）：签名、公证、磁盘映像和更新源
 
-> 2026-12-30 按源码 `a6aa49aaa0` 和候选包 p21f 读出。原生包没有做过正式签名、公证和装订。§1 的 `release:prep`、`release:cut`、`release:verify` 都指向 `packages/ui-mac/scripts/`（`package.json:32-34`），只打旧客户端的包。
+> 2026-12-30 按源码 `5df2616ce8` 和候选包 p22f 读出。原生包没有做过正式签名、公证和装订。§1 的 `release:prep`、`release:cut`、`release:verify` 都指向 `packages/ui-mac/scripts/`（`package.json:32-34`），只打旧客户端的包。
 > 真机检查见 [原生客户端真机与外部服务验证手册](native-device-verification.md)。能不能替换 0.3.10 见 [T26 替换条件](../verification/2026-12-22-c6-t24-t25-t26-readiness/README.md#t26替换条件)。
 
-候选包 p21f 在本机 `~/.cache/cp-native-u30/package/candidates/p21f/native267/`，源提交 `4df7951319`，指纹 `431a74f45d82…`（`candidate.json`）。它之后产品代码又有改动，正式签名也会改变指纹，所以发布用的包要重新构建、重新验收。
+候选包 p22f 在本机 `~/.cache/cp-native-u30/package/candidates/p22f/native267/`，源提交 `8a0480a3b5`，指纹 `a9b4cb028beb…`（`candidate.json`）。正式签名会改变指纹，所以签过名的包要重新验收（§6.1）。
 
-### 6.1 每一步今天由什么做
+### 6.1 签名、公证、打包、核对、上传：一步一条命令
 
-脚本都在 `scripts/native-package/`，原生端源码省略开头的 `codepuppy-desktop/`，另有说明的除外。
+脚本在 `scripts/native-release/`，2026-12-30 写成。五步都没有用真证书和真钥匙跑过，也没有问过苹果和 GitHub。用真证书、真钥匙和 `--go` 之前，要有负责人的同意（§6.4）。演练不用。
 
-| 步骤 | 今天由什么做 | 做到哪里 | 还没有脚本的部分 |
+先构建候选包（`scripts/native-package/build-candidate.ts`，只能在 Apple 芯片的 Mac 上跑）。发布用的要带 `CODEPUPPY_SIGN=1` 构建，否则应用里复制出来的版本信息写「本机构建」（:151、:158），签名改不了这一点。`candidate.json` 不记这一项，p22f 当时带没带没有查到，先在应用里复制一次版本信息看。
+
+```sh
+R=~/codepuppy-release/0.4.0   # 五步共用一个文件夹，放在仓库外面
+
+# 1 签名。先复制一份候选包，原来的不动
+CODEPUPPY_SIGN_IDENTITY="Developer ID Application: <名字> (RQX6X6A635)" \
+  bun scripts/native-release/sign.ts --candidate <候选包的 native267 文件夹> --release "$R"
+
+# 2 公证、装订，同时做 DMG。三个变量和旧端同名，source ~/.codepuppy-signing/signing.env 就有
+APPLE_API_KEY=<.p8 文件> APPLE_API_KEY_ID=<编号> APPLE_API_ISSUER=<编号> \
+  bun scripts/native-release/notarize.ts --release "$R"
+
+# 3 打包：ZIP、latest-mac.yml、发布清单和它的签名
+CODEPUPPY_RELEASE_MANIFEST_KEY=<钥匙文件> bun scripts/native-release/pack.ts --release "$R"
+
+# 4 像用户那样取出来核对
+bun scripts/native-release/verify.ts --release "$R"
+
+# 5 不带 --go 只列出要传什么、还缺什么；带上才上传，而且只传成草稿
+bun scripts/native-release/publish.ts --release "$R"
+bun scripts/native-release/publish.ts --release "$R" --go
+```
+
+| 步骤 | 做什么 | 留下什么 | 什么时候停 |
 |---|---|---|---|
-| 构建应用、DMG、ZIP | `build-candidate.ts`，只能在 Apple 芯片的 Mac 上跑（:224） | DMG 由 `hdiutil` 做（:295），ZIP 由 `ditto` 做（:191） | 映像里只有应用，没有「应用程序」快捷方式；映像没有签名 |
-| 给内层程序签名 | `services.ts:61-75` `signPrograms` | 全部是临时签名（`--sign -`，:69）；只有 Node 和电脑操作驱动带硬化运行时和权限文件（:52-54） | 用正式证书；其余程序的硬化运行时；时间戳 |
-| 签完重写摘要清单 | `services.ts:71-73` | 三份清单各写一次 | 换证书重签后要再写一次，没有单独入口 |
-| 给包管理器助手签名 | `packages/ext/scripts/build-package-manager-helper.ts:15,21-26` | 临时签名，带 `runtime,restrict,kill`；`services.ts:67` 跳过它 | 函数能收证书名，原生打包没有传 |
-| 给应用签名 | `build-candidate.ts:273-274` | 临时签名，没有硬化运行时、权限文件和时间戳 | 整步；原生应用自己没有权限文件 |
-| 公证、装订 | 没有。`build-candidate.ts:211-217` 只读结果 | 三项都是 `false`（`candidate.json` 的 `macSigning`） | 整步，应用和 DMG 都要；旧端由 electron-builder 做（`packages/ui-mac/electron-builder.config.ts:193`） |
-| 发布清单 | `build-candidate.ts:297` → `release.ts:102` | 用只活一次的测试钥匙签，`testKey: true`（:334） | 用正式钥匙签原生清单 |
-| 0.3.10 的更新源 `latest-mac.yml` | `release.ts:49,112-115` | 和 DMG、ZIP 一起生成，并按 0.3.10 核对 | 装订后 ZIP 和它都要重做 |
-| 上传 GitHub 发布、发布后核对 | 没有 | — | 整步；旧端的做法见 §1 ④、⑤ |
+| `sign` | 从里到外给每个程序签名（§6.2），重写三份摘要清单、`runtime-manifest.json` 和 SBOM，最后签应用，再逐个核对 | `signed/`，仍是一个候选包 | 候选包被改过，构建时有未提交的改动，或有程序签得不对（列出名字） |
+| `notarize` | 应用送苹果并装订；做 DMG（应用和「应用程序」快捷方式），签名，送苹果并装订 | `notarized/`；记录里有每次提交的编号和结果 | 苹果拒绝，附它的日志。60 分钟没有结果，或苹果说没有这次提交，就重交，最多两次 |
+| `pack` | 压 ZIP，写更新源、SBOM、清单和签名 | `packed/`，就是要上传的六个文件 | 钥匙不是客户端信任的，或应用没有公证、装订 |
+| `verify` | 先核对清单签名和每个文件，再解开 ZIP、只读打开 DMG，逐个文件比对应用，核对版本、构建号、提交、签名和公证票 | 只有记录 | 有一处不同 |
+| `publish --go` | 建草稿，上传，全部下载回来比对摘要，打印公开用的命令和发布后的核对命令。它自己不会公开 | 只有记录 | 是演练包，同名发布已经公开，或读回来的文件不同 |
 
-规则会拦住没签好的包：`beta`、`prod` 用正式钥匙签清单时，必须已签名、团队是 `RQX6X6A635`、已公证、已装订（`release-manifest.ts:414-424`）。
+- 每步在 `$R` 里写一份 `<步骤>.json`：输入和输出的摘要、提交、证书名、结果、时间。前一步没有记录、失败了、是另一个包的，或文件被改过，下一步都不开始。每一步都能重做，重做后它后面的几步也要重做。
+- 签名改变每个程序和应用指纹，硬化运行时还会限制程序能做的事。所以第 1 步之后先用 `scripts/native-package/verify-*.ts` 重新验收 `signed/`，再送苹果。`--evidence` 要指到 `signed/` 外面，否则下一步会当成包被改过。
+- 演练：第 1 步用 `CODEPUPPY_SIGN_IDENTITY=-`，后面四步照旧，什么钥匙都不用。它做临时签名，不问苹果，清单用只活一次的钥匙，`--go` 会被拒绝。演练出来的应用不要启动：没有团队签名时，硬化运行时会拒绝它自己的库（推断，没有试）。
+- 装订后的应用还不能用 `verify-*.ts` 验。装订多出一个文件 `Contents/CodeResources`，`scripts/native-package/candidate.ts:142` 的 `PLACES` 没有它的位置，会当成多余的文件拒绝。改这一行会让现有候选包的证据失效，所以没有改。
 
 ### 6.2 包里每个程序现在的签名
 
-`codesign -dv` 逐个读 p21f，共 71 个 Mach-O 文件，全部是临时签名。下面的路径省略 `Contents/Resources/runtimes/engine/`。
+`codesign -dv` 逐个读 p22f，共 71 个 Mach-O 文件，全部是临时签名。下面的路径省略 `Contents/Resources/runtimes/engine/`。最后一列是 `sign` 给的（`scripts/native-release/signatures.ts`），每个文件都另有硬化运行时和时间戳。
 
-| 程序 | 硬化运行时 | 权限 |
-|---|---|---|
-| `Contents/MacOS/Code Puppy` | 没有 | 没有。`Info.plist` 的用途说明只有辅助功能和控制其他应用两条（`build-candidate.ts:126-127`）；应用里的网页拿不到摄像头和麦克风（`crates/codepuppy-platform/src/web_surface/webkit.rs:1482`） |
-| `node/bin/node` | 有 | `packages/ext/resources/connector-node-entitlements.plist`：allow-jit、allow-unsigned-executable-memory、disable-library-validation |
-| `cua-driver/cua-driver` | 有 | `packages/ext/resources/cua-driver-entitlements.plist`：automation.apple-events |
-| `codepuppy-fence/codepuppy-package-manager` | 有，另有 restrict 和 kill | 没有 |
-| `ripgrep/rg`、`assets/ripgrep/rg`、`connector-launchers/uv/{uv,uvx}`、`assets/opencode-pty/opencode-pty`、`assets/@lydell/…/spawn-helper`、`office-runtime/bin/python3.11`、`video-mcp/helpers/vision` | 没有 | 没有 |
-| 59 个动态库和模块：office-runtime 49、assets 5、video-mcp 4、codepuppy-fence 1 | — | — |
+| 程序 | 现在的硬化运行时 | 现在的权限 | 正式签名时的权限 |
+|---|---|---|---|
+| `Contents/MacOS/Code Puppy` | 没有 | 没有。`Info.plist` 的用途说明只有辅助功能和控制其他应用两条（`build-candidate.ts:126-127`）；应用里的网页拿不到摄像头和麦克风（`crates/codepuppy-platform/src/web_surface/webkit.rs:1482`） | automation.apple-events（`scripts/native-release/app-entitlements.plist`）：`Info.plist` 写了控制其他应用的用途。硬化以后没有这一项，系统不弹授权框，直接拒绝（按苹果的规则推断，没有实测） |
+| `node/bin/node` | 有 | `packages/ext/resources/connector-node-entitlements.plist`：allow-jit、allow-unsigned-executable-memory、disable-library-validation | 同左，同一份文件 |
+| `cua-driver/cua-driver` | 有 | `packages/ext/resources/cua-driver-entitlements.plist`：automation.apple-events | 同左，同一份文件 |
+| `codepuppy-fence/codepuppy-package-manager` | 有，另有 restrict 和 kill | 没有 | 没有；restrict 和 kill 照旧 |
+| `ripgrep/rg`、`assets/ripgrep/rg`、`connector-launchers/uv/{uv,uvx}`、`assets/opencode-pty/opencode-pty`、`assets/@lydell/…/spawn-helper`、`office-runtime/bin/python3.11`、`video-mcp/helpers/vision` | 没有 | 没有 | 没有 |
+| 59 个动态库和模块：office-runtime 49、assets 5、video-mcp 4、codepuppy-fence 1 | — | — | 没有 |
 
-- 公证要求每个程序都有硬化运行时（旧端的打包配置也这样写，`packages/ui-mac/electron-builder.config.ts:152`）。加上以后，Python、终端助手和 `uv` 还能不能加载自己的库，没有试过。
-- 应用有了团队签名，包管理器助手必须是同一个团队，否则围栏外的包管理器命令会被拒绝（`crates/codepuppy-platform/src/package_managers/claims.rs:282-287,438`）。这是从代码读出的，没有实测。
-- 顺序是从里到外：内层程序和库 → 重写摘要清单 → 应用 → 公证 → 装订 → 重打 DMG 和 ZIP → 发布清单。
+- 公证要求每个程序都有硬化运行时（旧端的打包配置也这样写，`packages/ui-mac/electron-builder.config.ts:152`）。加上以后，Python、终端助手和 `uv` 还能不能加载自己的库，没有试过。0.3.10 给随包程序 allow-jit 和 allow-unsigned-executable-memory（`packages/ui-mac/resources/entitlements.plist:10-12`），这里没有给，因为没有看到谁需要。先试 `rg -P` 和 Python 的 ctypes 回调；真的需要，再只给那一个程序加。
+- 应用有了团队签名，包管理器助手必须是同一个团队，否则围栏外的包管理器命令会被拒绝（`crates/codepuppy-platform/src/package_managers/claims.rs:282-287,438`）。`sign` 用同一个证书签它并核对。这是从代码读出的，没有实测。
+- 顺序是从里到外：内层程序和库 → 重写摘要清单 → 应用 → 应用公证、装订 → DMG 签名、公证、装订 → ZIP → 发布清单。
 
 ### 6.3 更新源和钥匙
 
@@ -395,4 +418,4 @@ Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/offi
 | Developer ID 证书 | 有。`security find-identity -v -p codesigning` 列出团队 `RQX6X6A635` 的 Developer ID Application | 同意用它签原生包 |
 | 公证用的 App Store Connect 钥匙 | 有，在 `~/.codepuppy-signing/` | 同意把包交给苹果公证 |
 | 发布清单的正式钥匙 | 有，`~/.codepuppy-signing/release-manifest-ed25519.pem` | 同意用它签 0.4.0 的清单 |
-| 公开发布 0.4.0 | 没有授权。升级计划写明生产发版、切流、退役旧客户端都未授权（规格仓 `docs/specs/codepuppy-native-upgrade/plan.md:19,21`，`f695c47`） | 明确的发布授权，和 §6.1 里没有脚本的几步 |
+| 公开发布 0.4.0 | 没有授权。升级计划写明生产发版、切流、退役旧客户端都未授权（规格仓 `docs/specs/codepuppy-native-upgrade/plan.md:19,21`，`f695c47`） | 明确的发布授权 |

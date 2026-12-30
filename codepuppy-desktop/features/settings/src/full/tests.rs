@@ -1059,8 +1059,24 @@ fn the_page_of_the_runtimes_says_which_build_this_is_and_looks_for_a_newer_one()
     assert_eq!(intent_action(&props, copy.press.unwrap()), Some(FeatureAction::CopyVersion));
     props.version.is_copied = true;
     assert_eq!(button(&props, "settings/version-copy").label, Message::AccountMenuCopied.into());
-    props.has_wsl = true;
-    assert!(view(&props).find("settings/wsl").is_none(), "nothing is known of one that is there");
+}
+
+/// Whoever has the Linux subsystem reads that no project runs in it yet, and nobody that it is for Windows only.
+#[test]
+fn windows_reads_that_no_project_runs_in_its_linux_subsystem_yet() {
+    let mut props = props(SettingsSectionTab::Runtimes);
+    for (has_wsl, state, line) in
+        [(false, "不适用", "只在 Windows 上可用"), (true, "暂不支持", "在 Windows 的 Linux 子系统里运行项目")]
+    {
+        props.has_wsl = has_wsl;
+        let page = view(&props);
+        page.validate().unwrap();
+        let drawn: Vec<String> =
+            runtime(page, Locale::ZhCn).elements().into_iter().filter_map(|info| info.text).collect();
+        for words in ["WSL", state, line] {
+            assert!(drawn.iter().any(|text| text == words), "{words} in {drawn:?}");
+        }
+    }
 }
 
 /// The rows of the parts (`RuntimeCard`): in each state the word, the line under it and what the user can do.

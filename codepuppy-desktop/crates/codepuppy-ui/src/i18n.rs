@@ -743,7 +743,12 @@ messages! {
     }
     SettingsWsl = "settings.runtimes.wsl" { zh: "WSL", en: "WSL" }
     SettingsWslOnlyThere = "settings.runtimes.wsl.only-there" { zh: "只在 Windows 上可用", en: "Only on Windows" }
+    SettingsWslPurpose = "settings.runtimes.wsl.purpose" {
+        zh: "在 Windows 的 Linux 子系统里运行项目",
+        en: "Run projects in the Linux subsystem of Windows"
+    }
     SettingsRuntimeUnsupported = "settings.runtimes.unsupported" { zh: "不适用", en: "Not applicable" }
+    SettingsRuntimeNotYet = "settings.runtimes.not-yet" { zh: "暂不支持", en: "Not supported yet" }
     ActivityTitle = "activity.title" { zh: "后台活动", en: "Background activity" }
     ActivityGoesOn = "activity.goes-on" { zh: "{} 项进行中", en: "{} in progress" }
     ActivityEnded = "activity.ended" { zh: "最近完成", en: "Recently finished" }

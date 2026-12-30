@@ -189,13 +189,18 @@ fn component(view: &ComponentView, say: &I18nCatalog) -> SettingRow {
     row.control(install.into_iter().chain(stop).collect())
 }
 
-/// The Linux subsystem of Windows, on a system that has none.
-fn wsl() -> SettingRow {
-    let state = StatusMark::new("settings/wsl-state", Status::Idle).label(Message::SettingsRuntimeUnsupported).pill();
+/// The Linux subsystem of Windows. No system has one but Windows, and there no project is run in it yet.
+fn wsl(is_windows: bool) -> SettingRow {
+    let (state, line) = if is_windows {
+        (Message::SettingsRuntimeNotYet, Message::SettingsWslPurpose)
+    } else {
+        (Message::SettingsRuntimeUnsupported, Message::SettingsWslOnlyThere)
+    };
+    let state = StatusMark::new("settings/wsl-state", Status::Idle).label(state).pill();
     SettingRow::new("settings/wsl", Message::SettingsWsl)
         .lead(nodes![Glyph::new("settings/wsl-mark", IconName::Server).framed(LogoSize::Small).quiet()])
         .badge(nodes![state])
-        .description(Message::SettingsWslOnlyThere)
+        .description(line)
 }
 
 /// The rows, once it is known what of all of them is here.
@@ -206,7 +211,7 @@ fn components(props: &ViewProps) -> SettingGroup {
     };
     let say = I18nCatalog::new(props.language);
     let rows = views.iter().map(|view| Node::from(component(view, &say)));
-    group.children(rows.chain((!props.has_wsl).then(|| wsl().into())).collect())
+    group.children(rows.chain([wsl(props.has_wsl).into()]).collect())
 }
 
 fn version(version: &VersionView) -> SettingGroup {

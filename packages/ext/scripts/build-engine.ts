@@ -15,6 +15,7 @@
 // 原生资源(node-pty、parcel watcher、fff、photon wasm …)按上游清单拷到产物旁的 `assets/`(前导代码按 `import.meta.url`
 // 找它们);electron.vite.config.ts 再把它们拷到 out/main/chunks/assets。只有 macOS 的 parcel watcher 不用包里的成品:成品会在文件变化
 // 恰好撞上开始或结束监听的时刻让整个引擎进程退出,由 build-parcel-watcher.ts 用同一个包的源码加我们的修补现编,编不出就不出引擎包。
+// 用不到又不能随包给出去的(Claude Agent SDK、终端界面 OpenTUI)不进包,清单与理由在 engine/left-out.ts。
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import path from "node:path"
@@ -23,6 +24,7 @@ import { mainConfig } from "../../cli/vite.node.config"
 import { nodeTarget } from "../../cli/src/node/target"
 import { collectNodeAssets, hashNodeAssets } from "../../cli/script/node-assets"
 import { projectDirectoryAccessSource } from "../engine/file-access-transform"
+import { notLeftOut, withoutClaudeSdk, withoutTerminal, withoutTerminalFiles } from "../engine/left-out"
 import { certificateThroughProxy, keepHostDispatcher } from "../engine/undici-dispatcher-transform"
 import { transformV1MigrationSource } from "../engine/v1-migration-transform"
 import { BUILD_MARK, BUILDS, REPAIRED_FILES, type BuildId } from "../../../scripts/native-package/builds"
@@ -58,7 +60,7 @@ const packageManagerAdapters = [
 ]
 
 const target = nodeTarget(process.platform, process.arch)
-const assets = await collectNodeAssets(target)
+const assets = withoutTerminal(await collectNodeAssets(target))
 const version = JSON.parse(await readFile(path.resolve(ext, "..", "core", "package.json"), "utf8")).version as string
 
 await rm(ENGINE_OUT_DIR, { recursive: true, force: true })
@@ -117,6 +119,8 @@ config.plugins = [
         certificateSenders++
         return certificate
       }
+      const alone = withoutClaudeSdk(code, id)
+      if (alone !== undefined) return alone
       const delegated = packageManagerShellSource(code, path.resolve(id))
       const directoryAccess = projectDirectoryAccessSource(delegated ?? code, path.resolve(id))
       if (directoryAccess !== undefined) return directoryAccess
@@ -168,11 +172,13 @@ config.build = {
     output: {
       ...output,
       entryFileNames: ENGINE_BUNDLE,
-      banner: typeof output.banner === "string" ? engineBanner(output.banner) : output.banner,
+      banner: typeof output.banner === "string" ? engineBanner(withoutTerminalFiles(output.banner)) : output.banner,
     },
   },
 }
 await build(config)
+const brought = notLeftOut(packed)
+if (brought.length > 0) throw new Error(`the engine brings along what it is not to (engine/left-out.ts): ${brought.join(", ")}`)
 writeComponents(ENGINE_OUT_DIR, packed)
 if (undiciCopies === 0 || certificateSenders === 0) throw new Error("the engine no longer bundles undici for client certificates: read engine/undici-dispatcher-transform.ts again")
 console.log(`built ${path.relative(process.cwd(), path.join(ENGINE_OUT_DIR, ENGINE_BUNDLE))} (OpenCode ${version}, node24, ${assets.length} native assets)`)

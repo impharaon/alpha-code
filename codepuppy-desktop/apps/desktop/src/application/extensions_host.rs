@@ -899,10 +899,10 @@ pub struct PackageFetch {
 }
 
 /// A package whose files are here, checked and unpacked, and which nothing of is installed yet.
-pub struct PackageFiles {
+pub struct PackageFiles<K = SealedSecrets> {
     definition: Arc<PackageDefinition>,
     fetched: Fetched,
-    keys: Option<KeysOf<SealedSecrets>>,
+    keys: Option<KeysOf<K>>,
     order: InstallOrder,
 }
 
@@ -915,17 +915,16 @@ fn below(root: PathBuf) -> impl Fn(&str) -> Option<Vec<u8>> {
 }
 
 impl PackageFetch {
-    /// Runs off the frame and without the extensions host, however long the service or the key store of the system
-    /// takes. Nothing it leaves behind is installed: the ledger names it once it is committed, and sweeps it away
-    /// otherwise.
-    pub fn run(self) -> Result<PackageFiles, CustomizationError> {
+    /// Runs off the frame and without the extensions host, however long the service takes. The keys the package is given
+    /// are [sealed](PackageFiles::seal) after that. Nothing it leaves behind is installed: the ledger names it once it is
+    /// committed, and sweeps it away otherwise.
+    pub fn run(self) -> Result<PackageFiles<SecretSealPlan>, CustomizationError> {
         let Self { services, definition, source, keys, packages, runtime, order } = self;
         let here = below(packages.join(definition.content.digest().to_hex()));
         let get = |url: &str, within, most| download(services.http.as_ref(), url, within, most);
         let fetched = source.fetch(&definition, here, &get, (services.code_tools.as_deref(), services.mirrors));
-        let sealed = |fetched| -> Result<_, CustomizationError> { Ok((fetched, keys.map(KeysOf::seal).transpose()?)) };
-        let (fetched, keys) = match fetched.and_then(sealed) {
-            Ok(package) => package,
+        let fetched = match fetched {
+            Ok(fetched) => fetched,
             Err(error) => {
                 order.answer.failed(error.clone());
                 return Err(error);
@@ -942,7 +941,27 @@ impl PackageFetch {
     }
 }
 
-impl PackageFiles {
+impl PackageFiles<SecretSealPlan> {
+    /// Whether it comes with no key, so that nobody is asked for one.
+    pub fn is_plain(&self) -> bool {
+        self.keys.as_ref().is_none_or(KeysOf::is_empty)
+    }
+
+    /// [Seals](KeysOf::seal) the keys it comes with. The key store of the system may ask the user before it does, so never
+    /// where the files of another package wait for that.
+    pub fn seal(self) -> Result<PackageFiles, CustomizationError> {
+        let Self { definition, fetched, keys, order } = self;
+        match keys.map(KeysOf::seal).transpose() {
+            Ok(keys) => Ok(PackageFiles { definition, fetched, keys, order }),
+            Err(error) => {
+                order.answer.failed(error.clone());
+                Err(error)
+            }
+        }
+    }
+}
+
+impl<K> PackageFiles<K> {
     /// The trees of the package, each with the folder it is unpacked into.
     fn trees(&self, packages: &Path, runtime: &Path) -> Vec<PackageTree<'_>> {
         let own = PackageTree {

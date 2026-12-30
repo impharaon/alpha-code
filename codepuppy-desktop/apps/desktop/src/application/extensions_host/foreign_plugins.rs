@@ -3,20 +3,20 @@
 
 use super::*;
 
-/// An entry of another tool whose files are unpacked and whose keys are sealed, and of which nothing is installed yet.
-pub(in crate::application) enum ForeignEntry {
+/// An entry of another tool whose files are unpacked, and of which nothing is installed yet. With `K` its keys are sealed.
+pub(in crate::application) enum ForeignEntry<K = SealedSecrets> {
     /// It is there as it is.
     IsThere,
-    Part(Box<KeysOf<SealedSecrets>>),
+    Part(Box<KeysOf<K>>),
     Plugin {
-        files: Box<PackageFiles>,
+        files: Box<PackageFiles<K>>,
         was_there: bool,
     },
 }
 
-impl ForeignEntry {
-    /// Gets `item` ready. The key store of the system may ask the user meanwhile: nobody waits for `host`, and this is
-    /// never called from a frame.
+impl ForeignEntry<SecretSealPlan> {
+    /// Gets `item` ready, all but its keys. Reads and writes files, so never from a frame; nobody waits for `host`
+    /// meanwhile.
     pub(in crate::application) fn of(
         item: &ForeignBatchItem,
         host: &Mutex<ExtensionsHost>,
@@ -24,14 +24,34 @@ impl ForeignEntry {
         at: UtcTimestamp,
     ) -> Result<Self, ForeignFailure> {
         if !item.is_plugin() {
-            let keys = lock(host).keys_of_foreign(item, at)?;
-            return keys.seal().map(|keys| Self::Part(Box::new(keys))).map_err(foreign_failure_of);
+            return lock(host).keys_of_foreign(item, at).map(|keys| Self::Part(Box::new(keys)));
         }
         let Some((fetch, was_there)) = lock(host).foreign_plugin(item, account, at)? else {
             return Ok(Self::IsThere);
         };
         let files = Box::new(fetch.run().map_err(foreign_failure_of)?);
         Ok(Self::Plugin { files, was_there })
+    }
+
+    /// Whether it comes with no key, so that nobody is asked for one.
+    pub(in crate::application) fn is_plain(&self) -> bool {
+        match self {
+            Self::IsThere => true,
+            Self::Part(keys) => keys.is_empty(),
+            Self::Plugin { files, .. } => files.is_plain(),
+        }
+    }
+
+    /// Seals the keys it comes with, about which the key store of the system may ask the user.
+    pub(in crate::application) fn seal(self) -> Result<ForeignEntry, ForeignFailure> {
+        Ok(match self {
+            Self::IsThere => ForeignEntry::IsThere,
+            Self::Part(keys) => ForeignEntry::Part(Box::new(keys.seal().map_err(foreign_failure_of)?)),
+            Self::Plugin { files, was_there } => {
+                let files = Box::new(files.seal().map_err(foreign_failure_of)?);
+                ForeignEntry::Plugin { files, was_there }
+            }
+        })
     }
 }
 

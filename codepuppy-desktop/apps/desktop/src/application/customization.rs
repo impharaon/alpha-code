@@ -38,7 +38,7 @@ use codepuppy_models::{BaseUrlRejection, classify_base_url};
 pub use codepuppy_platform::ForeignSourceEnv;
 use codepuppy_preview::PreviewReadError;
 use codepuppy_settings::WrittenChange;
-use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
+use codepuppy_storage::packages_db::{LedgerScope, PackageKey, SecretSealPlan};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::ToastLook;
 use codepuppy_ui::system::PowerChange;
@@ -49,7 +49,7 @@ use feature_customization::{
 
 use super::extensions_host::{
     AskedSkill, ConnectorRuntime, ConnectorTurn, ConnectorWord, CustomizationServices, ExtensionsLook, ForeignEntry,
-    InstallEnd, InstallStep, PackageFetch, ShownFile,
+    InstallEnd, InstallStep, PackageFetch, PackageFiles, ShownFile,
 };
 use super::local_import::read_import;
 use super::receipts::{nothing, told};
@@ -344,6 +344,8 @@ pub(super) enum ExtensionsEffect {
     LookOutside(WindowId, Vec<Inquiry>),
     /// Ask a source for what a chat wants to install.
     ReadForChat(Box<UnreadInstall<HubInstallRequest>>),
+    /// Seal the keys a package comes with whose files are here, and install it.
+    SealFiles(Box<FilesFor>),
     /// Something ended that other presses may wait for.
     AnswerJoined,
     /// The user's own configuration may say something else now, and the engines that run are to work by it. These are
@@ -358,6 +360,12 @@ pub(super) enum ExtensionsEffect {
         previous: Option<codepuppy_contracts::entities::AccountId>,
         current: Option<codepuppy_contracts::entities::AccountId>,
     },
+}
+
+/// The files of a package that is to be installed, with the press that waits for it. Nobody else has any.
+pub(super) struct FilesFor {
+    files: PackageFiles<SecretSealPlan>,
+    by: Option<(Press, Installing)>,
 }
 
 /// Opens the extensions ledger of a staged start, once, for whoever needs it first: the host after
@@ -709,16 +717,10 @@ impl ExtensionsScope {
             let files = fetch.run();
             let settle: Settle<Self> = Box::new(move |own, _, effects| {
                 own.fetching -= 1;
-                let Ok(files) = files else {
-                    effects.settle(ExtensionsEffect::AnswerJoined);
-                    return None;
-                };
-                let clock = Arc::clone(&own.clock);
-                let install = move |host: &mut ExtensionsHost| host.install_files(files, clock.now_utc());
-                effects.go_on(own.view_step(install, |_, _, effects| {
-                    effects.settle(ExtensionsEffect::AnswerJoined);
-                    None
-                }));
+                match files {
+                    Ok(files) => Self::have_files(FilesFor { files, by: None }, effects),
+                    Err(_) => effects.settle(ExtensionsEffect::AnswerJoined),
+                }
                 None
             });
             settle
@@ -727,6 +729,56 @@ impl ExtensionsScope {
             own.fetching -= 1;
             effects.settle(ExtensionsEffect::AnswerJoined);
         })
+    }
+
+    /// The files of a package are here, and it is installed next. The keys it comes with are sealed before, where no other
+    /// package waits for what the key store of the system asks the user.
+    fn have_files(package: FilesFor, effects: &mut Effects) {
+        if package.files.is_plain() {
+            effects.go_on(Self::seal_job(LaneName::Host, package));
+        } else {
+            effects.settle(ExtensionsEffect::SealFiles(Box::new(package)));
+        }
+    }
+
+    /// Seals the keys of `package` on `lane`, then commits the install in the order of the ledger's changes.
+    fn seal_job(lane: LaneName, FilesFor { files, by }: FilesFor) -> Job<Self> {
+        let Some((press, installing)) = by else {
+            let seal = Job::on(lane, move || {
+                let files = files.seal();
+                let settle: Settle<Self> = Box::new(move |own, _, effects| {
+                    let Ok(files) = files else {
+                        effects.settle(ExtensionsEffect::AnswerJoined);
+                        return None;
+                    };
+                    let clock = Arc::clone(&own.clock);
+                    let install = move |host: &mut ExtensionsHost| host.install_files(files, clock.now_utc());
+                    effects.go_on(own.view_step(install, |_, _, effects| {
+                        effects.settle(ExtensionsEffect::AnswerJoined);
+                        None
+                    }));
+                    None
+                });
+                settle
+            });
+            let lost = |_: &mut Own<'_, Self>, _: Standing, effects: &mut Effects| {
+                effects.settle(ExtensionsEffect::AnswerJoined);
+            };
+            return seal.within(&[]).lost_untold().if_lost(lost);
+        };
+        press.outside(
+            lane,
+            move || files.seal(),
+            move |own, files, effects| {
+                let install =
+                    move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.install_files(files, clock.now_utc());
+                effects.go_on(own.step(press, install, move |own, is_there, _| match is_there {
+                    true => own.installed(press, installing),
+                    false => Step::Ends(None),
+                }));
+                Step::GoesOn
+            },
+        )
     }
 
     /// Goes on with what chats asked to install after `act`: the files of the ones are fetched, and the sources of the
@@ -811,22 +863,15 @@ impl ExtensionsScope {
         )
     }
 
-    /// Fetches the files of a package on the lane that may wait for them, then commits the install in the
-    /// order of the ledger's changes.
+    /// Fetches the files of a package on the lane that may wait for them, and [goes on](Self::have_files) with the install.
     fn fetch_job(&mut self, press: Press, installing: Installing, fetch: Box<PackageFetch>) -> Job<Self> {
         self.fetching += 1;
         let fetch = press.job(LaneName::ExtensionIo, move || {
             let result = fetch.run();
             Box::new(move |own, standing, effects| {
                 own.fetching -= 1;
-                own.settle_step(press, result, standing, effects, move |own, files, effects| {
-                    let install = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
-                        host.install_files(files, clock.now_utc())
-                    };
-                    effects.go_on(own.step(press, install, move |own, is_there, _| match is_there {
-                        true => own.installed(press, installing),
-                        false => Step::Ends(None),
-                    }));
+                own.settle_step(press, result, standing, effects, move |_, files, effects| {
+                    Self::have_files(FilesFor { files, by: Some((press, installing)) }, effects);
                     Step::GoesOn
                 })
             })
@@ -1088,27 +1133,55 @@ impl ExtensionsScope {
             })
     }
 
-    /// Takes over one chosen foreign entry: its keys are sealed on `aside`, where no other press waits for them, as the
-    /// key store of the system may ask the user. Then it is [committed](Self::foreign_import_commit). The files of a
-    /// plugin are unpacked where those of every other package are.
+    /// Takes over one chosen foreign entry. The files of a plugin are unpacked where those of every other package are;
+    /// then its keys are [sealed](Self::foreign_import_seal).
     fn foreign_import_step(
         &self,
-        (window, account, aside): (WindowId, AccountEpoch, LaneName),
+        by: (WindowId, AccountEpoch, LaneName),
         dialog: Opened,
         item: ForeignBatchItem,
         runner: ForeignBatchRunner,
     ) -> Job<Self> {
         let (host, clock) = (Arc::clone(&self.host), Arc::clone(&self.clock));
+        let (window, account, aside) = by;
         let lane = if item.is_plugin() { LaneName::ExtensionIo } else { aside };
-        let work = move || {
+        Self::foreign_job(window, lane, move || {
             let sources = host.lock().unwrap_or_else(PoisonError::into_inner).sources();
             let item = item.read(&sources);
             let ready = ForeignEntry::of(&item, &host, account, clock.now_utc());
-            Box::new(move |own: &mut Own<'_, Self>, _: Standing, effects: &mut Effects| {
-                effects.go_on(own.foreign_import_commit((window, account, aside), dialog, (item, ready), runner));
+            Box::new(move |_, _, effects| {
+                effects.go_on(Self::foreign_import_seal(by, dialog, (item, ready), runner));
                 None
-            }) as Settle<Self>
-        };
+            })
+        })
+    }
+
+    /// Seals the keys of a foreign entry that is `ready` apart from them on `aside`, where no other press and no other
+    /// package waits for them, as the key store of the system may ask the user. Then it is
+    /// [committed](Self::foreign_import_commit).
+    fn foreign_import_seal(
+        by: (WindowId, AccountEpoch, LaneName),
+        dialog: Opened,
+        (item, ready): (ForeignBatchItem, Result<ForeignEntry<SecretSealPlan>, ForeignFailure>),
+        runner: ForeignBatchRunner,
+    ) -> Job<Self> {
+        let (window, _, aside) = by;
+        let is_plain = ready.as_ref().map_or(true, ForeignEntry::is_plain);
+        Self::foreign_job(window, if is_plain { LaneName::Host } else { aside }, move || {
+            let ready = ready.and_then(ForeignEntry::seal);
+            Box::new(move |own, _, effects| {
+                effects.go_on(own.foreign_import_commit(by, dialog, (item, ready), runner));
+                None
+            })
+        })
+    }
+
+    /// A step of the import `window` asked for. Where it is lost, the rest of what they chose is given up.
+    fn foreign_job(
+        window: WindowId,
+        lane: LaneName,
+        work: impl FnOnce() -> Settle<Self> + Send + 'static,
+    ) -> Job<Self> {
         Job::on(lane, work).asked_in(window).within(&[Scope::Account]).if_lost(move |own, _, effects| {
             if let Some(page) = own.window(window) {
                 page.foreign.abort_batch();
@@ -1161,12 +1234,7 @@ impl ExtensionsScope {
                 None
             }) as Settle<Self>
         };
-        Job::on(LaneName::Host, work).asked_in(window).within(&[Scope::Account]).if_lost(move |own, _, effects| {
-            if let Some(page) = own.window(window) {
-                page.foreign.abort_batch();
-            }
-            effects.look_again(ExtensionsEffect::LookAgain);
-        })
+        Self::foreign_job(window, LaneName::Host, work)
     }
 }
 
@@ -1347,6 +1415,10 @@ impl HostCore {
             ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
             ExtensionsEffect::LookOutside(window, queries) => self.look_outside(window, queries),
             ExtensionsEffect::ReadForChat(unread) => self.read_for_chat(*unread)?,
+            ExtensionsEffect::SealFiles(package) => {
+                let aside = self.kernel.lanes.source();
+                self.go_on(ExtensionsScope::seal_job(aside, *package))?;
+            }
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
             ExtensionsEffect::ReadCalls => self.follow_calls(),
             ExtensionsEffect::FollowConfiguration(written) => {
@@ -2670,7 +2742,7 @@ pub(super) mod tests {
     use super::super::input::tests::{run_tool, system_ended};
     use super::*;
     use crate::application::extensions_host::{
-        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ListedConnectors, PackageFiles,
+        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ListedConnectors,
     };
     use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
@@ -4464,7 +4536,7 @@ pub(super) mod tests {
             let InstallStep::Fetch(fetch) = host.allow_consent((window, ACCOUNT), &digest).unwrap() else {
                 panic!("it is new")
             };
-            fetch.run().unwrap()
+            fetch.run().unwrap().seal().unwrap()
         })
     }
 
@@ -4937,7 +5009,7 @@ pub(super) mod tests {
         let granted = core.borrow_mut().extensions_inline(|host, clock| {
             let step = host.request_install((window, ACCOUNT), &open, &key.id, project_at("a", &folder)).unwrap();
             let InstallStep::Fetch(fetch) = step else { panic!("it runs no code") };
-            assert_eq!(host.install_files(fetch.run().unwrap(), clock.now_utc()), Ok(true));
+            assert_eq!(host.install_files(fetch.run().unwrap().seal().unwrap(), clock.now_utc()), Ok(true));
             let to = SignInTo::Package(key.clone(), None);
             host.authorization(&to, false).unwrap().run(&SignInCourse::default()).unwrap()
         });
@@ -6795,7 +6867,7 @@ pub(super) mod tests {
             assert_eq!(asks(&mut packages, &req_b, account_b), "consent-required");
             let step_b = packages.confirm_request(&req_b.request_id, LedgerScope::Global, account_b).unwrap();
             let InstallStep::Fetch(fetch) = step_b else { panic!("account B begins its own install") };
-            let files = fetch.run().unwrap();
+            let files = fetch.run().unwrap().seal().unwrap();
             packages.install_files(files, UtcTimestamp::from_epoch_millis(NOW)).unwrap();
             let ends = [(&req_a, account_a), (&req_b, account_b), (&req_b, account_a)];
             let ends = ends.map(|(request, account)| stands(&packages, request, account));
@@ -6826,7 +6898,7 @@ pub(super) mod tests {
             assert!(matches!(step_b, Ok(InstallStep::AwaitsConsent)));
             let step_b = packages.allow_consent((other, account_b), &digest).unwrap();
             let InstallStep::Fetch(fetch) = step_b else { panic!("account B installs independently") };
-            let files = fetch.run().unwrap();
+            let files = fetch.run().unwrap().seal().unwrap();
             packages.install_files(files, UtcTimestamp::from_epoch_millis(NOW)).unwrap();
             let stands = stands(&packages, &req_a, account_a);
             (everywhere(), stands)
@@ -7229,7 +7301,7 @@ pub(super) mod tests {
             core.extensions.lock().request_install(by, &open, &key.id, LedgerScope::Global).unwrap()
         };
         let InstallStep::Fetch(fetch) = begun else { panic!("it runs no code of its own") };
-        let files = fetch.run().unwrap();
+        let files = fetch.run().unwrap().seal().unwrap();
 
         *desk.web.revoked.lock().unwrap() = vec![1, 2];
         desk.web.publish(2, std::slice::from_ref(&offer));
@@ -7664,7 +7736,7 @@ pub(super) mod tests {
             core.extensions.lock().request_install(by, &open, &key.id, LedgerScope::Global).unwrap()
         };
         let InstallStep::Fetch(fetch) = begun else { panic!("it runs no code of its own") };
-        let files = fetch.run().unwrap();
+        let files = fetch.run().unwrap().seal().unwrap();
         assert!(tree.join("README.md").exists());
         drop((files, rt));
 
@@ -7795,7 +7867,7 @@ pub(super) mod tests {
         let item = batch.unwrap().0;
         let import = || {
             let (extensions, at) = (Arc::clone(hosted.core.borrow().extensions.shared()), desk.clock.now_utc());
-            let ready = ForeignEntry::of(&item, &extensions, ACCOUNT, at).unwrap();
+            let ready = ForeignEntry::of(&item, &extensions, ACCOUNT, at).unwrap().seal().unwrap();
             hosted.core.borrow_mut().extensions_inline(|host, _| host.install_from_outside(&item, ready, at))
         };
         assert_eq!(import(), Ok(true));

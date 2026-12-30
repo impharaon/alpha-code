@@ -1419,6 +1419,22 @@ pub enum CloudCallTool {
     CloudCancel,
 }
 
+impl CloudCallTool {
+    /// Whether the engine waits for minutes for what the tool makes. It gives up what only asks how something is, or has
+    /// it begin or end, within half a minute (`BRIDGE_TIMEOUT_MS` of `packages/ext/src/cloud-tools.ts`).
+    pub const fn takes_minutes(self) -> bool {
+        match self {
+            Self::CloudWebSearch
+            | Self::CloudWebFetch
+            | Self::CloudVision
+            | Self::CloudImageGenerate
+            | Self::CloudVideoUnderstand
+            | Self::CloudDecide => true,
+            Self::CloudAccountStatus | Self::CloudDispatch | Self::CloudStatus | Self::CloudCancel => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct CloudCallContext {
     pub directory: String,
@@ -1936,7 +1952,8 @@ impl SidecarInbound {
     /// up every other question within seconds (`packages/ext/src/hub-bridge.ts`).
     pub fn takes_minutes(&self) -> bool {
         match self {
-            Self::PinnedFile(_) | Self::CloudCall(_) | Self::Document(_) => true,
+            Self::PinnedFile(_) | Self::Document(_) => true,
+            Self::CloudCall(asked) => asked.tool.takes_minutes(),
             Self::ConnectorLaunch(asked) => matches!(asked, ConnectorLaunchRequest::ContainerStart { .. }),
             Self::VideoUnderstand(asked) => {
                 matches!(asked.action, VideoAction::Start { .. } | VideoAction::Prepare { .. })

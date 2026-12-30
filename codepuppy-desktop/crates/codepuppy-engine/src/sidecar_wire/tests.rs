@@ -826,6 +826,31 @@ fn a_status_request_is_narrowed_by_its_own_filter_and_not_by_the_name_of_its_mes
     }
 }
 
+/// Red where everything a chat asks the cloud counts as something that takes minutes: with all the places for those taken a
+/// task could not be ended, for the extension gives that up while it waits for one.
+#[test]
+fn what_the_cloud_answers_at_once_waits_for_nothing_that_takes_minutes() {
+    let limits = include_str!("../../../../../packages/ext/src/cloud-tools.ts");
+    let limits = limits.split_once("BRIDGE_TIMEOUT_MS").and_then(|(_, after)| after.split_once("= {")).unwrap().1;
+    let limits = limits.split_once('}').unwrap().0;
+    let limits: Vec<_> = limits.lines().filter_map(|line| line.trim().trim_end_matches(',').split_once(": ")).collect();
+    assert_eq!(limits.len(), 8);
+    for (name, limit) in limits {
+        let limit: u32 = limit.replace('_', "").parse().unwrap();
+        let tool: CloudCallTool = serde_json::from_value(json!(name)).unwrap();
+        let call = CloudCallContext {
+            directory: "/p".into(),
+            session_id: "ses_1".into(),
+            agent: "build".into(),
+            call_id: "call_1".into(),
+            message_id: "msg_1".into(),
+        };
+        let input = serde_json::from_value(json!({})).unwrap();
+        let asked = SidecarInbound::CloudCall(CloudCallRequest { call, tool, input });
+        assert_eq!(asked.takes_minutes(), limit > 60_000, "{name}");
+    }
+}
+
 #[test]
 fn write_scope_and_cloud_call_round_trip_through_typed_bodies() {
     let mut mux = mux();

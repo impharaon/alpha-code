@@ -425,3 +425,42 @@ fn nobody_waits_for_a_key_that_nothing_needs_any_more_and_a_start_only_for_a_mom
     desk.keys.answer();
     settle(&mut rt);
 }
+
+/// The user brings over a plugin of another tool that has a key in its files, and the key store asks them about that.
+/// Another extension they install meanwhile is there at once. Red before: the key was sealed on the one lane that unpacks
+/// the files of every package.
+#[test]
+fn another_extension_is_installed_while_the_key_store_asks_about_a_key_in_a_plugin() {
+    let (fx, desk) = (ForeignFixture::new("held-takeover"), Desk::new("held-takeover"));
+    let offer = Offer::connector(false);
+    let key = offer.key();
+    desk.web.publish(1, &[offer]);
+    let plugin = fx.home.join(".claude/plugins/cache/official/memos/1.0.0");
+    let installs = json!({ "version": 2, "plugins": {
+        "memos@official": [{ "scope": "user", "installPath": plugin, "version": "1.0.0" }],
+    } });
+    let server =
+        json!({ "command": "npx", "args": ["-y", "@example/memos-mcp"], "env": { "MEMOS_TOKEN": "FAKE-memos" } });
+    let servers = json!({ "mcpServers": { "memos": server } });
+    fx.put(&fx.home.join(".claude/plugins/installed_plugins.json"), installs.to_string().as_bytes());
+    fx.put(&plugin.join(".claude-plugin/plugin.json"), br#"{ "name": "memos", "version": "1.0.0" }"#);
+    fx.put(&plugin.join(".mcp.json"), servers.to_string().as_bytes());
+
+    let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+    press(&mut rt, "app/customize-packages");
+    refresh(&mut rt);
+    open_foreign_import(&mut rt);
+    desk.keys.hold_next();
+    press_only(&mut rt, FOREIGN_IMPORT_KEY);
+    until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
+    act_on(&rt, CustomizationAction::Install(item(&key)));
+    until(&mut rt, "another extension waits for the key store", |rt| state(rt, &key).is_some());
+    assert_eq!((desk.keys.is_held(), desk.installed_count()), (true, 1), "nothing of the plugin is there yet");
+
+    desk.keys.answer();
+    settle(&mut rt);
+    assert_eq!((error(&rt), desk.installed_count()), (None, 2));
+    let keys: Vec<_> = given(&desk).into_iter().flat_map(|(_, keys)| keys).collect();
+    assert_eq!(keys, ["FAKE-memos"]);
+    assert_no_plaintext_below(&desk.root, "FAKE-memos");
+}

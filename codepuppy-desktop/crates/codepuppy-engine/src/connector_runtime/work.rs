@@ -214,11 +214,15 @@ impl ConnectorWork {
         let mut due = Vec::new();
         for task in listed {
             let (id, runs) = (task.owner.id(), engines.running());
-            let is_new = self.tasks().put(generation, task);
+            let mut tasks = self.tasks();
+            // It may have come with the last look at an engine that is gone.
+            tasks.is_on(runs);
+            let is_new = tasks.put(generation, task);
+            due.extend(tasks.end_errand(&id, runs));
+            drop(tasks);
             if is_new {
                 is_news();
             }
-            due.extend(self.tasks().end_errand(&id, runs));
         }
         Some(due)
     }
@@ -432,13 +436,15 @@ mod tests {
         is_full: Cell<bool>,
         /// Everything is to end.
         is_over: Cell<bool>,
+        /// What one says is heard although nobody waits for it any more: it came with the last look at that.
+        is_late: Cell<bool>,
     }
 
     impl<'a> Engines<'a> {
         fn new(runs: Option<EngineGeneration>, says: &'a Says<'a>) -> Self {
             let (runs, asked, disk) = (Cell::new(runs), RefCell::default(), RefCell::default());
             let (rests, is_full, is_over) = (Cell::default(), Cell::default(), Cell::default());
-            Self { runs, says, asked, rests, disk, is_full, is_over }
+            Self { runs, says, asked, rests, disk, is_full, is_over, is_late: Cell::default() }
         }
 
         /// What they were asked since the last look, each with the engine.
@@ -463,7 +469,7 @@ mod tests {
             }
             let question = serde_json::to_value(question).unwrap();
             self.asked.borrow_mut().push((generation, question["op"].as_str().unwrap().to_owned()));
-            let said = (self.says)(self, &question).filter(|_| is_wanted());
+            let said = (self.says)(self, &question).filter(|_| self.is_late.get() || is_wanted());
             said.map_or(ConnectorAnswer::Unknown, |said| ConnectorAnswer::Done(JsonDocument::of(&said)))
         }
 
@@ -539,6 +545,21 @@ mod tests {
         assert_eq!((tasks.len(), due, is_news.get()), (1, None, 1), "it said which there are");
         let asked = engines.asked().into_iter().map(|(engine, _)| engine).collect::<Vec<_>>();
         assert_eq!(asked, [FIRST, FIRST, NEXT]);
+    }
+
+    /// The next engine runs by the time this one says what it has, and nobody was told of that yet. Red where a list is taken
+    /// for what it says of itself: a task the next one does not have would be on the page for good.
+    #[test]
+    fn a_list_that_comes_as_the_next_engine_runs_counts_no_more() {
+        let says = |engines: &Engines<'_>, _: &Value| {
+            engines.runs.set(Some(NEXT));
+            Some(json!([task("connected")]))
+        };
+        let (work, engines) = (ConnectorWork::default(), Engines::new(Some(FIRST), &says));
+        engines.is_late.set(true);
+        let list = TaskErrand::List { engine: FIRST, chat: chat() };
+        assert!(work.go(&list, &engines, &|| panic!("nothing of that is news")).is_empty());
+        assert!(work.tasks_of(&chat(), Some(NEXT), Instant::now()).0.is_empty());
     }
 
     /// Its engine is lost while it is asked to end the task. The wish goes on to the next one, which has the task only after

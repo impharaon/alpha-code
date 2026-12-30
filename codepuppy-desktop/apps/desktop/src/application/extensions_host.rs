@@ -372,6 +372,8 @@ pub(super) struct ExtensionsLook {
     pub(super) view: ExtensionsView,
     /// The key store of the system has yet to be asked for something of what is on ([`ExtensionsHost::open_secrets`]).
     pub(super) is_sealed: bool,
+    /// What of that nobody has an answer about yet.
+    pub(super) being_read: Vec<SecretNeed>,
 }
 
 /// A copy of the extensions state for reading: pages read it while a change may be running on the
@@ -1934,7 +1936,7 @@ impl ExtensionsHost {
     pub(super) fn look(&mut self) -> ExtensionsLook {
         self.looks += 1;
         let is_sealed = self.sealed(PackageSecrets::plan).is_some();
-        ExtensionsLook { number: self.looks, view: self.view(), is_sealed }
+        ExtensionsLook { number: self.looks, view: self.view(), is_sealed, being_read: self.being_read() }
     }
 
     /// A copy of the committed packages and their states for reading.

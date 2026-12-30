@@ -2277,7 +2277,7 @@ fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
     for (submission, why) in [
         (SubmissionState::Held, "引擎正在启动，就绪后自动发送"),
         (SubmissionState::Follows, follows),
-        (SubmissionState::FollowsExtensions, "扩展的更改还没保存好，完成后自动发送"),
+        (SubmissionState::FollowsExtensions, "扩展的更改还没完成，完成后自动发送"),
         (SubmissionState::AwaitsAccount, "账户信息读取失败"),
         (SubmissionState::AwaitsDisk, "保存失败"),
     ] {

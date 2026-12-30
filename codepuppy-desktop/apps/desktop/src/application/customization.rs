@@ -29,6 +29,7 @@ use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::own_connector::{OwnConnector, OwnConnectorForm, OwnConnectorRefusal, OwnPackage};
 use codepuppy_extensions::presses::{Awaited, Presses};
 use codepuppy_extensions::rounds::Rounds;
+use codepuppy_extensions::secrets::SecretNeed;
 use codepuppy_extensions::sign_in::{SignIn, SignInDialog};
 use codepuppy_extensions::sources::desk::{Asked, Inquiry, SourceDesk};
 use codepuppy_extensions::sources::search::Refer;
@@ -119,6 +120,10 @@ pub(super) struct ExtensionsScope {
     opens_due: bool,
     /// It is asked, and has not answered yet.
     is_opening: bool,
+    /// The presses that switched something on, each with what of that is still [being read](ExtensionsLook::being_read).
+    await_keys: Vec<(Press, Vec<SecretNeed>)>,
+    /// That of what is shown.
+    being_read: Vec<SecretNeed>,
     /// How often a window pressed for something that is answered later.
     presses: u64,
     /// Where Claude Code and Codex setups and environment variables are read from.
@@ -482,6 +487,8 @@ impl ExtensionsScope {
             updates_due: false,
             opens_due: false,
             is_opening: false,
+            await_keys: Vec::new(),
+            being_read: Vec::new(),
             fetching: 0,
             joined: Joined::default(),
             account_due: None,
@@ -612,16 +619,24 @@ impl ExtensionsScope {
             effects.look_again(ExtensionsEffect::OpenSecrets);
         }
         self.show(look);
+        self.keys_answered(effects);
+    }
+
+    /// Ends the presses that wait for keys none of which is being read any more, by the last look there was: the key store
+    /// answered, or nothing needs them.
+    fn keys_answered(&mut self, effects: &mut Effects) {
+        let is_read = |of: &mut (Press, Vec<SecretNeed>)| !of.1.iter().any(|key| self.being_read.contains(key));
+        self.await_keys.extract_if(.., is_read).for_each(|(press, _)| press.ended(effects));
     }
 
     /// Shows what a look at the host found, unless a later one is shown already.
     fn show(&mut self, look: ExtensionsLook) {
-        let ExtensionsLook { number, view, .. } = look;
+        let ExtensionsLook { number, view, being_read, .. } = look;
         if number > self.seen {
             if view.configuration != self.view.configuration {
                 self.connectors_changed();
             }
-            (self.seen, self.view) = (number, view);
+            (self.seen, self.view, self.being_read) = (number, view, being_read);
         }
     }
 
@@ -1500,6 +1515,7 @@ impl HostCore {
             let settle: Settle<ExtensionsScope> = Box::new(move |own, _, effects| {
                 own.is_opening = false;
                 own.show(look);
+                own.keys_answered(effects);
                 if own.opens_due {
                     effects.look_again(ExtensionsEffect::OpenSecrets);
                 }
@@ -1507,7 +1523,10 @@ impl HostCore {
             });
             settle
         });
-        let open = open.within(&[]).lost_untold().if_lost(|own, _, _| own.is_opening = false);
+        let open = open.within(&[]).lost_untold().if_lost(|own, _, effects| {
+            own.is_opening = false;
+            own.await_keys.drain(..).for_each(|(press, _)| press.ended(effects));
+        });
         if self.submit(open).is_ok() {
             (self.extensions.opens_due, self.extensions.is_opening) = (false, true);
         }
@@ -2015,16 +2034,25 @@ impl HostCore {
 
     /// Queues a ledger change of `window`'s press on the background lane; a lane that cannot take
     /// it refuses the press by name. `removing` is the entry the change takes off the page, with what is told
-    /// then.
+    /// then. Where something is on by it whose keys are yet to be read, what is sent after it waits for those: an engine
+    /// that starts goes without what the key store does not give in a moment.
     fn extensions_job(
         &mut self,
         window: WindowId,
         removing: Option<(ItemRef, Said)>,
         act: impl FnOnce(&mut ExtensionsHost, UtcTimestamp) -> Result<(), CustomizationError> + Send + 'static,
     ) -> Result<(), HostError> {
-        let now = self.kernel.clock.now_utc();
-        let act = move |host: &mut ExtensionsHost| act(host, now);
-        let change = self.extensions.view_job(act, move |own, result| {
+        let (press, now) = (self.press_in(window)?, self.kernel.clock.now_utc());
+        let act = move |host: &mut ExtensionsHost| {
+            let before = host.being_read();
+            let result = act(host, now);
+            (result, host.being_read().into_iter().filter(|key| !before.contains(key)).collect::<Vec<_>>())
+        };
+        let change = self.extensions.view_step(act, move |own, (result, reads), effects| {
+            match reads.is_empty() {
+                true => press.ended(effects),
+                false => own.await_keys.push((press, reads)),
+            }
             if let Some((removed, said)) = removing.filter(|_| result.is_ok())
                 && let Some(page) = own.window(window)
             {
@@ -2033,8 +2061,12 @@ impl HostCore {
             }
             result.err().map(HostError::from)
         });
-        Ok(self
-            .submit(change.asked_in(window).if_lost(|_, _, effects| effects.look_again(ExtensionsEffect::LookAgain)))?)
+        self.submit(change.asked_in(window).if_lost(move |_, _, effects| {
+            effects.look_again(ExtensionsEffect::LookAgain);
+            press.ended(effects);
+        }))?;
+        self.conversation.change_begins(press.number);
+        Ok(())
     }
 
     /// Makes `change` to `entry` of the user's own configuration, and everybody goes by what stands there then.

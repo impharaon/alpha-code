@@ -118,6 +118,11 @@ impl ExtensionsHost {
         }
     }
 
+    /// The keys of the packages that are on for which the key store has not answered yet.
+    pub(in crate::application) fn being_read(&self) -> Vec<SecretNeed> {
+        self.committed.secrets.plan_unasked()
+    }
+
     /// Whether everything is open of the packages that are on, once the key store has answered what it is asked at the
     /// moment. Nobody waits longer than `limit` for that, and nothing is asked here.
     pub(in crate::application) fn is_open_within(host: &Mutex<Self>, limit: Duration) -> bool {

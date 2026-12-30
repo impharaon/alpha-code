@@ -469,13 +469,26 @@ fn another_extension_is_installed_while_the_key_store_asks_about_a_key_in_a_plug
     assert_no_plaintext_below(&desk.root, "FAKE-memos");
 }
 
-/// The user saves a key, adds a connector that has one or brings one over from another tool with an agent, and sends a
-/// message while the key store asks them about that. The message waits for their answer and says so, whatever they press
-/// since is done, and once all of it is there nothing keeps the message. Red where a message goes by what is on record as
-/// it is sent, or by the first of what they brought over.
+/// The user sends a message in the chat of the window.
+fn sends(rt: &Runtime<WindowShell>) {
+    let (host, window) = (host(rt), rt.state.window());
+    host.conversation_action(window, ConversationAction::EditDraft(String::from("hello"))).unwrap();
+    let (slot, folder) = (host.draft_key(window).unwrap(), host.chat(window).unwrap().directory);
+    host.core.borrow_mut().begin_send(&slot, folder);
+}
+
+/// What that message waits for.
+fn waits(rt: &Runtime<WindowShell>) -> Option<SendWaits> {
+    host(rt).core.borrow().waiting_send(rt.state.window())
+}
+
+/// The user saves a key, switches an extension on that has one, adds a connector with one or brings one over from another
+/// tool with an agent, and sends a message while the key store asks them about that. The message waits for their answer and
+/// says so, whatever they press since is done, and once all of it is there nothing keeps the message. Red where a message
+/// goes by what is on record as it is sent, or by the first of what they brought over.
 #[test]
 fn a_message_waits_for_the_key_that_was_given_before_it() {
-    for (given, comes) in [("saved", 0), ("typed", 1), ("brought-over", 2)] {
+    for (given, comes) in [("saved", 0), ("switched-on", 0), ("typed", 1), ("brought-over", 2)] {
         let (fx, desk) = (ForeignFixture::new(&format!("held-{given}")), Desk::new(&format!("held-before-{given}")));
         let server =
             json!({ "command": "npx", "args": ["-y", "@example/theirs"], "env": { "API_KEY": "FAKE-theirs" } });
@@ -486,11 +499,17 @@ fn a_message_waits_for_the_key_that_was_given_before_it() {
         press(&mut rt, "app/customize-connectors");
         let [first, other] = ["alpha", "beta"].map(|name| with_a_key(&desk, &mut rt, name));
         let window = rt.state.window();
-        match given {
+        let pressed = match given {
             "saved" => {
                 act_on(&rt, CustomizationAction::OpenOptions(item(&first)));
                 settle(&mut rt);
                 type_text(&mut rt, option_input(0), "FAKE-new");
+                CustomizationAction::SaveOptions(item(&first))
+            }
+            "switched-on" => {
+                act_on(&rt, CustomizationAction::ToggleEnabled { item: item(&first), enabled: false });
+                settle(&mut rt);
+                CustomizationAction::ToggleEnabled { item: item(&first), enabled: true }
             }
             "typed" => {
                 let host = host(&rt);
@@ -499,31 +518,51 @@ fn a_message_waits_for_the_key_that_was_given_before_it() {
                 own.type_own_connector(window, OwnConnectorField::Name, String::from("notes"));
                 own.type_own_connector(window, OwnConnectorField::Command, String::from("npx -y @a/notes"));
                 own.type_own_connector(window, OwnConnectorField::Secrets, String::from("NOTES_TOKEN=FAKE-typed"));
+                CustomizationAction::AddConnector
             }
-            _ => open_foreign_import(&mut rt),
-        }
+            _ => {
+                open_foreign_import(&mut rt);
+                CustomizationAction::ImportForeign
+            }
+        };
         desk.keys.hold_next();
-        act_on(
-            &rt,
-            match given {
-                "saved" => CustomizationAction::SaveOptions(item(&first)),
-                "typed" => CustomizationAction::AddConnector,
-                _ => CustomizationAction::ImportForeign,
-            },
-        );
-        host(&rt).conversation_action(window, ConversationAction::EditDraft(String::from("hello"))).unwrap();
-        let (slot, folder) = (host(&rt).draft_key(window).unwrap(), host(&rt).chat(window).unwrap().directory);
-        host(&rt).core.borrow_mut().begin_send(&slot, folder);
+        act_on(&rt, pressed);
+        sends(&rt);
         until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
         act_on(&rt, CustomizationAction::ToggleEnabled { item: item(&other), enabled: false });
         until(&mut rt, "another press waits for the key store", |rt| {
             state(rt, &other) == Some(PackageRuntimeState::Disabled)
         });
-        let waits = |rt: &Runtime<WindowShell>| host(rt).core.borrow().waiting_send(window);
         assert_eq!(waits(&rt), Some(SendWaits::Extensions), "{given}");
 
         desk.keys.answer();
         until(&mut rt, "it still waits", |rt| waits(rt) != Some(SendWaits::Extensions));
         assert_eq!(desk.installed_count(), 2 + comes, "{given}");
     }
+}
+
+/// The user switches an extension on, sends a message, and switches the extension off again instead of answering the key
+/// store. The message goes out then: nothing it needs is asked for any more.
+#[test]
+fn a_message_waits_for_no_key_of_an_extension_that_is_switched_off_again() {
+    let desk = Desk::new("held-off-again");
+    let mut rt = desk.start();
+    press(&mut rt, "app/customize-connectors");
+    let key = with_a_key(&desk, &mut rt, "alpha");
+    let switch = |rt: &Runtime<WindowShell>, enabled| {
+        act_on(rt, CustomizationAction::ToggleEnabled { item: item(&key), enabled });
+    };
+    switch(&rt, false);
+    settle(&mut rt);
+    desk.keys.hold_next();
+    switch(&rt, true);
+    sends(&rt);
+    until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
+    until(&mut rt, "it is not switched on", |rt| state(rt, &key) != Some(PackageRuntimeState::Disabled));
+    assert_eq!(waits(&rt), Some(SendWaits::Extensions));
+    switch(&rt, false);
+    until(&mut rt, "it still waits", |rt| waits(rt) != Some(SendWaits::Extensions));
+    assert!(desk.keys.is_held(), "nobody has answered it");
+    desk.keys.answer();
+    settle(&mut rt);
 }

@@ -3222,8 +3222,8 @@ messages! {
         en: "A command is still running. Your message goes out when it ends."
     }
     ConversationFollowsExtensions = "conversation.follows.extensions" {
-        zh: "扩展的更改还没保存好，完成后自动发送",
-        en: "Your extension change is still being saved. Your message goes out once it’s done."
+        zh: "扩展的更改还没完成，完成后自动发送",
+        en: "Your extension change isn’t finished yet. Your message goes out once it is."
     }
     ConversationWaitsToGo = "conversation.waits.send" { zh: "等待发送", en: "Waiting to be sent" }
     ConversationRejected = "conversation.rejected" {

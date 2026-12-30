@@ -184,3 +184,40 @@ fn the_document_tools_are_answered_and_told_in_the_words_of_the_engine() {
     let ready = DeferredDocumentCheck { state: DeferredCheckState::Admitting, ..check() };
     assert_eq!(told(DocumentNotice::CheckReady(Box::new(ready))), expected("check-ready"));
 }
+
+/// A check goes on in its chat once: only an answer to what the chat was told moves it, and one that nobody can look at
+/// any more is over instead of waiting for good.
+#[test]
+fn a_check_goes_on_once_the_chat_took_it_and_is_over_where_nobody_can_look_at_it() {
+    use DeferredCheckState::{Admitted, Admitting, Complete, WaitingRuntime};
+    let kept = DeferredDocumentCheck { state: Complete, ..check() }.kept();
+    assert_eq!((kept.state, kept.is_to_be_told(), kept.awaits_admission()), (WaitingRuntime, true, false));
+    let told = kept.told();
+    assert_eq!((told.state, told.is_to_be_told(), told.awaits_admission()), (Admitting, true, true));
+
+    let id = || check().id;
+    let admitted = |notification: &str| CheckAdmission::Admitted { check: id(), notification: notification.into() };
+    for (what, admission, is_there, becomes) in [
+        ("the chat takes it", admitted("msg_9"), true, Some(Admitted)),
+        ("its document is gone", admitted("msg_9"), false, Some(Complete)),
+        ("the chat is gone", CheckAdmission::SessionMissing { check: id() }, true, Some(Complete)),
+        ("it took another message", admitted("msg_1"), true, None),
+        ("another message has its name", CheckAdmission::Conflict { check: id() }, true, None),
+    ] {
+        let state = |check: &DeferredDocumentCheck| check.after(&admission, || is_there).map(|next| next.state);
+        assert_eq!(state(&told), becomes, "{what}");
+        assert_eq!(state(&kept), None, "{what}: nobody was told of it");
+        let over = DeferredDocumentCheck { state: Complete, ..told.clone() };
+        assert_eq!((state(&over), over.is_to_be_told()), (None, false), "{what}: it is over");
+    }
+    let is_there = || panic!("nobody asks for a document that no chat is to look at");
+    assert!(told.after(&CheckAdmission::SessionMissing { check: id() }, is_there).is_some());
+
+    let DocumentRequest::RecordCheck { input } = asked("record-check") else { panic!() };
+    for (is_final, state) in [(false, Admitted), (true, Complete)] {
+        let going_on = DeferredDocumentCheck { state: Admitted, ..check() };
+        let report = DocumentCheckReport { is_final, ..input.report.clone() };
+        let next = going_on.reported(report.clone());
+        assert_eq!((next.state, next.report), (state, Some(report)));
+    }
+}

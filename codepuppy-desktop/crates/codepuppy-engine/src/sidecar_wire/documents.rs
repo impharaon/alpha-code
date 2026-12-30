@@ -239,6 +239,60 @@ impl DeferredDocumentCheck {
         let whole = is_record_id(&self.id) && !self.notification.is_empty() && self.revision <= 1;
         valid(whole, "deferred document check")
     }
+
+    /// The same as it is kept until the office program is there.
+    #[must_use]
+    pub fn kept(&self) -> Self {
+        self.becomes(DeferredCheckState::WaitingRuntime)
+    }
+
+    /// Whether its chat is still to hear of it. One that was told and said nothing may have gone before it could.
+    pub const fn is_to_be_told(&self) -> bool {
+        matches!(self.state, DeferredCheckState::WaitingRuntime | DeferredCheckState::Admitting)
+    }
+
+    /// The same as its chat is told of it.
+    #[must_use]
+    pub fn told(&self) -> Self {
+        self.becomes(DeferredCheckState::Admitting)
+    }
+
+    /// Whether an answer of the engine is about it.
+    pub const fn awaits_admission(&self) -> bool {
+        matches!(self.state, DeferredCheckState::Admitting)
+    }
+
+    /// What becomes of it as the engine says `admission` to it. It is over where nobody can look at it any more: the chat
+    /// is gone, and with it whoever wanted to know, or the document is, which `is_there` says. `None` where it stays as
+    /// it is: the chat has another message under the name of this one.
+    pub fn after(&self, admission: &CheckAdmission, is_there: impl FnOnce() -> bool) -> Option<Self> {
+        if !self.awaits_admission() {
+            return None;
+        }
+        let state = match admission {
+            CheckAdmission::SessionMissing { .. } => DeferredCheckState::Complete,
+            CheckAdmission::Admitted { notification, .. } if *notification == self.notification => {
+                if is_there() {
+                    DeferredCheckState::Admitted
+                } else {
+                    DeferredCheckState::Complete
+                }
+            }
+            CheckAdmission::Admitted { .. } | CheckAdmission::Conflict { .. } => return None,
+        };
+        Some(self.becomes(state))
+    }
+
+    /// The same once the model said in `report` what it saw. It is over with the last one.
+    #[must_use]
+    pub fn reported(&self, report: DocumentCheckReport) -> Self {
+        let state = if report.is_final { DeferredCheckState::Complete } else { self.state };
+        Self { report: Some(report), ..self.becomes(state) }
+    }
+
+    fn becomes(&self, state: DeferredCheckState) -> Self {
+        Self { state, ..self.clone() }
+    }
 }
 
 /// What is done to have the office program there.

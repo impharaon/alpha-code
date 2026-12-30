@@ -121,10 +121,4 @@ export const UNSETTLED: LayerList = {
   "bindings/tool_rules.rs": [
     "held: RulesHeld by inventory.managed, inventory.user",
   ],
-  "composition/documents/checks.rs": [
-    "admitted: DeferredCheckState by admission, check.notification, check.request.path",
-  ],
-  "composition/launches.rs": [
-    "answer: ConnectorLaunchReply by asked, by.programs, self.computer, self.reach.containers+around, self.services",
-  ],
 }

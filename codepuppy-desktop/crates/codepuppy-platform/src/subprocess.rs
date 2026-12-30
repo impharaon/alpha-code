@@ -69,6 +69,8 @@ pub(crate) fn run_hearing(
     goes_on: &mut dyn FnMut() -> bool,
     hears: Complaints,
 ) -> Result<RunOutput, RunError> {
+    // From here on, so that waiting for another program to be started counts too.
+    let deadline = Instant::now() + tool.timeout;
     let failed = |error: io::Error| RunError::Spawn(error.kind());
     let end = End::new().map_err(failed)?;
     let mut command = Command::new(tool.program);
@@ -84,7 +86,6 @@ pub(crate) fn run_hearing(
             let _ = pipe.write_all(&input);
         });
     }
-    let deadline = Instant::now() + tool.timeout;
     let status = wait_until(&mut child, deadline, goes_on)?;
     end.has_come();
     let (stdout, truncated) = stdout.and_then(|handle| handle.join().ok()).unwrap_or_default();

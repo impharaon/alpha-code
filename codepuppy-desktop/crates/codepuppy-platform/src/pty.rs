@@ -973,6 +973,7 @@ mod tests {
 
         use super::*;
         use crate::fence::{FencePolicySpec, compile_seatbelt_profile};
+        use crate::process::Hanging;
 
         const LONG: Duration = Duration::from_secs(20);
 
@@ -1157,6 +1158,20 @@ mod tests {
             let (_, _, shell, job) = stubborn(&terminals, 1);
             drop(terminals);
             assert!(!runs(shell) && !runs(job));
+        }
+
+        /// `ps` and `kill` end a terminal, and both are started while the other one hangs. It has no more time than
+        /// [`dropping_the_supervisor_leaves_no_process`] gives it.
+        #[test]
+        fn a_terminal_ends_in_its_time_though_another_program_hangs_at_its_start() {
+            let terminals = supervisor();
+            let session = terminals.open(&lease(1), &shell(&["-c", "echo shell=$$.; exec /bin/sh"])).unwrap();
+            let text = read_until(&terminals, session, &mut 0, |text| text.contains(".\r"));
+            let hangs = Hanging::new();
+            let left = terminals.shutdown(Instant::now() + DROP_TIMEOUT);
+            drop(hangs);
+            assert_eq!(left, 0, "it waited for the one that hangs");
+            assert!(!runs(printed(&text, "shell")));
         }
 
         #[test]

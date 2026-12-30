@@ -12,6 +12,7 @@ use codepuppy_extensions::start::Obstacle;
 use codepuppy_platform::{BrowserError, BrowserOpener, HttpUrl};
 
 use super::*;
+use crate::application::MayRead;
 use crate::composition::connectors::EngineConnectors;
 use crate::composition::engine::{EngineSite, LazyEngine};
 use crate::runtime::RuntimeDiagnostics;
@@ -454,7 +455,7 @@ fn a_late_sign_out_leaves_the_one_that_has_the_name_by_then_signed_in() {
 /// Whether an engine that starts now may read what the user wrote.
 fn may_start_with_it(rt: &Runtime<WindowShell>) -> bool {
     let answers = host(rt).sidecar_answers();
-    answers.settle_names(&answers.admit().unwrap())
+    answers.settle_names(&answers.admit().unwrap()) != MayRead::WhatOthersHave
 }
 
 /// The user is still in the program they wrote a connector with, under the name of the extension's, and an engine starts:

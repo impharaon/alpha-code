@@ -617,8 +617,13 @@ pub trait ConnectorLauncher: Send + Sync {
     }
 
     /// Hands the user's own configuration, as it is stored now, to whatever runs the packages, with `builtin`
-    /// as in [`Self::load_packages`], which has it loaded.
-    fn hand_over_configuration(&self, _builtin: Map<String, Value>) -> HandOver {
+    /// as in [`Self::load_packages`], which has it loaded. The names of the connectors that are `written` in it are
+    /// theirs; where it has others on by now it is not handed over.
+    fn hand_over_configuration(
+        &self,
+        _builtin: Map<String, Value>,
+        _written: &BTreeMap<String, Sha256Digest>,
+    ) -> HandOver {
         HandOver::NoneRuns
     }
 
@@ -1577,7 +1582,8 @@ impl ExtensionsHost {
         }
         let Some(launcher) = self.services.launcher.clone() else { return are_others };
         let builtin = self.builtin().engine_config();
-        if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
+        let written = self.written.settled().cloned().unwrap_or_default();
+        if self.configuration.handed(launcher.hand_over_configuration(builtin.clone(), &written)) {
             // It is no other code of a package, so the engine that runs can load it.
             self.configuration.asked(launcher.load_packages(builtin, false));
         }
@@ -1587,6 +1593,11 @@ impl ExtensionsHost {
     /// Whether a name in what the user wrote has yet to change hands. No engine is handed any of it before.
     pub const fn is_name_due(&self) -> bool {
         self.written.due().is_some()
+    }
+
+    /// The connectors that are on in what the user wrote, once each of their names is theirs. `None` before.
+    pub fn settled_names(&self) -> Option<&BTreeMap<String, Sha256Digest>> {
+        self.written.settled()
     }
 
     /// From when the user's own configuration counts as it is stored.

@@ -6,13 +6,15 @@
 //! puts below and above it advances all the same. Mirrors `writeEngineConfigFiles` in
 //! `packages/ui-mac/src/main/engine-explicit-config.ts`, whose two files are one here.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::layout::{LayoutError, LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+use codepuppy_settings::connectors_on;
 use codepuppy_storage::{FileMark, WriteHardening, read_raw, writable_path, write_durable};
 use serde_json::{Map, Value};
 
@@ -337,7 +339,38 @@ pub fn project_user_engine_config(store: &dyn EngineConfigStore, layers: Option<
 
 /// The read-to-commit section of one projection; runs under the projection lock.
 fn project_locked(store: &dyn EngineConfigStore, layers: Option<&ConfigLayers>) -> ProjectionReport {
-    let report = |outcome, diagnostics| ProjectionReport { outcome, diagnostics };
+    project_read(store, users_own(store, store.read_user_config()), layers)
+}
+
+/// What the user wrote, with what of it is out of use, or why the last that was good stays.
+type UsersOwn = (Result<Map<String, Value>, KeepCause>, Vec<ConfigDiagnostic>);
+
+/// That of the config as it was `read`.
+fn users_own(store: &dyn EngineConfigStore, read: Result<RawReadOutcome, StorageFailure>) -> UsersOwn {
+    let source = match read {
+        Ok(RawReadOutcome::Missing) => b"{}".to_vec(),
+        Ok(RawReadOutcome::Bytes(bytes)) => bytes,
+        Err(failure) => return (Err(KeepCause::UserConfigUnreadable(failure)), Vec::new()),
+    };
+    let parsed = match parse_jsonc(&source) {
+        Ok(Value::Object(config)) => config,
+        Ok(_) => return (Err(KeepCause::UserError(UserConfigError::NotAnObject)), Vec::new()),
+        Err(error) => return (Err(KeepCause::UserError(error.into())), Vec::new()),
+    };
+    let (mut user, diagnostics) = strip_legacy(parsed, &source);
+    list_permission_rules(&mut user, &source);
+    if let Some(base) = store.user_config_dir() {
+        user.values_mut().for_each(|value| rebase_value(value, base));
+    }
+    (Ok(user), diagnostics)
+}
+
+/// Makes the last-good document the one for what the user wrote, or renews the `layers` of the one that stays.
+fn project_read(
+    store: &dyn EngineConfigStore,
+    (user, diagnostics): UsersOwn,
+    layers: Option<&ConfigLayers>,
+) -> ProjectionReport {
     let keep = |cause| {
         let kept = ProjectionOutcome::KeptLastGood { cause, last_good: last_good_state(store) };
         match layers.map(|layers| renew(store, layers)) {
@@ -345,22 +378,8 @@ fn project_locked(store: &dyn EngineConfigStore, layers: Option<&ConfigLayers>) 
             _ => kept,
         }
     };
-    let source = match store.read_user_config() {
-        Ok(RawReadOutcome::Missing) => b"{}".to_vec(),
-        Ok(RawReadOutcome::Bytes(bytes)) => bytes,
-        Err(failure) => return report(keep(KeepCause::UserConfigUnreadable(failure)), Vec::new()),
-    };
-    let parsed = match parse_jsonc(&source) {
-        Ok(Value::Object(config)) => config,
-        Ok(_) => return report(keep(KeepCause::UserError(UserConfigError::NotAnObject)), Vec::new()),
-        Err(error) => return report(keep(KeepCause::UserError(error.into())), Vec::new()),
-    };
-    let (mut user, diagnostics) = strip_legacy(parsed, &source);
-    list_permission_rules(&mut user, &source);
-    if let Some(base) = store.user_config_dir() {
-        user.values_mut().for_each(|value| rebase_value(value, base));
-    }
-    report(put(store, user, layers), diagnostics)
+    let outcome = user.map_or_else(keep, |user| put(store, user, layers));
+    ProjectionReport { outcome, diagnostics }
 }
 
 /// Puts `layers` around the user's part of the last-good document, in the place of those it has. What the user wrote is in
@@ -429,6 +448,26 @@ impl EngineConfigFiles {
     /// waits for no projection: one that is being made has what is there now.
     pub fn is_written_since(&self) -> bool {
         *lock(&self.projected) != Some(FileMark::of(&self.user_config))
+    }
+
+    /// [Projects](project_user_engine_config) what the user wrote where the connectors that are on in it are `settled`,
+    /// each with all that is written of it: everybody goes by them. `None` where they wrote others since that was looked at:
+    /// nothing of it is projected, and it is [written since](Self::is_written_since) until that is settled as well.
+    pub fn project_settled(
+        &self,
+        settled: &BTreeMap<String, Sha256Digest>,
+        layers: &ConfigLayers,
+    ) -> Option<ProjectionReport> {
+        let _turn = lock(&self.turn);
+        // Before it is read: what is written meanwhile is marked otherwise.
+        let mark = FileMark::of(&self.user_config);
+        let read = self.read_user_config();
+        let on = read.as_ref().ok().cloned().and_then(connectors_on);
+        let own = users_own(self, read);
+        // What nobody can read has no names either: the last that was good stays.
+        let is_settled = own.0.is_err() || on.as_ref() == Some(settled);
+        *lock(&self.projected) = is_settled.then_some(mark);
+        is_settled.then(|| project_read(self, own, Some(layers)))
     }
 
     /// Puts `layers` in the last-good input in the place of those that are there, around what is the user's in it. What

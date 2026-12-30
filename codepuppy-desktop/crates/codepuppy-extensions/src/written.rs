@@ -126,6 +126,11 @@ impl WrittenConnectors {
         self.now_on(theirs, starts)
     }
 
+    /// Those that are on, once each of their names is theirs. `None` while one has yet to change hands.
+    pub fn settled(&self) -> Option<&BTreeMap<String, Sha256Digest>> {
+        self.due.is_none().then_some(&self.on)
+    }
+
     /// All that are written by now, as long as a name among them has yet to change hands. Until then no engine is told of
     /// any of it.
     pub const fn due(&self) -> Option<&BTreeMap<String, Sha256Digest>> {

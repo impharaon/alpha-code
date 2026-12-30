@@ -32,7 +32,7 @@ use codepuppy_contracts::layout::{BuildChannel, ResolvedDataLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{
-    AmbiguousCause, EpochFence, LeaseGeneration, LeaseOwner, MutationFailure, ResourceLease,
+    AmbiguousCause, EpochFence, LeaseGeneration, LeaseOwner, MutationFailure, ResourceLease, Sha256Digest,
 };
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
@@ -395,8 +395,13 @@ pub trait EngineActivatorPort: Send + Sync {
     /// use for it.
     fn draw_pages_with(&self, _drawer: Arc<dyn PagePort>) {}
     /// Hands the user's own configuration, as it is stored now, to the engines that run, with `builtin` in it. They
-    /// work by it once they loaded it, which [`Self::load_packages`] asks them to.
-    fn hand_over_configuration(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
+    /// work by it once they loaded it, which [`Self::load_packages`] asks them to. The names of the connectors that are
+    /// `written` in it are theirs; where it has others on by now it is not handed over.
+    fn hand_over_configuration(
+        &self,
+        _builtin: serde_json::Map<String, serde_json::Value>,
+        _written: &BTreeMap<String, Sha256Digest>,
+    ) -> HandOver {
         HandOver::NoneRuns
     }
     /// Whether the engine works by an earlier `aspect` than counts now, so that only another one has it throughout.
@@ -1397,8 +1402,12 @@ impl LazyEngine {
 
     /// Hands the user's own configuration to every engine that runs
     /// ([`EngineActivatorPort::hand_over_configuration`]).
-    pub fn hand_over_configuration(&self, builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
-        self.activator.hand_over_configuration(builtin)
+    pub fn hand_over_configuration(
+        &self,
+        builtin: serde_json::Map<String, serde_json::Value>,
+        written: &BTreeMap<String, Sha256Digest>,
+    ) -> HandOver {
+        self.activator.hand_over_configuration(builtin, written)
     }
 
     /// The user took a folder back that was open for good. An engine that has work keeps its fence and goes on until

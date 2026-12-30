@@ -3290,7 +3290,11 @@ pub(super) mod tests {
             Some(engine.is_asked(is_new))
         }
 
-        fn hand_over_configuration(&self, _: serde_json::Map<String, Value>) -> HandOver {
+        fn hand_over_configuration(
+            &self,
+            _: serde_json::Map<String, Value>,
+            _: &BTreeMap<String, Sha256Digest>,
+        ) -> HandOver {
             match self.present() {
                 None => HandOver::NoneRuns,
                 Some(_) if self.is_configured_anew.swap(false, Ordering::SeqCst) => HandOver::Changed,

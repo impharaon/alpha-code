@@ -1247,8 +1247,12 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         self.0.engine.load_packages(builtin, is_new)
     }
 
-    fn hand_over_configuration(&self, builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
-        self.0.engine.hand_over_configuration(builtin)
+    fn hand_over_configuration(
+        &self,
+        builtin: serde_json::Map<String, serde_json::Value>,
+        written: &BTreeMap<String, Sha256Digest>,
+    ) -> HandOver {
+        self.0.engine.hand_over_configuration(builtin, written)
     }
 
     fn leave_to_the_user(&self, written: BTreeMap<String, Sha256Digest>) -> BTreeMap<String, Sha256Digest> {

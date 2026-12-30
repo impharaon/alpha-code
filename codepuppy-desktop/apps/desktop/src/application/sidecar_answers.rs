@@ -260,6 +260,17 @@ const CATALOG_ANSWER: Duration = Duration::from_secs(10);
 /// it is given them as soon as they are there.
 const OPENS_WITHIN: Duration = Duration::from_secs(2);
 
+/// What an engine that starts may read of the user's own configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MayRead {
+    /// All of it: nobody here has packages, one of which could have a name in it.
+    All,
+    /// What has these connectors on, each with all that is written of it: whose their names are is settled.
+    Settled(BTreeMap<String, Sha256Digest>),
+    /// What the engines that run have of it. A name in it has yet to change hands: it hears of the rest with them.
+    WhatOthersHave,
+}
+
 /// The domains of this host. Each answers its own questions, and none knows of another.
 struct HostDomains {
     packages: InstalledPackages,
@@ -509,18 +520,18 @@ impl SidecarAnswers {
 
     /// Has the packages give up the names the user took in their own configuration since the host read that last. For an
     /// engine that is about to read it as it starts: it would have a connector of theirs and one of a package by the same
-    /// name. Returns whether it may read it. While a name has yet to change hands it starts with what the others have, and
-    /// hears of the rest with them. Reads the disk, so never on the UI thread.
-    pub fn settle_names(&self, admitted: &AdmittedAnswer) -> bool {
-        let read = self.configuration.as_ref().and_then(|file| file.read_document().ok());
-        let written = read.filter(|read| read.is_usable).map(|read| read.written.connectors_on());
-        let (at, mut is_settled) = (self.clock.now_utc(), true);
+    /// name. Returns what it may read of that. Reads the disk, so never on the UI thread.
+    pub fn settle_names(&self, admitted: &AdmittedAnswer) -> MayRead {
+        let Some(file) = &self.configuration else { return MayRead::All };
+        let read = file.read_document().ok().filter(|read| read.is_usable);
+        let written = read.map(|read| read.written.connectors_on());
+        let (at, mut may_read) = (self.clock.now_utc(), MayRead::All);
         self.take_in(admitted, |host| {
             let are_others = written.is_some_and(|written| host.follow_configuration(written, at));
-            is_settled = !host.is_name_due();
+            may_read = host.settled_names().map_or(MayRead::WhatOthersHave, |names| MayRead::Settled(names.clone()));
             are_others
         });
-        is_settled
+        may_read
     }
 
     /// See [`ExtensionsHost::tell_nothing_installed`].

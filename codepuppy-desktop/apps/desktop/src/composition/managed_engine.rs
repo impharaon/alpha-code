@@ -36,6 +36,7 @@ use codepuppy_contracts::layout::{
 };
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::RawReadOutcome;
@@ -129,7 +130,7 @@ use super::services::{Installed, Services};
 use super::system::engine_logs;
 use super::{CompositionError, PlatformWriteHardening, host_crew, owned};
 use crate::application::approval_desk::{EgressDesk, WriteFence};
-use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
+use crate::application::{AdmittedAnswer, AskingEngine, MayRead, SidecarAnswers};
 use crate::runtime::{AcquireError, Crew, RuntimeDiagnostics, StartFailure, StopReport, Undone};
 
 /// How often a start under way looks whether anybody still waits for it.
@@ -905,10 +906,10 @@ impl EngineDesk {
         self.admitted().map(|(answers, admitted)| answers.builtin_config(&admitted)).unwrap_or_default()
     }
 
-    /// Has the host settle whose the names are in what the user wrote by now. Returns whether an engine that starts may
-    /// read it.
-    fn settle_names(&self) -> bool {
-        self.admitted().is_none_or(|(answers, admitted)| answers.settle_names(&admitted))
+    /// Has the host settle whose the names are in what the user wrote by now. Returns what an engine that starts may read
+    /// of it.
+    fn settle_names(&self) -> MayRead {
+        self.admitted().map_or(MayRead::All, |(answers, admitted)| answers.settle_names(&admitted))
     }
 
     /// Has the packages of the host say so to an engine that starts when none was ever installed.
@@ -1481,6 +1482,18 @@ fn is_open(wanted: &[CanonicalDirectory], in_force: &Mutex<Option<WriteFence>>) 
     lock(in_force).as_ref().is_some_and(is_open)
 }
 
+/// How often an engine that starts reads once more what the user wrote since it was settled whose the names in it are.
+const WRITTEN_SINCE: u32 = 3;
+
+/// What an engine that starts has read of the packages.
+struct ReadAtStart {
+    /// The change they are as they were with, or later.
+    changes: u64,
+    packages: PublishedList,
+    /// Nobody could say what is installed.
+    is_unlisted: bool,
+}
+
 /// What the installed packages mean for an engine that starts now, as the extension reads the same list.
 fn live_packages(layout: &ResolvedDataLayout) -> Result<PublishedList, StartFailure> {
     let counts = read_what_counts(layout.path(LayoutKey::RuntimeSnapshot));
@@ -1715,9 +1728,13 @@ impl ManagedEngineActivator {
     }
 
     /// Hands the user's own configuration as it is now to the engine, which reads a copy of it, with `layers` around it.
-    /// One that is broken leaves what the last one that was not said.
-    fn hand_over_user_config(&self, layers: &ConfigLayers) -> Result<HandOver, StartFailure> {
-        handed(&project_user_engine_config(&self.user_config, Some(layers)).outcome)
+    /// One that is broken leaves what the last one that was not said. `None` where others are on in it than are `settled`.
+    fn hand_over_settled(
+        &self,
+        settled: &BTreeMap<String, Sha256Digest>,
+        layers: &ConfigLayers,
+    ) -> Result<Option<HandOver>, StartFailure> {
+        self.user_config.project_settled(settled, layers).map(|report| handed(&report.outcome)).transpose()
     }
 
     /// Hands the engine what is installed now, around what it has of the user's configuration: whose the names are that
@@ -1729,10 +1746,45 @@ impl ManagedEngineActivator {
         handed(&self.user_config.renew_layers(&layers))
     }
 
-    /// Hands an engine that starts what it is to read, with `layers` around the user's own configuration. While it is not
-    /// settled whose the names in that are by now, it has what the others have of it, and is handed the rest with them.
-    fn hand_over_at_start(&self, is_settled: bool, layers: &ConfigLayers) -> Result<HandOver, StartFailure> {
-        if is_settled { self.hand_over_user_config(layers) } else { handed(&self.user_config.renew_for_start(layers)) }
+    /// Hands an engine that starts what it `may_read` of the user's own configuration, with `layers` around it. `None`
+    /// where they wrote something else since that was settled: nothing was handed over.
+    fn hand_over_at_start(&self, may_read: &MayRead, layers: &ConfigLayers) -> Result<Option<HandOver>, StartFailure> {
+        match may_read {
+            MayRead::All => handed(&project_user_engine_config(&self.user_config, Some(layers)).outcome).map(Some),
+            MayRead::Settled(names) => self.hand_over_settled(names, layers),
+            MayRead::WhatOthersHave => handed(&self.user_config.renew_for_start(layers)).map(Some),
+        }
+    }
+
+    /// Reads the packages for the engine of `generation`, which starts, and hands it what goes with them. `settle` says
+    /// what it may read of what the user wrote. Where they write something else before that is handed over, all of it is
+    /// done again: the engine has what they wrote last, and no name in it is that of a package as well.
+    fn reads_at_start(
+        &self,
+        generation: EngineGeneration,
+        mut settle: impl FnMut() -> MayRead,
+    ) -> Result<ReadAtStart, StartFailure> {
+        let mut again = 0..WRITTEN_SINCE;
+        loop {
+            // Before it counts as one that starts: what the others have to load for that, this one reads already.
+            let may_read = settle();
+            let changes = self.desk.changes.starts(generation);
+            // The first start may come before the host needed its packages, and this one needs their credentials.
+            let builtin = self.desk.builtin_config();
+            self.desk.tell_nothing_installed();
+            let listed = live_packages(&self.layout);
+            let is_unlisted = listed.is_err();
+            let packages = listed.unwrap_or_default();
+            let layers = self.layers(packages.skill_folders(), builtin)?;
+            if self.hand_over_at_start(&may_read, &layers)?.is_none() {
+                if again.next().is_some() {
+                    continue;
+                }
+                // Whoever goes on writing keeps no engine from starting: another reads that with the next message.
+                handed(&self.user_config.renew_layers(&layers))?;
+            }
+            return Ok(ReadAtStart { changes, packages, is_unlisted });
+        }
     }
 
     /// Has `engine` load its configuration again for `change`, once that was `handed` over. When it was not, the
@@ -2309,31 +2361,16 @@ impl ManagedEngineActivator {
     }
 
     fn start_configured_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
-        // Before it counts as one that starts: what the others have to load for that, this one reads already.
-        let is_settled = self.desk.settle_names();
-        let changes = self.desk.changes.starts(start.generation);
-        self.start_with_packages(start, changes, is_settled).inspect_err(|_| {
+        let read = self.reads_at_start(start.generation, || self.desk.settle_names());
+        read.and_then(|read| self.start_with_packages(start, &read)).inspect_err(|_| {
             // One that does not start has nothing to take up.
             self.desk.changes.ended(start.generation);
             self.desk.tell_loaded();
         })
     }
 
-    /// Starts an engine that reads the packages as they are with `changes`, or later, and what the user wrote where it
-    /// `is_settled` whose the names in it are.
-    fn start_with_packages(
-        &self,
-        start: &EngineStart,
-        changes: u64,
-        is_settled: bool,
-    ) -> Result<EngineRuntimePorts, StartFailure> {
-        // The first start may come before the host needed its packages, and this one needs their credentials.
-        let builtin = self.desk.builtin_config();
-        self.desk.tell_nothing_installed();
-        let listed = live_packages(&self.layout);
-        let is_unlisted = listed.is_err();
-        let packages = listed.unwrap_or_default();
-        self.hand_over_at_start(is_settled, &self.layers(packages.skill_folders(), builtin)?)?;
+    /// Starts an engine that has `read` the packages.
+    fn start_with_packages(&self, start: &EngineStart, read: &ReadAtStart) -> Result<EngineRuntimePorts, StartFailure> {
         // It starts beside what is still there of those before it, which is told so once more.
         self.desk.ending.tell_aside();
         if self.desk.ownership.end_left_behind(self.config.limits.drain) != EndState::Ended {
@@ -2344,7 +2381,7 @@ impl ManagedEngineActivator {
         self.write_instructions(SessionCapabilities {
             web_search_killed: spec.bootstrap.web_search_kill_switch,
             cloud_ready: self.desk.cloud_ready(&known.asking()),
-            computer_use: has_computer_use(&packages),
+            computer_use: has_computer_use(&read.packages),
         })?;
         pin_catalog(&self.layout, start.generation, &known.policy_account, &PlatformWriteHardening)
             .map_err(|_| StartFailure::clean("engine-catalog-unwritable"))?;
@@ -2383,7 +2420,7 @@ impl ManagedEngineActivator {
             self.desk.recover(&known);
         }
         let changed = self.desk.changes.last();
-        if changed > changes || is_unlisted {
+        if changed > read.changes || read.is_unlisted {
             // While it started, so what it read may be older, or nothing was read of it.
             self.have_loaded(&known, changed, &self.hand_over_packages(self.desk.builtin_config()));
         }
@@ -2547,12 +2584,18 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.page_drawer.set(drawer).ok();
     }
 
-    fn hand_over_configuration(&self, builtin: Map<String, Value>) -> HandOver {
+    fn hand_over_configuration(
+        &self,
+        builtin: Map<String, Value>,
+        written: &BTreeMap<String, Sha256Digest>,
+    ) -> HandOver {
         if lock(&self.desk.engines).is_empty() {
             return HandOver::NoneRuns;
         }
         let layers = live_packages(&self.layout).and_then(|packages| self.layers(packages.skill_folders(), builtin));
-        layers.and_then(|layers| self.hand_over_user_config(&layers)).unwrap_or(HandOver::Failed)
+        let handed = layers.and_then(|layers| self.hand_over_settled(written, &layers));
+        // What was written since is read by the engine that answers the next message, once that is settled as well.
+        handed.ok().flatten().unwrap_or(HandOver::Failed)
     }
 
     /// The engine reads the platform's credential for every call. The keys of the providers it reads
@@ -2917,15 +2960,16 @@ pub(crate) mod tests {
             String::from_utf8(bytes).unwrap().contains(what)
         };
         let seen = || reads(&skills);
+        let hands_over = || activator.hand_over_configuration(Map::new(), &written_in(&activator));
         published(&list.to_string());
-        let whole = (activator.hand_over_configuration(Map::new()), seen());
+        let whole = (hands_over(), seen());
         published("");
-        let unread = (activator.hand_over_configuration(Map::new()), seen());
+        let unread = (hands_over(), seen());
         activator.load_packages(Map::new(), false);
         let has_failed = activator.desk.changes.is_behind(known.generation);
         let after = seen();
         published("no list");
-        let damaged = (activator.hand_over_configuration(Map::new()), seen());
+        let damaged = (hands_over(), seen());
         assert_eq!(
             (whole, unread, (has_failed, after), damaged),
             ((HandOver::Changed, true), (HandOver::Failed, true), (true, true), (HandOver::Changed, false))
@@ -2939,21 +2983,48 @@ pub(crate) mod tests {
         activator.load_packages(Map::new(), false);
         assert_eq!((seen(), reads("written-since")), (true, false));
         assert!(activator.user_config.is_written_since(), "the next message is answered by an engine that reads it");
-        assert_eq!((activator.hand_over_configuration(Map::new()), reads("written-since")), (HandOver::Changed, true));
+        assert_eq!((hands_over(), reads("written-since")), (HandOver::Changed, true));
 
         // Red where an engine that starts reads that file though a name in it has yet to change hands, or counts as behind
         // for that: the next message would have yet another one start.
         let written = written.replace("written-since", "written-much-later");
         sh(&format!("cat > \"$1\" <<'EOF'\n{written}\nEOF"), activator.layout.path(LayoutKey::Config));
-        let layers = activator.layers(BTreeSet::new(), Map::new()).unwrap();
         assert!(activator.user_config.is_written_since());
-        assert!(activator.hand_over_at_start(false, &layers).is_ok());
+        activator.reads_at_start(EngineGeneration::new(7), || MayRead::WhatOthersHave).unwrap();
         assert_eq!((reads("written-much-later"), activator.user_config.is_written_since()), (false, false));
-        assert_eq!(
-            (activator.hand_over_configuration(Map::new()), reads("written-much-later")),
-            (HandOver::Changed, true)
-        );
-        assert!(activator.hand_over_at_start(true, &layers).is_ok() && reads("written-much-later"));
+        assert_eq!((hands_over(), reads("written-much-later")), (HandOver::Changed, true));
+
+        // Red where what they write while an engine starts, after it was settled whose the names are, is read by that
+        // engine all the same, or is left to another one: it is settled as well first.
+        let before = written_in(&activator);
+        let writes = |name: &str| {
+            let written = written.replace("written-much-later", name);
+            sh(&format!("cat > \"$1\" <<'EOF'\n{written}\nEOF"), activator.layout.path(LayoutKey::Config));
+        };
+        let mut settled = Vec::new();
+        let settle = || {
+            settled.push(reads("written-meanwhile"));
+            if settled.len() == 1 {
+                writes("written-meanwhile");
+                return MayRead::Settled(before.clone());
+            }
+            MayRead::Settled(written_in(&activator))
+        };
+        activator.reads_at_start(EngineGeneration::new(8), settle).unwrap();
+        assert_eq!((settled, reads("written-meanwhile")), (vec![false, false], true));
+        assert!(!activator.user_config.is_written_since(), "the next message is answered by the same engine");
+
+        // Nobody who goes on writing keeps an engine from starting, and none has any of that before it is settled.
+        writes("written-at-last");
+        assert_eq!(activator.hand_over_configuration(Map::new(), &before), HandOver::Failed);
+        activator.reads_at_start(EngineGeneration::new(9), || MayRead::Settled(before.clone())).unwrap();
+        assert_eq!((reads("written-at-last"), activator.user_config.is_written_since()), (false, true));
+    }
+
+    /// The connectors that are on in what the user wrote, as it is stored.
+    fn written_in(activator: &ManagedEngineActivator) -> BTreeMap<String, Sha256Digest> {
+        use codepuppy_engine::projection::EngineConfigStore;
+        codepuppy_settings::connectors_on(activator.user_config.read_user_config().unwrap()).unwrap()
     }
 
     /// AC-09: the engine hears of all the folders of one request in one revision, or of none.

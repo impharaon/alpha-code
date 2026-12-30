@@ -25,7 +25,7 @@ pub use capability::{
     CapabilityClash, CapabilityConfigPorts, CapabilityConfigView, CapabilityDocument, CapabilityDraft, CapabilityEdit,
     CapabilityEditError, CapabilityEditService, CapabilityEditSuccess, CapabilityKey, ClashingPlace, KnownEntries,
     Moved, NoEffect, TextStanding, Written, WrittenAddress, WrittenAgent, WrittenChange, WrittenConnector,
-    WrittenEffect, WrittenKind, WrittenMode, WrittenRef, WrittenRule, connector_addresses,
+    WrittenEffect, WrittenKind, WrittenMode, WrittenRef, WrittenRule, connector_addresses, connectors_on,
 };
 
 pub use document::{

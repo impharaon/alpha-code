@@ -1780,7 +1780,7 @@ itWithPermission.live(
               yield* Deferred.succeed(running, undefined)
               yield* Deferred.await(slow.cleaning)
               nested = JSON.stringify(yield* Effect.exit(context.tool.call("quiet_tool", {})))
-              return { output: "outer ran" }
+              return { content: "outer ran" }
             }),
         } as never),
       )

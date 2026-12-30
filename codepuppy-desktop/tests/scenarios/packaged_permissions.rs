@@ -8,6 +8,8 @@
 mod candidate;
 #[path = "../support/computer.rs"]
 mod computer;
+#[path = "../support/docker.rs"]
+mod docker;
 #[path = "../support/entrypoints.rs"]
 mod entrypoints;
 #[path = "../support/wave1.rs"]
@@ -901,9 +903,9 @@ fn a_connector_in_a_real_docker_container_isolates_loopback_from_host() {
     let (with_a_way, service) = (docker.hits_with_a_way(), Service::start());
 
     let bench = Bench::new("container");
-    let (socket, applications) = (docker.socket().to_owned(), bench.beside.join("applications"));
-    // One that is closed meanwhile stays closed.
-    let around = Around { docker: socket, opens: Arc::new(|| false), applications };
+    let applications = bench.beside.join("applications");
+    // One that is closed meanwhile stays closed. It is looked at once more here, right before the application starts.
+    let around = Around { docker: docker.socket().to_owned(), opens: Arc::new(|| false), applications };
     bench.machine.around.set(around).ok().unwrap();
     let mut run = Run::start(&bench);
     let layout = bench.machine.world.root.compose().layout;

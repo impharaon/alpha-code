@@ -1932,6 +1932,19 @@ pub enum SidecarInbound {
 }
 
 impl SidecarInbound {
+    /// Whether the engine waits for minutes for the answer, as something is fetched, drawn or made for that first. It gives
+    /// up every other question within seconds (`packages/ext/src/hub-bridge.ts`).
+    pub fn takes_minutes(&self) -> bool {
+        match self {
+            Self::PinnedFile(_) | Self::CloudCall(_) | Self::Document(_) => true,
+            Self::ConnectorLaunch(asked) => matches!(asked, ConnectorLaunchRequest::ContainerStart { .. }),
+            Self::VideoUnderstand(asked) => {
+                matches!(asked.action, VideoAction::Start { .. } | VideoAction::Prepare { .. })
+            }
+            _ => false,
+        }
+    }
+
     /// The method of a message that expects a reply.
     pub fn method(&self) -> Option<RequestMethod> {
         Some(match self {

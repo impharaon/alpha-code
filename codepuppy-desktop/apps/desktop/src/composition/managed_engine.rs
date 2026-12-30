@@ -685,7 +685,8 @@ struct EngineDesk {
     own: Weak<Self>,
 }
 
-/// How much is done for the engines at once. What they ask beyond that waits for its turn.
+/// How much is done for the engines at once of what may take minutes. What they ask beyond that waits for its turn. A quarter
+/// as many places more are for what they wait only seconds for.
 const MOST_AT_ONCE: usize = 256;
 
 /// The host's answers and their leave for one of them; `None` before the host took over and while its data root is
@@ -878,7 +879,7 @@ impl EngineDesk {
             ending: Arc::default(),
             changes: PackageChanges::default(),
             tool_settings: Arc::default(),
-            line: Arc::new(Line::new(most)),
+            line: Arc::new(Line::new(most).keeping(most / 4)),
             crew: Crew::new("codepuppy-engine-answer", usize::MAX),
             own: own.clone(),
         })
@@ -987,7 +988,9 @@ impl EngineDesk {
 
     /// `engine` has `asked` done beside whoever reads its pipe, as soon as it is its turn.
     fn asks(&self, engine: &Arc<KnownEngine>, asked: Asked) {
-        self.come(self.line.asks(engine.generation, asked));
+        let takes_minutes = matches!(&asked, Asked::Question(question) if question.message.takes_minutes());
+        let by = engine.generation;
+        self.come(if takes_minutes { self.line.asks_for_minutes(by, asked) } else { self.line.asks(by, asked) });
         self.look_whether_gone(Some(engine));
     }
 

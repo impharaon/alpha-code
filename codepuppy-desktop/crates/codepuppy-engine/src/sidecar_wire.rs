@@ -47,6 +47,7 @@ use codepuppy_extensions::language_service::LanguageReport;
 use codepuppy_extensions::own_plugin::Draft;
 use codepuppy_models::suggestion_counts;
 use codepuppy_permissions::egress_notice::EgressNotice;
+use codepuppy_permissions::unfence::UnfenceRefusal;
 use codepuppy_platform::HostTarget;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -2396,6 +2397,8 @@ impl InboundRequestLedger {
     }
 }
 
+const NOT_SERVED: &str = "this host does not serve the request";
+
 /// A host reply to one sidecar request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostReply {
@@ -2455,6 +2458,86 @@ impl HostReply {
             Self::SkillConsent(_) => RequestMethod::SkillConsent,
             Self::VideoUnderstand(_) => RequestMethod::VideoUnderstand,
         }
+    }
+
+    /// What an engine is told that asks for what nobody can answer (before the host took over, or once it is gone): that,
+    /// in the words of the answer it waits for, so it never waits for one that will not come and nothing is reported as
+    /// done. `None` for what is no question.
+    pub fn not_served(message: &SidecarInbound) -> Option<Self> {
+        let error = || NOT_SERVED.to_owned();
+        Some(match message {
+            SidecarInbound::WriteProbe(_) => Self::WriteProbe(WorkspaceWriteProbeReply {
+                outcome: WriteProbeOutcome::Unknown,
+                detail: Some(error()),
+            }),
+            SidecarInbound::HostCodeBegin(_) => {
+                Self::HostCodeBegin(HostCodeBeginReply::refused(HostCodeError::RuntimeUnavailable))
+            }
+            SidecarInbound::HostCodeSettle(_) => Self::HostCodeSettle(HostCodeSettleReply { ok: false }),
+            SidecarInbound::HubView(_) => Self::HubView(HubViewReply::Failed { error: error() }),
+            SidecarInbound::HubStatus(_) => Self::HubStatus(HubStatusReply::Failed { error: error() }),
+            SidecarInbound::HubRequest(_) => Self::HubRequest(HubRequestReply::Failed { error: error() }),
+            SidecarInbound::HubDiagnostics(_) => Self::HubDiagnostics(HubDiagnosticsReply::Failed { error: error() }),
+            SidecarInbound::SourcesSearch(_) => Self::SourcesSearch(SourcesSearchReply::Failed { error: error() }),
+            SidecarInbound::PackageAuthorization(_) => {
+                Self::PackageAuthorization(PackageAuthorizationReply::failed(error()))
+            }
+            SidecarInbound::HubInstallSubject(_) => {
+                Self::HubInstallSubject(HubInstallSubjectReply::failed(InstallSubjectFailure::Unavailable))
+            }
+            SidecarInbound::WriteScope(_) => Self::WriteScope(WriteScopeReply {
+                result: WriteScopeResult::Failed { error: WriteScopeUnavailable::Unavailable },
+            }),
+            SidecarInbound::PackageManager(_) => Self::PackageManager(PackageManagerReply::UNAVAILABLE),
+            SidecarInbound::CloudAccess => {
+                Self::CloudAccess(CloudAccessReply { state: CloudAccessState::LoggedOut, host: None })
+            }
+            SidecarInbound::CloudCall(_) => Self::CloudCall(CloudCallReply::failed(
+                CloudToolFailure::new("unavailable", NOT_SERVED, CloudFailureNext::None),
+                None,
+            )),
+            SidecarInbound::PackageSource(_) => Self::PackageSource(NativeFileSyncReply::Failed {
+                code: NativeFileSyncFailure::Unavailable,
+                message: error(),
+            }),
+            SidecarInbound::PinnedFile(_) => Self::PinnedFile(PinnedFileDelivery::Failed {
+                error: PinnedFileError::UnknownFile,
+                failure: Some(PinnedFileFailure::Other { detail: error() }),
+            }),
+            SidecarInbound::ConnectorLaunch(_) => Self::ConnectorLaunch(ConnectorLaunchReply::Failed(error())),
+            SidecarInbound::Document(_) => Self::Document(DocumentAnswer::Failed(error())),
+            SidecarInbound::Credentials => Self::Credentials(CredentialsReply::Unavailable),
+            // Whatever nobody knows stays in the fence.
+            SidecarInbound::Unfence(_) => Self::Unfence(UnfenceReply(Err(UnfenceRefusal::UnknownSession))),
+            SidecarInbound::NetworkActivity(report) => {
+                Self::NetworkActivity(NetworkActivityReply { seq: report.seq, ok: false })
+            }
+            SidecarInbound::ToolPolicyWrite(_) => Self::ToolPolicyWrite(ToolPolicyWriteReply::failed(NOT_SERVED)),
+            SidecarInbound::HubInstall(_) => Self::HubInstall(HubInstallReply::refused(HubInstallRefusal::Unavailable)),
+            SidecarInbound::SkillConsent(_) => {
+                Self::SkillConsent(SkillConsentReply::failed(SkillConsentFailure::StoreUnavailable))
+            }
+            SidecarInbound::VideoUnderstand(_) => Self::VideoUnderstand(VideoUnderstandReply::failed("unavailable")),
+            SidecarInbound::Ready(_)
+            | SidecarInbound::Heartbeat(_)
+            | SidecarInbound::FatalStartup(_)
+            | SidecarInbound::UnattendedAck(_)
+            | SidecarInbound::CredentialsUnavailable
+            | SidecarInbound::CredentialsPublished(_)
+            | SidecarInbound::Reloaded(_)
+            | SidecarInbound::FenceRevised(_)
+            | SidecarInbound::FolderReady(_)
+            | SidecarInbound::Connectors(_)
+            | SidecarInbound::LanguageService(_)
+            | SidecarInbound::LaunchChanged(_)
+            | SidecarInbound::LaunchEnded { .. }
+            | SidecarInbound::PinnedFileCancelled { .. }
+            | SidecarInbound::DocumentCancelled { .. }
+            | SidecarInbound::CloudCallCancelled { .. }
+            | SidecarInbound::CloudRunAdmitted(_)
+            | SidecarInbound::OfficeTried(_)
+            | SidecarInbound::CheckAdmitted { .. } => return None,
+        })
     }
 }
 

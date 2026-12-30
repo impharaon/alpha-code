@@ -27,6 +27,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::runtime::{RuntimeEvent, RuntimeState, step_runtime_state};
+use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_platform::crypto::mint_token;
 use codepuppy_platform::{ManagedChild, OsSecretSource, StopOutcome, host_target};
 use serde::Serialize;
@@ -41,10 +42,15 @@ use crate::sidecar_wire::{
 };
 use crate::sse::EngineEventStream;
 
+mod changes;
+mod credentials;
 mod environment;
 mod link;
 mod tool_policy;
+mod untaken;
 
+pub use self::changes::{LoadedPackages, PackageChanges};
+pub use self::credentials::{Confirmation, CredentialNames, CredentialPipe, EngineCredentials, NoTable};
 pub use self::environment::{OutsideVariables, outside_variables};
 pub(crate) use self::link::PipeTo;
 pub use self::link::{
@@ -53,6 +59,7 @@ pub use self::link::{
 };
 use self::link::{Link, Pipes, Startup};
 pub use self::tool_policy::write_tool_policy;
+pub use self::untaken::Untaken;
 
 /// The bridge an engine process runs first. It travels on the command line, so there is no copy on
 /// disk that could be changed.
@@ -156,6 +163,35 @@ pub enum StartError {
     Handshake(#[from] HandshakeError),
     #[error("the engine opened no event stream")]
     NoEvents,
+}
+
+impl StartError {
+    /// What a start that failed is called in the diagnostics; the engine's own words stay out of them.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Retired => "engine-start-superseded",
+            Self::Cancelled => "engine-start-cancelled",
+            Self::PredecessorRunning => "engine-predecessor-running",
+            Self::Command(_) => "engine-start-refused",
+            Self::Launch(_) => "engine-spawn-failed",
+            Self::Fatal(_) => "engine-startup-failed",
+            Self::Exited => "engine-exited",
+            Self::TimedOut => "engine-start-timed-out",
+            Self::OtherAddress => "engine-other-address",
+            Self::Connection(_) | Self::Handshake(_) => "engine-connect-failed",
+            Self::NoEvents => "engine-no-events",
+        }
+    }
+
+    /// How a start that broke counts against what the engine was loading; `None` for a start that did not
+    /// happen or that the engine gave up by itself, for a reason it names.
+    pub const fn breaks_off_loading(&self) -> Option<TripReason> {
+        match self {
+            Self::Exited => Some(TripReason::SidecarUnexpectedExit),
+            Self::TimedOut => Some(TripReason::HandshakeTimeout),
+            _ => None,
+        }
+    }
 }
 
 /// A failed start with what the engine printed. Its process is gone.

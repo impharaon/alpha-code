@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "status": "passed",
-  "checkedAt": "2026-12-30T06:04:18.244Z",
-  "sourceCommit": "4df7951319bcd4bd55e2bf8feaad3379e752d899",
+  "checkedAt": "2026-12-30T14:46:52.444Z",
+  "sourceCommit": "8a0480a3b5277ff48ba17e01087077ae42aa0e9e",
   "modified": [],
   "seconds": {
-    "build": 65,
+    "build": 67,
     "run": 27
   },
   "machine": {
@@ -18,9 +18,9 @@
     "kernel": "25.3.0",
     "power": "AC Power",
     "loadAverage": [
-      5.42,
-      4.14,
-      4.43
+      4.11,
+      3.01,
+      3.44
     ]
   },
   "olderClient": {
@@ -48,8 +48,8 @@
       "XDG_DATA_HOME",
       "XDG_STATE_HOME"
     ],
-    "sourceCommit": "4df7951",
-    "entrySha256": "de892cb61cf1e88ed39337c66a1f18294f06be014f4ad93a079cf2878ff8abcc",
+    "sourceCommit": "8a0480a",
+    "entrySha256": "5df83db1d90df93041e1485ac9f3d9bcf128b0a83d5384ebaea807ece72e15fd",
     "electron": "42.3.3",
     "flags": [
       "--use-mock-keychain",
@@ -63,13 +63,13 @@
       "/older/packages/ui-mac/out/generated-resources/connector-launchers/node/bin/node"
     ],
     "dataRoot": "/older/tmp/opencode-onboarding-<uuid>/desktop",
-    "changes": 92,
+    "changes": 94,
     "task": {
       "id": "brief",
       "prompt": "旧端的晨报",
       "runs": [
         {
-          "runId": "auto-brief-20261230-010405-ddc1",
+          "runId": "auto-brief-20261230-094639-c6ae",
           "status": "failed"
         }
       ]
@@ -78,7 +78,7 @@
     "exit": "0"
   },
   "native": {
-    "desktopSha256": "697b85ce1bd46a39f4d14bef16a52094daa9ac135ce92e7afe819f3765ac0474",
+    "desktopSha256": "ed6ddfc407b008282043d523761235f90be0bc47903613b99ca7314806033377",
     "engine": {
       "nodeVersion": "24.24.0",
       "engineVersion": "2.6.7",
@@ -92,6 +92,7 @@
       ]
     },
     "programs": [
+      "(node)",
       "/native/Applications/Code Puppy.app/Contents/MacOS/Code Puppy",
       "/native/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/node/bin/node",
       "/native/runner/candidate_packaging_and_backup"
@@ -113,7 +114,7 @@
     "nativeChanges": 40
   },
   "afterNativeWasKilled": {
-    "olderChanges": 37,
+    "olderChanges": 38,
     "nativeRootUnchanged": true
   },
   "isolation": {
@@ -132,8 +133,8 @@
     "nativeFilesHoldingOlderData": 0,
     "olderFilesHoldingNativeData": 0,
     "samples": {
-      "older": 136,
-      "native": 104
+      "older": 131,
+      "native": 101
     },
     "openedInTheOwnersHome": {
       "older": 0,
@@ -142,7 +143,7 @@
     "visibleWindows": 0,
     "broughtToFront": 0,
     "connections": {
-      "samples": 48,
+      "samples": 47,
       "remote": 0,
       "refused": [
         "~/.docker/run/docker.sock"

@@ -1,7 +1,7 @@
 {
  "schemaVersion": 1,
- "checkedAt": "2026-12-30T07:04:29.965Z",
- "tookSeconds": 1034,
+ "checkedAt": "2026-12-30T15:16:06.296Z",
+ "tookSeconds": 1112,
  "machine": {
   "platform": "macOS-arm64",
   "model": "Mac16,11",
@@ -12,9 +12,9 @@
   "kernel": "25.3.0",
   "power": "AC Power",
   "loadAverage": [
-   2.67,
-   2.28,
-   2.27
+   2.74,
+   3.47,
+   3.9
   ]
  },
  "candidate": {
@@ -25,22 +25,22 @@
   "buildId": "native267",
   "sdkMode": "ts",
   "bundleId": "com.tide.codepuppy",
-  "sourceCommit": "4df7951319bcd4bd55e2bf8feaad3379e752d899",
+  "sourceCommit": "8a0480a3b5277ff48ba17e01087077ae42aa0e9e",
   "modified": [],
   "node": "24.24.0",
   "engine": "2.6.7",
   "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
   "bun": "1.4.4",
-  "desktopBytes": 84295792,
-  "bundleBytes": 648119687,
+  "desktopBytes": 84443248,
+  "bundleBytes": 648269061,
   "files": 7281,
-  "bundleSha256": "431a74f45d8252fc51c0d178614c20b75bb47ace497b3573a29359a5625c5040",
+  "bundleSha256": "a9b4cb028bebe17439d456936d4d644ef850ddf9184ac576b53ba34f9d8fbae9",
   "sbom": {
    "components": 7720,
-   "sha256": "7bf60544ccd29f7a9f96e71405c1fdd66ae7fe4172434d1637426e766a551295"
+   "sha256": "920735003b9872f54d05173eeb1ecaaa4448d82ba5f99f7c78f58d494afe4562"
   },
   "manifest": {
-   "keyId": "55bc8d609958a59a2ccc55369abdd0d8f8723f79caa89ad13a56b2a6c7fb2904",
+   "keyId": "ca199aff965ff32e34a01da834084111efb0b7a9019b0577a0950fc590669efc",
    "testKey": true
   },
   "macSigning": {
@@ -51,12 +51,12 @@
    "stapled": false
   },
   "productTrees": {
-   "codepuppy-desktop": "f8963f8dcee9637a867332c1f7bb30bfad315ee5",
-   "packages": "8ca1a9c252eea5468b3421180f754bffce100d7e",
+   "codepuppy-desktop": "1055cc0c1eeacfd0b5a0c2a5bd9579d87e02d280",
+   "packages": "5869cca3623a7c2fcf6e8142c2bf07ea27343ae1",
    "patches": "f4325199588b3f8154322ba91f9ea45298ebd25e",
-   "scripts/native-package": "9fa5d63608ddf9c95babcda614afb701d8b4e4f6",
+   "scripts/native-package": "f216b7b5f230189a65e2a25c1ba40c22e3fc2e9a",
    "scripts/native-architecture/baseline": "383457731bb2a2612d67ca8de945008b5e9ed1b6",
-   "scripts/north-star-guard.sh": "662c4dbedf0471943b302428d711f5c2ee47634d",
+   "scripts/north-star-guard.sh": "8273e54989f151d15d6e710d1ac1f18ca868afdf",
    "scripts/test-isolation": "c3c62109c45158aa96467fe192c74bb00167152e",
    "bun.lock": "72f8fefb6e1457d7e9916954ee1651a8d5340148",
    "package.json": "cb7a9c688166f8270df40856582edaf5373bc7fd"

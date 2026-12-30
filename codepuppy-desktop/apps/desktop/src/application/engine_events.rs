@@ -1029,11 +1029,12 @@ impl HostCore {
         if is_heard && history.as_ref().is_err_and(|unread| unread.may_pass()) {
             self.server.news.histories.want(session.clone());
         }
+        let has_unshown = self.conversation.snapshot().timeline(&session).is_some_and(|chat| chat.buffered() > 0);
         let unshown = &mut self.server.news.unshown;
-        if !history.as_ref().is_err_and(|unread| unread.is_silence()) {
-            unshown.remove(&session);
-        } else if is_heard || unshown.contains_key(&session) {
+        if has_unshown && history.as_ref().is_err_and(|unread| unread.is_silence()) {
             unshown.insert(session.clone(), self.kernel.clock.monotonic());
+        } else {
+            unshown.remove(&session);
         }
         if !matches!(history, Err(EngineReadError::Unavailable(_) | EngineReadError::Opening)) {
             // Whatever it said, another engine would say the same.
@@ -4126,50 +4127,57 @@ mod tests {
         assert_eq!((shown, engine.histories.lock().unwrap().len()), (Some(true), 0));
     }
 
-    /// The stream broke, and the turn of a chat is over while that chat is read anew. Neither this read nor the next one has
-    /// an answer in time, and the engine has nothing more to say of the chat. What was answered shows all the same: it is
-    /// asked for again after a while. Red before: nobody asked until the next message or until the chat was opened again.
+    /// The stream broke, and the turn of a chat is over while that chat is read anew, or just before. No read has an answer
+    /// in time, and the engine has nothing more to say of the chat. What was answered shows all the same: it is asked for
+    /// again after a while. Red before: nobody asked until the next message or until the chat was opened again.
     #[test]
     fn what_was_answered_shows_after_a_while_although_no_read_had_an_answer_in_time() {
-        let clock = standing_clock();
-        let (host, engine, window) = chat_at("unanswered-twice", Some(Arc::clone(&clock)));
-        let is_read = host.core.borrow_mut().hold_lane(LaneName::Engine);
-        host.core.borrow_mut().stream_changed(SessionCommand::StreamDisconnected);
-        engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
-        host.poll_background();
-        assert!(host.core.borrow().server.news.histories.is_on_its_way(&session("ses_1")));
-        let generation = host.core.borrow().server.generation;
-        let answer = MessageId::new("msg_answer").unwrap();
-        let began =
-            TimelineEvent::MessageStarted { message_id: answer.clone(), role: MessageRole::Assistant, turn_id: None };
-        let events = [TimelineEvent::ExecutionStarted { turn_id: None }, began, TimelineEvent::ExecutionIdle];
-        for (seq, event) in (2..).zip(events) {
-            let event = LiveEvent { generation, seq: EventSeq::new(seq), event };
-            let directory = Ok(host.chat(window).unwrap().directory);
-            let said = EngineLiveNotification::SessionEvent { session: session("ses_1"), directory, event };
-            engine.says.lock().unwrap().push_back(said);
-            host.poll_background();
-        }
-
         let too_late = || Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(AmbiguousCause::Timeout)));
-        let mut whole = history(4);
-        whole.messages.push(HistoryMessage { id: answer.clone(), ..whole.messages[0].clone() });
-        engine.histories.lock().unwrap().extend([too_late(), too_late(), Ok(whole)]);
-        drop(is_read);
-        settle(&host);
-        let shows = || {
-            let sessions = host.session_snapshot();
-            let is_there = sessions.timeline(&session("ses_1")).is_some_and(|chat| chat.message(&answer).is_some());
-            (is_there, engine.histories.lock().unwrap().len())
-        };
-        assert_eq!(shows(), (false, 1), "neither had an answer");
-        clock.advance_millis(14_000);
-        settle(&host);
-        assert_eq!(shows(), (false, 1), "it is given time");
-        clock.advance_millis(1_000);
-        settle(&host);
-        assert_eq!(shows(), (true, 0));
-        assert!(host.core.borrow().server.news.unshown.is_empty());
+        for (name, is_during) in [("heard-during-a-read", true), ("heard-before-a-read", false)] {
+            let clock = standing_clock();
+            let (host, engine, window) = chat_at(name, Some(Arc::clone(&clock)));
+            let is_read = is_during.then(|| host.core.borrow_mut().hold_lane(LaneName::Engine));
+            engine.histories.lock().unwrap().push_back(too_late());
+            host.core.borrow_mut().stream_changed(SessionCommand::StreamDisconnected);
+            engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+            if is_during {
+                _ = host.poll_background()
+            } else {
+                settle(&host)
+            }
+            assert_eq!(host.core.borrow().server.news.histories.is_on_its_way(&session("ses_1")), is_during);
+
+            let answer = MessageId::new("msg_answer").unwrap();
+            let mut whole = history(4);
+            whole.messages.push(HistoryMessage { id: answer.clone(), ..whole.messages[0].clone() });
+            engine.histories.lock().unwrap().extend([too_late(), Ok(whole)]);
+            let (message_id, role) = (answer.clone(), MessageRole::Assistant);
+            let began = TimelineEvent::MessageStarted { message_id, role, turn_id: None };
+            let events = [TimelineEvent::ExecutionStarted { turn_id: None }, began, TimelineEvent::ExecutionIdle];
+            let generation = host.core.borrow().server.generation;
+            let said = (2..).zip(events).map(|(seq, event)| EngineLiveNotification::SessionEvent {
+                session: session("ses_1"),
+                directory: Ok(host.chat(window).unwrap().directory),
+                event: LiveEvent { generation, seq: EventSeq::new(seq), event },
+            });
+            engine.says.lock().unwrap().extend(said);
+            host.poll_background();
+            drop(is_read);
+            settle(&host);
+            let shows = || {
+                let sessions = host.session_snapshot();
+                let is_there = sessions.timeline(&session("ses_1")).is_some_and(|chat| chat.message(&answer).is_some());
+                (is_there, engine.histories.lock().unwrap().len())
+            };
+            assert_eq!(shows(), (false, 1), "{name}: no read had an answer");
+            clock.advance_millis(14_000);
+            settle(&host);
+            assert_eq!(shows(), (false, 1), "{name}: it is given time");
+            clock.advance_millis(1_000);
+            settle(&host);
+            assert_eq!(shows(), (true, 0), "{name}");
+            assert!(host.core.borrow().server.news.unshown.is_empty(), "{name}");
+        }
     }
 
     /// Another engine came by itself, and the host hears of it only as a message is about to be handed over to it. Taking

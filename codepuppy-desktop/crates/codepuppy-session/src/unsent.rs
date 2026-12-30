@@ -2,9 +2,10 @@
 //!
 //! One document on the disk (`UnsentTextsFileStore`, one writer on the host lane) holds:
 //! 1. every draft by its [`DraftId`], with all there is of it as one value ([`Written`]);
-//! 2. every message that left a composer by its `MessageId`, from the press until it has ended; and
+//! 2. every message that left a composer by its `MessageId`, from the press until it has ended;
 //! 3. every comment that is being written ([`CommentWriting`]). It is of its window and no part of a draft, which
-//!    two windows may have, until it is put down.
+//!    two windows may have, until it is put down; and
+//! 4. every chat one of those is in and no engine has named yet ([`Unproven`]): no other list has it.
 //!
 //! It crosses in one step: [`SessionService::take_for_sending`] makes a message of a draft, [`SessionService::put_back`] a
 //! draft of a message. No draft has the words of a message on its way, and no words, chat or window ever say that
@@ -27,6 +28,7 @@ use codepuppy_contracts::session::{
 use serde::{Deserialize, Serialize};
 
 use crate::called::{self, KeptCall};
+use crate::chats::Unproven;
 use crate::comments::{Claim, CommentWriting, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
 use crate::left_by_another::{AccountSeen, Left, Whose};
@@ -549,6 +551,9 @@ pub struct UnsentTexts {
     pub(crate) called: Vec<KeptCall>,
     /// The turns the user stopped, the oldest first.
     pub(crate) stopped: Vec<StoppedTurn>,
+    /// The chats that have their name from here and that no engine has named yet. The disk has those of them the user has
+    /// [words in](Self::unproven_with_words): no other list would have them.
+    pub(crate) unproven: BTreeMap<SessionId, Unproven>,
     /// Chats that were deleted. What comes back there is for the window that still shows one, and not for the disk.
     deleted: BTreeSet<SessionId>,
 }
@@ -582,6 +587,8 @@ struct Document {
     called: Vec<KeptCall>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stopped: Vec<StoppedTurn>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unproven: BTreeMap<SessionId, Unproven>,
 }
 
 #[cfg(test)]
@@ -602,6 +609,7 @@ impl UnsentTexts {
             given_back,
             called,
             stopped,
+            unproven,
             deleted: _,
         } = self;
         let mut has = BTreeMap::from([
@@ -617,6 +625,7 @@ impl UnsentTexts {
             ("given back", !given_back.is_empty()),
             ("called", !called.is_empty()),
             ("stopped", !stopped.is_empty()),
+            ("unproven", !unproven.is_empty()),
         ]);
         for KeptDraft { after, waits, is_left, is_beneath, written, .. } in drafts.values() {
             let Written { draft, comments, tier, pick, back, unclear, before_edit } = written;
@@ -683,8 +692,21 @@ impl UnsentTexts {
             stopped: document.stopped,
             summaries: document.summaries,
             given_back: document.given_back,
+            unproven: document.unproven,
             deleted: BTreeSet::new(),
         })
+    }
+
+    /// Those of the chats no engine has named that something the user wrote hangs on: a draft with whatever is attached to
+    /// it, a comment that is being written, a message on its way, or a command. One that has nothing is let go.
+    fn unproven_with_words(&self) -> BTreeMap<SessionId, Unproven> {
+        let sent = self.outgoing.values().chain(self.commands.values().filter_map(|of| of.said.as_deref()));
+        let written =
+            self.drafts.values().map(|kept| &kept.key).chain(self.writing.iter().map(|writing| &writing.draft));
+        let of: BTreeSet<_> =
+            written.chain(sent.map(|sent| &sent.key)).filter_map(|key| key.session.as_ref()).collect();
+        let unproven = self.unproven.iter().filter(|(chat, _)| of.contains(chat) && !self.deleted.contains(chat));
+        unproven.map(|(chat, named)| (chat.clone(), named.clone())).collect()
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -719,6 +741,7 @@ impl UnsentTexts {
             stopped,
             summaries,
             given_back,
+            unproven: self.unproven_with_words(),
         };
         serde_json::to_vec(&document).unwrap_or_default()
     }
@@ -1551,6 +1574,7 @@ impl SessionService {
     /// read before: what could not be read then may come at any time.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
+        let unproven = texts.unproven_with_words();
         let UnsentTexts {
             pressed,
             drafts,
@@ -1650,22 +1674,9 @@ impl SessionService {
             }
             numbers.extend(rec.comments.taken().iter().map(|comment| comment.id.0));
             unknown.extend(rec.unclear.iter().map(|sent| (rec.key.clone(), sent.clone())));
-            // A chat has a name of its own as soon as the user left it or had the application ask something, whether or not
-            // its first message went out by then.
-            match rec.key.session.clone().filter(|_| rec.starts_chat) {
-                // No list has one that no engine was told of.
-                Some(chat) if rec.place.engine().is_none() && !was_sent_to.contains(&chat) => {
-                    never_began.insert(chat);
-                }
-                // Until an engine says whether it was told of this one, that is in the list as the user left it, wherever its
-                // message is by now.
-                Some(chat) => {
-                    let PromptSubmissionSnapshot { directory, text, .. } = &rec.submission;
-                    self.snapshot.chat_used(chat.clone(), directory.clone(), Some(text.as_str()));
-                    self.unproven.insert(chat);
-                }
-                None => {}
-            }
+            // No engine has a chat that none was told of.
+            let is_told = |chat: &SessionId| rec.place.engine().is_some() || was_sent_to.contains(chat);
+            never_began.extend(rec.key.session.clone().filter(|chat| rec.starts_chat && !is_told(chat)));
             match (rec.place, rec.wish) {
                 (OutgoingPlace::Here { prior_engine: None }, OutgoingWish::Drop) => {
                     self.snapshot.is_left_in_the_queue(&rec);
@@ -1681,6 +1692,14 @@ impl SessionService {
                 _ => {}
             }
             self.snapshot.outgoing.insert(id, rec);
+        }
+        // Until an engine says whether it has one of these, that is in the list as the user left it, whatever hangs on it.
+        for (chat, Unproven { directory, sent }) in unproven {
+            let is_listed = self.snapshot.chats.get(&chat).is_some_and(KnownChat::is_listed);
+            if !is_listed && !never_began.contains(&chat) {
+                self.snapshot.chat_is_to_begin(chat.clone(), directory, sent.as_deref().unwrap_or_default());
+                self.unproven.insert(chat);
+            }
         }
         self.comments_written = numbers.into_iter().fold(self.comments_written, u64::max);
         unknown.into_iter().for_each(|(key, sent)| self.is_unknown_still(key, sent));
@@ -1698,9 +1717,9 @@ impl SessionService {
         self.snapshot.sync_outgoing_to_unsent();
     }
 
-    /// An engine says that it has no chat `session`. When that is one an earlier run began, with a message nobody knows the
-    /// outcome of, it never began, and all there is of it is [in the next new chat](Self::is_of_the_next_new_chat): no list
-    /// has it any more. `false` for every other chat, which was there and is gone.
+    /// An engine says that it has no chat `session`. When that is one an earlier run gave its name and no engine named
+    /// since, it never began, and all there is of it is [in the next new chat](Self::is_of_the_next_new_chat): no list has
+    /// it any more. `false` for every other chat, which was there and is gone.
     pub fn chat_never_began(&mut self, session: &SessionId) -> bool {
         let Snapshot { admitted, chats, commands, .. } = &mut self.snapshot;
         let was_listed = chats.get(session).is_some_and(KnownChat::is_listed);

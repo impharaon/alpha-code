@@ -25,6 +25,17 @@ pub struct KnownChat {
     used: Option<u64>,
     /// What the engine says of it.
     listed: Option<ListedChat>,
+    /// It has its name from here, for a message that is to begin it.
+    is_to_begin: bool,
+}
+
+/// A chat that has its name from here and that no engine has named yet, as the disk keeps it: no other list has it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Unproven {
+    pub(crate) directory: CanonicalDirectory,
+    /// What was to be said first there, as far as that has words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sent: Option<String>,
 }
 
 impl KnownChat {
@@ -35,7 +46,13 @@ impl KnownChat {
 
     /// Whether anything is known of it that a list could show.
     pub(crate) const fn is_shown(&self) -> bool {
-        self.listed.is_some() || self.sent.is_some()
+        self.listed.is_some() || self.sent.is_some() || self.is_to_begin
+    }
+
+    /// What the disk is to have of it until an engine names it.
+    fn unproven(&self) -> Option<Unproven> {
+        let is_from_here = self.is_to_begin && !self.is_listed();
+        is_from_here.then(|| Unproven { directory: self.directory.clone(), sent: self.sent.clone() })
     }
 
     /// Whether the engine named it.
@@ -105,7 +122,7 @@ impl Snapshot {
             .filter(|(_, chat)| &chat.directory == directory)
             .filter_map(|(session, chat)| {
                 let title = self.name_of(session, chat);
-                if title.is_none() && chat.listed.is_none() {
+                if title.is_none() && !chat.is_shown() {
                     return None;
                 }
                 let name = title.as_deref().unwrap_or_default().to_lowercase();
@@ -146,11 +163,35 @@ impl Snapshot {
 
     /// The chat `session` in `directory` was used just now, by sending `text` if there is any.
     pub(crate) fn chat_used(&mut self, session: SessionId, directory: CanonicalDirectory, text: Option<&str>) {
+        self.used_just_now(session, directory, text, false);
+    }
+
+    /// The chat `session` in `directory` has its name from here: the message that says `first` is to begin it.
+    pub(crate) fn chat_is_to_begin(&mut self, session: SessionId, directory: CanonicalDirectory, first: &str) {
+        self.used_just_now(session, directory, Some(first), true);
+    }
+
+    fn used_just_now(
+        &mut self,
+        session: SessionId,
+        directory: CanonicalDirectory,
+        text: Option<&str>,
+        is_from_here: bool,
+    ) {
         let used = self.chats.values().filter_map(|chat| chat.used).max().map_or(0, |last| last.saturating_add(1));
-        let (before, listed) = self.chats.remove(&session).map_or((None, None), |chat| (chat.sent, chat.listed));
+        let before = self.chats.remove(&session);
+        let is_to_begin = is_from_here || before.as_ref().is_some_and(|chat| chat.is_to_begin);
+        let (before, listed) = before.map_or((None, None), |chat| (chat.sent, chat.listed));
         let sent = before.or_else(|| text.and_then(title));
-        self.chats.insert(session, KnownChat { directory, sent, used: Some(used), listed });
+        self.chats.insert(session, KnownChat { directory, sent, used: Some(used), listed, is_to_begin });
+        self.chats_changed();
+    }
+
+    /// The chats are others than before: so is their order, and what the disk is to have of those no engine has named.
+    fn chats_changed(&mut self) {
         self.projects.arrange(&self.chats);
+        let unproven = self.chats.iter().filter_map(|(session, chat)| Some((session.clone(), chat.unproven()?)));
+        self.unsent.unproven = unproven.collect();
     }
 
     /// The first message of the new chat `session` did not go out, and no other of it did.
@@ -166,7 +207,7 @@ impl Snapshot {
             self.chats.remove(session);
             self.last_agents.remove(session);
             self.last_models.remove(session);
-            self.projects.arrange(&self.chats);
+            self.chats_changed();
         }
     }
 
@@ -175,7 +216,7 @@ impl Snapshot {
         let mut used: Vec<_> = since.into_iter().filter(|(_, chat)| chat.was_used()).collect();
         used.sort_by_key(|(_, chat)| chat.used);
         for (session, chat) in used {
-            self.chat_used(session, chat.directory, chat.sent.as_deref());
+            self.used_just_now(session, chat.directory, chat.sent.as_deref(), chat.is_to_begin);
         }
     }
 
@@ -193,7 +234,7 @@ impl Snapshot {
             let (session, directory) = (chat.session.clone(), chat.directory.clone());
             self.gone.remove(&session);
             let (sent, used) = before.remove(&session).map_or((None, None), |known| (known.sent, known.used));
-            self.chats.insert(session, KnownChat { directory, sent, used, listed: Some(chat) });
+            self.chats.insert(session, KnownChat { directory, sent, used, listed: Some(chat), is_to_begin: false });
         }
         for (session, chat) in before {
             if chat.listed.is_some() {
@@ -203,7 +244,7 @@ impl Snapshot {
             }
         }
         self.projects.listed(projects, default_folder);
-        self.projects.arrange(&self.chats);
+        self.chats_changed();
     }
 
     /// The chat `session` is called `name` from now on.
@@ -221,7 +262,7 @@ impl Snapshot {
         self.tiers_asked.retain(|asked| &asked.session != session);
         self.turns.retain(|asked| asked.control.place_in() != Some(session));
         if self.chats.remove(session).is_some() {
-            self.projects.arrange(&self.chats);
+            self.chats_changed();
         }
     }
 }

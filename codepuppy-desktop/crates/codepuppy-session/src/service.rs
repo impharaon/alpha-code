@@ -427,7 +427,7 @@ pub struct SessionService {
     pub(crate) returned_queued: Vec<DraftKey>,
     /// The chats an engine let go of a request to sum up in, as another account had made it.
     pub(crate) dropped_summaries: Vec<SessionId>,
-    /// The chats an earlier run began with a message nobody knows the outcome of.
+    /// The chats that have their name from an earlier run and were named by no engine when that ended.
     pub(crate) unproven: BTreeSet<SessionId>,
     /// Those of them no engine has: what was there is [in the new chat](Self::chat_never_began).
     pub(crate) never_began: Vec<SessionId>,
@@ -925,7 +925,7 @@ impl SessionService {
         let (starts_chat, ends_edit) = (key.session.is_none(), self.snapshot.aside.contains_key(key));
         let key = if let Some(chat) = begins {
             self.snapshot.drafts.remove(key);
-            self.snapshot.chat_used(chat.clone(), submission.directory.clone(), Some(submission.text.as_str()));
+            self.snapshot.chat_is_to_begin(chat.clone(), submission.directory.clone(), &submission.text);
             DraftKey { session: Some(chat), ..key.clone() }
         } else {
             key.clone()
@@ -1023,8 +1023,12 @@ impl SessionService {
         self.snapshot.forget_timed_out(&ElicitationOwner::Global);
         if let Some(session) = &submission.session_id {
             self.snapshot.forget_timed_out(&ElicitationOwner::Session(session.clone()));
-            let (directory, text) = (submission.directory.clone(), Some(submission.text.as_str()));
-            self.snapshot.chat_used(session.clone(), directory, text);
+            let (directory, text) = (submission.directory.clone(), submission.text.as_str());
+            if starts_chat {
+                self.snapshot.chat_is_to_begin(session.clone(), directory, text);
+            } else {
+                self.snapshot.chat_used(session.clone(), directory, Some(text));
+            }
         }
         if let Some(session) = submission.session_id.as_ref().filter(|_| starts_chat) {
             // The prompt starts the session, so nobody gave it another agent or model before, nor said anything there.
@@ -1349,7 +1353,7 @@ impl SessionService {
     pub fn leave_unsent_chat(&mut self, prepared: &mut PreparedPrompt) -> Option<SessionId> {
         let PromptSubmissionSnapshot { session_id, directory, text, .. } = &prepared.submission;
         let session = session_id.clone().filter(|_| prepared.key.session.is_none())?;
-        self.snapshot.chat_used(session.clone(), directory.clone(), Some(text.as_str()));
+        self.snapshot.chat_is_to_begin(session.clone(), directory.clone(), text);
         self.bind_chat(&prepared.key, &session);
         prepared.key.session = Some(session.clone());
         Some(session)
@@ -1362,7 +1366,7 @@ impl SessionService {
             let session = rec.submission.session_id.clone().filter(|_| rec.key.session.is_none())?;
             (rec.key.clone(), session, rec.submission.directory.clone(), rec.submission.text.clone())
         };
-        self.snapshot.chat_used(session.clone(), directory, Some(text.as_str()));
+        self.snapshot.chat_is_to_begin(session.clone(), directory, &text);
         self.bind_chat(&key, &session);
         Some(session)
     }

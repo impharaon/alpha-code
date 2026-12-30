@@ -11,7 +11,9 @@ use super::chats::{kept, list};
 use super::comments::line;
 use super::{account, definite, dir, here, key, session, signs_in};
 use crate::left_by_another::Whose;
-use crate::outgoing::{LiveEngine, OutgoingPlace, OutgoingStep, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
+use crate::outgoing::{
+    LiveEngine, OutgoingPlace, OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe, plan_outgoing_steps,
+};
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService};
 use crate::{AttachmentRef, Command, Draft, DraftKey, ModelPick, Question, UnsentTexts};
@@ -437,6 +439,109 @@ fn what_was_to_begin_a_chat_and_to_go_out_again_is_found_in_the_next_run() {
         let written = next.snapshot().drafts.get(&slot).map(|draft| draft.text.clone());
         let found = (written.as_deref(), beside);
         assert_eq!(found, (Some("and then"), vec![String::from("the first")]), "{is_handed_over}");
+    }
+}
+
+/// What there is of a chat the user left before an engine had it, when the application ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Remains {
+    /// The first message is in its draft, and nobody knows whether an engine has it.
+    Unanswered,
+    /// It is there because the engine refused it.
+    Refused,
+    /// It is there because the user took it back.
+    TakenBack,
+    /// The user removed it and is writing a comment.
+    Comment,
+    /// The user removed it.
+    Nothing,
+}
+
+/// The first message of a new chat goes out after the user left that, and is back in its draft: nothing waits there any
+/// more, and no engine has named the chat. What the user has there is found in every next run all the same, whenever the
+/// application ended: the chat is in the list with it until an engine says something about it. One that has none says that
+/// it never began, and all of it is in the new chat, once; one that has it leaves everything where it is. A chat with
+/// nothing in it is let go. Red before: only a message that still waited said that there was such a chat, so what was back
+/// in its draft was in no list.
+#[test]
+fn what_is_written_in_a_chat_no_engine_has_named_is_found_in_every_next_run() {
+    let all = [Remains::Unanswered, Remains::Refused, Remains::TakenBack, Remains::Comment, Remains::Nothing];
+    let all = all.into_iter().flat_map(|remains| [1, 2].map(|runs| (remains, runs)));
+    for ((remains, runs), is_there) in all.flat_map(|all| [false, true].map(|is_there| (all, is_there))) {
+        let what = format!("{remains:?}, {runs}, the engine has it: {is_there}");
+        let ((mut sessions, slot), ids) = (new_chat("the first"), SequentialIdMint::default());
+        let (choice, on) = ((Some(model("mine")), None, true), EngineGeneration::new(1));
+        let first =
+            sessions.prepare_outgoing_submission(&slot, choice, dir(), PromptDelivery::Queue, &ids, &[]).unwrap();
+        let chat = sessions.leave_unsent_outgoing(&first).unwrap();
+        let there = DraftKey { session: Some(chat.clone()), ..slot.clone() };
+        sessions.apply(Command::ChatShown { key: there.clone() }).unwrap();
+        match remains {
+            Remains::Unanswered | Remains::Refused => {
+                sessions.begin_outgoing_step(&OutgoingStep::Save { id: first.clone(), for_engine: Some(on) });
+                sessions.settle_outgoing_save(&first, Some(on), true, 0);
+                sessions.begin_outgoing_step(&OutgoingStep::Send { id: first.clone(), engine: on });
+                let refused = || PromptReceipt::from(definite(DefiniteSendError::Conflict));
+                let is_unanswered = remains == Remains::Unanswered;
+                let receipt = if is_unanswered { PromptReceipt::unanswered() } else { refused() };
+                sessions.end_outgoing_send(&first, Some(on), receipt, true);
+            }
+            Remains::TakenBack => {
+                assert!(sessions.set_outgoing_wish(&first, OutgoingWish::BackToDraft), "{what}");
+                sessions.finish_outgoing_return_to_draft(&first);
+            }
+            Remains::Comment | Remains::Nothing => {
+                assert!(sessions.set_outgoing_wish(&first, OutgoingWish::Drop), "{what}");
+                sessions.finish_outgoing_drop(&first);
+            }
+        }
+        if remains == Remains::Comment {
+            sessions.begin_comment(there.clone(), line("a.ts", ChangeSide::New, 1, true, "x"), None);
+            sessions.type_comment(slot.window, String::from("why this?"));
+        }
+        sessions.keep_drafts();
+
+        let is_listed = |sessions: &SessionService| {
+            let chats = sessions.snapshot().chats_in(&dir(), "the first");
+            chats.iter().any(|entry| entry.session == chat)
+        };
+        let is_kept = |sessions: &SessionService| {
+            let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+            texts.unproven.contains_key(&chat)
+        };
+        let mut next = sessions;
+        for _ in 0..runs {
+            let texts = UnsentTexts::decode(&next.snapshot().unsent.encode()).unwrap();
+            assert_eq!(texts.outgoing.contains_key(&first), remains == Remains::Unanswered, "{what}");
+            next = SessionService::new();
+            next.apply(Command::UnsentRead { texts }).unwrap();
+            next.apply(Command::ChatShown { key: slot.clone() }).unwrap();
+            let is_found = remains != Remains::Nothing;
+            assert_eq!((is_listed(&next), is_kept(&next)), (is_found, is_found), "{what}");
+        }
+        if is_there {
+            list(&mut next, vec![kept(chat.as_str(), Some("The first"), 1, &dir())]);
+        }
+        assert_eq!(next.chat_never_began(&chat), !is_there && remains != Remains::Nothing, "{what}");
+        assert_eq!((is_listed(&next), is_kept(&next)), (is_there, false), "{what}");
+
+        let (has, has_not) = if is_there { (&there, &slot) } else { (&slot, &there) };
+        let written = |sessions: &mut SessionService, key: &DraftKey| {
+            sessions.apply(Command::ChatShown { key: key.clone() }).unwrap();
+            let snapshot = sessions.snapshot();
+            let beside = snapshot.set_aside(key).len();
+            let comment = snapshot.writing_in(key.window).filter(|writing| writing.draft == *key);
+            let draft = snapshot.drafts.get(key).map(|draft| draft.text.clone()).unwrap_or_default();
+            (draft, beside, comment.map(|writing| writing.text.clone()))
+        };
+        let expected = match remains {
+            Remains::Unanswered | Remains::Refused | Remains::TakenBack => (String::from("the first"), 0, None),
+            Remains::Comment => (String::new(), 0, Some(String::from("why this?"))),
+            Remains::Nothing => (String::new(), 0, None),
+        };
+        assert_eq!(written(&mut next, has_not), (String::new(), 0, None), "{what}");
+        assert_eq!(written(&mut next, has), expected, "{what}");
+        assert_eq!(elsewhere(&mut next, &slot), None, "{what}: once");
     }
 }
 

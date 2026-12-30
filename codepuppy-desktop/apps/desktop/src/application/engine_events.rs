@@ -2075,6 +2075,33 @@ mod tests {
         }
     }
 
+    /// The user takes a message back while the chat calls something, and no stop finds a place just then. They hear that,
+    /// and the chat stays as it is: what it calls goes on and can still be stopped. The same press does both later.
+    #[test]
+    fn a_message_is_taken_back_only_when_what_its_chat_calls_can_be_stopped() {
+        let (host, engine, window) = chat("edit-command");
+        let message = calls(&host, window);
+        let edits = || {
+            let first = MessageId::new("msg_1").unwrap();
+            host.conversation_action(window, ConversationAction::EditMessage(first))
+        };
+        let stands = || {
+            let core = host.core.borrow();
+            let (snapshot, chat) = (core.conversation.snapshot(), session("ses_1"));
+            (snapshot.call_in(&chat).map(|call| call.is_stopped), snapshot.moving.contains_key(&chat))
+        };
+        let held = host.core.borrow_mut().fill_lane(LaneName::Control);
+        assert_eq!(edits(), Err(HostError::Busy(TaskSubmitError::QueueFull)));
+        assert_eq!(stands(), (Some(false), false));
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Control);
+        assert_eq!(edits(), Ok(()));
+        assert_eq!(stands(), (Some(true), true));
+        host.core.borrow_mut().empty_lane(LaneName::Control);
+        let stop = EngineControl::StopCommand { session: session("ses_1"), message };
+        assert!(engine.controls.lock().unwrap().iter().any(|(_, control)| *control == stop));
+    }
+
     // ── the history of a chat that is opened ────────────────────────────────────────────────
 
     /// A history that holds one message, as of the event `seq`.

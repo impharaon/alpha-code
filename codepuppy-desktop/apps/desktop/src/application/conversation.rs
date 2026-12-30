@@ -1046,6 +1046,10 @@ impl HostCore {
         if !self.server.is_reachable() {
             return Err(ControlFailure::EngineOffline.into());
         }
+        self.has_room_to_stop()
+    }
+
+    fn has_room_to_stop(&self) -> Result<(), HostError> {
         self.server.engine().map(|_| self.kernel.lanes.control.has_kept_room()).transpose()?;
         Ok(())
     }
@@ -1758,16 +1762,20 @@ impl DesktopHost {
         let stops = key.session.as_ref().is_some_and(|chat| core.conversation.snapshot().can_be_stopped(chat));
         let folder = core.chat_folder(window).cloned().ok_or(HostError::NoWorkspace)?;
         let address = |path: &str| conversation_binding::address_in(&folder, path);
+        // What a command would still say has no place after a message that is taken back. As long as its stop finds no
+        // place the chat stays as it is.
+        if core.conversation.call_of(&key).is_some_and(|call| !call.is_stopped) {
+            core.has_room_to_stop()?;
+        }
         let Some(control) = core.conversation.session.edit_message(&key, message, address) else { return Ok(()) };
         core.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
-        // What a command would still say has no place after a message that is taken back. Where it cannot be stopped
-        // the edit is refused for the same reason.
-        core.stop_call(window).ok();
+        let stopped = core.stop_call(window);
         if stops {
             core.stop_computer_use();
         }
         core.kernel.redraw();
-        core.send_control(Some(window), control)
+        let edited = core.send_control(Some(window), control);
+        stopped.and(edited)
     }
 
     /// Leaves the chat of `window` as it was before one of its messages was edited.

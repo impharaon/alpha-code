@@ -15,7 +15,6 @@ export const ANSWERS: readonly LayerAnswer[] = [
   { file: "application/background.rs", fn: "start", found: "starts a thread", reason: "The clock that wakes the host's own thread. It holds nothing of the host, ScheduleTicker ends and joins it as it is dropped, and one that does not start is told to whoever opens the host." },
   { file: "application/cloud.rs", fn: "archive_turns", found: "drops what submit_cloud says", reason: "The turns stay in `due`: the next one that ends takes them along." },
   { file: "application/cloud.rs", fn: "cloud_work", found: "drops what submit says", reason: "The lane drops the work with its Answer, whose end tells whoever asked that nothing was begun." },
-  { file: "application/conversation.rs", fn: "edit_message", found: "drops what stop_call says", reason: "The edit itself is refused for the same reason a few lines on, and the window says why." },
   { file: "application/conversation.rs", fn: "look_at_named_file", found: "drops what submit says", reason: "Only says early what is found at the latest as the message goes out, when the file is looked at again." },
   { file: "application/conversation.rs", fn: "read_clips_again", found: "drops what attach_file says", reason: "The clip goes along without a transcript, as one nobody makes a transcript of." },
   { file: "application/conversation/composer.rs", fn: "read_offers", found: "drops what submit says", reason: "The list keeps what it had and asks again when it opens next." },

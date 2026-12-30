@@ -1044,6 +1044,7 @@ mod tests {
         assert_eq!(book.reads("ses_2", Some(first), now), Some(first));
         assert_eq!(book.reads("ses_1", Some(next), now), Some(next), "the next one has them as well");
 
+        let mut book = TaskBook::default();
         let mut calls = |engine: EngineGeneration, directory: &str, task: ConnectorTask| {
             let id = task.owner.id();
             assert!(book.put(engine, task));

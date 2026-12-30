@@ -719,9 +719,9 @@ fn what_is_left_behind_is_looked_for_again_where_nobody_could_look() {
     reach.containers.work_beside(host);
     let launches = bench.launches(reach);
     for look in 1..=2 {
-        let before = docker.state().log.len();
+        let before = docker.state().pings;
         launches.clean_up(&|_| false);
-        assert!(docker.state().log.len() > before, "{look}: Docker was not asked");
+        assert!(docker.state().pings > before, "{look}: Docker was not asked");
     }
     assert_eq!(launches.close(), EndState::Ended);
 }

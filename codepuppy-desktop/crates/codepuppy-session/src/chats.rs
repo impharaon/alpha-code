@@ -38,6 +38,11 @@ impl KnownChat {
         self.listed.is_some() || self.sent.is_some()
     }
 
+    /// Whether the engine named it.
+    pub(crate) const fn is_listed(&self) -> bool {
+        self.listed.is_some()
+    }
+
     /// The project of the engine it belongs to.
     pub(crate) fn project(&self) -> Option<&str> {
         self.listed.as_ref()?.project.as_deref()
@@ -150,8 +155,14 @@ impl Snapshot {
 
     /// The first message of the new chat `session` did not go out, and no other of it did.
     pub(crate) fn chat_not_begun(&mut self, session: &SessionId) {
-        let is_sent = self.submissions.values().any(|sent| sent.submission.session_id.as_ref() == Some(session));
-        if !is_sent && self.chats.get(session).is_some_and(|chat| chat.listed.is_none()) {
+        if !self.submissions.values().any(|sent| sent.submission.session_id.as_ref() == Some(session)) {
+            self.chat_unused(session);
+        }
+    }
+
+    /// Nothing was said in `session`, which no engine has. The list is without it.
+    pub(crate) fn chat_unused(&mut self, session: &SessionId) {
+        if self.chats.get(session).is_some_and(|chat| !chat.is_listed()) {
             self.chats.remove(session);
             self.last_agents.remove(session);
             self.last_models.remove(session);

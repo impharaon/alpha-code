@@ -1,15 +1,17 @@
 //! What the user has the application ask the assistant for them begins a chat of its own. What they have in the composer of
 //! a new chat is not sent for it, moved or lost.
 
-use codepuppy_contracts::entities::{AccountId, SessionId, WorkspaceId};
+use codepuppy_contracts::entities::{AccountId, EngineGeneration, InboxItemId, SessionId, WindowId, WorkspaceId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::session::{ChangeSide, DefiniteSendError, PromptAdmission, PromptDelivery};
 
+use super::chats::{kept, list};
 use super::comments::line;
 use super::{account, definite, dir, here, key, session, signs_in};
 use crate::left_by_another::Whose;
+use crate::outgoing::{LiveEngine, OutgoingPlace, OutgoingStep, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, SessionService};
 use crate::{AttachmentRef, Command, Draft, DraftKey, ModelPick, Question, UnsentTexts};
@@ -254,6 +256,146 @@ fn what_was_sent_and_written_in_a_chat_that_never_began_is_in_the_new_chat_of_th
     assert_eq!((written.as_deref(), beside), (Some("and then"), vec![String::from("the first")]));
     let comment = next.snapshot().writing_in(slot.window).map(|writing| writing.text.as_str());
     assert_eq!(comment, Some("why this?"));
+}
+
+/// How it is heard that an engine has the chat, or that it has none.
+#[derive(Clone, Copy, Debug)]
+enum Heard {
+    /// Of the first message, which is asked for.
+    Asked(QueuedProbe),
+    /// Of what was said there: somebody opened the chat, before the message is asked for or while it is.
+    Opened,
+    OpenedWhileAsked,
+}
+
+/// As before, and by then the message was on the disk as going to an engine, which it never reached: the application was
+/// gone in between. Nobody knows that in the next run, nor in the one after it. Until an engine says so the chat is in the
+/// list, with the message on its way and what was written behind it. An engine that has no such chat, whatever it was asked
+/// for, says that it never began: all of it is in the new chat, each word once, and the message is the one it was and
+/// begins the chat it was to begin. One that has the message moves nothing. Red before: the chat was in no list, and what
+/// came back into it was lost for the user.
+#[test]
+fn a_chat_that_was_to_begin_is_in_the_list_until_an_engine_has_none_and_in_the_new_chat_then() {
+    let (before, on) = (EngineGeneration::new(1), EngineGeneration::new(2));
+    let all = [
+        Heard::Asked(QueuedProbe::NoChat),
+        Heard::Opened,
+        Heard::OpenedWhileAsked,
+        Heard::Asked(QueuedProbe::StillQueued),
+        Heard::Asked(QueuedProbe::Delivered),
+    ];
+    let all = all.into_iter().flat_map(|heard| [1, 2].map(|runs| (heard, runs)));
+    let all = all.flat_map(|(heard, runs)| [false, true].map(|is_open| (heard, runs, is_open)));
+    for ((heard, runs, is_open), has) in all.flat_map(|all| ["", "something else"].map(|has| (all, has))) {
+        let what = format!("{heard:?}, {runs}, {is_open}, {has}");
+        let ((mut sessions, slot), ids) = (new_chat("the first"), SequentialIdMint::default());
+        signs_in(&mut sessions, account("a"));
+        let choice = (Some(model("mine")), None, true);
+        sessions.prepare_outgoing_submission(&slot, choice.clone(), dir(), PromptDelivery::Queue, &ids, &[]).unwrap();
+        let first = sessions.snapshot().outgoing.keys().next().cloned().unwrap();
+        let chat = sessions.leave_unsent_outgoing(&first).unwrap();
+        let there = DraftKey { session: Some(chat.clone()), ..slot.clone() };
+        sessions.apply(Command::ChatShown { key: there.clone() }).unwrap();
+        sessions.apply(Command::EditDraft { key: there.clone(), text: String::from("and then") }).unwrap();
+        sessions.begin_comment(there.clone(), line("a.ts", ChangeSide::New, 1, true, "x"), None);
+        sessions.type_comment(slot.window, String::from("why this?"));
+        sessions.begin_outgoing_step(&OutgoingStep::Save { id: first.clone(), for_engine: Some(before) });
+        sessions.keep_drafts();
+
+        let mut next = sessions;
+        for _ in 0..runs {
+            let texts = UnsentTexts::decode(&next.snapshot().unsent.encode()).unwrap();
+            assert_eq!(texts.outgoing[&first].place, OutgoingPlace::Going { engine: before }, "{what}");
+            next = SessionService::new();
+            next.apply(Command::UnsentRead { texts }).unwrap();
+            next.apply(Command::AccountIs(here(1, account("a")))).unwrap();
+            next.apply(Command::ChatShown { key: slot.clone() }).unwrap();
+        }
+        let seen = |sessions: &SessionService, key: &DraftKey| {
+            let snapshot = sessions.snapshot();
+            let written = snapshot.drafts.get(key).map(|draft| draft.text.clone()).unwrap_or_default();
+            let beside: Vec<_> = snapshot.set_aside(key).iter().map(|sent| sent.said.text.clone()).collect();
+            let on_its_way: Vec<_> = snapshot.on_its_way(key).iter().map(|sent| sent.said.text.clone()).collect();
+            (written, beside, on_its_way)
+        };
+        let is_listed = |sessions: &SessionService| {
+            let chats = sessions.snapshot().chats_in(&dir(), "the first");
+            chats.iter().any(|entry| entry.session == chat)
+        };
+        let (nothing, the_first) = (Vec::<String>::new(), vec![String::from("the first")]);
+        assert_eq!(seen(&next, &slot), (String::new(), nothing.clone(), nothing.clone()), "{what}");
+        assert!(is_listed(&next), "{what}: nobody else could find it");
+        if !has.is_empty() {
+            next.apply(Command::EditDraft { key: slot.clone(), text: has.to_owned() }).unwrap();
+        }
+        list(&mut next, vec![kept("ses_other", Some("Another"), 1, &dir())]);
+        assert!(is_listed(&next), "{what}: the engine may have been asked before it was told of the chat");
+        if is_open {
+            next.apply(Command::ChatOpened { session: chat.clone(), directory: dir() }).unwrap();
+            next.apply(Command::ChatShown { key: there.clone() }).unwrap();
+            assert_eq!(seen(&next, &there), (String::from("and then"), nothing.clone(), the_first.clone()), "{what}");
+        }
+
+        let world = OutgoingWorld {
+            now_ms: 0,
+            current_engine: Some(LiveEngine { generation: on, fence_taken_back: false }),
+            engines: &next.snapshot().engines,
+            may_start: Some(true),
+            blocked_by_call: &|_, _| false,
+        };
+        let steps = plan_outgoing_steps(&next.snapshot().outgoing, &world);
+        let [ask @ OutgoingStep::Ask { .. }] = &steps[..] else { panic!("{what}: {steps:?}") };
+        if !matches!(heard, Heard::Opened) {
+            next.begin_outgoing_step(ask);
+        }
+        if matches!(heard, Heard::Opened | Heard::OpenedWhileAsked) {
+            assert!(next.chat_never_began(&chat), "{what}");
+        }
+        match heard {
+            Heard::Asked(found) => next.settle_outgoing_ask(&first, on, found, false, 0),
+            Heard::OpenedWhileAsked => next.settle_outgoing_ask(&first, on, QueuedProbe::NoChat, false, 0),
+            Heard::Opened => {}
+        }
+        if matches!(heard, Heard::Asked(QueuedProbe::StillQueued | QueuedProbe::Delivered)) {
+            assert_eq!(next.take_never_begun(), [], "{what}");
+            assert!(next.snapshot().is_admitted(&first) && is_listed(&next), "{what}");
+            next.apply(Command::ChatShown { key: slot.clone() }).unwrap();
+            assert_eq!(seen(&next, &slot), (has.to_owned(), nothing.clone(), nothing.clone()), "{what}");
+            next.apply(Command::ChatShown { key: there.clone() }).unwrap();
+            let (written, beside, _) = seen(&next, &there);
+            assert_eq!((written.as_str(), beside), ("and then", nothing), "{what}");
+            assert!(!next.chat_never_began(&chat), "{what}: one that was there is gone, and with it what was written");
+            continue;
+        }
+
+        // Each window that showed the chat is in its new one, and all of them show what is there now.
+        assert_eq!(next.take_never_begun(), std::slice::from_ref(&chat), "{what}");
+        assert!(!is_listed(&next), "{what}");
+        next.apply(Command::ChatShown { key: slot.clone() }).unwrap();
+        let other = DraftKey { window: WindowId::new(2), ..slot.clone() };
+        let written = if has.is_empty() {
+            "and then"
+        } else {
+            // What the user has in the new chat stays there. The other one is for the next.
+            next.apply(Command::ChatShown { key: other.clone() }).unwrap();
+            assert_eq!(seen(&next, &other).0, "and then", "{what}");
+            has
+        };
+        assert_eq!(seen(&next, &slot), (written.to_owned(), the_first, nothing), "{what}");
+        let comment = next.snapshot().writing_in(slot.window).map(|writing| writing.text.as_str());
+        assert_eq!(comment, Some("why this?"), "{what}");
+        let is_kept = next.snapshot().unsent.encode();
+        assert!(!next.chat_never_began(&chat), "{what}: it was said already");
+        assert_eq!(next.snapshot().unsent.encode(), is_kept, "{what}");
+
+        next.lift(&slot, &InboxItemId::new(first.as_str()).unwrap(), None).unwrap();
+        let again = next.prepare_outgoing_submission(&slot, choice, dir(), PromptDelivery::Queue, &ids, &[]).unwrap();
+        next.lower();
+        let sent = &next.snapshot().outgoing[&again];
+        assert_eq!((&again, sent.submission.session_id.as_ref()), (&first, Some(&chat)), "{what}");
+        assert_eq!((&sent.key, sent.starts_chat), (&slot, true), "{what}");
+        assert_eq!(seen(&next, &slot).0, written, "{what}");
+    }
 }
 
 /// While the sign-in is the same it goes out for whoever pressed, on the model that was there then: another one that new

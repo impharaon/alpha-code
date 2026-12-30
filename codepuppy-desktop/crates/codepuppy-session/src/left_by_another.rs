@@ -198,7 +198,7 @@ pub fn take_out(
         let answer = item.map(|item| control.control(&EngineControl::CancelQueued { session: chat.clone(), item }));
         match prompts.probe_queued(chat, id) {
             QueuedProbe::Delivered => taken.arrived.push(id.clone()),
-            QueuedProbe::Absent if answer.is_none_or(lets_go) => taken.gone.push(id.clone()),
+            QueuedProbe::Absent | QueuedProbe::NoChat if answer.is_none_or(lets_go) => taken.gone.push(id.clone()),
             _ => taken.is_all = false,
         }
     }
@@ -565,7 +565,7 @@ impl SessionService {
                 self.is_in_its_chat(id);
                 return Ok(ReconcileOutcome::Accepted);
             }
-            QueuedProbe::StillQueued | QueuedProbe::Absent => of_id.for_each(Left::retries),
+            QueuedProbe::StillQueued | QueuedProbe::Absent | QueuedProbe::NoChat => of_id.for_each(Left::retries),
             QueuedProbe::StillUnknown => {}
         }
         Ok(ReconcileOutcome::StillUnknown)

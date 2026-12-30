@@ -380,8 +380,15 @@ pub fn probe_outgoing(ports: &dyn PromptReconcilePort, prepared: &PreparedPrompt
     match (&prepared.submission.session_id, prepared.command()) {
         (None, _) => QueuedProbe::StillUnknown,
         (Some(session), None) => ports.probe_queued(session, &prepared.submission.message_id),
-        (Some(_), command) => match probe_submission(ports, &prepared.submission, command) {
+        (Some(session), command) => match probe_submission(ports, &prepared.submission, command) {
             ReconcileOutcome::Accepted => QueuedProbe::Delivered,
+            // The chat it was to begin is there or is not, whatever it left there.
+            ReconcileOutcome::Absent if prepared.starts_chat => {
+                match ports.probe_queued(session, &prepared.submission.message_id) {
+                    QueuedProbe::NoChat => QueuedProbe::NoChat,
+                    _ => QueuedProbe::Absent,
+                }
+            }
             ReconcileOutcome::Absent => QueuedProbe::Absent,
             ReconcileOutcome::StillUnknown => QueuedProbe::StillUnknown,
         },
@@ -420,6 +427,10 @@ pub struct SessionService {
     pub(crate) returned_queued: Vec<DraftKey>,
     /// The chats an engine let go of a request to sum up in, as another account had made it.
     pub(crate) dropped_summaries: Vec<SessionId>,
+    /// The chats an earlier run began with a message nobody knows the outcome of.
+    pub(crate) unproven: BTreeSet<SessionId>,
+    /// Those of them no engine has: what was there is [in the new chat](Self::chat_never_began).
+    pub(crate) never_began: Vec<SessionId>,
     /// Whether it was read who is signed in. Until then what an earlier run kept is that of whoever it says.
     pub(crate) account_seen: AccountSeen,
     /// The sign-in that was there as this run got to know of one: what was pressed before that is of it.
@@ -466,6 +477,11 @@ impl SessionService {
     /// Drains [the chats](Self::dropped_summaries) that are not summed up.
     pub fn take_dropped_summaries(&mut self) -> Vec<SessionId> {
         std::mem::take(&mut self.dropped_summaries)
+    }
+
+    /// Drains the chats that [never began](Self::chat_never_began): a window that shows one is in a new chat.
+    pub fn take_never_begun(&mut self) -> Vec<SessionId> {
+        std::mem::take(&mut self.never_began)
     }
 
     /// Work the host must do (start or cancel transcripts, ask the engine to steer or stop),
@@ -625,6 +641,7 @@ impl SessionService {
             Command::HelperFound(helper) => self.snapshot.helper_found(helper),
             Command::ChatGone { session, is_deleted } => {
                 self.nobody_attends(&session);
+                self.unproven.remove(&session);
                 self.drop_moving_revert(&session, CheckpointDropReason::ChatChanged);
                 self.snapshot.moving.remove(&session);
                 self.snapshot.outgoing.retain(|_, rec| {
@@ -1386,7 +1403,7 @@ impl SessionService {
 
     /// What was typed, attached and chosen in the chat of `from` is in that of `to` now. What `to` has of its own
     /// stays there.
-    fn hand_over(&mut self, from: &DraftKey, to: &DraftKey) {
+    pub(crate) fn hand_over(&mut self, from: &DraftKey, to: &DraftKey) {
         if let Some(tier) = self.snapshot.chosen_tiers.remove(from) {
             self.snapshot.chosen_tiers.entry(to.clone()).or_insert(tier);
         }

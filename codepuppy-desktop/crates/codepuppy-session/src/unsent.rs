@@ -35,8 +35,8 @@ use crate::outgoing::{ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, Outgo
 use crate::service::PreparedPrompt;
 use crate::stopped::{self, StoppedTurn};
 use crate::{
-    AttachmentRef, CommandSent, Draft, DraftKey, GoesOn, LastModel, LastPress, ModelPick, Press, SessionService,
-    Snapshot, SubmissionRecord, SubmissionState,
+    AttachmentRef, CommandSent, Draft, DraftKey, GoesOn, KnownChat, LastModel, LastPress, ModelPick, Press,
+    SessionService, Snapshot, SubmissionRecord, SubmissionState,
 };
 
 /// `v` of the document this build reads and writes. It reads no other one.
@@ -1553,9 +1553,9 @@ impl SessionService {
         self.shown.is_read = true;
         let UnsentTexts {
             pressed,
-            mut drafts,
-            mut writing,
-            mut outgoing,
+            drafts,
+            writing,
+            outgoing,
             mut commands,
             goes_on,
             last,
@@ -1565,17 +1565,7 @@ impl SessionService {
             stopped,
             ..
         } = texts;
-        // A chat has a name of its own as soon as the user left it or had the application ask something, whether or not its
-        // first message went out by then. No list has one that no engine was told of, so what was sent and written there is
-        // of the next new one.
-        let waits_here = OutgoingPlace::Here { prior_engine: None };
-        let first = outgoing.values().filter(|sent| sent.starts_chat && sent.place == waits_here);
-        let is_new = |chat: &SessionId| !models.contains_key(chat) && !last.contains_key(chat);
-        let never_began: BTreeSet<_> = first.filter_map(|sent| sent.key.session.clone()).filter(is_new).collect();
-        let sent = commands.values_mut().filter_map(|of| of.said.as_mut()).map(|said| &mut said.key);
-        let sent = sent.chain(outgoing.values_mut().map(|sent| &mut sent.key));
-        let written = drafts.values_mut().map(|kept| &mut kept.key).chain(writing.iter_mut().map(|of| &mut of.draft));
-        sent.chain(written).for_each(|key| drop(key.session.take_if(|chat| never_began.contains(chat))));
+        let was_sent_to: BTreeSet<SessionId> = models.keys().chain(last.keys()).cloned().collect();
         called::go_on_with(called, &mut self.snapshot.unsent.called);
         stopped::go_on_with(stopped, &mut self.snapshot.unsent.stopped);
         for (chat, whose) in texts.summaries {
@@ -1619,6 +1609,7 @@ impl SessionService {
             self.snapshot.engines.left.entry(chat).or_default().goes_on_with(left);
         }
         let (mut unknown, mut refused, mut not_begun) = (Vec::new(), Vec::new(), Vec::new());
+        let mut never_began = BTreeSet::new();
         for (id, mut kept) in drafts {
             closed(&mut kept.key);
             if !kept.is_left_without(&given_back) {
@@ -1659,6 +1650,21 @@ impl SessionService {
             }
             numbers.extend(rec.comments.taken().iter().map(|comment| comment.id.0));
             unknown.extend(rec.unclear.iter().map(|sent| (rec.key.clone(), sent.clone())));
+            // A chat has a name of its own as soon as the user left it or had the application ask something, whether or not
+            // its first message went out by then.
+            match rec.key.session.clone().filter(|_| rec.starts_chat) {
+                // No list has one that no engine was told of.
+                Some(chat) if rec.place.engine().is_none() && !was_sent_to.contains(&chat) => {
+                    never_began.insert(chat);
+                }
+                // Until an engine says whether it was told of this one, that is in the list as the user left it.
+                Some(chat) if rec.place.engine().is_some() => {
+                    let PromptSubmissionSnapshot { directory, text, .. } = &rec.submission;
+                    self.snapshot.chat_used(chat.clone(), directory.clone(), Some(text.as_str()));
+                    self.unproven.insert(chat);
+                }
+                _ => {}
+            }
             match (rec.place, rec.wish) {
                 (OutgoingPlace::Here { prior_engine: None }, OutgoingWish::Drop) => {
                     self.snapshot.is_left_in_the_queue(&rec);
@@ -1687,7 +1693,83 @@ impl SessionService {
                 self.comes_back(&id);
             }
         }
+        never_began.iter().for_each(|chat| self.is_of_the_next_new_chat(chat));
         self.snapshot.sync_outgoing_to_unsent();
+    }
+
+    /// An engine says that it has no chat `session`. When that is one an earlier run began, with a message nobody knows the
+    /// outcome of, it never began, and all there is of it is [in the next new chat](Self::is_of_the_next_new_chat): no list
+    /// has it any more. `false` for every other chat, which was there and is gone.
+    pub fn chat_never_began(&mut self, session: &SessionId) -> bool {
+        let Snapshot { admitted, chats, commands, .. } = &mut self.snapshot;
+        let was_listed = chats.get(session).is_some_and(KnownChat::is_listed);
+        if !self.unproven.remove(session) || was_listed || admitted.contains_key(session) {
+            return false;
+        }
+        commands.values_mut().filter(|of| &of.chat == session).for_each(|of| of.is_not_found = true);
+        self.is_of_the_next_new_chat(session);
+        self.never_began.push(session.clone());
+        true
+    }
+
+    /// No engine has the chat `session`: what was sent and written there is of the next new chat, whole and once, as if the
+    /// user had never left that one. What an earlier run sent is in its draft, and is the message it was when it is sent
+    /// from there. A window that writes there goes on in its new chat, unless it has something else in that.
+    fn is_of_the_next_new_chat(&mut self, session: &SessionId) {
+        let is_its = |key: &DraftKey| key.session.as_ref() == Some(session);
+        for key in self.composers(is_its) {
+            let slot = DraftKey { session: None, ..key.clone() };
+            if self.free_composer(&slot).is_some() {
+                self.hand_over(&key, &slot);
+            }
+            self.keep_draft(&key);
+            self.empties(&key);
+            self.release_attachments(&key);
+            if !self.closed.contains(&key.window)
+                && let Some(window) = self.a_closed_window()
+            {
+                // What is no draft of the new chat of its window does not go along with that.
+                self.snapshot.unsent.moved(&key, &DraftKey { window, ..key.clone() });
+            }
+        }
+        let Snapshot { outgoing, submissions, latest, writing, commands, unsent, .. } = &mut self.snapshot;
+        for kept in unsent.drafts.values_mut().filter(|kept| is_its(&kept.key)) {
+            (kept.key.session, kept.is_left) = (None, true);
+        }
+        let mut sent = Vec::new();
+        for (id, rec) in outgoing.iter_mut().filter(|(_, rec)| is_its(&rec.key)) {
+            // Whichever of them goes out first begins it.
+            (rec.key.session, rec.starts_chat, rec.disk_dirty) = (None, true, true);
+            sent.extend(rec.from_restart.then(|| (id.clone(), rec.wish)));
+        }
+        let said = commands.values_mut().filter_map(|of| of.said.as_mut()).map(|said| &mut said.key);
+        let of_it = said.chain(submissions.values_mut().map(|sent| &mut sent.key));
+        let of_it = of_it.chain(writing.values_mut().map(|writing| &mut writing.draft));
+        of_it.filter(|key| is_its(key)).for_each(|key| key.session = None);
+        for (key, id) in std::mem::take(latest) {
+            let is_moved = is_its(&key);
+            let to = DraftKey { session: key.session.filter(|_| !is_moved), ..key };
+            if !is_moved || !latest.contains_key(&to) {
+                latest.insert(to, id);
+            }
+        }
+        self.snapshot.chat_unused(session);
+        // Every new chat goes on with what is there now as if it was shown for the first time.
+        self.shown.shown.retain(|key| key.session.is_some());
+        for (id, wish) in sent {
+            match wish {
+                OutgoingWish::Drop => self.finish_outgoing_drop(&id),
+                _ => self.finish_outgoing_return_to_draft(&id),
+            }
+        }
+        self.snapshot.sync_outgoing_to_unsent();
+    }
+
+    /// A window that is none, for what waits in no open one.
+    pub(crate) fn a_closed_window(&mut self) -> Option<WindowId> {
+        let window = (0..=u64::MAX).rev().map(WindowId::new).find(|window| !self.closed.contains(window))?;
+        self.closed.insert(window);
+        Some(window)
     }
 
     /// Nobody knew in an earlier run what became of `sent`, which went out from the composer of `key`.

@@ -832,6 +832,36 @@ impl HostCore {
         self.unlist_chat(session, is_deleted);
     }
 
+    /// The engine that was asked for `session` has no such chat. One an earlier run was to begin never began then, which is
+    /// returned, and what is of it is [in the new chat](Self::follow_never_begun). Every other one is gone.
+    pub(super) fn chat_not_found(&mut self, session: &SessionId) -> bool {
+        let never_began = self.conversation.session.chat_never_began(session);
+        if never_began {
+            self.follow_never_begun();
+        } else {
+            // Opening it put it into the list. The engine still has one that was put away, so nobody comes back to what was
+            // typed in this one.
+            self.unlist_chat(session.clone(), true);
+        }
+        never_began
+    }
+
+    /// An engine has none of the chats an earlier run was to begin, and what was sent and written there is of the next new
+    /// one. A window that shows one is in its new chat with that, and any other new chat shows what no window has.
+    pub(super) fn follow_never_begun(&mut self) {
+        let chats = self.conversation.session.take_never_begun();
+        if chats.is_empty() {
+            return;
+        }
+        self.kernel.redraw();
+        let shows_one = |window: &WindowId| self.chat_session(*window).is_some_and(|chat| chats.contains(&chat));
+        let (there, others): (Vec<_>, Vec<_>) = self.windows.ids().into_iter().partition(shows_one);
+        there.iter().for_each(|window| self.chat_becomes(*window, None));
+        // Whoever wrote there goes on with it first.
+        let mut own = self.own::<ConversationScope>();
+        there.into_iter().chain(others).for_each(|window| own.show_unsent(window));
+    }
+
     /// Has the engine end what the chats that are gone still call. What finds no place is told at the next look: there
     /// is no page any more to stop it on.
     pub(super) fn stop_calls_of_gone_chats(&mut self) {

@@ -111,6 +111,8 @@ enum Located {
     /// It waits in the inbox.
     Queued(Value),
     Absent,
+    /// There is no such session.
+    NoSession,
 }
 
 /// Why a session cannot take a prompt. Nothing was sent to it.
@@ -181,7 +183,7 @@ impl EngineConnectionHandle {
             Ok(if stored()? { Located::Message } else { Located::Absent })
         };
         match find() {
-            Err(EngineReadError::SessionNotFound) => Ok(Located::Absent),
+            Err(EngineReadError::SessionNotFound) => Ok(Located::NoSession),
             found => found,
         }
     }
@@ -647,7 +649,7 @@ impl PromptReconcilePort for EngineConnectionHandle {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
         match self.locate(session, message) {
             Ok(Located::Message | Located::Queued(_)) => ReconcileOutcome::Accepted,
-            Ok(Located::Absent) => ReconcileOutcome::Absent,
+            Ok(Located::Absent | Located::NoSession) => ReconcileOutcome::Absent,
             Err(_) => ReconcileOutcome::StillUnknown,
         }
     }
@@ -657,6 +659,7 @@ impl PromptReconcilePort for EngineConnectionHandle {
             Ok(Located::Message) => codepuppy_session::QueuedProbe::Delivered,
             Ok(Located::Queued(_)) => codepuppy_session::QueuedProbe::StillQueued,
             Ok(Located::Absent) => codepuppy_session::QueuedProbe::Absent,
+            Ok(Located::NoSession) => codepuppy_session::QueuedProbe::NoChat,
             Err(_) => codepuppy_session::QueuedProbe::StillUnknown,
         }
     }

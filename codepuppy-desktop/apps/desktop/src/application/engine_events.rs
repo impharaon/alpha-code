@@ -1058,12 +1058,8 @@ impl HostCore {
                 if report.as_ref().is_some_and(|report| report.needs_another_snapshot) {
                     self.server.news.histories.want(session.clone());
                 }
-                if report.is_none() {
-                    // Opening it put it into the list. The engine still has one that was put away, so nobody comes
-                    // back to what was typed in this one.
-                    self.unlist_chat(session.clone(), true);
-                }
-                self.chat_answered(&session, report.is_some());
+                let is_new = report.is_none() && self.chat_not_found(&session);
+                self.chat_answered(&session, is_new || report.is_some());
             }
             Err(failure) => self.history_unread(&session, failure),
         }
@@ -1538,6 +1534,8 @@ mod tests {
         prompts: Mutex<Vec<PromptSubmissionSnapshot>>,
         /// The messages that wait in its queue, whichever of its generations is asked.
         holds: Mutex<BTreeSet<MessageId>>,
+        /// The chats it says it does not have when it is asked for a message there.
+        lacks: Mutex<BTreeSet<SessionId>>,
         /// Which engine generation each prompt was submitted to.
         submitted_on: Mutex<Vec<(EngineGeneration, PromptSubmissionSnapshot)>>,
         /// Which of its generations was told to do something with a chat.
@@ -1710,9 +1708,11 @@ mod tests {
             self.0.says_of(message)
         }
 
-        fn probe_queued(&self, _: &SessionId, message: &MessageId) -> QueuedProbe {
+        fn probe_queued(&self, chat: &SessionId, message: &MessageId) -> QueuedProbe {
             let is_it = |(_, asked): &(u64, EngineControl)| matches!(asked, EngineControl::CancelQueued { item, .. } if item.as_str() == message.as_str());
-            if self.0.holds.lock().unwrap().contains(message) {
+            if self.0.lacks.lock().unwrap().contains(chat) {
+                QueuedProbe::NoChat
+            } else if self.0.holds.lock().unwrap().contains(message) {
                 QueuedProbe::StillQueued
             } else if self.0.controls.lock().unwrap().iter().any(is_it) {
                 QueuedProbe::Absent
@@ -2347,6 +2347,83 @@ mod tests {
         settle(&host);
         assert!(host.page(window).unwrap().find(crate::bindings::gone::GONE_KEY).is_none(), "it was not deleted");
         assert_eq!(host.draft(window), "why is that");
+    }
+
+    /// What an earlier run left in `folder`: the application was gone once the first message of a chat was written down as
+    /// going to an engine and before it went there, and the user had written on behind it. With the chat and the message.
+    fn left_before_it_went(folder: CanonicalDirectory) -> (codepuppy_session::UnsentTexts, SessionId, MessageId) {
+        use codepuppy_session::{Command, DraftKey, OutgoingStep, SessionService, SignedIn};
+
+        let (mut sessions, ids) = (SessionService::new(), codepuppy_contracts::ports::SequentialIdMint::default());
+        let slot = DraftKey { window: WindowId::new(1), workspace: WorkspaceId::new("ws_1").unwrap(), session: None };
+        sessions.apply(Command::AccountIs(SignedIn { epoch: AccountEpoch::new(1), account: None })).unwrap();
+        sessions.apply(Command::EditDraft { key: slot.clone(), text: String::from("the first") }).unwrap();
+        let (choice, queue) = ((None, None, true), PromptDelivery::Queue);
+        let id = sessions.prepare_outgoing_submission(&slot, choice, folder, queue, &ids, &[]).unwrap();
+        let chat = sessions.leave_unsent_outgoing(&id).unwrap();
+        let there = DraftKey { session: Some(chat.clone()), ..slot };
+        sessions.apply(Command::EditDraft { key: there, text: String::from("and then") }).unwrap();
+        let on = Some(EngineGeneration::new(1));
+        sessions.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: on });
+        sessions.keep_drafts();
+        (sessions.snapshot().unsent.clone(), chat, id)
+    }
+
+    /// The chat is in the list of the next run, where the user finds it as they left it. Once the engine says that it has
+    /// no such chat, asked for the message or for what was said there, the window is in a new chat with all of it, and no
+    /// page says that something was deleted. The engine that has the message leaves the window where it is. Red before:
+    /// the chat was in no list, and whoever got there all the same lost what was written.
+    #[test]
+    fn a_window_on_a_chat_that_never_began_is_in_a_new_chat_with_all_of_it() {
+        for (name, is_opened, has_it) in [("opened", true, false), ("asked", false, false), ("there", true, true)] {
+            let (engine, left) = (Arc::<Engine>::default(), std::cell::OnceCell::new());
+            let host = application_of(&format!("never-began-{name}"), &engine, None, |composition| {
+                let store = composition.unsent_texts.clone();
+                let folder = store.path().ancestors().nth(2).and_then(Path::to_str).unwrap().to_owned();
+                let folder = CanonicalDirectory::new(folder).unwrap();
+                let (texts, chat, message) = left_before_it_went(folder.clone());
+                let mut kept = codepuppy_storage::Kept::new(store);
+                let found = kept.look().unwrap().run();
+                assert!(kept.found(found).is_empty() && kept.write(texts).unwrap().run(), "{name}");
+                left.set((folder, chat, message)).unwrap();
+                composition
+            });
+            let (folder, chat, message) = left.into_inner().unwrap();
+            let is_listed = || {
+                let chats = host.session_snapshot().chats_in(&folder, "the first");
+                chats.iter().any(|entry| entry.session == chat)
+            };
+            assert!(is_listed(), "{name}");
+            if has_it {
+                engine.holds.lock().unwrap().insert(message);
+                engine.histories.lock().unwrap().push_back(Ok(history(1)));
+            } else if is_opened {
+                engine.histories.lock().unwrap().push_back(Err(EngineReadError::SessionNotFound));
+            } else {
+                engine.lacks.lock().unwrap().insert(chat.clone());
+            }
+            let window = host.open_window(Surface::Conversation).window();
+            if is_opened {
+                host.open_chat_session(window, Some(chat.clone())).unwrap();
+                assert_eq!(host.draft(window), "and then", "{name}: it is as the user left it");
+            }
+            until(&host, name, || is_listed() == has_it);
+            settle(&host);
+
+            let shown = host.chat(window).unwrap();
+            assert_eq!(
+                (shown.session.as_ref(), host.draft(window).as_str()),
+                (has_it.then_some(&chat), "and then"),
+                "{name}"
+            );
+            let key = host.core.borrow().draft_key(window).unwrap();
+            let sessions = host.session_snapshot();
+            let beside: Vec<_> = sessions.set_aside(&key).iter().map(|aside| aside.said.text.clone()).collect();
+            assert_eq!(beside, if has_it { vec![] } else { vec![String::from("the first")] }, "{name}");
+            assert_eq!(is_listed(), has_it, "{name}");
+            assert!(host.page(window).unwrap().find(crate::bindings::gone::GONE_KEY).is_none(), "{name}");
+            assert_eq!(host.job_error(window), None, "{name}");
+        }
     }
 
     // ── the tier of a chat ──────────────────────────────────────────────────────────────────

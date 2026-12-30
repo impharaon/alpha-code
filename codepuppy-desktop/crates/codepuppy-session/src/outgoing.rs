@@ -78,6 +78,8 @@ pub const fn backoff_ms(failures: u32) -> u64 {
 pub enum QueuedProbe {
     /// Neither in the inbox nor in the session's messages.
     Absent,
+    /// Nor is there the chat it was sent to.
+    NoChat,
     /// Still lying in the engine's inbox.
     StillQueued,
     /// Already delivered as a user message of the session.
@@ -1551,6 +1553,12 @@ impl SessionService {
             return;
         }
         rec.active_step = None;
+        let chat = rec.submission.session_id.clone().filter(|_| outcome == QueuedProbe::NoChat);
+        if chat.is_some_and(|chat| self.chat_never_began(&chat)) {
+            // It is in its draft with everything else of that chat.
+            return;
+        }
+        let Some(rec) = self.snapshot.outgoing.get_mut(id) else { return };
         let is_never_known = rec.was_asked_for() && self.snapshot.commands.contains_key(id);
         if rec.is_only_a_draft() {
             return self.finish_outgoing_return_to_draft(id);
@@ -1605,7 +1613,7 @@ impl SessionService {
                 }
                 self.snapshot.sync_outgoing_to_unsent();
             }
-            QueuedProbe::Absent => {
+            QueuedProbe::Absent | QueuedProbe::NoChat => {
                 rec.clear_backoff();
                 if let Some(command) = self.snapshot.commands.get_mut(id) {
                     command.is_not_found = true;

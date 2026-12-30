@@ -350,6 +350,49 @@ last_reviewed: 2026-12-24
 4. 没有连过真实的 WSL。
 5. 没有在 Windows 设备上跑旅程和 T25。
 
+### 替换前必须成立的条件（2026-12-30）
+
+上面两份清单写于 12-24，对着旧候选包；源码后来补上的能力没有回写到「用户会直接遇到的缺口」。下面两张表按最终候选包 `431a74f45d82…`（源提交 `4df7951319`）的回执和源码 `a6aa49aaa0` 填写，只列事实，不作结论。
+
+- 规则：可替换只由 T26 按平台得出，任一适用条件失败或待证，这个平台就暂缓（`spec.md:109,111`）。一个平台不能替另一个平台作证（`plan.md:160`）。
+- `spec.md`、`plan.md` 是 `alpha-work@f695c47` 的 `docs/specs/codepuppy-native-upgrade/`。回执在本机 `~/.cache/cp-native-u30/evidence/final-p21g/task-receipts/`。「真机手册」是 [native-device-verification.md](../../runbooks/native-device-verification.md)，「发版手册」是 [distribution.md §6](../../runbooks/distribution.md#6-原生客户端040-起签名公证磁盘映像和更新源)。
+- 签名会改变包的指纹，签完以后要对着签好的包重新取证（`plan.md:252`）。
+
+**macOS arm64**
+
+| 条件 | 依据 | 状态 | 证据 | 谁判定 |
+|---|---|---|---|---|
+| 核心旅程连续可用（T22） | `plan.md:244` | 70 项里已证 48、部分 22 | `t22-core-journey.md` | 独立复核 |
+| 每项功能与 0.3.10 一致，本身也正确（T24，AC-18、AC-19） | `plan.md:246`，`spec.md:202-203` | 138 项里已证 79、部分 58、环境不具备 1；两项结论都未判定 | `t24-parity.md` | 独立复核 |
+| 同一个包真机安装、升级、重开、失败恢复（T25，AC-21） | `plan.md:247,281`，`spec.md:205` | T25 共 177 项，已证 122；其中安装 7 项只有「重开」已证 | `t25-candidate.md:80-87` | 独立复核 |
+| 真实账号从浏览器登录，凭证进用户的钥匙串（AC-13、AC-20） | `spec.md:197,204` | 没有做过；登录回来要签名安装和真实账号 | `t25-candidate.md:62-66,78`；真机手册 M3、M4 | 独立复核 |
+| 三条线路各真实调用一次本地 Rust SDK（AC-03） | `spec.md:187`，`plan.md:234`，ADR-037#switch | 候选包用的是 TypeScript SDK（`candidate.json` 的 `sdkMode`）；要求的独立决定没有做 | 候选包的 `candidate.json`、`t25-candidate.md:38-40` | 负责人，先有独立的能力清点和行为反转门禁 |
+| 中文输入法、键盘、读屏都能完成主路径（AC-05） | `spec.md:189` | 完整路径 7 项里已证 5；输入法候选窗和真人听旁白没有做 | `t24-parity.md:43-44`；真机手册 M5、M6 | 独立复核 |
+| 自动化到点只跑一次，睡眠和重启后不丢（AC-11） | `spec.md:195` | 系统到点触发和真实睡眠没有跑过；另外 7 项没有保留单条结果 | `t24-parity.md:77-84`；真机手册 M8 | 独立复核 |
+| 新旧客户端并存，互不改数据（AC-16） | `spec.md:200` | 完整路径 4 项都是部分：3 项的旧端是同一提交的开发构建，1 项的数据是当场造的；受控集成 2 项没有保留单条结果 | `t23-native-package.md:36-41` | 独立复核 |
+| 权限矩阵（AC-09） | `spec.md:193` | 56 格里已证 35；19 格等登记（其中 16 格没有留下原始输出），1 格没有 0.3.10 的样本，1 格要真实 Docker，用例只有占位 | `t25-candidate.md:41-61` | 独立复核 |
+| 性能矩阵（RT-16） | `spec.md:248`，`plan.md:361` | 计划是两个构建各 30 次；这一版只量了 `native267` 的 30 次，失败 0 次 | `t25-candidate.md:317-329` | 独立复核 |
+| Developer ID 签名、公证、装订 | `plan.md:281,322` | 没有做；材料在，几步没有脚本 | 发版手册 | 负责人授权，独立复核看结果 |
+| 从真实的 0.3.10 原地更新，失败能退回 | `plan.md:281` | 只在副本上走过，用测试标识和临时签名 | `t25-candidate.md:83,85`；真机手册 M9、M10 | 独立复核 |
+| 例外逐条有依据，没证明的不放行（AC-21） | `plan.md:248`，`spec.md:111` | 逐项判定没有执行；例外清单没有按最终候选包重写 | `t26-replacement-decision.md:48-50` | 独立复核，再由负责人决定 |
+| 发布、切流、退役旧客户端的授权 | `plan.md:19,21` | 没有 | — | 负责人 |
+
+**Windows x64**
+
+| 条件 | 依据 | 状态 | 证据 | 谁判定 |
+|---|---|---|---|---|
+| 实编 `x86_64-pc-windows-msvc`，产物能启动（AC-06） | `plan.md:281` | 没有编译过；本机没有这个目标 | 真机手册 §2.1 | 独立复核 |
+| 安装包和薄启动器 | `plan.md:245,281` | 没有；只有启动器的描述格式 | 真机手册 §2.1 | 独立复核 |
+| Authenticode，或有依据的适用例外 | `plan.md:281,322`，`../codepuppy-native-integration/spec.md:131` | 两样都没有；认可的发布者名单是空的 | `scripts/native-package/release-manifest.ts:40`、`release.ts:131` | 负责人 |
+| DACL、Job Object、SQLite 完整性、WAL、备份恢复 | `plan.md:281` | 只有合同用例，在 macOS 上跑 | `tests/integration/candidate_packaging_and_backup.rs:190-227` | 独立复核 |
+| 协议注册、系统数据保护、路径 | `plan.md:322` | 协议没有登记；其余写了没有跑过 | 真机手册 §2.1 | 独立复核 |
+| WSL 与退出 | `plan.md:281,322` | WSL 只有路径换算，退出没有跑过 | `crates/codepuppy-engine/src/connection/directories.rs` | 独立复核 |
+| 权限矩阵：Windows、WSL 各 4 格（AC-09） | `spec.md:193` | 没有用例 | `t26-replacement-decision.md:18`；真机手册 W8、W9 | 独立复核 |
+| T22、T24、T25 在 Windows 上各做一遍 | `plan.md:244-247`，`spec.md:109-111` | 登记 270 项，执行 0 项 | 回执都写明「Windows 和 Linux：没有执行」 | 独立复核 |
+| 性能矩阵（RT-16） | `spec.md:248`，`plan.md:361` | 0 次 | — | 独立复核 |
+| 三条线路各真实调用一次本地 Rust SDK（AC-03） | 同 macOS | 没有执行 | — | 负责人，条件同 macOS |
+| 发布、切流的授权 | `plan.md:19,21` | 没有 | — | 负责人 |
+
 ## 复现
 
 构建、校验、升级、性能和旅程由一条命令依次做完，见 [T09 / T23](../2026-12-22-t09-t23-candidate-g10/README.md#命令)。单独重跑其中一步：

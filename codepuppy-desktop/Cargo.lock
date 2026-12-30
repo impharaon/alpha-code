@@ -189,6 +189,7 @@ dependencies = [
  "codepuppy-permissions",
  "codepuppy-preview",
  "codepuppy-workspace",
+ "getrandom",
  "raw-window-handle",
  "rune-notify",
  "rune-objc",

@@ -57,6 +57,8 @@ thiserror = "2"
 # pinned with default features off (omits display/toml_writer) to parse only.
 toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde"] }
 raw-window-handle = "0.6"
+# What Windows hands out for secrets (`ProcessPrng`), in the version `ahash` brings along.
+getrandom = { version = "0.4", features = ["std"] }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "cpu-boot", "desktop-shell", "a11y-tree", "accessibility", "embedded-fonts", "text-edit", "text-selection", "virtual-list", "native-file-dialog", "png", "gif", "webp", "animated", "aat"] }
 rune-objc = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }

@@ -516,6 +516,14 @@ const mutations: Array<{ name: string; expected: string; apply: (tree: Tree) => 
     apply: appendSource("crates/codepuppy-models/src/lib.rs", "pub struct MutationLeak { pub api_key: String }"),
   },
   {
+    name: "G3 E3 a secret made of the keys of a hash map, compiled for another system only",
+    expected: "G3 E3 crates/codepuppy-platform/src/lib.rs: what nobody may guess comes from the system",
+    apply: appendSource(
+      "crates/codepuppy-platform/src/lib.rs",
+      "#[cfg(not(unix))]\nfn mutation_secret() -> u64 {\n    use std::hash::{BuildHasher, Hasher};\n    std::collections::hash_map::RandomState::new().build_hasher().finish()\n}",
+    ),
+  },
+  {
     name: "G4 illegal feature -> adapter edge",
     expected: "G4 features/settings/Cargo.toml dependencies.mutation_storage: feature-settings -> codepuppy-storage",
     apply: addDependency(
@@ -604,7 +612,7 @@ const engineBridgeLock =
 
 function proveGate(tree: Tree) {
   expect(() => checkManifests(tree, rules, { requireCompleteWorkspace: true })).not.toThrow()
-  expect(mutations.length).toBe(13)
+  expect(mutations.length).toBe(14)
   for (const mutation of mutations) {
     const mutated = mutation.apply(tree)
     expect(() => checkManifests(mutated, rules, { requireCompleteWorkspace: true }), mutation.name).toThrow(

@@ -1861,6 +1861,7 @@ fn a_file_that_cannot_go_along_is_named_before_anything_is_sent() {
 
 /// What the application keeps its credentials in goes along with no message, whatever link in the folder leads
 /// there and whether it was there as the file was chosen. Nothing is copied into the folder either.
+#[cfg(unix)]
 #[test]
 fn a_link_into_the_credentials_of_the_application_goes_nowhere() {
     let world = World::new("chat-files-credentials");
@@ -1908,6 +1909,7 @@ fn a_link_into_the_credentials_of_the_application_goes_nowhere() {
 
 /// A document is copied into the folder the application has in the chat's, which keeps itself out of the version
 /// control with a file of its own. Nothing is written where a link in the place of that file leads.
+#[cfg(unix)]
 #[test]
 fn the_copy_of_a_document_writes_nothing_where_a_link_leads() {
     let world = World::new("chat-files-ignored");
@@ -2202,6 +2204,7 @@ fn a_document_nobody_read_says_so_and_is_asked_for_again() {
 
 /// A folder with a link in the place of the application's own directory gets no copy of a document at the other
 /// end: the message is not sent, and what was written and attached stays.
+#[cfg(unix)]
 #[test]
 fn a_document_is_not_copied_through_a_link_out_of_the_folder() {
     let world = World::new("chat-link");

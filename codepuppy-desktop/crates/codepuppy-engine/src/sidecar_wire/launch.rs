@@ -17,6 +17,7 @@ use std::path::Path;
 use codepuppy_contracts::entities::{EngineGeneration, EnginePurpose, ReleaseChannel};
 use codepuppy_contracts::layout::EngineStoragePaths;
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_platform::HostTarget;
 use codepuppy_platform::addon_runners::AddonRunners;
 use serde::Serialize;
 
@@ -189,6 +190,14 @@ impl LauncherPlatform {
         match self {
             Self::MacOsArm64 => "darwin-arm64",
             Self::WindowsX64 => "win32-x64",
+        }
+    }
+
+    /// The system they run on.
+    pub const fn system(self) -> HostTarget {
+        match self {
+            Self::MacOsArm64 => HostTarget::MacOs,
+            Self::WindowsX64 => HostTarget::Windows,
         }
     }
 }

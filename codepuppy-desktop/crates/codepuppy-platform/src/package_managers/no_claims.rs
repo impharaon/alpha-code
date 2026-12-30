@@ -14,8 +14,8 @@ impl ProcessIdentity {
         None
     }
 
-    pub fn running(&self) -> Option<u32> {
-        None
+    pub fn has_ended(&self) -> bool {
+        match self.0 {}
     }
 
     pub fn is_above(&self, _peer: &Peer) -> bool {

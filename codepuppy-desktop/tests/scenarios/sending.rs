@@ -13,7 +13,9 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+#[cfg(unix)]
 use std::fs::Permissions;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -477,6 +479,7 @@ fn a_message_goes_to_no_engine_that_came_up_without_its_model() {
 /// it then. That is so whether the disk refuses it or nobody can say what is kept there already. It waits where the user
 /// sees it, however often that is tried, and keeps no engine from making room for the next one. Once it is written down
 /// it goes out, once.
+#[cfg(unix)]
 #[test]
 fn a_message_goes_out_only_once_it_is_on_the_disk_and_holds_no_engine_until_then() {
     for is_unlisted in [false, true] {

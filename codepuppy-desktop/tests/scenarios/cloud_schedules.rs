@@ -1210,6 +1210,7 @@ fn deletes_sent(world: &World) -> usize {
     asked.into_iter().filter(|(line, _)| line.starts_with("DELETE /v1/cloud/schedules/")).count()
 }
 
+#[cfg(unix)]
 #[test]
 fn c3_8_pre_recorded_entry_blocks_post_when_unwritable_and_recovers_orphan_across_restart() {
     use std::os::unix::fs::PermissionsExt;
@@ -2095,6 +2096,7 @@ fn while_one_cloud_may_have_an_automation_nobody_else_starts_it() {
 
 /// What nobody but this computer has to do about a change needs no account and no cloud. The application ended before it
 /// was done, and at the next start the disk takes nothing for a while.
+#[cfg(unix)]
 #[test]
 fn what_was_changed_here_is_done_once_the_disk_takes_it() {
     use std::os::unix::fs::PermissionsExt;

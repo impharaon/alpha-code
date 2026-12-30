@@ -10,6 +10,7 @@ import { infoPlist } from "../native-package/build-candidate"
 import { bundleFiles } from "../native-package/bundle-files"
 import { ENGINE_FILES, RUNTIME_MANIFEST, SBOM_FILE, SERVICE_PROGRAMS, TICKET_FILE, WATCHER_MODULE, appBundle, bundleDigest, engineDirectory, executable, releaseFile } from "../native-package/candidate"
 import { repository } from "../native-package/engine-runtime"
+import { exchange } from "../native-package/place"
 import { TRUST_FILE, releaseProblems, testTrust } from "../native-package/release"
 import { APPLE_TEAM_ID, DEFAULT_RELEASE_REPO, sha256Hex } from "../native-package/release-manifest"
 import { SENT_AT_MOST, notarize, type Submission } from "./notarize"
@@ -156,7 +157,7 @@ type World = ReturnType<typeof world>
 
 const PROGRAMS = [ENGINE_FILES.node, ENGINE_FILES.fence, ENGINE_FILES.packages, WATCHER_MODULE, ...Object.values(SERVICE_PROGRAMS)]
 /** A built candidate: what a step reads of one, and no more. */
-function built(entry = "the entry") {
+function built(entry = "the entry", { origin = "release" } = {}) {
   const candidate = fresh("candidate")
   const app = join(candidate, NAME)
   const put = (path: string, content: string | Buffer) => {
@@ -176,15 +177,26 @@ function built(entry = "the entry") {
   put(inEngine(ENGINE_FILES.office), JSON.stringify({ formats: { video: {}, "codepuppy-computer-use": { codeSha256: {} } } }))
   const repaired = [{ path: WATCHER_MODULE, from: "@parcel/watcher@2.5.1", patch: "a patch", sha256: "of the built one" }]
   const facts = { version: VERSION, buildId: "native267", sdkMode: "ts", node: "24.24.0", engine: "2.6.7", sourceCommit: COMMIT }
-  writeFileSync(join(candidate, "candidate.json"), JSON.stringify({ ...facts, platform: "macOS-arm64", channel: "prod", origin: "release", modified: [], bundleSha256: digestOf(app) }))
+  writeFileSync(join(candidate, "candidate.json"), JSON.stringify({ ...facts, platform: "macOS-arm64", channel: "prod", origin, modified: [], bundleSha256: digestOf(app) }))
+  mkdirSync(join(candidate, "release"))
+  writeFileSync(join(candidate, "release", releaseFile("dmg")), "the image of the built one")
   return { candidate, app, runtime: { ...facts, schemaVersion: 2, files: [], repaired } }
 }
 type Built = ReturnType<typeof built>
 
-/** Signs `candidate` in the folder `release`. Whether it is one is what `openCandidate` decides, which has cases of its own (`detached.cases.ts`). */
-const signed = ({ candidate, runtime }: Built, release: string, { tools }: World, identity = IDENTITY, noted: object = {}) =>
+/**
+ * Signs `candidate` in the folder `release`. Whether it is one is what `openCandidate` decides, which has cases of its own
+ * (`detached.cases.ts`). Of that the one is played that keeps two candidates apart: the application is the one `candidate.json` beside it
+ * speaks of. `opened` happens right after.
+ */
+const signed = ({ candidate, runtime }: Built, release: string, { tools }: World, identity = IDENTITY, noted: object = {}, opened = () => {}) =>
   sign({ candidate, release, identity }, tools, {
-    open: () => ({ candidate: { ...JSON.parse(readFileSync(join(candidate, "candidate.json"), "utf8")), ...noted }, runtime: runtime as never, manifest: { publishedAt: "2026-12-01T09:00:00.000Z" } }),
+    open(bundle) {
+      const said = JSON.parse(readFileSync(join(dirname(bundle), "candidate.json"), "utf8"))
+      if (digestOf(bundle) !== said.bundleSha256) throw new Error("the bundle is not the one that was built")
+      opened()
+      return { candidate: { ...said, ...noted }, runtime: runtime as never, manifest: { publishedAt: "2026-12-01T09:00:00.000Z" } }
+    },
     services: async () => {},
   })
 
@@ -382,6 +394,36 @@ onMac("the release steps replace only what they put there themselves: what else 
   writeFileSync(join(release, "verify.json"), "what I looked at")
   await expect(verify({ release }, one.tools, TRUST)).rejects.toThrow(`${join(release, "verify.json")} is no record of verify`)
   expect(readFileSync(join(release, "verify.json"), "utf8")).toBe("what I looked at")
+}, LIMIT)
+
+onMac("the release steps sign the very candidate they looked at, whatever a build puts in its place meanwhile", async () => {
+  /** What becomes of the release candidate when `exchanges` puts a local build of the same commit in its place, as a build does it. */
+  const meanwhile = async (when: (exchanges: () => void) => { differs?: Differs; opened?: () => void }) => {
+    const [given, local, release] = [built(), built("the entry of the local build", { origin: "local" }), fresh("release")]
+    const digest = digestOf(given.app)
+    let isDone = false
+    const { differs, opened } = when(() => {
+      if (!isDone) exchange(local.candidate, given.candidate)
+      isDone = true
+    })
+    const one = world(differs)
+    const ended = await signed(given, release, one, IDENTITY, {}, opened).then(({ input }) => (input === digest ? "signed" : `signed ${input}`), (error: Error) => error.message)
+    expect(read(given.app, ENGINE_FILES.entry)).toBe("the entry of the local build")
+    return { ended, release, asked: one.of("codesign").length }
+  }
+  const taking = (part: string) => (exchanges: () => void) => ({ differs: { before: (command: string, args: string[]) => void (command === "cp" && args.some((arg) => arg.endsWith(`/${part}`)) && exchanges()) } })
+  // Right after it was looked at: what is signed is the release, and all that is said of it is of that one.
+  const well = await meanwhile((opened) => ({ opened }))
+  expect(well.ended).toBe("signed")
+  const app = join(well.release, "signed", NAME)
+  expect(read(app, ENGINE_FILES.entry)).toBe("the entry")
+  expect(JSON.parse(readFileSync(join(well.release, "signed/candidate.json"), "utf8"))).toMatchObject({ origin: "release", bundleSha256: digestOf(app) })
+  // Before, or while it is copied: that is another candidate, or none.
+  for (const [part, reason] of [["candidate.json", "the application does not call itself a release (candidate.json, origin: local)"], [NAME, "the bundle is not the one that was built"]] as const) {
+    const { ended, release, asked } = await meanwhile(taking(part))
+    expect(ended, part).toContain(reason)
+    expect([readdirSync(release), asked], part).toEqual([[], 0])
+  }
 }, LIMIT)
 
 onMac("the release steps send again what Apple drops or leaves lying, twice at most, and not what it refuses", async () => {

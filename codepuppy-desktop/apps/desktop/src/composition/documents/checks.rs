@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_engine::sidecar_wire::{
-    CheckAdmission, CheckRecord, DeferredCheckState, DeferredDocumentCheck, DocumentArtifact, DocumentCaller,
-    DocumentCheckReport, DocumentNotice, DocumentPlace, DocumentRenderRequest, FormulaError,
+    CheckAdmission, CheckRecord, DeferredDocumentCheck, DocumentArtifact, DocumentCaller, DocumentCheckReport,
+    DocumentNotice, DocumentPlace, DocumentRenderRequest, FormulaError,
 };
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_platform::fs_identity::digest_contained_file;
@@ -240,8 +240,7 @@ impl Documents {
                 Some(known) if known.account == self.account => return Ok(()),
                 // Whoever asks for it last has it, and pays for it.
                 Some(_) | None => {
-                    let check = DeferredDocumentCheck { state: DeferredCheckState::WaitingRuntime, ..check.clone() };
-                    let check = KeptCheck { account: self.account.clone(), check };
+                    let check = KeptCheck { account: self.account.clone(), check: check.kept() };
                     check.save(&kept)?;
                     checks.insert(check.check.id.clone(), check);
                 }
@@ -267,15 +266,14 @@ impl Documents {
             let own = |kept: &&mut KeptCheck| kept.account == self.account;
             for kept in checks.iter_mut().flat_map(BTreeMap::values_mut).filter(own) {
                 let check = &kept.check;
-                let is_open = matches!(check.state, DeferredCheckState::WaitingRuntime | DeferredCheckState::Admitting);
-                if !is_open || !goes_on.contains(&check.location) || told.contains(&check.id) {
+                if !check.is_to_be_told() || !goes_on.contains(&check.location) || told.contains(&check.id) {
                     continue;
                 }
                 if !is_ready {
                     waiting.insert(check.location.clone());
                     continue;
                 }
-                let told_of = DeferredDocumentCheck { state: DeferredCheckState::Admitting, ..check.clone() };
+                let told_of = check.told();
                 if kept.becomes(&folder, told_of.clone()).is_ok() {
                     told.insert(told_of.id.clone());
                     due.push(told_of);
@@ -298,27 +296,20 @@ impl Documents {
         let Now { checks, told, .. } = &mut *now;
         let kept = checks.as_mut().and_then(|checks| checks.get_mut(admission.check_id()));
         let is_told = |KeptCheck { check, .. }: &&mut KeptCheck| {
-            check.location == *location && check.state == DeferredCheckState::Admitting && told.remove(&check.id)
+            check.location == *location && check.awaits_admission() && told.remove(&check.id)
         };
         let Some(kept) = kept.filter(is_told) else { return };
         let check = &kept.check;
-        let state = match admission {
-            // The chat is gone, and with it whoever wanted to know.
-            CheckAdmission::SessionMissing { .. } => DeferredCheckState::Complete,
-            CheckAdmission::Admitted { notification, .. } if *notification == check.notification => {
-                match own_files::missing(Path::new(&check.request.path)) {
-                    Some(error) => {
-                        let missing = json!({ "reason": said(error), "sourcePath": check.request.path });
-                        put_json(&folder, &format!("{}.missing", check.id), &missing).ok();
-                        DeferredCheckState::Complete
-                    }
-                    None => DeferredCheckState::Admitted,
-                }
-            }
-            CheckAdmission::Admitted { .. } | CheckAdmission::Conflict { .. } => return,
+        let is_there = || {
+            let path = &check.request.path;
+            let Some(error) = own_files::missing(Path::new(path)) else { return true };
+            let missing = json!({ "reason": said(error), "sourcePath": path });
+            put_json(&folder, &format!("{}.missing", check.id), &missing).ok();
+            false
         };
-        let next = DeferredDocumentCheck { state, ..check.clone() };
-        kept.becomes(&folder, next).ok();
+        if let Some(next) = check.after(admission, is_there) {
+            kept.becomes(&folder, next).ok();
+        }
     }
 
     /// Keeps what the model says it saw, once it is known that it was shown that.
@@ -358,10 +349,7 @@ impl Documents {
         put_json(&job, "check.json", report)?;
         let folder = self.check_folder()?;
         let mut now = self.now();
-        now.checks(&folder).get_mut(check_id).map_or(Ok(()), |kept| {
-            let check = kept.check.clone();
-            let state = if report.is_final { DeferredCheckState::Complete } else { check.state };
-            kept.becomes(&folder, DeferredDocumentCheck { state, report: Some(report.clone()), ..check })
-        })
+        let kept = now.checks(&folder).get_mut(check_id);
+        kept.map_or(Ok(()), |kept| kept.becomes(&folder, kept.check.reported(report.clone())))
     }
 }

@@ -76,6 +76,11 @@ impl EngineReadError {
     pub const fn may_pass(self) -> bool {
         !matches!(self, Self::SessionNotFound | Self::Malformed)
     }
+
+    /// Whether the engine said nothing at all yet: it is asked again later.
+    pub const fn is_silence(self) -> bool {
+        matches!(self, Self::Opening | Self::Unavailable(_))
+    }
 }
 
 /// Reads a JSON answer.

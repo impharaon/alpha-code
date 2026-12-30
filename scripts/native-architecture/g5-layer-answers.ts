@@ -66,6 +66,7 @@ export const ANSWERS: readonly LayerAnswer[] = [
   { file: "composition/connectors.rs", fn: "run", found: "EngineReadError by is_opening", reason: "Says for the other connectors of a folder what the engine said of that folder for the first." },
   { file: "composition/connectors.rs", fn: "to_sign_in", found: "EngineReadError by found, place, self", reason: "Whose the connector is that has the name is what Registrations of codepuppy-extensions says (is_the_users)." },
   { file: "composition/connectors.rs", fn: "to_sign_in", found: "EngineReadError by name, self", reason: "That the name was given to a connector of the user is what Registrations of codepuppy-extensions says (gives_way)." },
+  { file: "composition/containers.rs", fn: "hand_on", found: "waits in a loop", reason: "Hands each line on as it comes, from the engine to the container, until one of them ends. Nothing is asked again, and no time counts." },
   { file: "composition/containers.rs", fn: "wait_gone", found: "EndState by left, ours", reason: "Whether one of its own containers is left when the wait for them is over. Whoever keeps what was told to end says so, and what follows is said by whoever asked." },
   { file: "composition/containers.rs", fn: "wait_gone", found: "waits in a loop", reason: "Joins what was given back: it is woken by each that is gone and stays no longer than GONE_WITHIN." },
   { file: "composition/documents/office.rs", fn: "need_office", found: "starts a thread", reason: "One at a time (Now::is_brought). Once every folder that asked is gone it goes no further than the download it is at (Now::needs_office), Documents::close ends it and waits for it to the deadline it is given, and one that does not start is published as Failed." },
@@ -85,21 +86,4 @@ export const ANSWERS: readonly LayerAnswer[] = [
 
 /** Not judged, or judged and not moved. What is found besides fails: the list only gets shorter, but for what a rule finds that has
  *  learned to see more. */
-export const UNSETTLED: LayerList = {
-  "composition/connectors.rs": [
-    "add: FollowUp by action, engine+name+folder",
-    "add: FollowUp by after, engine+name+folder, next",
-    "wait_for_user: AuthorizationFailure by course, self, turn",
-    "authorize_in_turn: AuthorizationFailure by self, turn",
-    "connect: waits in a loop",
-  ],
-  "composition/containers.rs": [
-    "ready: waits in a loop",
-  ],
-  "composition/documents/checks.rs": [
-    "admitted: DeferredCheckState by admission, check.notification, check.request.path",
-  ],
-  "composition/launches.rs": [
-    "answer: ConnectorLaunchReply by asked, by.programs, self.computer, self.reach.containers+around, self.services",
-  ],
-}
+export const UNSETTLED: LayerList = {}

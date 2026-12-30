@@ -12,11 +12,11 @@ use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::{LeaseId, Redacted};
 use codepuppy_engine::sidecar_wire::{
     AppEndpoints, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWay, ConnectorWayOut, ConnectorWays,
-    EgressEvidence, LaunchHolding, LaunchIdentity, LaunchSnapshot, LauncherEnvironment, PinnedFileDelivery,
-    PinnedFileProgress, PinnedFileRequest, PinnedFileSource, PreparationPhase, RuntimeDependencies,
+    ContainerStart, EgressEvidence, LaunchHolding, LaunchIdentity, LaunchSnapshot, LauncherEnvironment,
+    PinnedFileDelivery, PinnedFileProgress, PinnedFileRequest, PinnedFileSource, PreparationPhase, RuntimeDependencies,
 };
 use codepuppy_extensions::container::DockerState;
-use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
+use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp, let_to};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::programs::brought_along;
 use codepuppy_extensions::start::{Diagnosis, Starts};
@@ -320,53 +320,66 @@ impl Launches {
     /// Answers what the start of a connector asks.
     pub fn answer(&self, asked: &ConnectorLaunchRequest, by: &AskingLaunch<'_>) -> ConnectorLaunchReply {
         match asked {
-            ConnectorLaunchRequest::ResolveAssets => match self.services.as_ref().and_then(Services::checked) {
-                Some(launchers) => ConnectorLaunchReply::Assets(Box::new(launchers.clone())),
-                None => ConnectorLaunchReply::Failed(String::from("the bundled launchers are not what was packed")),
-            },
+            ConnectorLaunchRequest::ResolveAssets => self.assets(),
             ConnectorLaunchRequest::RuntimeDependencies { identity } => ConnectorLaunchReply::Dependencies(
                 (by.programs)(identity).map_or_else(RuntimeDependencies::default, |of| {
                     dependencies(&of, |program| locate_program(program, &self.home))
                 }),
             ),
             ConnectorLaunchRequest::BeginEgress { identity } => self.begin_egress(identity, Arc::clone(&by.report)),
-            ConnectorLaunchRequest::AppEndpoints { identity, app } => {
-                // What a container waits for is a Docker that answers, whichever application that is.
-                if (by.programs)(identity).is_some_and(|of| of.is_contained) {
-                    let unix_sockets = self.reach.containers.answers_at(by.may_write).into_iter().collect();
-                    return ConnectorLaunchReply::AppEndpoints(AppEndpoints {
-                        unix_sockets,
-                        ..AppEndpoints::default()
-                    });
-                }
-                let Some(state) = self.reach.listens(&app.bundle_id, by.may_write) else {
-                    return ConnectorLaunchReply::Failed(String::from("this system does not say what runs"));
-                };
-                // One that listens nowhere is let to nothing, and the connector says so itself.
-                let AppPlacesNow { ports, sockets } =
-                    if let AppState::Listens(places) = state { places } else { AppPlacesNow::default() };
-                ConnectorLaunchReply::AppEndpoints(AppEndpoints {
-                    loopback_ports: ports.into_iter().collect(),
-                    unix_sockets: sockets.into_iter().collect(),
-                })
-            }
+            ConnectorLaunchRequest::AppEndpoints { identity, app } => self.app_endpoints(identity, &app.bundle_id, by),
             ConnectorLaunchRequest::ContainerStart { identity, start, asked } => {
-                let leaving = lock(&self.leaving).get(identity).map(|leaving| leaving.credential.clone());
-                let leaves_by = self.proxied.as_ref().map(|proxied| proxied.port).zip(leaving);
-                let around =
-                    ContainerSurroundings { is_asked_for: *asked, may_write: by.may_write, leaves_by, opens: by.opens };
-                match self.reach.containers.start(identity, start, &around) {
-                    Ok((started, channel_id)) => ConnectorLaunchReply::Container { started, channel_id },
-                    Err(why) => ConnectorLaunchReply::Failed(serde_json::to_string(&why).unwrap_or_default()),
-                }
+                self.start_container(identity, start, *asked, by)
             }
-            ConnectorLaunchRequest::CuaHostGrant { identity } => match self.computer.grant(identity) {
-                Ok(grant) => {
-                    lock(&self.drives).insert(identity.clone());
-                    ConnectorLaunchReply::ComputerHost(grant)
-                }
-                Err(why) => ConnectorLaunchReply::Failed(why),
-            },
+            ConnectorLaunchRequest::CuaHostGrant { identity } => self.computer_host(identity),
+        }
+    }
+
+    fn assets(&self) -> ConnectorLaunchReply {
+        match self.services.as_ref().and_then(Services::checked) {
+            Some(launchers) => ConnectorLaunchReply::Assets(Box::new(launchers.clone())),
+            None => ConnectorLaunchReply::Failed(String::from("the bundled launchers are not what was packed")),
+        }
+    }
+
+    /// Where the connector of `identity` [is let to](let_to), which works in the application `bundle`.
+    fn app_endpoints(&self, identity: &LaunchIdentity, bundle: &str, by: &AskingLaunch<'_>) -> ConnectorLaunchReply {
+        let is_contained = (by.programs)(identity).is_some_and(|of| of.is_contained);
+        let docker = || self.reach.containers.answers_at(by.may_write);
+        let places = let_to(is_contained, docker, || self.reach.listens(bundle, by.may_write));
+        let Some(AppPlacesNow { ports, sockets }) = places else {
+            return ConnectorLaunchReply::Failed(String::from("this system does not say what runs"));
+        };
+        ConnectorLaunchReply::AppEndpoints(AppEndpoints {
+            loopback_ports: ports.into_iter().collect(),
+            unix_sockets: sockets.into_iter().collect(),
+        })
+    }
+
+    /// Runs the container of `identity`, which somebody waits for if it `is_asked_for`.
+    fn start_container(
+        &self,
+        identity: &LaunchIdentity,
+        start: &ContainerStart,
+        is_asked_for: bool,
+        by: &AskingLaunch<'_>,
+    ) -> ConnectorLaunchReply {
+        let leaving = lock(&self.leaving).get(identity).map(|leaving| leaving.credential.clone());
+        let leaves_by = self.proxied.as_ref().map(|proxied| proxied.port).zip(leaving);
+        let around = ContainerSurroundings { is_asked_for, may_write: by.may_write, leaves_by, opens: by.opens };
+        match self.reach.containers.start(identity, start, &around) {
+            Ok((started, channel_id)) => ConnectorLaunchReply::Container { started, channel_id },
+            Err(why) => ConnectorLaunchReply::Failed(serde_json::to_string(&why).unwrap_or_default()),
+        }
+    }
+
+    fn computer_host(&self, identity: &LaunchIdentity) -> ConnectorLaunchReply {
+        match self.computer.grant(identity) {
+            Ok(grant) => {
+                lock(&self.drives).insert(identity.clone());
+                ConnectorLaunchReply::ComputerHost(grant)
+            }
+            Err(why) => ConnectorLaunchReply::Failed(why),
         }
     }
 

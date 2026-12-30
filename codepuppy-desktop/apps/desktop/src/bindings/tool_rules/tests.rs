@@ -164,6 +164,26 @@ fn a_row_says_what_it_would_go_by_without_a_choice_of_its_own() {
     assert_eq!(of("tool:mcp:notes:write"), inherited(ask, "跟随 notes（当前：启用）"));
 }
 
+/// 「询问」 stands on the control of a tool nobody chose anything for, and in the tier every chat begins in nobody is asked
+/// for it, also not before the assistant clicks in another program. The row says so, as the released client does
+/// (`toolsReasonDefault` in its `settings-tools.tsx`). Red before: it said 「当前：询问」 and nothing else.
+#[test]
+fn a_tool_that_asks_by_default_says_in_which_tiers_it_does_not() {
+    let page = Made::default().page(&inventory(|answer| {
+        let effective = |index: usize| format!("/services/2/tools/{index}/effective");
+        *answer.pointer_mut(&effective(0)).unwrap() =
+            json!({ "state": "ask", "action": "ask", "reason": { "kind": "user", "level": "tool" } });
+        // The package it comes with says that it is off.
+        answer.pointer_mut(&effective(1)).unwrap()["state"] = json!("disabled");
+    }));
+    let why = |rule: &str| row(&page, rule).why.clone();
+    let words = Message::SettingsToolsReasonDefault;
+    assert_eq!(why("tool:mcp:files:open"), Some(words.into()));
+    assert_eq!(I18nCatalog::new(Locale::ZhCn).text(words), "默认，自动和全部批准档直接执行，其它档询问");
+    let others = ["tool:builtin::read", "tool:mcp:notes:read", "tool:mcp:notes:write"];
+    assert_eq!(others.map(why), [None, None, None], "it is so in every tier");
+}
+
 /// A project has rules of its own beside those of every place, and a service may have changed since it was let
 /// through: the page says what the engine goes by then.
 #[test]

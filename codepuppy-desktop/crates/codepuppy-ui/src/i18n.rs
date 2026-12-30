@@ -876,6 +876,10 @@ messages! {
     SettingsToolsNowEnabled = "settings.tools.now.enabled" { zh: "启用", en: "Enabled" }
     SettingsToolsNowAsk = "settings.tools.now.ask" { zh: "询问", en: "Ask" }
     SettingsToolsNowDisabled = "settings.tools.now.disabled" { zh: "已停用", en: "Disabled" }
+    SettingsToolsReasonDefault = "settings.tools.reason.default" {
+        zh: "默认，自动和全部批准档直接执行，其它档询问",
+        en: "default, runs directly in Auto and Approve all; asks in other modes"
+    }
     SettingsToolsReasonChanged = "settings.tools.reason.changed" {
         zh: "服务配置已变更，你之前的「启用」不再沿用",
         en: "the service configuration changed, your earlier Enable no longer carries over"

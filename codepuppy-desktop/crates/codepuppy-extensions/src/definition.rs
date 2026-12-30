@@ -218,6 +218,12 @@ impl ConnectorNeeds {
     }
 }
 
+/// The ids of those of the `secrets` of a package that are for its connector `entry`, also of the ones it can do without.
+pub fn secrets_for<'a>(secrets: &'a [Value], entry: &'a str) -> impl Iterator<Item = &'a str> {
+    let own = secrets.iter().filter(move |need| need.get("componentId").and_then(Value::as_str) == Some(entry));
+    own.filter_map(|need| need.get("id").and_then(Value::as_str))
+}
+
 /// One connector a package contributes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectorDefinition {

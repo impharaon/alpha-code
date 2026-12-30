@@ -73,8 +73,11 @@ impl ExtensionsHost {
             .connectors()
             .into_iter()
             .filter_map(|connector| {
-                let needs =
+                let mut needs =
                     outstanding(&connector.entry_id, &connector.needs, held.clone(), &connections, self.last_seen);
+                let mut read = self.keys_being_read(key, package, &connector.entry_id);
+                read.retain(|id| !needs.secrets.contains(id));
+                needs.secrets.extend(read);
                 (!needs.is_empty()).then_some((connector, needs))
             })
             .collect()

@@ -187,3 +187,38 @@ fn a_key_that_is_being_read_is_not_said_to_be_missing() {
         }
     }
 }
+
+/// A connector can do without its key, and the user entered one. Switched on again it waits until that is read: an engine
+/// that was told of it before would run it without.
+#[test]
+fn a_connector_does_not_run_without_a_key_that_is_still_being_read() {
+    let desk = Desk::new("held-optional");
+    let mut rt = desk.start();
+    desk.launcher.is_replaced();
+    press(&mut rt, "app/customize-connectors");
+    let server = json!({ "command": "npx", "args": ["-y", "@example/alpha-mcp"], "env": { "A_TOKEN": "FAKE" } });
+    let servers = json!({ "mcpServers": { "alpha": server } });
+    let mut plugin = convert("/home/me/alpha.json", LocalFile::Servers(servers)).unwrap();
+    plugin.definition["secrets"][0]["optional"] = json!(true);
+    let id = PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap();
+    let key = PackageKey { id, scope: InstallScope::Global };
+    install_for(&rt, LedgerScope::Global, plugin);
+    settle(&mut rt);
+    act_on(&rt, CustomizationAction::OpenOptions(item(&key)));
+    settle(&mut rt);
+    type_text(&mut rt, option_input(0), "FAKE-alpha");
+    press(&mut rt, OPTIONS_SAVE);
+    act_on(&rt, CustomizationAction::ToggleEnabled { item: item(&key), enabled: false });
+    settle(&mut rt);
+    assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::Disabled)));
+
+    desk.keys.hold_next();
+    act_on(&rt, CustomizationAction::ToggleEnabled { item: item(&key), enabled: true });
+    until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
+    assert_eq!((state(&rt, &key), given(&desk)), (Some(PackageRuntimeState::PendingReload), Vec::new()));
+
+    desk.keys.answer();
+    settle(&mut rt);
+    settle(&mut rt);
+    assert_eq!(given(&desk), [(String::from("alpha"), vec![String::from("FAKE-alpha")])]);
+}

@@ -1060,6 +1060,40 @@ fn a_connector_that_ends_under_a_name_the_user_has_taken_ends_nothing_of_theirs(
     }
 }
 
+/// What was begun or asked of a package's connector before the user took its name is over with that: whoever used it
+/// does not switch theirs off, and a sign-in or a way out that had to wait for its turn does nothing to theirs.
+#[test]
+fn what_was_asked_of_a_package_under_a_name_the_user_has_taken_since_does_nothing_to_theirs() {
+    let engine = Engine::start(Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() });
+    let desk = desk("name-taken-since", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (launch, context) = launch_of(&desk);
+    let taken = BTreeSet::from([String::from("notes")]);
+    let used = launcher.launch(&launch, &context).unwrap();
+    assert_eq!(engine.done(), [CONNECT]);
+    launcher.leave_to_the_user(taken.clone());
+    assert_eq!(used.stop(STOP_WITHIN_MS), StopReport::Released);
+    assert_eq!((engine.done(), engine.runs_one("notes")), (Vec::new(), true));
+
+    let work = CanonicalDirectory::new("/work").unwrap();
+    for is_off in [false, true] {
+        *engine.said.lock().unwrap() = Said { connects_to: "connected", signed_in: true, ..Said::default() };
+        launcher.leave_to_the_user(BTreeSet::new());
+        launcher.opened(std::slice::from_ref(&work), std::slice::from_ref(&launch));
+        if is_off {
+            assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
+        }
+        assert_eq!(engine.done().len(), 1 + usize::from(is_off));
+        launcher.leave_to_the_user(taken.clone());
+        // The engine has read what the user wrote.
+        engine.said.lock().unwrap().state = "connected";
+        assert!(authorize(&desk, &request()).is_err() && desk.connectors.sign_out(&request()).is_err());
+        assert_eq!((engine.done(), engine.said.lock().unwrap().signed_in), (Vec::new(), true), "{is_off}");
+        assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
+        engine.done();
+    }
+}
+
 /// A package that waits for another sign-in is out of use until then, and so is its connector.
 #[test]
 fn a_connector_that_is_off_can_be_signed_in_to_and_stays_off_until_its_package_is_in_use() {

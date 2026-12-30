@@ -350,6 +350,10 @@ impl EngineConnectors {
                 return StopReport::Released;
             }
         }
+        if self.registrations().gives_way(&listing.name) {
+            // The one that goes by it now is the user's.
+            return StopReport::Released;
+        }
         let demand = EngineDemand {
             policy: ActivationPolicy::OnEvent,
             reason: ActivationReason::Recovery,
@@ -847,6 +851,10 @@ impl EngineConnectors {
     ) -> Result<(EngineConnector, Option<ConnectorPlace>), EngineReadError> {
         let AuthorizationRequest { of, name, project, .. } = request;
         let ConnectorOf::Package { login, .. } = of else { return Ok((self.of_the_users(engine, name)?, None)) };
+        if self.registrations().gives_way(name) {
+            // It was asked for before the user gave the name to one of theirs, which it would be done with now.
+            return Err(EngineReadError::Refused);
+        }
         let url = login.server_url.as_str();
         let find = || engine.connector(name, project.as_ref());
         let spec =

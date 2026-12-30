@@ -82,7 +82,8 @@ impl ConnectorAccounts {
     /// The user wants to sign in as `request` says to a connector that `is_allowed` to run or not. The one that waits for
     /// them ends as cancelled.
     pub fn sign_in(&mut self, by: Authorizer, request: AuthorizationRequest, is_allowed: bool) -> PendingSignIn {
-        let asked = AskedSignIn { of: request.of.clone(), turn: by.take_turn(), was_allowed: is_allowed };
+        let AuthorizationRequest { of, name, .. } = request.clone();
+        let asked = AskedSignIn { of, name, turn: by.take_turn(), was_allowed: is_allowed };
         self.sign_ins.asked(asked.clone());
         let place = self.line.stand((&request.of).into());
         PendingSignIn { by, place, asked, request }
@@ -304,6 +305,7 @@ mod tests {
         let on = |of: &&ConnectorDefinition| ConnectorInUse {
             package: package(),
             entry: of.entry_id.clone(),
+            name: Some(of.name.clone()),
             setup: Sha256Digest::hash_bytes(b"1"),
             login: sign_in_of(of),
             is_allowed: true,
@@ -363,9 +365,11 @@ mod tests {
     #[test]
     fn a_finished_sign_in_counts_once_and_only_while_its_connector_is_at_that_service() {
         let (notes, moved) = (connector("mcp:notes", "notes"), connector("mcp:notes", "elsewhere"));
+        let renamed = ConnectorDefinition { name: String::from("mcp:notes-1"), ..notes.clone() };
         for (what, now, counts) in [
             ("it is as it was", on(&[&notes]), Ok(true)),
             ("it is at another service", on(&[&moved]), Err(CANCELLED)),
+            ("the user calls one of theirs so", on(&[&renamed]), Err(CANCELLED)),
             ("its package is gone", on(&[]), Err(CANCELLED)),
         ] {
             let mut desk = Desk::new();

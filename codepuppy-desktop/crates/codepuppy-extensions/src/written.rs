@@ -137,6 +137,11 @@ impl WrittenConnectors {
         names.filter(|(kind, name)| !is_ours(*kind, name))
     }
 
+    /// Whether `name` is one of these. A part of a package that goes by it has to give way ([`crate::giving_way`]).
+    pub fn has_name(&self, kind: LedgerEntryKind, name: &str) -> bool {
+        kind == LedgerEntryKind::Mcp && self.on.contains_key(name) && !is_ours(kind, name)
+    }
+
     /// Keeps the `word` of an engine of the one called `name`, and what was said last of what it leaves open. Returns
     /// whether that is news.
     pub fn hear(&mut self, name: &str, word: WrittenWord, present: Option<EngineGeneration>) -> bool {

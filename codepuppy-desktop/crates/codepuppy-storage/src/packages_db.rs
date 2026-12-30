@@ -35,6 +35,7 @@ use codepuppy_contracts::primitives::{MutationFailure, Redacted, Sha256Digest, U
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
+use codepuppy_extensions::giving_way::Renamed;
 use codepuppy_extensions::key::package_folder;
 use codepuppy_extensions::published::Contents;
 use codepuppy_extensions::receiver::goes_to_the_same;
@@ -495,6 +496,22 @@ fn package_row(connection: &Connection, key: &PackageKey) -> Result<Option<(i64,
 
 fn require_package(transaction: &Transaction<'_>, key: &PackageKey) -> Result<i64, PackagesDbError> {
     package_row(transaction, key)?.map(|(pkg, _)| pkg).ok_or(PackagesDbError::NotInstalled)
+}
+
+fn require_connection(record: &ConnectionRecord) -> Result<(), PackagesDbError> {
+    require_text(&record.connection_id)?;
+    require_json(&record.record_json)
+}
+
+/// Inserts `record`, or puts it in the place of the one that is there of the same connection.
+fn put_connection(transaction: &Transaction<'_>, record: &ConnectionRecord) -> Result<(), PackagesDbError> {
+    let pkg = record.package.as_ref().map(|key| require_package(transaction, key)).transpose()?;
+    transaction.execute(
+        "INSERT INTO connections (connection_id, pkg, record_json) VALUES (?1, ?2, ?3)
+         ON CONFLICT (connection_id) DO UPDATE SET pkg = excluded.pkg, record_json = excluded.record_json",
+        params![record.connection_id, pkg, record.record_json],
+    )?;
+    Ok(())
 }
 
 fn tombstoned(connection: &Connection, id: &PackageId) -> Result<bool, PackagesDbError> {
@@ -1423,23 +1440,25 @@ impl PackagesDb {
         })
     }
 
-    /// Has the components of a package go by other names from now on: each by its entry, with the name it gets.
+    /// Has each of the `renamed` components go by its other name from now on, whichever packages they are of, and
+    /// stores the `connections` that are others with that. All of it is there after that, or nothing.
     pub fn rename_components_tx(
         &self,
-        package: &PackageKey,
-        names: &[(String, String)],
+        renamed: &[Renamed],
+        connections: &[ConnectionRecord],
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
+        connections.iter().try_for_each(require_connection)?;
         self.commit_with_projection(TxOp::SetState, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
-            let (pkg, _) = package_row(transaction, package)?.ok_or(PackagesDbError::NotInstalled)?;
-            for (entry, name) in names {
+            for Renamed { package, part, name } in renamed {
+                let pkg = require_package(transaction, package)?;
                 let set = "UPDATE components SET name = ?3 WHERE pkg = ?1 AND entry_id = ?2";
-                if transaction.execute(set, params![pkg, entry, name])? == 0 {
+                if transaction.execute(set, params![pkg, part, name])? == 0 {
                     return Err(PackagesDbError::NotInstalled);
                 }
+                transaction.execute("UPDATE packages SET updated_at = ?2 WHERE pkg = ?1", params![pkg, iso_utc(at)])?;
             }
-            transaction.execute("UPDATE packages SET updated_at = ?2 WHERE pkg = ?1", params![pkg, iso_utc(at)])?;
-            Ok(())
+            connections.iter().try_for_each(|record| put_connection(transaction, record))
         })
     }
 
@@ -1508,17 +1527,8 @@ impl PackagesDb {
     /// Inserts or replaces one connector authorization record (local app endpoint, container
     /// connector, ...). The record outlives the package it is bound to.
     pub fn upsert_connection_tx(&self, record: &ConnectionRecord, at: UtcTimestamp) -> Result<(), PackagesDbError> {
-        require_text(&record.connection_id)?;
-        require_json(&record.record_json)?;
-        self.commit_done(TxOp::SaveConfig, at, |transaction| {
-            let pkg = record.package.as_ref().map(|key| require_package(transaction, key)).transpose()?;
-            transaction.execute(
-                "INSERT INTO connections (connection_id, pkg, record_json) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (connection_id) DO UPDATE SET pkg = excluded.pkg, record_json = excluded.record_json",
-                params![record.connection_id, pkg, record.record_json],
-            )?;
-            Ok(())
-        })
+        require_connection(record)?;
+        self.commit_done(TxOp::SaveConfig, at, |transaction| put_connection(transaction, record))
     }
 
     /// Takes back every credential the packages were given and every authorization of their connectors. The

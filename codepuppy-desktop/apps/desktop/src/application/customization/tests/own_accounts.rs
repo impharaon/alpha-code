@@ -269,7 +269,9 @@ fn a_connector_of_an_extension_gives_its_name_to_one_the_user_writes_and_both_sa
     let failed = Some((None, says(Message::CustomizationConnectorFailed)));
     settle(&mut rt);
     settle(&mut rt);
-    assert_eq!((card_says(&rt, &row()), state(&rt, &key)), (failed.clone(), works), "that is about theirs alone");
+    // Nobody has seen the extension's work under its other name yet.
+    let is_on = Some(PackageRuntimeState::Active);
+    assert_eq!((card_says(&rt, &row()), state(&rt, &key)), (failed.clone(), is_on), "that is about theirs alone");
     let [name] = &on()[..] else { panic!("one of an extension is on: {:?}", on()) };
     let letters = name.strip_prefix("docs-").expect("it has letters behind its name");
     assert!(letters.len() == 10 && letters.chars().all(|letter| letter.is_ascii_hexdigit()), "{name}");

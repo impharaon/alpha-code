@@ -2450,6 +2450,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.desk.ending.tell_all()
     }
 
+    fn decisions_written(&self, until: Instant) -> EndState {
+        self.desk.tool_settings.have_ended(until)
+    }
+
     /// Never asked of a managed engine; there is no connection to someone else's here.
     fn disconnect_engine(&self, instance: EngineInstanceId) {
         if let Some(removed) = lock(&self.running).remove(&instance) {

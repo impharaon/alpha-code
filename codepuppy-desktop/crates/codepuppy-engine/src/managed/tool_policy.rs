@@ -93,13 +93,22 @@ impl ToolSettings {
 
     /// `engine` ended: no write that was decided in it begins any more. Waits until `until` for one that has begun.
     pub fn end(&self, engine: EngineGeneration, until: Instant) -> EndState {
-        let mut writes = lock(&self.writes);
-        writes.on.retain(|_, on| *on != engine);
+        lock(&self.writes).on.retain(|_, on| *on != engine);
         self.moved.notify_all();
-        let is_at_it = |writes: &mut Writes| writes.under_way.values().any(|by| *by == engine);
+        self.are_over(until, |by| by == engine)
+    }
+
+    /// The host ends: waits until `until` for every write that has begun, also for one that was decided in an engine which
+    /// ended before.
+    pub fn have_ended(&self, until: Instant) -> EndState {
+        self.are_over(until, |_| true)
+    }
+
+    fn are_over(&self, until: Instant, is_meant: impl Fn(EngineGeneration) -> bool) -> EndState {
+        let is_at_it = |writes: &mut Writes| writes.under_way.values().any(|by| is_meant(*by));
         let left = until.saturating_duration_since(Instant::now());
-        let waited = self.moved.wait_timeout_while(writes, left, is_at_it).unwrap_or_else(PoisonError::into_inner);
-        let mut writes = waited.0;
+        let waited = self.moved.wait_timeout_while(lock(&self.writes), left, is_at_it);
+        let mut writes = waited.unwrap_or_else(PoisonError::into_inner).0;
         if is_at_it(&mut writes) { EndState::StillThere } else { EndState::Ended }
     }
 }
@@ -186,7 +195,8 @@ mod tests {
     }
 
     /// Red where an engine counts as ended while its last decision is on its way to the disk: the next one would read the
-    /// settings without it, or the application would end in the middle and say nothing.
+    /// settings without it. Red also where the end of the host looks only at the engine that ends with it: the application
+    /// would end in the middle of that of an earlier one, and say nothing.
     #[test]
     fn the_end_of_an_engine_waits_for_a_write_that_has_begun_and_names_one_that_takes_too_long() {
         let settings = ToolSettings::default();
@@ -210,8 +220,12 @@ mod tests {
                 thread::yield_now();
             }
             assert_eq!(settings.end(OLDER, Instant::now()), EndState::StillThere, "there is no time left for it");
+            settings.begins(EnginePurpose::Interactive, NEWER);
+            assert_eq!(settings.end(NEWER, Instant::now()), EndState::Ended, "this one has none");
+            assert_eq!(settings.have_ended(Instant::now()), EndState::StillThere);
             goes_on.send(()).unwrap();
             assert_eq!(ends.join().unwrap(), EndState::Ended);
+            assert_eq!(settings.have_ended(Instant::now()), EndState::Ended);
         });
     }
 }

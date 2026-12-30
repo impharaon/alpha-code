@@ -354,6 +354,11 @@ pub trait EngineActivatorPort: Send + Sync {
     fn left_over(&self) -> EndState {
         EndState::Ended
     }
+    /// Waits until `until` for what the user decided in one of its engines and is being written since, also in one that
+    /// ended before. Says whether that is over.
+    fn decisions_written(&self, _until: Instant) -> EndState {
+        EndState::Ended
+    }
     /// Closes the connection to an engine someone else runs. It must not stop it.
     fn disconnect_engine(&self, instance: EngineInstanceId);
     /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can.
@@ -1192,6 +1197,11 @@ impl LazyEngine {
     /// [`EngineActivatorPort::left_over`].
     pub(crate) fn left_over(&self) -> EndState {
         self.activator.left_over()
+    }
+
+    /// [`EngineActivatorPort::decisions_written`].
+    pub(crate) fn decisions_written(&self, until: Instant) -> EndState {
+        self.activator.decisions_written(until)
     }
 
     pub const fn registry(&self) -> &HostResources {

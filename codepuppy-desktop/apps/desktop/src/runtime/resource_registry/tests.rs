@@ -44,6 +44,7 @@ struct Driver {
     disconnected: AtomicUsize,
     fail: Mutex<Option<StartFailure>>,
     unconfirmed: AtomicBool,
+    outlived: AtomicBool,
 }
 
 impl ResourceDriver<usize> for Driver {
@@ -59,7 +60,7 @@ impl ResourceDriver<usize> for Driver {
             return StopReport::Unconfirmed;
         }
         self.stopped.fetch_add(1, Ordering::SeqCst);
-        StopReport::Released
+        if self.outlived.load(Ordering::SeqCst) { StopReport::Outlived } else { StopReport::Released }
     }
 
     fn disconnect_instance(&self, _handle: &usize) {
@@ -472,6 +473,21 @@ fn reclaiming_keeps_what_the_owner_reported() {
     assert_eq!(capability.runtime, RuntimeState::Dormant);
     assert_eq!((capability.authorization, capability.loaded_digest), (facts.authorization, facts.loaded_digest));
     assert!(!capability.pending_reload());
+}
+
+/// Red where an instance that is gone counts as all of it: what it set going would be cut off with the application, and
+/// nobody would say so.
+#[test]
+fn what_outlives_its_instance_as_the_application_ends_is_named() {
+    let (bench, key) = (bench(), engine_key(1));
+    let waiter = bench.waiting(&key, window(1));
+    bench.executor.run_all();
+    bench.leased(waiter);
+    bench.driver.outlived.store(true, Ordering::SeqCst);
+    assert_eq!(bench.registry.shutdown_and_drain(Duration::ZERO).owned_children_remaining, 1);
+    bench.executor.run_all();
+    let report = bench.registry.shutdown_and_drain(Duration::ZERO);
+    assert_eq!((report.stopped, report.owned_children_remaining, report.unconfirmed_work), (1, 0, 1));
 }
 
 #[test]

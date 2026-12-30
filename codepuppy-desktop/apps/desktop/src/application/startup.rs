@@ -668,7 +668,7 @@ impl DesktopHost {
         let left = core.end_lanes();
         ShutdownReport {
             owned_children_remaining: engines.owned_children_remaining + terminals,
-            unconfirmed_work: left.unconfirmed + beside + usize::from(unwiped),
+            unconfirmed_work: engines.unconfirmed_work + left.unconfirmed + beside + usize::from(unwiped),
             work_not_begun: left.not_begun,
             ..engines
         }

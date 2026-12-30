@@ -59,7 +59,7 @@ pub use self::link::{
     SidecarCall, SidecarReply, StreamEnded, UnattendedDelivery,
 };
 use self::link::{Link, Pipes, Startup};
-pub use self::tool_policy::write_tool_policy;
+pub use self::tool_policy::{ToolSettings, write_tool_policy};
 
 /// The bridge an engine process runs first. It travels on the command line, so there is no copy on
 /// disk that could be changed.

@@ -43,7 +43,7 @@ use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::jsonc::parse_jsonc;
 use codepuppy_engine::managed::{
     Confirmation, CredentialNames, CredentialPipe, EngineCredentials, EngineWord, Line, LoadedPackages, NoTable,
-    OutsideVariables, PackageChanges, RevisionDelivery, Turn, outside_variables,
+    OutsideVariables, PackageChanges, RevisionDelivery, ToolSettings, Turn, outside_variables,
 };
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessState, CloudRunReady, ConnectorLaunchRequest,
@@ -417,8 +417,8 @@ struct KnownEngine {
     launches: Arc<Launches>,
     /// `None` for an installation that makes no documents.
     documents: Option<Arc<Documents>>,
-    /// Where its extension reads the user's tool settings.
-    tool_policy: PathBuf,
+    /// Where its extension reads the user's tool settings, and who writes them now for the engines of this data root.
+    tool_policy: (PathBuf, Arc<ToolSettings>),
     /// What it writes under now; `None` where this system has no fence.
     fence: Mutex<Option<WriteFence>>,
     sessions: Mutex<EngineSessions>,
@@ -472,16 +472,18 @@ impl KnownEngine {
         }
     }
 
-    /// Ends what it set going beside its own process: its installations, which have until `until`, its connectors and
-    /// what was brought here for its documents, which have the time each of them says.
+    /// Ends what it set going beside its own process: what of the tool settings is still being written and its
+    /// installations, which have until `until`, its connectors and what was brought here for its documents, which have the
+    /// time each of them says.
     fn put_away(&self, until: Instant) -> EndState {
         let _alone = lock(&self.put_away);
         self.close_packages();
+        let settings = self.tool_policy.1.end(self.generation, until);
         let left = until.saturating_duration_since(Instant::now());
         let installs = self.packages.as_ref().map_or(EndState::Ended, |packages| packages.have_ended(left));
         let connectors = self.launches.close();
         let documents = self.documents.as_ref().map_or(EndState::Ended, |documents| documents.close());
-        installs.and(connectors).and(documents)
+        settings.and(installs).and(connectors).and(documents)
     }
 
     /// Whether it was started for somebody else, or for another endpoint of the platform, than `models` is for.
@@ -656,6 +658,7 @@ struct EngineDesk {
     /// Those that were let go, each until everything it set going is known to have ended.
     ending: Arc<LetGo>,
     changes: PackageChanges,
+    tool_settings: Arc<ToolSettings>,
     /// What the thread that reads a pipe must not wait for.
     line: Arc<Line<Asked, Heard>>,
     /// Those who come for it. The line says how many, so nobody it calls finds no place.
@@ -790,7 +793,9 @@ impl Question {
                 Some(HostReply::PackageManager(engine.package_manager(asked)))
             }
             (SidecarInbound::ToolPolicyWrite(asked), Some((answers, admitted))) => {
-                Some(HostReply::ToolPolicyWrite(answers.write_tool_policy(admitted, &engine.tool_policy, asked)))
+                let (folder, settings) = &engine.tool_policy;
+                let write = || answers.write_tool_policy(admitted, folder, asked);
+                Some(HostReply::ToolPolicyWrite(settings.write(engine.generation, asked, write)))
             }
             (SidecarInbound::Document(asked), Some((answers, admitted))) => {
                 engine.documents.as_ref().map(|documents| {
@@ -855,6 +860,7 @@ impl EngineDesk {
             engines: Mutex::default(),
             ending: Arc::default(),
             changes: PackageChanges::default(),
+            tool_settings: Arc::default(),
             line: Arc::new(Line::new(most)),
             crew: Crew::new("codepuppy-engine-answer", usize::MAX),
             own: own.clone(),
@@ -1854,7 +1860,10 @@ impl ManagedEngineActivator {
             taken_back,
             launches,
             documents,
-            tool_policy: Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
+            tool_policy: (
+                Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
+                Arc::clone(&self.desk.tool_settings),
+            ),
             fence: Mutex::new(writes),
             sessions: Mutex::default(),
             work: Mutex::default(),
@@ -2285,6 +2294,7 @@ impl ManagedEngineActivator {
         self.models_of(start.account_epoch)?;
         // It asks its host while it starts already.
         let known = Arc::new(known);
+        self.desk.tool_settings.begins(start.purpose, start.generation);
         lock(&self.desk.engines).insert(start.generation, Arc::clone(&known));
         self.clean_up_beside(&known);
         let started = self.start_unless_cancelled(&spec, start);
@@ -2628,7 +2638,7 @@ pub(crate) mod tests {
             taken_back: 0,
             launches: Arc::new(Launches::new(files, None, PathBuf::new(), None, computer, reach)),
             documents: None,
-            tool_policy: PathBuf::new(),
+            tool_policy: Default::default(),
             fence: Mutex::default(),
             sessions: Mutex::default(),
             work: Mutex::default(),

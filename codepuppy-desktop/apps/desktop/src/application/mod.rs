@@ -86,7 +86,7 @@ use crate::composition::{
 };
 use crate::navigation::{self, Surface};
 use crate::runtime::{
-    DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError, Waker, WriteGate,
+    Crew, DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError, Waker, WriteGate,
 };
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, Opening, Presented, PresentedPage, WindowManager, WindowState, WindowSummary};
@@ -405,6 +405,7 @@ impl DesktopHost {
             account_link,
             runtimes,
             diagnostics,
+            crew,
             start: order,
         } = parts;
         let registration: Arc<dyn RegistrationSource> = Arc::from(registration);
@@ -507,7 +508,7 @@ impl DesktopHost {
         };
         let mut core = HostCore {
             windows: WindowManager::new(Arc::clone(&diagnostics)),
-            kernel: Kernel::start(diagnostics, writes, clock, ids, locale, timeline),
+            kernel: Kernel::start(diagnostics, crew, writes, (clock, ids), locale, timeline),
             start: StagedStart::new(order, sign_in),
             links: DeepLinkQueue::default(),
             settings,

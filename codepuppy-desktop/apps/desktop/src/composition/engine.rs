@@ -78,7 +78,7 @@ use super::projects::UserProjects;
 use crate::application::SidecarAnswers;
 use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
-    AcquireError, AcquireRequest, Acquisition, FenceChange, IdleBlocker, Leased, ResourceDriver, ResourceKey,
+    AcquireError, AcquireRequest, Acquisition, Crew, FenceChange, IdleBlocker, Leased, ResourceDriver, ResourceKey,
     ResourceKind, ResourceRegistry, RuntimeDiagnostics, StartContext, StartFailure, StopReport, TaskExecutor,
     ThreadExecutor, WaiterId, WaiterPoll,
 };
@@ -377,6 +377,9 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Hands over the account its engines call models as, once, before the first start. An activator
     /// that does not configure its engines has no use for it.
     fn call_models_as(&self, _account: Arc<AccountLink>) {}
+    /// Hands over who does what a start of an engine does not wait for, once, before the first. The host ends it. An
+    /// activator that has nothing of that kind has no use for it.
+    fn work_beside(&self, _crew: Crew) {}
     /// Hands over what draws the pages of HTML its engines ask for, once. An activator whose engines ask for none has no
     /// use for it.
     fn draw_pages_with(&self, _drawer: Arc<dyn PagePort>) {}
@@ -3078,6 +3081,14 @@ pub(crate) mod tests {
         };
         let activator = Arc::<StandInActivator>::clone(activator);
         (LazyEngine::run_by(executor, activator, site, clock.clone(), ids, diagnostics), clock)
+    }
+
+    /// The engines of `data_root`, one of which runs. Its connectors cannot be asked for anything.
+    pub(in super::super) fn one_runs(data_root: &str) -> Arc<LazyEngine> {
+        let engine = engines(&Arc::default(), data_root);
+        let held = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
+        engine.give_back(held);
+        Arc::new(engine)
     }
 
     /// An engine runs once it can be held. Before that nobody takes it for one: what is asked of it goes nowhere, and

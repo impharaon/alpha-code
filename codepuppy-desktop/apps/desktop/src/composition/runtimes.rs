@@ -6,7 +6,6 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
@@ -20,6 +19,7 @@ use super::documents::{UnpackedOffice, office_file, unpacked_office};
 use super::pinned_files::{NotThere, PinnedFile, PinnedFiles};
 use super::production::Watched;
 use super::services::platform_of;
+use crate::runtime::Crew;
 
 /// How the identities of the model's versions begin.
 const SPEECH_MODEL: &str = "speech-model/any/sensevoice-";
@@ -33,15 +33,17 @@ pub(super) struct PinnedRuntimes {
     documents: PathBuf,
     /// What the unpacked programs take. One of them is some thousand files, and stays as it is.
     measured: Mutex<HashMap<PathBuf, u64>>,
+    crew: Crew,
 }
 
 impl PinnedRuntimes {
-    pub fn of(files: &Arc<PinnedFiles>, resources: &Path, layout: &ResolvedDataLayout) -> Self {
+    pub fn of(files: &Arc<PinnedFiles>, resources: &Path, layout: &ResolvedDataLayout, crew: Crew) -> Self {
         Self {
             files: Arc::clone(files),
             resources: resources.to_path_buf(),
             documents: layout.root().join(relative_path(LayoutKey::DocumentRuntime)),
             measured: Mutex::default(),
+            crew,
         }
     }
 
@@ -110,8 +112,8 @@ impl RuntimesPort for PinnedRuntimes {
             let end = bring(&files, &resources, &fetch);
             fetch.ends(end);
         };
-        // Without a thread it is not on its way, and the user can press again.
-        thread::Builder::new().name(String::from("codepuppy-runtime-fetch")).spawn(bring).ok();
+        // Where nobody can, `fetch` goes with it: it is not on its way then, and the user can press again.
+        self.crew.begin(bring, |_| ());
     }
 
     fn reset(&self) {

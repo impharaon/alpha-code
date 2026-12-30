@@ -35,6 +35,8 @@ use codepuppy_platform::proxy::proxy_address;
 use codepuppy_platform::running_programs::this_process;
 use serde::Serialize;
 
+use crate::runtime::Crew;
+
 /// A Docker that runs answers at once.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 /// Docker Desktop starts a whole system first.
@@ -190,7 +192,12 @@ pub(super) struct Containers {
     held: Mutex<Vec<(LaunchIdentity, Arc<Held>)>>,
     /// One of them is gone.
     fewer: Condvar,
+    /// Hands on the lines of each while it runs. It ends as its container does, which is waited for ([`Self::wait_gone`]).
+    pub(super) crew: Crew,
 }
+
+/// How many run beside each other: more than a computer has room for.
+const MOST_AT_ONCE: usize = 256;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -209,6 +216,7 @@ impl Containers {
             left: Arc::default(),
             held: Mutex::default(),
             fewer: Condvar::new(),
+            crew: Crew::new("codepuppy-container", MOST_AT_ONCE),
         })
     }
 
@@ -302,11 +310,21 @@ impl Containers {
         };
         let started = ContainerStarted { key: format!("container:{}", asked.image) };
         let channel = pipe.channel();
-        let (of, held) = (Arc::clone(self), Arc::clone(held));
-        thread::spawn(move || {
-            hand_on(&docker, &held, running, &*pipe);
+        let made = (Arc::clone(self), docker.clone(), run.clone(), Arc::clone(held), Arc::clone(&pipe));
+        let (of, runs) = (Arc::clone(self), Arc::clone(held));
+        let hands_on = move || {
+            hand_on(&docker, &runs, running, &*pipe);
+            of.take_away(docker, run, runs);
+        };
+        // What was made goes also where nobody hands its lines on, or not to their end.
+        let goes = move |_| {
+            let (of, docker, run, held, pipe) = made;
+            pipe.close();
             of.take_away(docker, run, held);
-        });
+        };
+        if !self.crew.begin(hands_on, goes) {
+            return Err(NotMade::unknown("nobody can hand on what it says now"));
+        }
         Ok((started, channel))
     }
 
@@ -416,12 +434,14 @@ impl Containers {
         if self.is_swept.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (of, docker) = (Arc::clone(self), docker.clone());
-        thread::spawn(move || {
+        let (of, unswept, docker) = (Arc::clone(self), Arc::clone(self), docker.clone());
+        let looks = move || {
             let of_the_gone = |made| left_behind(made, &owner_presence);
             let (_, state) = docker.take_away(&ContainerOwner::whats_left_of_all(), of_the_gone);
             of.is_swept.store(state == EndState::Ended, Ordering::SeqCst);
-        });
+        };
+        // Where nobody looks for it now, that is done the next time Docker answers.
+        self.crew.begin(looks, move |_| unswept.is_swept.store(false, Ordering::SeqCst));
     }
 }
 

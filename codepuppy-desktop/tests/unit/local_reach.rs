@@ -707,6 +707,40 @@ fn what_a_process_that_is_gone_left_behind_goes_and_nothing_else() {
     assert_eq!(state.networks.len(), 4);
 }
 
+/// Red where what is left behind counts as looked for although nobody could look: it would stay for as long as this process
+/// lives.
+#[test]
+fn what_is_left_behind_is_looked_for_again_where_nobody_could_look() {
+    let bench = Bench::new("unswept");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    let reach = bench.reach(|| false);
+    reach.containers.crew.close();
+    let launches = bench.launches(reach);
+    for look in 1..=2 {
+        let before = docker.state().log.len();
+        launches.clean_up(&|_| false);
+        assert!(docker.state().log.len() > before, "{look}: Docker was not asked");
+    }
+    assert_eq!(launches.close(), EndState::Ended);
+}
+
+/// Red where a container counts as started before anybody hands its lines on: it would run for good, and its connector would
+/// never answer.
+#[test]
+fn a_container_nobody_can_hand_on_the_lines_of_is_no_start_and_leaves_nothing_behind() {
+    let bench = Bench::new("nobody-hands-on");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    docker.change(has_image);
+    let reach = bench.reach(|| false);
+    reach.containers.crew.close();
+    let launches = bench.launches(reach);
+    let refused = why(contain(&launches, "one", &Engine::new()));
+    assert!(refused["detail"].as_str().unwrap().contains("hand on"), "{refused}");
+    docker.until("taken away", |state| state.containers.is_empty() && state.networks.is_empty());
+    assert_eq!(launches.close(), EndState::Ended);
+    assert!(docker.is_empty());
+}
+
 #[test]
 fn a_connector_reaches_the_application_as_it_is_now() {
     let apps = LocalApps::new("reach");

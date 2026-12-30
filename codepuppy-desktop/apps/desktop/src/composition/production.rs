@@ -9,7 +9,6 @@ use std::any::type_name;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::thread;
 
 use codepuppy_account::{EnvironmentKey, EnvironmentTier, GatewayError, ProcessEndpointOverrides};
 use codepuppy_automation::AutomationEnginePort;
@@ -62,7 +61,7 @@ use super::profiles::{ComposedHost, CompositionProfile};
 use super::terminals::{outside_terms, terminals};
 use super::{
     AccountEpochSink, Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder,
-    WalletPagePort, boot_id_mint, compose_with_sealer,
+    WalletPagePort, boot_id_mint, compose_with_sealer, host_crew,
 };
 use crate::application::ConnectorAppsPort;
 use crate::application::approval_desk::EgressDesk;
@@ -71,7 +70,7 @@ use crate::application::system::SystemPorts;
 use crate::application::{PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, environment_keys, process_endpoints};
 use crate::runtime::resource_registry::DataRootKey;
-use crate::runtime::{RuntimeDiagnostics, lock};
+use crate::runtime::{Crew, RuntimeDiagnostics, lock};
 
 /// The engine generation and account epoch a host starts at; a restored sign-in moves the epoch on.
 const FIRST_GENERATION: EngineGeneration = EngineGeneration::new(1);
@@ -293,6 +292,8 @@ pub struct ProductionPorts {
     pub secrets: Arc<dyn SecretSource>,
     pub process_endpoints: ProcessEndpointOverrides,
     pub diagnostics: Arc<RuntimeDiagnostics>,
+    /// What waits for somebody outside is done by it. The host ends it.
+    pub crew: Crew,
     pub account_link: Arc<AccountLink>,
     /// The isolated web surfaces, on the storage partitions of this data root.
     pub web_surfaces: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
@@ -418,12 +419,15 @@ impl HostEnvironment {
                 Arc::clone(&previews.carrier),
                 Arc::clone(&previews.surfaces),
                 dialer,
+                Arc::clone(&ports.clock),
+                ports.crew.clone(),
             )
         });
         previews.apps.clone_from(&apps);
         let website = SignInEndpoints(Arc::clone(&ports.account_link));
         let pages = Arc::new(WalletPages {
             browser: ports.browser,
+            crew: ports.crew.clone(),
             open: Mutex::default(),
             awaited: Mutex::default(),
             loaded: Mutex::default(),
@@ -483,6 +487,7 @@ impl HostEnvironment {
             account_link: Some(ports.account_link),
             runtimes: ports.runtimes,
             diagnostics: ports.diagnostics,
+            crew: ports.crew,
             start: StartOrder::AfterFirstFrame,
         })
     }
@@ -619,6 +624,7 @@ struct WalletSurface {
 /// The wallet that is open, as its pages and the windows see it.
 struct WalletPages {
     browser: Arc<dyn BrowserOpener>,
+    crew: Crew,
     /// The surface that was opened last. The carrier closes it when its account goes.
     open: Mutex<Option<OpenWallet>>,
     /// The windows that asked for the wallet and did not close since. The answer of the website comes later,
@@ -682,9 +688,11 @@ impl PageEvents for WalletPages {
     fn leaves(&self, _: WebSurfaceHandle, url: &str) {
         if let Ok(url) = HttpUrl::parse(url) {
             let browser = Arc::clone(&self.browser);
-            // Without a browser, or a thread to start one, the wallet stays where it is.
-            let open = move || browser.open(&url).ok();
-            thread::Builder::new().name(String::from("codepuppy-wallet-link")).spawn(open).ok();
+            // Without a browser, or anybody to start one, the wallet stays where it is and the link can be pressed again.
+            let opens = move || {
+                browser.open(&url).ok();
+            };
+            self.crew.begin(opens, |_| ());
         }
     }
 }
@@ -877,6 +885,7 @@ pub fn production_ports(
     let system = system.watched(&diagnostics);
     let http: Arc<dyn HttpExchangePort> = Arc::new(Watched { seam: http, diagnostics: Arc::clone(&diagnostics) });
     let browser: Arc<dyn BrowserOpener> = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
+    let crew = host_crew();
     let link = Arc::new(AccountLink::with_keys_in(environment_keys));
     let sign_in = Arc::new(SignInEndpoints(Arc::clone(&link)));
     let gateway = PlatformAccountGateway::new(Arc::clone(&http), Arc::clone(&browser), sign_in, sign_in_client());
@@ -893,6 +902,7 @@ pub fn production_ports(
     let engine = engine.map(|activator| {
         activator.leave_through(Arc::clone(&egress));
         activator.call_models_as(Arc::clone(&link));
+        activator.work_beside(crew.clone());
         let site = EngineSite {
             channel,
             data_root: DataRootKey::of_path(composition.layout.root()),
@@ -969,6 +979,7 @@ pub fn production_ports(
         secrets,
         process_endpoints,
         diagnostics,
+        crew,
         web_surfaces,
         web_pictures,
         browser,
@@ -1083,6 +1094,7 @@ mod tests {
         let origin = WebOrigin::parse("https://codepuppy.cn").unwrap();
         let pages = Arc::new(WalletPages {
             browser: Arc::new(NoNetwork),
+            crew: host_crew(),
             open: Mutex::default(),
             awaited: Mutex::default(),
             loaded: Mutex::default(),

@@ -2,25 +2,24 @@
 //! of their tools, what these ask for, and the tasks they go on with.
 //!
 //! What a view may ask is for `codepuppy-permissions`, which are open, how far each is and what it hears for
-//! `codepuppy-preview`, which tasks there are and when the engine is asked again for `codepuppy-engine`, and the sealed
-//! page of a view for the platform. Here they meet. Every question to the engine waits on a thread of its own: one may be
-//! about a tool the user is asked about first.
+//! `codepuppy-preview`, and the sealed page of a view for the platform. Which tasks there are, who goes and asks the
+//! engine, how often and in which order is for `codepuppy-engine`. Here they are connected, and whatever asks is done
+//! beside whoever wanted it, by the [`Crew`] of the host: a question may be about a tool the user is asked about first.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, McpAppViewId, SessionId};
-use codepuppy_engine::connection::{EngineConnectionHandle, ViewedCall};
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_engine::connection::{EngineConnectionHandle, EngineReadError, ViewedCall};
+use codepuppy_engine::connector_runtime::work::{ConnectorEngines, ConnectorWork, ViewPlace, ViewWindow};
 use codepuppy_engine::connector_runtime::{
-    AskedConnector, ConnectorNews, ConnectorQuestion, ConnectorTask, EndStep, KnownEngine, LOOKS, TaskBook,
-    ViewDocument, ViewOwner,
+    AskedConnector, ConnectorNews, ConnectorQuestion, ConnectorTask, TaskErrand, ViewDocument, ViewOwner,
 };
 use codepuppy_engine::sidecar_wire::JsonDocument;
-use codepuppy_permissions::connector_view::{ViewAsk, ViewMessage, ViewRefusal, is_for_views};
+use codepuppy_permissions::connector_view::{ViewAsk, ViewMessage, ViewRefusal};
 use codepuppy_platform::crypto::decode_base64;
 use codepuppy_platform::proxy::EgressDialer;
 use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces};
@@ -32,12 +31,7 @@ use codepuppy_preview::{
 
 use super::engine::{EngineDemand, LazyEngine};
 use crate::application::ConnectorAppsPort;
-use crate::runtime::lock;
-
-/// What a connector is asked for when it only has to run. It has nothing by this name, and says so.
-/// The engine starts a waiting one for a call or a read alone: it answers for its lists itself, and the list that does
-/// start it (`MCP.resources`) is only the assistant's to ask for. One that offers no resources is sent nothing.
-const NOTHING_OF_IT: &str = "codepuppy://nothing";
+use crate::runtime::{Crew, Undone, lock};
 
 /// See the module documentation.
 pub(super) struct ConnectorApps {
@@ -46,6 +40,9 @@ pub(super) struct ConnectorApps {
     surfaces: Arc<PreviewSurfaces<PlatformWebSurfaceBackend>>,
     /// How the pages reach the addresses their connector declared.
     dialer: Arc<dyn EgressDialer>,
+    clock: Arc<dyn ClockPort>,
+    crew: Crew,
+    work: ConnectorWork,
     state: Mutex<State>,
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     has_news: AtomicBool,
@@ -53,10 +50,36 @@ pub(super) struct ConnectorApps {
 
 #[derive(Default)]
 struct State {
-    engine: KnownEngine,
-    tasks: TaskBook,
     icons: IconBook,
     views: ViewBook<McpAppBinding, Arc<AskedConnector>>,
+}
+
+const fn demand() -> EngineDemand {
+    EngineDemand::user("conversation.connector")
+}
+
+impl ConnectorEngines for ConnectorApps {
+    fn running(&self) -> Option<EngineGeneration> {
+        self.engine.running_generation()
+    }
+
+    fn ask(
+        &self,
+        generation: EngineGeneration,
+        question: &ConnectorQuestion,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Option<JsonDocument> {
+        self.asked(generation, question, |_| {}, is_wanted)
+    }
+
+    fn open_folder_of(&self, chat: &SessionId) -> Option<(EngineGeneration, Result<String, EngineReadError>)> {
+        let open = |engine: &EngineConnectionHandle| (engine.identity().key.generation, engine.open_folder_of(chat));
+        self.engine.on_connection(demand(), open)
+    }
+
+    fn rest(&self, time: Duration) -> bool {
+        self.crew.rest(time)
+    }
 }
 
 impl ConnectorApps {
@@ -65,9 +88,12 @@ impl ConnectorApps {
         carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
         surfaces: Arc<PreviewSurfaces<PlatformWebSurfaceBackend>>,
         dialer: Arc<dyn EgressDialer>,
+        clock: Arc<dyn ClockPort>,
+        crew: Crew,
     ) -> Arc<Self> {
-        let (state, wake) = (Mutex::default(), OnceLock::new());
-        Arc::new(Self { engine, carrier, surfaces, dialer, state, wake, has_news: AtomicBool::new(false) })
+        let (work, state, wake) = (ConnectorWork::default(), Mutex::default(), OnceLock::new());
+        let has_news = AtomicBool::new(false);
+        Arc::new(Self { engine, carrier, surfaces, dialer, clock, crew, work, state, wake, has_news })
     }
 
     fn is_news(&self) {
@@ -77,77 +103,54 @@ impl ConnectorApps {
         }
     }
 
-    /// Does `work` beside whoever asked. Without a thread for it nothing is done, and the user can ask again.
-    fn beside(self: &Arc<Self>, name: &str, work: impl FnOnce(&Arc<Self>) + Send + 'static) -> bool {
-        let apps = Arc::clone(self);
-        thread::Builder::new().name(format!("codepuppy-connector-{name}")).spawn(move || work(&apps)).is_ok()
+    /// [`Crew::begin`] for what is done with this.
+    fn beside(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Arc<Self>) + Send + 'static,
+        undone: impl FnOnce(&Arc<Self>, Undone) + Send + 'static,
+    ) {
+        let (apps, without) = (Arc::clone(self), Arc::clone(self));
+        self.crew.begin(move || work(&apps), move |why| undone(&without, why));
     }
 
-    /// What the engine of `generation` answers, for as long as `is_wanted`; the question on its way is for `begins`.
-    /// `None` where it did not do it, whyever.
-    fn ask(
+    /// What the engine of `generation` answers, for as long as `is_wanted` and the application goes on; the question on its
+    /// way is for `begins`. `None` where it did not do it, whyever.
+    fn asked(
         &self,
         generation: EngineGeneration,
         question: &ConnectorQuestion,
         begins: impl FnOnce(&Arc<AskedConnector>),
-        is_wanted: impl Fn() -> bool,
+        is_wanted: &dyn Fn() -> bool,
     ) -> Option<JsonDocument> {
-        let demand = EngineDemand::user("conversation.connector");
-        let answer = self.engine.on_connection_of(generation, demand, |engine| {
+        let answer = self.engine.on_connection_of(generation, demand(), |engine| {
             let asked = Arc::new(engine.ask_connectors(question).ok()?);
             begins(&asked);
-            while is_wanted() {
-                if let Some(answer) = asked.wait(LOOKS) {
-                    return answer.ok();
-                }
-            }
-            asked.give_up();
-            None
+            asked.wait_while(|| is_wanted() && !self.crew.is_closed())
         });
         answer.flatten()
     }
 
-    /// [`Self::ask`] for as long as that engine runs.
-    fn ask_running(&self, generation: EngineGeneration, question: &ConnectorQuestion) -> Option<JsonDocument> {
-        self.ask(generation, question, |_| {}, || self.engine.running_generation() == Some(generation))
-    }
-
-    /// What `asks` brings, asked again as [`KnownEngine::asks`] says as long as that is nothing and `is_wanted`.
-    fn patiently<T>(
-        &self,
-        generation: EngineGeneration,
-        is_wanted: impl Fn() -> bool,
-        asks: impl Fn() -> Option<T>,
-    ) -> Option<T> {
-        for asked in 0.. {
-            let looks = lock(&self.state).engine.asks(generation, asked, Instant::now())?;
-            for _ in 0..looks {
-                thread::sleep(LOOKS);
-                if !is_wanted() {
-                    return None;
-                }
-            }
-            if let Some(answer) = asks() {
-                return Some(answer);
-            }
-        }
-        None
-    }
-
     // ── the views ────────────────────────────────────────────────────────────────────────────
 
-    /// [`Self::ask`] for `opening`, which takes its question back when it ends.
+    /// [`Self::asked`] for `opening`, which takes its question back when it ends.
     fn ask_for(&self, opening: &Opening, of: &ViewSource, asks: &ConnectorQuestion) -> Option<JsonDocument> {
         let begins = |asked: &Arc<AskedConnector>| lock(&self.state).views.asks(opening, Arc::clone(asked));
-        let answer = self.ask(of.generation, asks, begins, || lock(&self.state).views.is_wanted(opening));
+        let answer = self.asked(of.generation, asks, begins, &|| lock(&self.state).views.is_wanted(opening));
         lock(&self.state).views.is_answered(opening);
         answer
     }
 
-    /// Fetches the page of `opening` from its connector, with what the chat keeps of its call. An engine is started for
-    /// it if none runs.
-    fn open(&self, opening: &Opening) {
-        let document = self.fetch(opening);
+    /// Has the page of `opening` brought from its connector, with what the chat keeps of its call. An engine is started for
+    /// it if none runs. Where nobody can go for it the user is told, and can open it again.
+    fn open(self: &Arc<Self>, opening: Opening) {
+        let opens = opening.clone();
+        self.beside(
+            move |apps| apps.came(&opens, apps.fetch(&opens)),
+            move |apps, _| apps.came(&opening, Err(ViewFailure::Disconnected)),
+        );
+    }
+
+    fn came(&self, opening: &Opening, document: Result<(ViewContents, ViewSource, McpAppBinding), ViewFailure>) {
         if lock(&self.state).views.came(opening, document) {
             self.is_news();
         }
@@ -156,18 +159,18 @@ impl ConnectorApps {
     fn fetch(&self, opening: &Opening) -> Result<(ViewContents, ViewSource, McpAppBinding), ViewFailure> {
         let view = &opening.view;
         let (session, call) = call_of_view(view).ok_or(ViewFailure::NotOfTheChat)?;
-        let demand = EngineDemand::user("conversation.connector");
-        let kept = self
-            .engine
-            .on_connection(demand, |engine| (engine.identity().key.generation, engine.viewed_call(&session, call)));
-        let Some((generation, Ok(kept))) = kept else { return Err(ViewFailure::Disconnected) };
+        let kept =
+            |engine: &EngineConnectionHandle| (engine.identity().key.generation, engine.viewed_call(&session, call));
+        let Some((generation, Ok(kept))) = self.engine.on_connection(demand(), kept) else {
+            return Err(ViewFailure::Disconnected);
+        };
         let ViewedCall { directory, view: named, input, result } = kept.ok_or(ViewFailure::NotOfTheChat)?;
         lock(&self.state).views.is_called(opening, &named.resource_uri);
         self.is_news();
         let of = ViewSource { generation, directory: directory.clone(), server_key: named.server_key.clone() };
         let asks = ConnectorQuestion::View { directory, server_key: named.server_key, uri: named.resource_uri.clone() };
         let is_wanted = || lock(&self.state).views.is_wanted(opening);
-        let document = self.patiently(generation, is_wanted, || self.ask_for(opening, &of, &asks));
+        let document = self.work.patiently(generation, self, &is_wanted, || self.ask_for(opening, &of, &asks));
         let document = document.ok_or(ViewFailure::Disconnected)?;
         // Nothing: it cannot be reached, or has no view by that name any more.
         let document = document.read_as::<Option<ViewDocument>>().ok_or(ViewFailure::NoView)?;
@@ -235,179 +238,122 @@ impl ConnectorApps {
         failed
     }
 
-    /// The page in `surface` sent `message`. It sends the next one after this is done.
+    /// The page in `surface` sent `message`. It sends the next one only once it is told that this one is done with, so it is
+    /// told that whatever becomes of it, and also where nobody can go for it.
     pub fn hears(self: &Arc<Self>, surface: WebSurfaceHandle, message: &str) {
-        let message = message.to_owned();
-        self.beside("view", move |apps| {
-            if apps.carrier.accept_app_message(surface).is_err() {
-                return;
-            }
-            if let Some(view) = apps.surfaces.app_in(surface)
-                && let Some(message) = ViewMessage::read(&message)
-            {
-                let answer = message.ask.clone().and_then(|ask| apps.does(&view, surface, ask));
-                if let Some(answer) = message.answer(answer.as_deref().map_err(|refusal| *refusal)) {
-                    apps.carrier.send_app_message(surface, &answer).ok();
-                }
-            }
-            apps.carrier.return_app_credit(surface).ok();
-        });
+        if self.carrier.accept_app_message(surface).is_err() {
+            return;
+        }
+        let message = ViewMessage::read(message);
+        let unheard = message.clone();
+        self.beside(
+            move |apps| {
+                let asks = message.as_ref().map(|message| message.ask.clone());
+                let does = |ask| apps.does(&apps.surfaces.app_in(surface).ok_or(ViewRefusal::Failed)?, surface, ask);
+                let answer = asks.map_or(Err(ViewRefusal::Failed), |ask| ask.and_then(does));
+                apps.is_done(surface, message.as_ref(), answer);
+            },
+            move |apps, _| apps.is_done(surface, unheard.as_ref(), Err(ViewRefusal::Failed)),
+        );
+    }
+
+    /// Tells the page in `surface` what came of its `message`, if it waits for that, and that it may send the next one.
+    fn is_done(&self, surface: WebSurfaceHandle, message: Option<&ViewMessage>, came: Result<String, ViewRefusal>) {
+        let answer = message.and_then(|message| message.answer(came.as_deref().map_err(|refusal| *refusal)));
+        if let Some(answer) = answer {
+            self.carrier.send_app_message(surface, &answer).ok();
+        }
+        self.carrier.return_app_credit(surface).ok();
     }
 
     /// Does what the page of `view` asks for. The answer is JSON.
     fn does(&self, view: &McpAppViewId, surface: WebSurfaceHandle, ask: ViewAsk) -> Result<String, ViewRefusal> {
-        let nothing = || Ok(String::from("{}"));
         let speaker = lock(&self.state).views.speaks(view).zip(call_of_view(view)).ok_or(ViewRefusal::Failed)?;
-        let (Speaker { opening, of, is_dark, room }, (session, call)) = speaker;
-        let asks = |question: &ConnectorQuestion| self.ask_for(&opening, &of, question).ok_or(ViewRefusal::Failed);
-        let ViewSource { directory, server_key, .. } = of.clone();
-        let session = session.as_str().to_owned();
-        match ask {
-            ViewAsk::Greet => Ok(ConnectorView::greeting(is_dark, room)),
-            ViewAsk::Ping => nothing(),
-            ViewAsk::Ready => {
-                let told = lock(&self.state).views.is_ready(&opening);
-                told.iter().for_each(|told| drop(self.carrier.send_app_message(surface, told)));
-                nothing()
-            }
-            ViewAsk::Call { name, args } => {
-                let whom = asks(&ConnectorQuestion::WhoMayCall {
-                    directory: directory.clone(),
-                    server_key: server_key.clone(),
-                    name: name.clone(),
-                })?;
-                if !is_for_views(whom.read_as::<Option<Vec<String>>>().flatten().as_deref()) {
-                    return Err(ViewRefusal::NotForViews);
-                }
-                let args = JsonDocument::from_json_text(&args).map_err(|_| ViewRefusal::BadParams)?;
-                let owner = ViewOwner { server_key, session, call: call.to_owned() };
-                asks(&ConnectorQuestion::Call { directory, owner, name, args }).map(|said| said.to_json_text())
-            }
-            ViewAsk::Read { uri } => {
-                asks(&ConnectorQuestion::Read { directory, server_key, uri }).map(|read| read.to_json_text())
-            }
-            ViewAsk::Tell { context } => {
-                let context = context.map(|context| JsonDocument::from_json_text(&context)).transpose();
-                let context = context.map_err(|_| ViewRefusal::BadParams)?;
-                let view_id = view.as_str().to_owned();
-                asks(&ConnectorQuestion::TellAssistant { directory, session, view_id, context })?;
-                nothing()
-            }
-            ViewAsk::Shrink { width, height } => {
-                lock(&self.state).views.takes(&opening, width, height);
-                self.is_news();
-                nothing()
-            }
-        }
+        let (speaker, (session, call)) = speaker;
+        let ViewSource { directory, server_key, .. } = speaker.of.clone();
+        let owner = ViewOwner { server_key, session: session.as_str().to_owned(), call: call.to_owned() };
+        let place = ViewPlace { directory, owner, view_id: view.as_str().to_owned() };
+        let asks = |question: &ConnectorQuestion| self.ask_for(&speaker.opening, &speaker.of, question);
+        place.answer(ask, &SpeakerWindow { apps: self, surface, speaker: &speaker }, asks)
     }
 
     // ── the icons ────────────────────────────────────────────────────────────────────────────
 
-    /// Asks the engine of `generation` for the icons of the tools of `connector` in `folder`. What was known of them stays
-    /// where it has none now.
-    fn look_for_icons(&self, generation: EngineGeneration, folder: &CanonicalDirectory, connector: &str) {
-        let runs = || self.engine.running_generation() == Some(generation);
-        let demand = EngineDemand::user("conversation.connector");
+    /// Has the engine of `generation` asked for the icons of the tools of `connector` in `folder`.
+    fn look_for_icons(self: &Arc<Self>, generation: EngineGeneration, folder: CanonicalDirectory, connector: String) {
+        let unasked = (folder.clone(), connector.clone());
+        self.beside(
+            move |apps| apps.icons_of(generation, &folder, &connector),
+            move |apps, why| {
+                let (place, icons) = ((&unasked.0, unasked.1.as_str()), &mut lock(&apps.state).icons);
+                match why {
+                    Undone::Refused(_) => icons.nobody_asks(place, generation),
+                    Undone::BrokeOff => icons.did_not_say(place, generation, apps.clock.monotonic()),
+                }
+            },
+        );
+    }
+
+    /// What was known of them stays where the connector has none now.
+    fn icons_of(&self, generation: EngineGeneration, folder: &CanonicalDirectory, connector: &str) {
         let named = |engine: &EngineConnectionHandle| engine.directories().to_engine(folder).ok();
-        let Some(directory) = self.engine.on_connection_of(generation, demand, named).flatten() else { return };
-        let question = ConnectorQuestion::Icons { directory, server: connector.to_owned() };
-        let given = self.patiently(generation, runs, || {
-            let given = self.ask_running(generation, &question)?.read_as::<BTreeMap<String, GivenIcons>>()?;
-            (!given.is_empty()).then_some(given)
-        });
-        let Some(given) = given else { return };
-        let shown =
-            given.into_iter().filter_map(|(tool, given)| Some((tool, ConnectorIcon::of(&given, decode_base64)?)));
-        if lock(&self.state).icons.put(folder, connector, shown.collect()) {
+        let directory = self.engine.on_connection_of(generation, demand(), named).flatten();
+        let given = directory.and_then(|directory| self.work.icons(generation, (directory, connector), self));
+        let Some(given): Option<BTreeMap<String, GivenIcons>> = given else {
+            return lock(&self.state).icons.did_not_say((folder, connector), generation, self.clock.monotonic());
+        };
+        if given.is_empty() {
+            return;
+        }
+        let shown = given.into_iter().filter_map(|(tool, of)| Some((tool, ConnectorIcon::of(&of, decode_base64)?)));
+        let shown = shown.collect();
+        if lock(&self.state).icons.put(folder, connector, shown) {
             self.is_news();
         }
     }
 
     // ── the tasks ────────────────────────────────────────────────────────────────────────────
 
-    /// Asks the engine of `generation` for the tasks of `chat`. Returns whether it said which those are.
-    fn look_for_tasks(self: &Arc<Self>, generation: EngineGeneration, chat: &SessionId) -> bool {
-        let question = ConnectorQuestion::Tasks { session: chat.as_str().to_owned() };
-        let tasks = self.ask_running(generation, &question);
-        let Some(tasks) = tasks.and_then(|tasks| tasks.read_as::<Vec<ConnectorTask>>()) else { return false };
-        for task in tasks {
-            self.is_told(generation, task);
-        }
-        true
-    }
-
-    /// The engine of `generation` has `task`, which the user may want ended.
-    fn is_told(self: &Arc<Self>, generation: EngineGeneration, task: ConnectorTask) {
-        let id = task.owner.id();
-        if lock(&self.state).tasks.put(generation, task) {
-            self.is_news();
-        }
-        self.ends(&id);
-    }
-
-    /// Does what is due for the task `id`, if the user wants it ended.
-    fn ends(self: &Arc<Self>, id: &str) {
-        let runs = self.engine.running_generation();
-        let Some(step) = lock(&self.state).tasks.end_step(id, runs) else { return };
-        let task = id.to_owned();
-        let does = move |apps: &Arc<Self>| {
-            match step {
-                EndStep::Tell { engine, owner } => {
-                    let is_told = apps.ask_running(engine, &ConnectorQuestion::CancelTask { owner }).is_some();
-                    lock(&apps.state).tasks.end_answered(&task, is_told);
-                }
-                EndStep::TakeUp { session } => {
-                    let answered = SessionId::new(session).ok().and_then(|chat| apps.takes_up(&task, &chat));
-                    if answered.is_none() {
-                        // It may take a moment until anybody knows that the engine is lost: at once it would be asked again.
-                        thread::sleep(LOOKS);
+    /// Has somebody go for each of `due`. What nobody can go for stays due, and the user hears of what they wait for.
+    fn go_for(self: &Arc<Self>, due: impl IntoIterator<Item = TaskErrand>) {
+        for errand in due {
+            let goes = errand.clone();
+            self.beside(
+                move |apps| apps.go_for(apps.work.go(&goes, &**apps, &|| apps.is_news())),
+                move |apps, why| {
+                    let is_news = match why {
+                        Undone::Refused(_) => apps.work.nobody_goes(errand),
+                        Undone::BrokeOff => apps.work.broke_off(errand),
+                    };
+                    if is_news {
+                        apps.is_news();
                     }
-                    lock(&apps.state).tasks.is_taken_up(&task, answered);
-                }
-            }
-            apps.is_news();
-            // Its connector may have come back meanwhile.
-            apps.ends(&task);
-        };
-        if !self.beside("task", does) {
-            lock(&self.state).tasks.end_failed(id);
+                },
+            );
         }
     }
+}
 
-    /// Has an engine take up the task `id` of `chat`, one that is started for it if none runs. Returns the engine that said
-    /// whether it has it, and `None` where that was lost before or none could be asked.
-    fn takes_up(self: &Arc<Self>, id: &str, chat: &SessionId) -> Option<EngineGeneration> {
-        let demand = EngineDemand::user("conversation.connector");
-        let open = |engine: &EngineConnectionHandle| (engine.identity().key.generation, engine.open_folder_of(chat));
-        let (generation, opened) = self.engine.on_connection(demand, open)?;
-        if let Err(error) = opened {
-            return (!error.may_pass()).then_some(generation);
-        }
-        let is_known = || lock(&self.state).tasks.is_of(id, generation);
-        let runs = || self.engine.running_generation() == Some(generation);
-        let has_answered = Cell::new(false);
-        let looks = || {
-            has_answered.set(self.look_for_tasks(generation, chat));
-            is_known().then_some(())
-        };
-        self.patiently(generation, || runs() && !is_known(), looks);
-        // A new engine may have no tasks yet: what it said counts once it was asked for long enough.
-        (is_known() || has_answered.get() && runs()).then_some(generation)
+/// The view of a page that asks for something.
+struct SpeakerWindow<'a> {
+    apps: &'a ConnectorApps,
+    surface: WebSurfaceHandle,
+    speaker: &'a Speaker,
+}
+
+impl ViewWindow for SpeakerWindow<'_> {
+    fn greeting(&self) -> String {
+        ConnectorView::greeting(self.speaker.is_dark, self.speaker.room)
     }
 
-    /// Has the connector of `task` run, which the engine of `generation` has open in `directory`.
-    fn reach(self: &Arc<Self>, generation: EngineGeneration, directory: String, task: &ConnectorTask) {
-        let (server_key, id) = (task.owner.server_key.clone(), task.owner.id());
-        self.beside("task", move |apps| {
-            let question = ConnectorQuestion::Read { directory, server_key, uri: String::from(NOTHING_OF_IT) };
-            let waits =
-                || apps.engine.running_generation() == Some(generation) && lock(&apps.state).tasks.is_out_of_reach(&id);
-            let is_reached = || (!waits()).then_some(());
-            apps.patiently(generation, waits, || {
-                apps.ask(generation, &question, |_| {}, waits);
-                is_reached()
-            });
-        });
+    fn is_ready(&self) {
+        let told = lock(&self.apps.state).views.is_ready(&self.speaker.opening);
+        told.iter().for_each(|told| drop(self.apps.carrier.send_app_message(self.surface, told)));
+    }
+
+    fn takes(&self, width: Option<u32>, height: Option<u32>) {
+        lock(&self.apps.state).views.takes(&self.speaker.opening, width, height);
+        self.apps.is_news();
     }
 }
 
@@ -424,68 +370,55 @@ impl ConnectorAppsPort for SharedApps {
     }
 
     fn told(&self, generation: EngineGeneration, news: ConnectorNews) {
-        match news {
+        let ended = match news {
             ConnectorNews::TaskChanged { directory, task } => {
-                self.0.is_told(generation, (*task).clone());
-                if lock(&self.0.state).tasks.reaches(generation, &task) {
-                    self.0.reach(generation, directory, &task);
+                let (is_news, due) = self.0.work.told(generation, directory, *task, self.0.running());
+                if is_news {
+                    self.0.is_news();
                 }
+                return self.0.go_for(due);
             }
             ConnectorNews::ServerClosed { directory, server_key } => {
-                let ended = lock(&self.0.state).views.is_closed(generation, &directory, Some(&server_key));
-                self.0.are_gone(ended);
+                lock(&self.0.state).views.is_closed(generation, &directory, Some(&server_key))
             }
             ConnectorNews::LocationClosed { directory } => {
-                let ended = lock(&self.0.state).views.is_closed(generation, &directory, None);
-                self.0.are_gone(ended);
+                lock(&self.0.state).views.is_closed(generation, &directory, None)
             }
-        }
+        };
+        self.0.are_gone(ended);
     }
 
     fn tasks_of(&self, chat: &SessionId) -> Vec<ConnectorTask> {
-        let runs = self.0.engine.running_generation();
-        let mut state = lock(&self.0.state);
-        if let Some(generation) = state.tasks.reads(chat.as_str(), runs) {
-            let chat = chat.clone();
-            self.0.beside("tasks", move |apps| _ = apps.look_for_tasks(generation, &chat));
-        }
-        state.tasks.of(chat.as_str())
+        let (tasks, due) = self.0.work.tasks_of(chat, self.0.running(), Instant::now());
+        self.0.go_for(due);
+        tasks
     }
 
     fn icon(&self, folder: &CanonicalDirectory, connector: &str, tool: &str, is_dark: bool) -> Option<Picture> {
-        let runs = self.0.engine.running_generation();
+        let runs = (self.0.running(), self.0.clock.monotonic());
         let (icon, asks) = lock(&self.0.state).icons.icon((folder, connector), tool, is_dark, runs);
         if let Some(generation) = asks {
-            let (folder, connector) = (folder.clone(), connector.to_owned());
-            self.0.beside("icons", move |apps| apps.look_for_icons(generation, &folder, &connector));
+            self.0.look_for_icons(generation, folder.clone(), connector.to_owned());
         }
         icon
     }
 
     fn end_task(&self, id: &str) {
-        if lock(&self.0.state).tasks.end(id) {
+        let (is_news, due) = self.0.work.end(id, self.0.running());
+        if is_news {
             self.0.is_news();
-            self.0.ends(id);
         }
+        self.0.go_for(due);
     }
 
     fn show_views(&self, shown: &[ShownView]) {
-        let runs = self.0.engine.running_generation();
-        let (ended, tasks) = {
-            let mut state = lock(&self.0.state);
-            state.engine.is(runs, Instant::now());
-            (state.views.engine_is(runs), state.tasks.left_behind(runs))
-        };
+        let runs = self.0.running();
+        let ended = lock(&self.0.state).views.engine_is(runs);
         self.0.are_gone(ended);
-        tasks.iter().for_each(|task| self.0.ends(task));
+        self.0.go_for(self.0.work.follow(runs, Instant::now()));
         let (opens, left) = lock(&self.0.state).views.shows(shown);
         self.0.say_farewell(left);
-        for opening in opens {
-            let opens = opening.clone();
-            if !self.0.beside("view", move |apps| apps.open(&opens)) {
-                lock(&self.0.state).views.came(&opening, Err(ViewFailure::Disconnected));
-            }
-        }
+        opens.into_iter().for_each(|opening| self.0.open(opening));
     }
 
     fn view(&self, view: &McpAppViewId) -> Option<ConnectorView> {
@@ -498,5 +431,116 @@ impl ConnectorAppsPort for SharedApps {
 
     fn open_again(&self, view: &McpAppViewId) {
         lock(&self.0.state).views.open_again(view);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::sync::mpsc;
+
+    use codepuppy_contracts::entities::{AccountEpoch, WindowId};
+    use codepuppy_contracts::ports::ManualClock;
+    use codepuppy_contracts::primitives::UtcTimestamp;
+    use codepuppy_engine::connector_runtime::TaskEnd;
+    use codepuppy_platform::proxy::DirectDialer;
+    use codepuppy_platform::web_surface::SurfaceSpec;
+    use codepuppy_platform::{HostTarget, host_target};
+    use codepuppy_preview::{ViewStage, view_in};
+    use serde_json::json;
+
+    use super::super::engine::tests::one_runs;
+    use super::*;
+
+    /// A task of the chat `ses_1`, whose connector is away, as an engine tells of it.
+    fn task() -> ConnectorTask {
+        serde_json::from_value(json!({
+            "owner": { "serverKey": "k", "taskId": "t", "sessionID": "ses_1", "messageID": "msg_1", "toolCallID": "c1" },
+            "status": "working", "transport": "reconnecting", "cancelRequested": false, "revision": 0,
+            "presentation": { "title": "count", "serverName": "standin" },
+        }))
+        .unwrap()
+    }
+
+    /// Everything a chat has its connectors asked for while nobody can go, and then while somebody can. Red where a mark is
+    /// set for what nobody goes for: the icon, the tasks of the chat and the connector of the task would never be asked for
+    /// again while the engine runs, a page whose message nobody heard could send no other, and a window would show a view
+    /// that opens for good.
+    #[test]
+    fn what_nobody_could_go_for_stays_due_and_is_gone_for_as_soon_as_somebody_can() {
+        let engine = one_runs("/test/connector-apps");
+        let runs = engine.running_generation();
+        let generation = runs.unwrap();
+        let views = PlatformWebSurfaceBackend::new(std::env::temp_dir().join("cp-no-views"));
+        let carrier = Arc::new(ManagedWebSurfaceCarrier::new(views, None, AccountEpoch::new(1)));
+        let surfaces = Arc::new(PreviewSurfaces::new(Arc::clone(&carrier)));
+        let (crew, dialer) = (Crew::new("test-connectors", 4), Arc::new(DirectDialer::default()));
+        let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(0)));
+        let apps = ConnectorApps::new(engine, Arc::clone(&carrier), surfaces, dialer.clone(), clock, crew.clone());
+        let shared = SharedApps(Arc::clone(&apps));
+        let (folder, chat) = (CanonicalDirectory::new("/work").unwrap(), SessionId::new("ses_1").unwrap());
+        // Whether the next look at the icon has it asked for. This look does not.
+        let icon_is_due = || {
+            let icons = &mut lock(&apps.state).icons;
+            let place = (&folder, "standin");
+            let asks = icons.icon(place, "chart", false, (runs, apps.clock.monotonic())).1;
+            asks.inspect(|engine| icons.nobody_asks(place, *engine)).is_some()
+        };
+        let end = || shared.tasks_of(&chat).remove(0).end;
+
+        let (goes_on, waits) = mpsc::channel::<()>();
+        let waits = Arc::new(Mutex::new(waits));
+        for _ in 0..4 {
+            let waits = Arc::clone(&waits);
+            let work = move || {
+                lock(&waits).recv().ok();
+            };
+            assert!(crew.begin(work, |_| ()), "it takes a place");
+        }
+        for _ in 0..2 {
+            assert_eq!(shared.icon(&folder, "standin", "chart", false), None);
+            assert!(icon_is_due());
+        }
+        assert!(shared.tasks_of(&chat).is_empty());
+        shared
+            .told(generation, ConnectorNews::TaskChanged { directory: String::from("/work"), task: Box::new(task()) });
+        shared.end_task("k/t");
+        assert_eq!(end(), TaskEnd::Failed, "the user hears that it does not work now");
+        for _ in 0..2 {
+            let due = apps.work.follow(runs, Instant::now());
+            assert!(matches!(&*due, [TaskErrand::List { .. }, TaskErrand::Reach { .. }]), "{due:?}");
+            apps.go_for(due);
+        }
+        shared.take_news();
+        let view = view_in(WindowId::new(1), &McpAppViewId::new("ses_1/c1").unwrap()).unwrap();
+        shared.show_views(&[ShownView { view: view.clone(), is_dark: false, room: None }]);
+        assert_eq!(shared.view(&view).map(|view| view.stage()), Some(ViewStage::Failed(ViewFailure::Disconnected)));
+        assert!(shared.take_news(), "the window hears of it");
+        // Where the system draws no such page there is none that waits.
+        if host_target() == HostTarget::MacOs {
+            let page = McpAppBinding::start(view, Arc::from(b"<p>".to_vec()), Vec::new(), Vec::new(), dialer).unwrap();
+            let surface = carrier.open_surface(&SurfaceSpec::McpAppSandbox(page), AccountEpoch::new(1)).unwrap();
+            for _ in 0..2 {
+                apps.hears(surface, r#"{ "jsonrpc": "2.0", "id": 1, "method": "ping" }"#);
+                carrier.accept_app_message(surface).expect("the page may send the next one");
+                carrier.return_app_credit(surface).unwrap();
+            }
+        }
+        assert_eq!(crew.at_work(), 4, "nobody went for any of it");
+
+        drop(goes_on);
+        let late = Instant::now() + Duration::from_secs(20);
+        while crew.at_work() > 0 {
+            assert!(Instant::now() < late, "the places are not free again");
+            std::thread::yield_now();
+        }
+        // One of them calls the connector again and again, for as long as the application goes on.
+        shared.show_views(&[]);
+        assert!(crew.at_work() > 0 && apps.work.follow(runs, Instant::now()).is_empty(), "somebody goes for all of it");
+        shared.end_task("k/t");
+        assert_eq!(end(), TaskEnd::Wanted);
+        shared.icon(&folder, "standin", "chart", false);
+        assert!(!icon_is_due(), "this one asks");
+        assert_eq!(crew.stop_until(Instant::now() + Duration::from_secs(20)), 0, "all of them come back");
     }
 }

@@ -22,8 +22,8 @@ pub use resource_registry::{
 };
 pub use scopes::{HeldLease, LastRefusal, LeaseBook, Receipt, ReceiptTag, scope_of};
 pub use task_supervisor::{
-    DEFAULT_CAPACITY, DROP_GRACE, LaneGauge, LaneLoad, LaneOutcome, LaneWork, LeftWork, Refused, SerialLane,
-    TaskSubmitError, Waker,
+    Crew, DEFAULT_CAPACITY, DROP_GRACE, LaneGauge, LaneLoad, LaneOutcome, LaneWork, LeftWork, Refused, SerialLane,
+    TaskSubmitError, Undone, Waker,
 };
 pub use write_gate::{Shut, WriteGate};
 

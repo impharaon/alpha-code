@@ -311,7 +311,7 @@ struct Now {
     is_brought: bool,
     /// The folders the engine has open, each with the name it tries out the office program under.
     open: BTreeMap<DocumentPlace, String>,
-    /// Those of them that need it.
+    /// The folders that need it and are not gone. One may ask before it is open.
     waiting: BTreeSet<DocumentPlace>,
     trial: Option<Trial>,
     /// Where the connectors of a folder read what counts of it. They lie in the folder of this engine.
@@ -399,7 +399,10 @@ impl Documents {
                 }
             }
             DocumentRequest::ReadyRegister { location } => drop(now.goes_on.insert(location.clone())),
-            DocumentRequest::ReadyUnregister { location } => now.stop_going_on(location),
+            DocumentRequest::ReadyUnregister { location } => {
+                now.stop_going_on(location);
+                now.needs_no_more_if_gone(location);
+            }
             _ => return None,
         }
         self.moved.notify_all();
@@ -498,6 +501,7 @@ impl Documents {
         let of = |name: &str| text(&self.kit.assets.join(name));
         let skills = self.kit.skills()?;
         let render_state = self.need_office(&caller.location);
+        self.needs_no_more_if_gone(&caller.location);
         Ok(DocumentEnvironment {
             python: text(&self.kit.python)?,
             node: self.kit.node.clone(),
@@ -553,11 +557,16 @@ impl Documents {
 }
 
 impl Now {
-    /// Whether the office program is still to be brought here, for a folder that asked for it and is not gone: one may
-    /// close while the request of its chat is answered.
+    /// Whether the office program is still to be brought here.
     fn needs_office(&self) -> bool {
-        let is_there = |location: &DocumentPlace| self.open.contains_key(location) || self.goes_on.contains(location);
-        !self.is_closed && self.waiting.iter().any(is_there)
+        !self.is_closed && !self.waiting.is_empty()
+    }
+
+    /// `location` needs the office program no more once it is gone: it is not open and goes on with no check.
+    fn needs_no_more_if_gone(&mut self, location: &DocumentPlace) {
+        if !self.open.contains_key(location) && !self.goes_on.contains(location) {
+            self.waiting.remove(location);
+        }
     }
 
     /// Nothing more is tried out or told in `location` under the name it had.

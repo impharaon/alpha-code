@@ -513,6 +513,35 @@ fn a_file_a_program_can_still_write_into_is_known_wherever_it_was_moved() {
     assert_eq!(is_open(), [false, false]);
 }
 
+/// A program that is started has a copy of all this process has open until it begins. One is held in that moment here:
+/// what was closed meanwhile is open to nobody, and a save would keep the version before beside the file for nothing.
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(unsafe_code)]
+fn a_program_that_has_not_begun_yet_writes_into_nothing_that_was_closed_here() {
+    use std::io::{Read, Write};
+    use std::os::unix::process::CommandExt;
+
+    let scratch = Scratch::new("not-begun");
+    let file = scratch.path().join("a.txt");
+    let writes = std::fs::File::create(&file).unwrap();
+    let (mut here, there) = std::os::unix::net::UnixStream::pair().unwrap();
+    let starts = std::thread::spawn(move || {
+        let mut program = std::process::Command::new("/usr/bin/true");
+        let waits = move || (&there).write_all(b"1").and_then(|()| (&there).read_exact(&mut [0]));
+        // SAFETY: before the program begins it only writes one byte and reads one.
+        unsafe { program.pre_exec(waits) };
+        program.status()
+    });
+    here.read_exact(&mut [0]).unwrap();
+    drop(writes);
+    let is_open = PlatformWorkspaceFs.is_open_to_write(&file);
+    // It goes on before anything is held against it, so that it is not left behind.
+    here.write_all(b"1").unwrap();
+    assert!(starts.join().unwrap().unwrap().success());
+    assert!(!is_open);
+}
+
 /// What is not committed is looked through first, whichever folder of the repository was chosen, and the last commit
 /// once nothing is open. A file git does not know stays here.
 #[test]

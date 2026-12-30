@@ -1424,6 +1424,15 @@ impl ExtensionsHost {
         let Some(read) = self.store.read_committed(TRUST_PROMPT_VERSION)? else { return Ok(()) };
         let committed = self.project_committed(read)?;
         let before = std::mem::replace(&mut self.committed, committed);
+        let packages = self.committed.snapshot.as_ref().map_or(&[][..], |list| &list.packages);
+        self.accounts.follow_names(|name, project| {
+            let here = packages.iter().filter(|package| package.project().as_ref() == project);
+            here.flat_map(|package| package.connectors_among(|_| true).into_iter().map(move |part| (package, part)))
+                .find(|(package, part)| {
+                    package.entry_of(part).is_some_and(|entry| entry.host_name.as_deref() == Some(name))
+                })
+                .map(|(package, part)| ConnectorOf::in_package(&package.key()?, &part))
+        });
         self.note_change(&before);
         self.note_turned();
         Ok(())

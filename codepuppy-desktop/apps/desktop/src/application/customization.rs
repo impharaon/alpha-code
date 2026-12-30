@@ -3083,10 +3083,14 @@ pub(super) mod tests {
             Ok(SignedIn { account, is_confirmed: !self.is_unconfirmed.load(Ordering::SeqCst) })
         }
 
-        fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, AuthorizationFailure> {
+        fn sign_out(
+            &self,
+            request: &AuthorizationRequest,
+            is_still: &dyn Fn() -> bool,
+        ) -> Result<bool, AuthorizationFailure> {
             let goes_out = self.goes_out.lock().unwrap().take();
             if let Some(goes_out) = goes_out {
-                return goes_out(request);
+                return goes_out(request, is_still);
             }
             std::thread::sleep(ENDS_WITHIN);
             self.hears("signed out");
@@ -3163,7 +3167,8 @@ pub(super) mod tests {
         names: OnceLock<EngineConnectorLauncher>,
     }
 
-    type WayOut = Box<dyn FnOnce(&AuthorizationRequest) -> Result<bool, AuthorizationFailure> + Send>;
+    type WayOut =
+        Box<dyn FnOnce(&AuthorizationRequest, &dyn Fn() -> bool) -> Result<bool, AuthorizationFailure> + Send>;
     type Meanwhile = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
     fn happens(meanwhile: &Meanwhile) {

@@ -98,8 +98,10 @@ impl ConnectorRegistrations {
                 }
             }
         };
-        let sent = if !spec.is_remote && engine.has_what_was_taken_back() {
-            // As a process it could still write there. The engine that follows is told of it.
+        let is_left = lock(known).is_left(&place.name);
+        let sent = if is_left || !spec.is_remote && engine.has_what_was_taken_back() {
+            // The user is being signed out of what had the name before, and would be of this one with it. Or this one could
+            // still write there, as a process: the engine that follows is told of it.
             SendOutcome::NotSent
         } else {
             engine.put()
@@ -217,6 +219,32 @@ mod tests {
             config: Sha256Digest::hash_bytes(config.as_bytes()),
             is_remote: false,
         }
+    }
+
+    /// An engine that is told to sign out ends whatever has the name when it gets there. Red before: who came next was told
+    /// of at once, and went with the one before.
+    #[test]
+    fn who_has_a_name_next_is_registered_once_the_one_before_is_signed_out() {
+        let known = Mutex::new(ConnectorRegistrations::default());
+        let turn = |says: Vec<Result<ListedConnector, Unsaid>>| {
+            let mut engine = Engine {
+                known: &known,
+                says: says.into(),
+                wanted: WantedConnector::As(spec("1")),
+                has_what_was_taken_back: false,
+                put: SendOutcome::Ok,
+                connect: SendOutcome::Ok,
+                done: Vec::new(),
+            };
+            let followed = ConnectorRegistrations::enable(&known, &place(), EnableReason::Automatic, &mut engine);
+            (engine.done, followed)
+        };
+        lock(&known).tells("notes");
+        lock(&known).leaves("notes");
+        assert_eq!(turn(vec![Ok(ListedConnector::Absent)]), (vec!["look"], Ok(FollowUp::AskAgain)));
+        assert!(!lock(&known).answered("notes"), "nobody else waits to hear of it");
+        let says = vec![Ok(ListedConnector::Absent), Ok(ListedConnector::Connected)];
+        assert_eq!(turn(says), (vec!["look", "put", "look"], Ok(FollowUp::Done)));
     }
 
     /// The whole of what an engine is asked of one connector, one time after another. It is told nothing twice of which it

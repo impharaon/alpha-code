@@ -7,7 +7,6 @@ use std::sync::mpsc::channel;
 
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_engine::EngineReadError;
-use codepuppy_extensions::change::ConnectorRegistrations;
 use codepuppy_extensions::giving_way::Renamed;
 use codepuppy_extensions::start::Obstacle;
 use codepuppy_platform::{BrowserError, BrowserOpener, HttpUrl};
@@ -334,9 +333,8 @@ fn a_sign_out_that_hangs_holds_up_nobody_but_the_one_who_is_to_have_the_name() {
 
     let (begins, begun) = channel();
     let (goes_on, hangs) = channel::<()>();
-    *desk.user.goes_out.lock().unwrap() = Some(Box::new(move |request| {
-        let is_still = |known: &ConnectorRegistrations| known.is_still(&request.name, &request.of);
-        let is_out = connectors.tell(&request.name, is_still, || {
+    *desk.user.goes_out.lock().unwrap() = Some(Box::new(move |request, is_still| {
+        let is_out = connectors.leave(request, is_still, || {
             begins.send(()).unwrap();
             hangs.recv_timeout(PATIENCE).ok();
             Ok::<_, EngineReadError>(true)
@@ -385,6 +383,72 @@ fn a_sign_out_that_hangs_holds_up_nobody_but_the_one_who_is_to_have_the_name() {
     assert_eq!(accounts(&desk), [ConnectionState::Disconnected]);
     assert!(!desk.launcher.is_configured_anew.load(Ordering::SeqCst), "the engine has what they wrote");
     assert!(may_start_with_it(&rt));
+}
+
+/// The user signs out of an extension, removes it before an engine heard of that, and installs another one again whose
+/// connector gets the name. They signed in to that long ago, and nobody asked them anew: it stays signed in, and they hear
+/// that what they signed out of is not there any more. Red before: the engine was told to sign out of the name.
+#[test]
+fn a_late_sign_out_leaves_the_one_that_has_the_name_by_then_signed_in() {
+    let desk = Desk::new("name-of-another");
+    let connectors = connectors_of(&desk);
+    let first = Offer::connector(false);
+    let mut other = first.clone();
+    (other.definition["id"], other.definition["name"]) = (json!("package:other"), json!("other"));
+    let [key, other_key] = [first.key(), other.key()];
+    desk.web.publish(1, &[first, other]);
+    let mut rt = desk.start();
+    let item = |key: &PackageKey| ItemRef { id: key.id.clone(), scope: InstallScope::Global };
+    let act = |rt: &Runtime<WindowShell>, action| host(rt).customization_action(rt.state.window(), action).unwrap();
+    let part = |rt: &Runtime<WindowShell>, key: &PackageKey| {
+        let host = host(rt);
+        let core = host.core.borrow();
+        core.extensions.view.package(&key.id, &key.scope).unwrap().connectors[0].entry_id.clone()
+    };
+    press(&mut rt, "app/customize-packages");
+    refresh(&mut rt);
+    for key in [&other_key, &key] {
+        act(&rt, CustomizationAction::Install(item(key)));
+        settle(&mut rt);
+        let account = AccountOf::Package { item: item(key), part: Some(part(&rt, key)) };
+        act(&rt, CustomizationAction::AuthorizeConnector(account));
+        settle(&mut rt);
+        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::Active)));
+        if *key == other_key {
+            act(&rt, CustomizationAction::Uninstall(item(key)));
+            settle(&mut rt);
+        }
+    }
+
+    let (begins, begun) = channel();
+    let (goes_on, waits) = channel::<()>();
+    let is_told = Arc::new(AtomicBool::new(false));
+    *desk.user.goes_out.lock().unwrap() = Some({
+        let is_told = Arc::clone(&is_told);
+        Box::new(move |request, is_still| {
+            begins.send(()).unwrap();
+            waits.recv_timeout(PATIENCE).ok();
+            let is_out = connectors.leave(request, is_still, || {
+                is_told.store(true, Ordering::SeqCst);
+                Ok::<_, EngineReadError>(true)
+            });
+            is_out.map_err(|_| AuthorizationFailure::Gone)
+        })
+    });
+    let account = AccountOf::Package { item: item(&key), part: Some(part(&rt, &key)) };
+    act(&rt, CustomizationAction::SignOutConnector(account));
+    until(&mut rt, "nobody signs the user out", |_| begun.try_recv().is_ok());
+    act(&rt, CustomizationAction::Uninstall(item(&key)));
+    until(&mut rt, "it is not removed", |rt| state(rt, &key).is_none());
+    act(&rt, CustomizationAction::Install(item(&other_key)));
+    until(&mut rt, "the other one does not come", |rt| state(rt, &other_key) == Some(PackageRuntimeState::Active));
+
+    goes_on.send(()).unwrap();
+    until(&mut rt, "nobody hears of it", |rt| error(rt).is_some());
+    settle(&mut rt);
+    assert_eq!(error(&rt), Some(CustomizationError::from(AuthorizationFailure::Gone).into()));
+    assert!(!is_told.load(Ordering::SeqCst), "the engine was told to sign out of its name");
+    assert_eq!(state(&rt, &other_key), Some(PackageRuntimeState::Active));
 }
 
 /// Whether an engine that starts now may read what the user wrote.

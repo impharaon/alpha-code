@@ -6,8 +6,10 @@
 //! what of it goes into the ledger. The account the user has stays until the sign-in to another one is complete.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
+use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::UtcTimestamp;
 
 use self::line::{Asked, CarriedOut, Place, SignInLine};
@@ -29,6 +31,8 @@ pub type Authorizer = Arc<dyn ConnectorAuthorizerPort>;
 pub struct ConnectorAccounts {
     sign_ins: SignIns,
     line: SignInLine,
+    /// The sign-outs that are not over yet.
+    outs: Vec<Out>,
     /// Those the user signed out of last, or changed the account of, without a word of the service that it took back what
     /// it gave before.
     unconfirmed: HashSet<ConnectorOf>,
@@ -47,6 +51,17 @@ pub struct PendingSignOut {
     by: Authorizer,
     place: Place,
     request: AuthorizationRequest,
+    /// Its name is another's by now.
+    is_anothers: Arc<AtomicBool>,
+}
+
+/// A sign-out as whoever gives names away knows of it, for as long as somebody is at it.
+#[derive(Debug)]
+struct Out {
+    name: String,
+    project: Option<CanonicalDirectory>,
+    of: ConnectorOf,
+    is_anothers: Weak<AtomicBool>,
 }
 
 /// What was carried out, on its way to the ledger.
@@ -94,7 +109,27 @@ impl ConnectorAccounts {
         if self.sign_ins.end_those_of(&request.of) {
             by.take_turn();
         }
-        PendingSignOut { by, place: self.stand(&request, true), request }
+        let is_anothers = Arc::new(AtomicBool::new(false));
+        self.outs.push(Out {
+            name: request.name.clone(),
+            project: request.project.clone(),
+            of: request.of.clone(),
+            is_anothers: Arc::downgrade(&is_anothers),
+        });
+        PendingSignOut { by, place: self.stand(&request, true), request, is_anothers }
+    }
+
+    /// The connectors of packages have changed, and `called` says which one goes by a name in a project now, if any does. An
+    /// engine is asked for a sign-out by the name of the connector alone, and ends what it keeps under that. So nothing
+    /// comes of one whose name another has got since, or the same one at another service, however long ago the user signed
+    /// in to that. A name nobody has any more is still that of the one that had it.
+    pub fn follow_names(&mut self, called: impl Fn(&str, Option<&CanonicalDirectory>) -> Option<Option<ConnectorOf>>) {
+        self.outs.retain(|out| {
+            let Some(is_anothers) = out.is_anothers.upgrade() else { return false };
+            let now = called(&out.name, out.project.as_ref());
+            is_anothers.fetch_or(now.is_some_and(|now| now.as_ref() != Some(&out.of)), Ordering::SeqCst);
+            true
+        });
     }
 
     fn stand(&self, request: &AuthorizationRequest, is_out: bool) -> Place {
@@ -202,9 +237,9 @@ impl PendingSignIn {
 impl PendingSignOut {
     /// Signs out once whatever was asked of the connector before is over.
     pub fn run(self) -> Result<AccountDone, AuthorizationFailure> {
-        let Self { by, place, request } = self;
+        let Self { by, place, request, is_anothers } = self;
         place.wait();
-        let is_confirmed = by.sign_out(&request)?;
+        let is_confirmed = by.sign_out(&request, &|| !is_anothers.load(Ordering::SeqCst))?;
         Ok(AccountDone { carried_out: place.carried_out(), of: request.of, signed_in: None, is_confirmed })
     }
 }
@@ -287,7 +322,14 @@ mod tests {
             Ok(SignedIn { account, is_confirmed: !self.is_unconfirmed.load(Ordering::SeqCst) })
         }
 
-        fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, AuthorizationFailure> {
+        fn sign_out(
+            &self,
+            _: &AuthorizationRequest,
+            is_still: &dyn Fn() -> bool,
+        ) -> Result<bool, AuthorizationFailure> {
+            if !is_still() {
+                return Err(AuthorizationFailure::Gone);
+            }
             Ok(self.outs.lock().unwrap().pop().unwrap_or(Ok(true))?)
         }
     }
@@ -374,6 +416,35 @@ mod tests {
 
         fn is_in(&self, connector: &ConnectorDefinition) -> bool {
             is_signed_in(connector, &self.connected().of(&package()), NOON)
+        }
+    }
+
+    /// What a sign-out takes back goes by the name of its connector alone. Another may have got that name before it has its
+    /// turn, and the user may have signed in to that one long ago, which asks nobody for a turn: it is left as it is. Red
+    /// before: whoever had the name was signed out.
+    #[test]
+    fn a_sign_out_ends_with_the_name_of_its_connector_and_not_with_its_package() {
+        let (notes, moved) = (connector("notes", "notes"), connector("notes", "elsewhere"));
+        let other = {
+            let package = PackageKey { id: PackageId::new("acme:other").unwrap(), scope: InstallScope::Global };
+            ConnectorOf::in_package(&package, &notes)
+        };
+        for (now, is_out) in [
+            (None, true),
+            (Some(Some(at(&notes))), true),
+            (Some(other), false),
+            (Some(Some(at(&moved))), false),
+            // One that runs on this computer, which nobody signs in to.
+            (Some(None), false),
+        ] {
+            let mut desk = Desk::new();
+            let out = desk.signs_out(&notes);
+            desk.accounts
+                .follow_names(|name, project| if (name, project) == ("notes", None) { now.clone() } else { None });
+            // It may be gone again: what the engine keeps under the name is not what the user wanted out of.
+            desk.accounts.follow_names(|_, _| None);
+            let expected = if is_out { None } else { Some(AuthorizationFailure::Gone) };
+            assert_eq!(out.run().err(), expected, "{now:?}");
         }
     }
 

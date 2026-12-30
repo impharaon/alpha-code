@@ -428,18 +428,36 @@ impl EngineConnectors {
     pub(crate) fn tell<T, E: From<EngineReadError>>(
         &self,
         name: &str,
-        is_still: impl FnOnce(&ConnectorRegistrations) -> bool,
+        is_still: impl FnOnce(&mut ConnectorRegistrations) -> bool,
         tell: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
         let _telling = {
             let mut known = self.registrations();
-            if !is_still(&known) {
+            if !is_still(&mut known) {
                 return Err(EngineReadError::Refused.into());
             }
             known.tells(name);
             Telling { connectors: self, name }
         };
         tell()
+    }
+
+    /// Has an engine sign the user out of the connector of `request` as `sign_out` asks for it, where that `is_still` what
+    /// goes by its name. No other is registered under that until it has answered.
+    pub(crate) fn leave<T, E: From<EngineReadError>>(
+        &self,
+        request: &AuthorizationRequest,
+        is_still: &dyn Fn() -> bool,
+        sign_out: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let leaves = |known: &mut ConnectorRegistrations| {
+            let leaves = is_still() && known.is_still(&request.name, &request.of);
+            if leaves {
+                known.leaves(&request.name);
+            }
+            leaves
+        };
+        self.tell(&request.name, leaves, sign_out)
     }
 
     /// The same of the connector of a package that goes by `name` for as long as the user has none of that name.
@@ -824,11 +842,13 @@ impl EngineConnectors {
     /// does not list it yet; it takes it as it runs, under the same name and address, so what is
     /// signed in to now is what it finds when it starts anew (`package-mcp-oauth.ts` does the same).
     /// One that is off points nowhere, so it is switched on for the time
-    /// of the sign-in; that it has to be ended again is said by its place.
+    /// of the sign-in; that it has to be ended again is said by its place. The engine is told of it only while it
+    /// `is_still` what goes by its name.
     fn to_sign_in(
         &self,
         engine: &EngineConnectionHandle,
         request: &AuthorizationRequest,
+        is_still: &dyn Fn() -> bool,
     ) -> Result<(EngineConnector, Option<ConnectorPlace>), EngineReadError> {
         let AuthorizationRequest { of, name, project, .. } = request;
         let ConnectorOf::Package { login, .. } = of else { return Ok((self.of_the_users(engine, name)?, None)) };
@@ -838,12 +858,16 @@ impl EngineConnectors {
         }
         let url = login.server_url.as_str();
         let find = || engine.connector(name, project.as_ref());
+        let add = |folder| {
+            let is_ours = |known: &mut ConnectorRegistrations| is_still() && !known.gives_way(name);
+            self.tell(name, is_ours, || engine.add_remote_connector(name, url, folder))
+        };
         let spec =
             ConnectorSpec { project: project.clone(), setup: None, config: remote_config_digest(url), is_remote: true };
         for folder in self.folders(engine).unwrap_or_default() {
             let place = place_of(engine, name, &folder);
             if self.registrations().is_off_for(&place, project.as_ref()) {
-                self.tell_of_ours(name, || engine.add_remote_connector(name, url, Some(&folder)))?;
+                add(Some(&folder))?;
                 self.registrations().record_confirmed(place.clone(), spec);
                 let found = engine.connector(name, Some(&folder))?;
                 return Ok((found.ok_or(EngineReadError::Refused)?, Some(place)));
@@ -857,7 +881,7 @@ impl EngineConnectors {
         if let Some(found) = found.filter(EngineConnector::signs_in) {
             return Ok((found, None));
         }
-        self.tell_of_ours(name, || engine.add_remote_connector(name, url, project.as_ref()))?;
+        add(project.as_ref())?;
         if let Some(place) = place {
             self.registrations().record_confirmed(place, spec);
         }
@@ -1022,15 +1046,20 @@ impl SignInSteps for BegunSignIn<'_> {
 }
 
 impl ConnectorAuthorizerPort for EngineConnectors {
-    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, AuthorizationFailure> {
+    fn sign_out(
+        &self,
+        request: &AuthorizationRequest,
+        is_still: &dyn Fn() -> bool,
+    ) -> Result<bool, AuthorizationFailure> {
         let is_out = self.on_engine(|engine| {
-            let (connector, was_off_at) = self.to_sign_in(engine, request)?;
-            let is_still = |known: &ConnectorRegistrations| known.is_still(&request.name, &request.of);
-            let is_out = self.tell(&request.name, is_still, || engine.sign_out(&connector));
+            let (connector, was_off_at) = self.to_sign_in(engine, request, is_still)?;
+            let is_out = self.leave(request, is_still, || engine.sign_out(&connector));
             self.off_again(engine, request, was_off_at.as_ref());
             is_out
         });
-        is_out.ok_or(SignInFault::OutOfReach)?.map_err(|error| self.unanswered(request, &error))
+        is_out
+            .ok_or(SignInFault::OutOfReach)?
+            .map_err(|error| if is_still() { self.unanswered(request, &error) } else { AuthorizationFailure::Gone })
     }
 
     fn take_turn(&self) -> u64 {
@@ -1045,10 +1074,11 @@ impl ConnectorAuthorizerPort for EngineConnectors {
     ) -> Result<SignedIn, AuthorizationFailure> {
         self.sign_ins.still(turn)?;
         let ended = self.on_engine(|engine| {
+            let is_its_turn = || self.sign_ins.still(turn).is_ok();
             let (connector, was_off_at) =
-                self.to_sign_in(engine, request).map_err(|error| self.unanswered(request, &error))?;
+                self.to_sign_in(engine, request, &is_its_turn).map_err(|error| self.unanswered(request, &error))?;
             let start = || engine.start_sign_in(&connector, course.now().is_anew());
-            let is_still = |known: &ConnectorRegistrations| known.is_still(&request.name, &request.of);
+            let is_still = |known: &mut ConnectorRegistrations| known.is_still(&request.name, &request.of);
             let sign_in = self.tell(&request.name, is_still, start);
             let sign_in = sign_in.map_err(|refused| match refused {
                 SignInRefusal::Read(error) => self.unanswered(request, &error),

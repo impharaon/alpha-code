@@ -492,6 +492,8 @@ pub struct ConnectorRegistrations {
     told: BTreeMap<String, usize>,
     /// Those among them that somebody else gets as soon as it has answered. Nobody begins to tell it more under these.
     due: BTreeSet<String>,
+    /// Those among them it is being told to sign out of. It is told of no connector under these before it has answered.
+    left: BTreeSet<String>,
 }
 
 impl ConnectorRegistrations {
@@ -799,8 +801,20 @@ impl ConnectorRegistrations {
         let is_over = *times == 0;
         if is_over {
             self.told.remove(name);
+            self.left.remove(name);
         }
         is_over && self.due.contains(name)
+    }
+
+    /// An engine is told to sign out of what goes by `name`, and ends what it keeps under that when it gets there: whoever
+    /// is to have the name next is registered only once that [is over](Self::answered).
+    pub fn leaves(&mut self, name: &str) {
+        self.left.insert(name.to_owned());
+    }
+
+    /// Whether an engine is being told to sign out of what goes by `name`.
+    pub fn is_left(&self, name: &str) -> bool {
+        self.left.contains(name)
     }
 
     /// Whether what was registered under `name` ends without a word to what an engine lists there: that is the user's, or
@@ -811,7 +825,8 @@ impl ConnectorRegistrations {
 
     /// Whether what goes by `name` still is the connector `of` that somebody meant by it. An engine is told of one by its
     /// name alone, and does that to whatever goes by it. A package's has the name until the user gives it to one of theirs,
-    /// and one of theirs is that one for as long as it is written as it was.
+    /// and one of theirs is that one for as long as it is written as it was. Which package's it is only the ledger knows
+    /// ([`ConnectorAccounts::follow_names`](crate::connector_accounts::ConnectorAccounts::follow_names)).
     pub fn is_still(&self, name: &str, of: &ConnectorOf) -> bool {
         match of {
             ConnectorOf::Package { .. } => !self.gives_way(name),

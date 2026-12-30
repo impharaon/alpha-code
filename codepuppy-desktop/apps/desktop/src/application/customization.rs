@@ -4772,6 +4772,24 @@ pub(super) mod tests {
         assert_eq!((dialog(&rt), error(&rt), desk.connections().len()), (None, None, 1));
     }
 
+    /// The user removes an extension they are signed in to and installs it again. It asks for a sign-in as any new one does,
+    /// and not only once an engine finds that nobody is signed in.
+    #[test]
+    fn an_extension_that_is_installed_again_asks_for_a_new_sign_in() {
+        let desk = Desk::new("signed-in-and-installed-again");
+        desk.web.publish(1, &[Offer::connector(false)]);
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        press(&mut rt, "customization/detail:authorize");
+        let stands = |rt: &Runtime<WindowShell>| (error(rt), accounts(&desk), status(rt));
+        assert_eq!(stands(&rt), (None, vec![ConnectionState::Ready], says(Message::CustomizationStatusEnabled)));
+        choose(&mut rt, Message::CustomizationRemove);
+        press(&mut rt, "app/customize-packages");
+        install_first(&mut rt);
+        open_installed(&mut rt);
+        assert_eq!(stands(&rt), (None, vec![ConnectionState::Disconnected], says(Message::CustomizationWordSignIn)));
+    }
+
     /// The user takes another account for a connector they are signed in to, or leaves it. What they have is left only once
     /// the next one is complete, and with it whatever the connector was seen to do.
     #[test]

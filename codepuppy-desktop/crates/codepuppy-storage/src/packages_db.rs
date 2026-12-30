@@ -550,16 +550,17 @@ fn names_of(transaction: &Transaction<'_>, pkg: i64) -> Result<Vec<PartName>, Pa
     Ok(names.collect::<Result<_, _>>()?)
 }
 
-/// Every change after which a part of `package` may go by another name ends with this: it `were` called so before.
-fn void_what_was_renamed(
+/// Every change after which a part of `package` may go by another name, or be gone, ends with this: it `were` called so
+/// before. Without a row the package was removed.
+fn void_former_names(
     transaction: &Transaction<'_>,
-    (package, pkg): (&PackageKey, i64),
+    (package, pkg): (&PackageKey, Option<i64>),
     were: &[PartName],
     at: UtcTimestamp,
 ) -> Result<(), PackagesDbError> {
-    let now = names_of(transaction, pkg)?;
+    let now = pkg.map(|pkg| names_of(transaction, pkg)).transpose()?.unwrap_or_default();
     let void = void(package, (were, &now), &connected(transaction)?, at);
-    void.iter().try_for_each(|record| put_connection(transaction, Some(pkg), record))
+    void.iter().try_for_each(|record| put_connection(transaction, pkg, record))
 }
 
 fn tombstoned(connection: &Connection, id: &PackageId) -> Result<bool, PackagesDbError> {
@@ -1021,7 +1022,7 @@ impl PackagesDb {
             let pkg = write_package(transaction, install, &now)?;
             write_components(transaction, pkg, install, &now)?;
             check_component_conflicts(transaction)?;
-            void_what_was_renamed(transaction, (&package_key, pkg), &were, at)?;
+            void_former_names(transaction, (&package_key, Some(pkg)), &were, at)?;
             sweep_package_files(transaction)?;
             if let Some(declared) = &declared_secrets {
                 // What the user typed was for who got it then. What comes with this change is for who gets it now.
@@ -1495,18 +1496,21 @@ impl PackagesDb {
                     }
                 }
                 transaction.execute("UPDATE packages SET updated_at = ?2 WHERE pkg = ?1", params![pkg, iso_utc(at)])?;
-                void_what_was_renamed(transaction, (package, pkg), &were, at)?;
+                void_former_names(transaction, (package, Some(pkg)), &were, at)?;
             }
             Ok(())
         })
     }
 
-    /// Removes a package with its components, grants, options, secret references and attempts. A
-    /// preinstalled package leaves a tombstone so a later seed or upgrade does not install it again.
+    /// Removes a package with its components, grants, options, secret references and attempts, and ends the sign-ins
+    /// with its connectors. A preinstalled package leaves a tombstone so a later seed or upgrade does not install it
+    /// again.
     pub fn uninstall_package_tx(&self, package: &PackageKey, at: UtcTimestamp) -> Result<CommittedTx, PackagesDbError> {
         self.commit_with_projection(TxOp::Uninstall, AfterCommit::PACKAGE_CHANGE, at, |transaction| {
             let (pkg, preinstalled) = package_row(transaction, package)?.ok_or(PackagesDbError::NotInstalled)?;
+            let were = names_of(transaction, pkg)?;
             transaction.execute("DELETE FROM packages WHERE pkg = ?1", params![pkg])?;
+            void_former_names(transaction, (package, None), &were, at)?;
             if preinstalled {
                 transaction.execute(
                     "INSERT INTO preinstalled_tombstones (package_id, uninstalled_at) VALUES (?1, ?2)

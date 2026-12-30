@@ -572,6 +572,24 @@ fn a_part_an_update_gives_another_name_is_signed_out_of_in_the_same_change() {
     assert_eq!(is_in(&db), [false, true], "what else uses the account keeps it");
 }
 
+/// The user removes a package they are signed in to and installs it again: they are asked to sign in once more, whatever
+/// the engine kept. Another package they are signed in to at the same service stays as it is.
+#[test]
+fn a_package_that_is_removed_is_signed_out_of_in_the_same_change() {
+    let (_root, _layout, _hardening, db) = open("db-removal-signs-out");
+    let ids = ["pkg.alpha", "pkg.beta"];
+    for id in ids {
+        installed(&db, id, &LedgerScope::Global);
+        signs_in(&db, id, &[&format!("{id}-mcp-entry")]);
+    }
+    let are_in = || ids.map(|id| are_in(&db, id, [&format!("{id}-mcp-entry")]));
+    assert_eq!(are_in(), [[true], [true]]);
+    let removed = db.uninstall_package_tx(&key("pkg.alpha", &LedgerScope::Global), AT).unwrap();
+    db.finish(removed, AT).unwrap();
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    assert_eq!(are_in(), [[false], [true]]);
+}
+
 /// Whoever changes an account is told what the ledger has right then, and not what they read of it before.
 #[test]
 fn an_account_is_changed_from_what_the_ledger_has_in_that_very_change() {
@@ -1285,10 +1303,11 @@ fn trust_consents_connections_and_attempts_round_trip() {
         connection.execute("INSERT INTO connections (connection_id, record_json) VALUES (?1, ?2)", row).unwrap();
     });
     assert_eq!(db.connections().unwrap(), vec![signed_in.clone(), unread.clone()]);
-    // A connection outlives the package bound to it.
+    // A connection outlives the package bound to it, with nobody signed in by it.
     db.finish(db.uninstall_package_tx(&key("pkg.alpha", &LedgerScope::Global), AT).unwrap(), AT).unwrap();
-    let unbound = ConnectionRecord { package: None, ..signed_in.clone() };
-    assert_eq!(db.connections().unwrap(), vec![unbound, unread]);
+    let left = db.connections().unwrap();
+    assert_eq!((&left[0].connection_id, &left[0].package, &left[1]), (&signed_in.connection_id, &None, &unread));
+    assert_eq!((left.len(), are_in(&db, "pkg.alpha", ["pkg.alpha-mcp-entry"])), (2, [false]));
 
     installed(&db, "pkg.host", &LedgerScope::Global);
     db.record_host_code_attempt_tx(&load_of("pkg.host", "attempt-1", HostCodePhase::Importing)).unwrap();

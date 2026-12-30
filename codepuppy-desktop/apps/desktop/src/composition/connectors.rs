@@ -944,6 +944,19 @@ impl EngineConnectors {
         Ok((find()?.ok_or(EngineReadError::Refused)?, None))
     }
 
+    /// A sign-in switches nothing on for good, nor does a sign-out: its package does that once it may run. What
+    /// [was off](Self::to_sign_in) at `place` is so again, unless a package has a connector of that name run there by now.
+    fn off_again(
+        &self,
+        engine: &EngineConnectionHandle,
+        request: &AuthorizationRequest,
+        place: Option<&ConnectorPlace>,
+    ) {
+        if let Some(place) = place.filter(|place| self.registrations().is_on_for_a_sign_in(place)) {
+            self.end(engine, &request.name, request.project.as_ref(), &place.folder).ok();
+        }
+    }
+
     /// Why nothing came of `request`, which ended with this `error`: what it was asked of may have lost its name to somebody
     /// else meanwhile.
     fn unanswered(&self, request: &AuthorizationRequest, error: &EngineReadError) -> AuthorizationFailure {
@@ -1065,9 +1078,7 @@ impl ConnectorAuthorizerPort for EngineConnectors {
             let (connector, was_off_at) = self.to_sign_in(engine, request)?;
             let is_still = |known: &ConnectorRegistrations| known.is_still(&request.name, &request.of);
             let is_out = self.tell(&request.name, is_still, || engine.sign_out(&connector));
-            if let Some(place) = was_off_at {
-                self.end(engine, &request.name, request.project.as_ref(), &place.folder).ok();
-            }
+            self.off_again(engine, request, was_off_at.as_ref());
             is_out
         });
         is_out.ok_or(SignInFault::OutOfReach)?.map_err(|error| self.unanswered(request, &error))
@@ -1105,10 +1116,7 @@ impl ConnectorAuthorizerPort for EngineConnectors {
                 self.takes_effect(engine, &connector, turn, course)?;
                 Ok(is_confirmed)
             });
-            if let Some(place) = was_off_at {
-                // A sign-in switches nothing on for good: its package does that once it may run.
-                self.end(engine, &request.name, request.project.as_ref(), &place.folder).ok();
-            }
+            self.off_again(engine, request, was_off_at.as_ref());
             ended
         });
         let is_confirmed = ended.unwrap_or_else(|| Err(SignInFault::OutOfReach.into()))?;

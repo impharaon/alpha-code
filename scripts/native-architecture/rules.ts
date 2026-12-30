@@ -1239,6 +1239,9 @@ function checkRustSource(file: string, raw: string, pkg: string, layer: Layer, p
 
   checkAttributeAndMacroTrees(allTokens, pkg, layer, file)
   checkDirectIoAndPlatformPaths(allPaths, pkg, layer, file)
+  // Also where it is compiled for another system only, which no build here sees.
+  assert(!prod.some(t => t.kind === "ident" && t.value === "RandomState"),
+    "G3 E3 " + file + ": what nobody may guess comes from the system, not from the keys of a hash map (RandomState)")
 
   if (layer !== "adapter") {
     assert(!allTokens.some(t => t.kind === "ident" && t.value === "unsafe"),

@@ -143,8 +143,7 @@ pub trait SecretSource: Send + Sync {
     fn fill(&self, out: &mut [u8]) -> io::Result<()>;
 }
 
-/// The operating system's random source: `/dev/urandom` on Unix; elsewhere SipHash keyed by
-/// the standard library's per-process OS-random hash keys over a counter.
+/// The operating system's random source: `/dev/urandom` on Unix, elsewhere what the system hands out itself.
 #[derive(Debug, Default)]
 pub struct OsSecretSource;
 
@@ -157,23 +156,7 @@ impl SecretSource for OsSecretSource {
         }
         #[cfg(not(unix))]
         {
-            use std::hash::{BuildHasher, Hasher};
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            for chunk in out.chunks_mut(8) {
-                let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-                hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-                hasher.write_u128(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |elapsed| elapsed.as_nanos()),
-                );
-                let word = hasher.finish().to_le_bytes();
-                for (slot, byte) in chunk.iter_mut().zip(word) {
-                    *slot = byte;
-                }
-            }
-            Ok(())
+            getrandom::fill(out).map_err(io::Error::from)
         }
     }
 }

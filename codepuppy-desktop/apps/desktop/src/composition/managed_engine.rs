@@ -2361,6 +2361,13 @@ impl ManagedEngineActivator {
     }
 
     fn start_configured_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        // It starts beside what is still there of those before it, which is told so once more.
+        self.desk.ending.tell_aside();
+        if self.desk.ownership.end_left_behind(self.config.limits.drain) != EndState::Ended {
+            return Err(StartFailure::clean(StartError::PredecessorRunning.code()));
+        }
+        // Before anything is written: nothing is for one that cannot start.
+        self.installed()?;
         let read = self.reads_at_start(start.generation, || self.desk.settle_names());
         read.and_then(|read| self.start_with_packages(start, &read)).inspect_err(|_| {
             // One that does not start has nothing to take up.
@@ -2371,11 +2378,6 @@ impl ManagedEngineActivator {
 
     /// Starts an engine that has `read` the packages.
     fn start_with_packages(&self, start: &EngineStart, read: &ReadAtStart) -> Result<EngineRuntimePorts, StartFailure> {
-        // It starts beside what is still there of those before it, which is told so once more.
-        self.desk.ending.tell_aside();
-        if self.desk.ownership.end_left_behind(self.config.limits.drain) != EndState::Ended {
-            return Err(StartFailure::clean(StartError::PredecessorRunning.code()));
-        }
         let Plan { mut spec, known, fence } = self.plan(start)?;
         known.launches.ways_to(|| self.connector_addresses(), |_, ways| spec.connector_ways = ways);
         self.write_instructions(SessionCapabilities {

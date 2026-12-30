@@ -606,6 +606,60 @@ fn git_is_heard_to_its_end_though_its_pipes_stay_open() {
     assert_eq!(within(move || listed(&git)), Some(changed));
 }
 
+/// The file is larger than any pipe, and its filter reads nothing of it. Git ends with whoever feeds it still at it.
+fn unread_by_its_filter(tag: &str) -> (Scratch, WorkspaceGit, Option<RevisionToken>) {
+    let (scratch, git) = repository(tag, &[("a.txt", "a\n"), (".gitattributes", "a.txt filter=own\n")]);
+    put(&scratch, "a.txt", &"b".repeat(2_000_000));
+    let seen = git.changes().unwrap().remove(0).seen;
+    for (name, value) in [("filter.own.clean", "echo kept"), ("filter.own.required", "true")] {
+        assert!(git.run(&["config", name, value], GIT_READ_TIMEOUT).unwrap().0.success());
+    }
+    (scratch, git, seen)
+}
+
+/// Whether it fails or not, what it left behind holds the pipe the file is fed through and reads nothing.
+#[cfg(unix)]
+#[test]
+fn git_that_has_ended_is_not_waited_for_though_nobody_reads_the_file_it_was_fed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::process::{Left, within};
+    for (tag, then, says, staged) in
+        [("unread-fails", "exit 1", Err(GitError::Refused), "a\n"), ("unread-ends", ":", Ok(()), "kept\n")]
+    {
+        let (_scratch, mut git, seen) = unread_by_its_filter(tag);
+        let left = Left::new(tag);
+        let real = git.git.clone();
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *' hash-object '*) exec 3<&0; {}; {then} ;; esac\nexec '{}' \"$@\"\n",
+            left.silent(":"),
+            real.display()
+        );
+        let stands_in = left.folder().join("git");
+        std::fs::write(&stands_in, script).unwrap();
+        std::fs::set_permissions(&stands_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git.git = stands_in;
+        let ended = within(move || (git.stage("a.txt", seen.as_ref()), git));
+        let (said, mut git) = ended.expect("it waits for whoever feeds git");
+        assert_eq!(said, says, "{tag}");
+        git.git = real;
+        assert_eq!(git.run(&["show", ":a.txt"], GIT_READ_TIMEOUT).unwrap().1, staged.as_bytes(), "{tag}");
+    }
+}
+
+/// A filter takes of a file what it needs. All of the file is compared with what the user saw nevertheless.
+#[test]
+fn a_large_file_whose_filter_does_not_read_it_is_staged_only_as_it_was_seen() {
+    let (scratch, git, seen) = unread_by_its_filter("unread");
+    let staged = || git.run(&["show", ":a.txt"], GIT_READ_TIMEOUT).unwrap().1;
+    put(&scratch, "a.txt", &"c".repeat(2_000_000));
+    assert_eq!(git.stage("a.txt", seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(staged(), b"a\n");
+    put(&scratch, "a.txt", &"b".repeat(2_000_000));
+    git.stage("a.txt", seen.as_ref()).unwrap();
+    assert_eq!(staged(), b"kept\n");
+}
+
 /// The contracts carry no path that is not UTF-8. That one is left out, and those after it are listed as they are.
 #[test]
 fn a_path_that_is_no_text_leaves_the_other_changes_as_they_are() {

@@ -34,12 +34,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::ServerOwner;
 use serde::{Deserialize, Serialize};
+
+use crate::hardening::is_executable;
 
 mod end_state;
 mod left_behind;
@@ -52,10 +54,14 @@ mod windows_job;
 pub use end_state::{EndState, Ends, LetGo};
 pub(crate) use left_behind::{StartedProcess, end_left_behind, started_with};
 #[cfg(all(test, unix))]
-pub(crate) use said::tests::{Left, within};
+pub(crate) use said::tests::Left;
+#[cfg(test)]
+pub(crate) use said::tests::within;
 pub(crate) use said::{End, Said};
 /// What the process of the desktop itself ends with, for whoever started it.
 pub use std::process::ExitCode;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use tests::Hanging;
 #[cfg(unix)]
 pub(crate) use unix_sys::listener_of;
 #[cfg(all(test, target_os = "macos"))]
@@ -775,19 +781,99 @@ impl ProcessTree for SpawnedWindowsTree {
     }
 }
 
-/// Held while a program is started.
-static STARTS: Mutex<()> = Mutex::new(());
+/// How long whoever starts a program waits for the start of another one. That takes a few milliseconds, or it hangs: a
+/// drive does not answer, or the system checks a new program first. By then that one has long made its pipes.
+const MOMENT: Duration = Duration::from_millis(250);
 
-/// Starts `command`, and no other one meanwhile: every program this application starts on a Mac comes from here. That
-/// system makes a pipe first and has it marked as this application's only then. A program that is started in between
-/// takes it along, and whoever reads from that pipe or is fed through it never sees it close while that program runs.
-pub(crate) fn start(command: &mut Command) -> io::Result<Child> {
-    // A drive that does not answer holds up only whoever wants something there.
-    for place in [command.get_current_dir(), Some(Path::new(command.get_program()))].into_iter().flatten() {
-        place.metadata().ok();
+/// Whose turn it is to start a program.
+static STARTS: Turn = Turn::new();
+
+struct Turn {
+    taken: Mutex<Taken>,
+    is_free: Condvar,
+}
+
+struct Taken {
+    /// How often it was taken. Whoever comes back late sees by this that it is another one's turn.
+    times: u64,
+    /// `None` while it is nobody's.
+    since: Option<Instant>,
+}
+
+impl Turn {
+    const fn new() -> Self {
+        Self { taken: Mutex::new(Taken { times: 0, since: None }), is_free: Condvar::new() }
     }
-    let _alone = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
-    command.spawn()
+
+    fn taken(&self) -> MutexGuard<'_, Taken> {
+        self.taken.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes it once it is nobody's. Not even one that hangs is waited for longer than a [`MOMENT`], and that counts from
+    /// when it took the turn: it costs all that come after it that one moment together.
+    fn take(&self) -> u64 {
+        let came = Instant::now();
+        let mut taken = self.taken();
+        while let Some(since) = taken.since {
+            let left = MOMENT.saturating_sub(since.min(came).elapsed());
+            if left.is_zero() {
+                break;
+            }
+            taken = self.is_free.wait_timeout(taken, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        taken.times += 1;
+        taken.since = Some(Instant::now());
+        taken.times
+    }
+
+    /// Gives back the turn that [`Self::take`] called `which`, unless somebody else has it by now.
+    fn give_back(&self, which: u64) {
+        let mut taken = self.taken();
+        if taken.times == which {
+            taken.since = None;
+            self.is_free.notify_one();
+        }
+    }
+}
+
+/// Starts `command` in its turn: every program this application starts on a Mac comes from here. That system makes a pipe
+/// first and has it marked as this application's only then. A program that is started in between takes it along, and
+/// whoever is fed through that pipe never sees it close while that program runs.
+pub(crate) fn start(command: &mut Command) -> io::Result<Child> {
+    start_in(&STARTS, command, &can_be_run)
+}
+
+fn start_in(turn: &Turn, command: &mut Command, is_there: &dyn Fn(&Path) -> bool) -> io::Result<Child> {
+    // Before it is its turn: a drive that does not answer holds up only whoever wants something there.
+    look_for(command, is_there);
+    let which = turn.take();
+    let started = command.spawn();
+    turn.give_back(which);
+    started
+}
+
+/// Looks where the system will look to start `command`: at its folder, and at its program. One without a folder is looked
+/// for in each of the `PATH`, up to where it is.
+fn look_for(command: &Command, is_there: &dyn Fn(&Path) -> bool) {
+    if let Some(folder) = command.get_current_dir() {
+        is_there(folder);
+    }
+    let program = Path::new(command.get_program());
+    if program.file_name() != Some(program.as_os_str()) {
+        is_there(program);
+        return;
+    }
+    let own = command.get_envs().find(|(name, _)| *name == "PATH").map(|(_, value)| value.map(ToOwned::to_owned));
+    let path = own.unwrap_or_else(|| std::env::var_os("PATH")).unwrap_or_default();
+    for folder in std::env::split_paths(&path) {
+        if is_there(&folder.join(program)) {
+            return;
+        }
+    }
+}
+
+fn can_be_run(file: &Path) -> bool {
+    file.metadata().is_ok_and(|found| found.is_file() && is_executable(&found))
 }
 
 /// A child process this application started and owns.

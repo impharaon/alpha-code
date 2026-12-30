@@ -23,7 +23,6 @@ export const ANSWERS: readonly LayerAnswer[] = [
   { file: "application/customization.rs", fn: "drop_unseen_consents", found: "drops what submit says", reason: "The questions of closed windows stay in the view: the next look offers them again." },
   { file: "application/customization.rs", fn: "extensions_cleared", found: "drops what submit says", reason: "What comes with the application is installed by the next start as well." },
   { file: "application/customization.rs", fn: "follow_plugin_code", found: "drops what queue says", reason: "The next look finds both again: an engine that is to go for as long as it runs, and what is not on record yet (look_at_code)." },
-  { file: "application/customization.rs", fn: "go_by_engine", found: "drops what submit says", reason: "own_updates_go_on stays true: the next turn or the next catalog goes on with them." },
   { file: "application/customization.rs", fn: "reread_unread", found: "drops what reread_extensions says", reason: "The page says that it could not be read, and it is read again whenever the user comes there." },
   { file: "application/data_clear/host.rs", fn: "ask_to_clear", found: "drops what submit says", reason: "How much would go is only said beside the question, which can be answered without it." },
   { file: "application/input.rs", fn: "handle_key", found: "drops what models_action says", reason: "A refused edit leaves the draft as it was, and that is what the window shows." },

@@ -109,6 +109,8 @@ pub(super) struct ExtensionsScope {
     /// The connectors that are on in the configuration as it was read last, while no lane took them for the extensions
     /// host.
     configuration_due: Option<BTreeMap<String, Sha256Digest>>,
+    /// The newer versions of what this app came with waited for the engines and may come now, while no lane took them.
+    updates_due: bool,
     /// How often a window pressed for something that is answered later.
     presses: u64,
     /// Where Claude Code and Codex setups and environment variables are read from.
@@ -457,6 +459,7 @@ impl ExtensionsScope {
             shown: BTreeSet::new(),
             leaves_open: false,
             power: None,
+            updates_due: false,
             fetching: 0,
             joined: Joined::default(),
             account_due: None,
@@ -1507,9 +1510,10 @@ impl HostCore {
         let look = host.is_past(&self.extensions.view).then(|| host.look());
         let goes_on = host.own_updates_go_on();
         drop(host);
-        if goes_on {
-            // A lane that is full leaves that to the next catalog.
-            self.submit(self.extensions.update_own_job()).ok();
+        self.extensions.updates_due |= goes_on;
+        if self.extensions.updates_due {
+            // The host says so once: what the lane does not take is due at the next look.
+            self.extensions.updates_due = self.submit(self.extensions.update_own_job()).is_err();
         }
         let Some(look) = look else { return false };
         let before = self.extensions.view.engine;
@@ -7192,6 +7196,36 @@ pub(super) mod tests {
         publish(5, [4, 1]);
         refresh(&mut rt);
         assert_eq!(sees(&rt), [None, waits]);
+    }
+
+    /// The last engine has ended, and the lane has no place for what waited for that. It comes at a later look: neither
+    /// another engine nor another catalog has to come first.
+    #[test]
+    fn a_newer_version_that_waited_for_the_engine_comes_once_its_lane_has_a_place() {
+        let desk = Desk::new("own-late");
+        let of = |mut offer: Offer, version: &str| {
+            offer.definition["version"] = json!(version);
+            offer
+        };
+        let mut rt = start_offering(&desk, &[of(Offer::connector(false), "1.0.0")]);
+        install_first(&mut rt);
+        let version = |rt: &Runtime<WindowShell>| {
+            let (key, host) = (Offer::connector(false).key(), host(rt));
+            let core = host.core.borrow();
+            core.extensions.view.package(&key.id, &key.scope).map(|row| row.package.facts.version.clone())
+        };
+        desk.launcher.is_replaced();
+        desk.web.publish(2, &[of(Offer::next(), "1.0.1")]);
+        refresh(&mut rt);
+        assert_eq!(version(&rt).as_deref(), Some("1.0.0"), "an engine keeps what it began with");
+        desk.launcher.generation.store(0, Ordering::SeqCst);
+        let app = host(&rt);
+        let held = app.core.borrow_mut().fill_lane(LaneName::Host);
+        app.core.borrow_mut().go_by_engine();
+        drop(held);
+        app.core.borrow_mut().empty_lane(LaneName::Host);
+        assert_eq!(version(&rt).as_deref(), Some("1.0.0"), "there was no place");
+        until(&mut rt, "it does not come any more", |rt| version(rt).as_deref() == Some("1.0.1"));
     }
 
     /// The ledger cannot be opened: a folder is in its place, until what this hands back is called.

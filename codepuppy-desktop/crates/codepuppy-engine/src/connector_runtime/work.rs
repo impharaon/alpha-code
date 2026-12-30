@@ -94,7 +94,7 @@ impl ConnectorWork {
     ) -> (bool, Vec<TaskErrand>) {
         let (id, mut tasks) = (task.owner.id(), self.tasks());
         tasks.is_on(runs);
-        let is_news = tasks.put(generation, task);
+        let is_news = tasks.hears(generation, task);
         tasks.is_in(&id, generation, directory);
         let mut due: Vec<_> = tasks.end_errand(&id, runs).into_iter().collect();
         due.extend(tasks.calls(runs, Instant::now()));
@@ -210,6 +210,7 @@ impl ConnectorWork {
         is_news: &dyn Fn(),
     ) -> Option<Vec<TaskErrand>> {
         let question = ConnectorQuestion::Tasks { session: chat.as_str().to_owned() };
+        let openings = self.tasks().openings;
         let listed = ask_running(engines, generation, &question).done()?.read_as::<Vec<ConnectorTask>>()?;
         let mut due = Vec::new();
         for task in listed {
@@ -217,7 +218,7 @@ impl ConnectorWork {
             let mut tasks = self.tasks();
             // It may have come with the last look at an engine that is gone.
             tasks.is_on(runs);
-            let is_new = tasks.put(generation, task);
+            let is_new = tasks.lists(generation, task, openings);
             due.extend(tasks.end_errand(&id, runs));
             drop(tasks);
             if is_new {

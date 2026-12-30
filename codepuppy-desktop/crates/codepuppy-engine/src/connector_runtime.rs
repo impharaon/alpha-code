@@ -445,11 +445,23 @@ struct Doubt {
     before: Option<u64>,
 }
 
+/// The folder an engine has a task in, as it opened it last: each time it does, it counts what it tells of the task from 0.
+#[derive(Clone, Default)]
+struct TaskFolder {
+    /// What the engine calls it, once it said so.
+    directory: Option<String>,
+    /// Which one that is of the openings that were heard of.
+    opening: u64,
+    /// How far it had counted when it told of the task last by itself, and not in a list.
+    heard: Option<u64>,
+    /// The least of that of the openings before: whatever one of them still says has a number above it.
+    former: Option<u64>,
+}
+
 struct KnownTask {
     /// Of the engine that told of it: the next one counts from the start again.
     generation: EngineGeneration,
-    /// What that one calls the folder it has it in, once it said so.
-    directory: Option<String>,
+    folder: TaskFolder,
     task: ConnectorTask,
     /// The user wants it ended and its connector does not know, however often that was tried.
     is_to_end: bool,
@@ -532,12 +544,14 @@ struct KeptEnds {
 pub struct TaskBook {
     /// The last engine that is known to have run: what one before it says counts no more.
     newest: Option<EngineGeneration>,
+    /// How often an engine was heard to open the folder of a task once more.
+    openings: u64,
     tasks: BTreeMap<String, KnownTask>,
     recalled: BTreeMap<String, RecalledTask>,
     kept: KeptEnds,
     /// The engines that were asked for the tasks of a chat, and from when on one that did not say is asked once more.
     read: BTreeMap<(EngineGeneration, String), Option<Instant>>,
-    /// Those of `read` that nobody could go for although they count as asked for.
+    /// Those of `read` that are to be asked for all the same: nobody could go for them, or knows who told of them.
     owed: Vec<(EngineGeneration, SessionId)>,
     /// The connectors that were called for a task of theirs, by the engine and its names for the folder and for them, and
     /// from when on they are called once more. `None` while somebody is at it.
@@ -550,11 +564,58 @@ impl TaskBook {
         self.newest = self.newest.max(runs);
     }
 
-    /// The engine of `generation` tells of `task`. Returns whether that is news: a list asked for earlier may come
-    /// after what happened since, or after another engine runs.
-    pub fn put(&mut self, generation: EngineGeneration, task: ConnectorTask) -> bool {
+    /// Whether what the engine of `generation` says counts: none runs that came after it.
+    fn counts(&mut self, generation: EngineGeneration) -> bool {
         self.is_on(Some(generation));
-        if self.newest != Some(generation) {
+        self.newest == Some(generation)
+    }
+
+    /// The engine of `generation` tells by itself how `task` is. Each time it opens the folder of the task it begins at 0 and
+    /// counts on (`adopt` and `notify`, `packages/core/src/mcp/tasks.ts`): 0 is the word of a new opening, however far the one
+    /// before had counted. That one may tell on beside it for as long as something goes on there (`evict`,
+    /// `packages/core/src/location-services.ts`), and its end says nothing of the new one. So of a number it may have come to
+    /// nobody knows whose it is: the engine is asked how the task is, which answers for the new one. Returns whether it is news.
+    pub fn hears(&mut self, generation: EngineGeneration, task: ConnectorTask) -> bool {
+        let (id, at, is_on) = (task.owner.id(), task.revision, self.counts(generation));
+        if let Some(known) = self.tasks.get_mut(&id).filter(|known| is_on && known.generation == generation) {
+            let former = known.folder.former;
+            if let Some(heard) = known.folder.heard.filter(|_| at == 0) {
+                self.openings += 1;
+                known.folder.opening = self.openings;
+                known.folder.former = Some(former.map_or(heard, |former| former.min(heard)));
+                // Whatever this one asks the connector, it asks after that was to be told something.
+                known.doubt = known.doubt.map(|doubt| Doubt { before: Some(0), ..doubt });
+            } else if former.is_some_and(|former| at > former) {
+                let chat = SessionId::new(task.owner.session).ok().map(|chat| (generation, chat));
+                self.owed.extend(chat.filter(|chat| !self.owed.contains(chat)));
+                return false;
+            }
+            if known.folder.former.is_some() {
+                // This one tells all of it in order. A higher number was in a list, which answers for the one before until
+                // this one is ready.
+                known.task.revision = known.task.revision.min(at);
+                let before = |doubt: Doubt| doubt.before.map(|before| before.min(at));
+                known.doubt = known.doubt.map(|doubt| Doubt { before: before(doubt), ..doubt });
+            }
+        }
+        let is_news = self.put(generation, task);
+        if let Some(known) = self.tasks.get_mut(&id).filter(|known| known.generation == generation) {
+            known.folder.heard = Some(at);
+        }
+        is_news
+    }
+
+    /// The engine of `generation` has `task` in a list it was asked for after as many `openings` as that. Returns whether that
+    /// is news: a folder that was opened since tells of its tasks by itself, and the list may be from before that.
+    pub fn lists(&mut self, generation: EngineGeneration, task: ConnectorTask, openings: u64) -> bool {
+        let is_opened = |known: &KnownTask| known.generation == generation && known.folder.opening > openings;
+        !self.tasks.get(&task.owner.id()).is_some_and(is_opened) && self.put(generation, task)
+    }
+
+    /// The engine of `generation` has `task`. Returns whether that is news: a list asked for earlier may come after what
+    /// happened since, or after another engine runs.
+    pub fn put(&mut self, generation: EngineGeneration, task: ConnectorTask) -> bool {
+        if !self.counts(generation) {
             return false;
         }
         let id = task.owner.id();
@@ -591,7 +652,7 @@ impl TaskBook {
                 tries: known.tries,
                 taker: known.taker,
                 doubt: known.doubt,
-                directory: known.directory.clone().filter(|_| known.generation == generation),
+                folder: if known.generation == generation { known.folder.clone() } else { TaskFolder::default() },
                 generation,
                 task,
             },
@@ -600,7 +661,7 @@ impl TaskBook {
                 let is_to_end = recalled.is_some() && !is_settled;
                 KnownTask {
                     generation,
-                    directory: None,
+                    folder: TaskFolder::default(),
                     task,
                     is_to_end,
                     end: if is_to_end { TaskEnd::Wanted } else { TaskEnd::Settled },
@@ -643,7 +704,7 @@ impl TaskBook {
     /// The engine of `generation` has the task `id` in the folder it calls `directory`.
     fn is_in(&mut self, id: &str, generation: EngineGeneration, directory: String) {
         if let Some(known) = self.tasks.get_mut(id).filter(|known| known.generation == generation) {
-            known.directory = Some(directory);
+            known.folder.directory = Some(directory);
         }
     }
 
@@ -656,7 +717,8 @@ impl TaskBook {
         self.called.retain(|(of, ..), _| *of == engine);
         let mut due = Vec::new();
         for (id, known) in self.tasks.iter().filter(|(_, known)| known.generation == engine) {
-            let Some(directory) = known.directory.clone().filter(|_| known.task.is_out_of_reach()) else { continue };
+            let directory = known.folder.directory.clone().filter(|_| known.task.is_out_of_reach());
+            let Some(directory) = directory else { continue };
             let server_key = known.task.owner.server_key.clone();
             let again = self.called.entry((engine, directory.clone(), server_key.clone())).or_insert(Some(now));
             if again.take_if(|again| *again <= now).is_some() {
@@ -1285,6 +1347,67 @@ mod tests {
         assert_eq!((task.status, task.is_lost, task.end), (TaskStatus::Working, false, TaskEnd::Wanted));
         assert_eq!(step(&mut book, Some(third)), Some(None), "it is asked for the task as well");
         assert!(book.put(third, told(view("t2", "ses_1", 0))), "this one runs");
+    }
+
+    /// The engine closes the folder of a task and opens it again: it counts from 0 once more. Red where a number counts for
+    /// longer than that: what becomes of the task is not told before the old number is passed, and the connector is not told
+    /// what the user wants of it. What the opening before still says, and a list that was asked for in it, are no news: also
+    /// where this one has counted just as far. How the task is by then the engine is asked.
+    #[test]
+    fn what_is_told_of_a_task_is_counted_anew_each_time_its_folder_is_opened() {
+        let engine = EngineGeneration::new(1);
+        let mut book = TaskBook::default();
+        let now = |book: &TaskBook| {
+            let task = book.of("ses_1").remove(0);
+            (task.revision, task.connection)
+        };
+        for revision in 0..=2 {
+            assert!(book.hears(engine, seen(revision, "connected")));
+        }
+        assert!(book.end("k/t1") && step(&mut book, Some(engine)).is_some());
+        says_nothing_new(&mut book, engine);
+        let asked = book.openings;
+        assert!(book.hears(engine, seen(0, "reconnecting")), "it is open again");
+        assert_eq!(now(&book), (0, TaskConnection::Reconnecting));
+        assert!(!book.lists(engine, seen(2, "connected"), asked), "that is how it was before");
+
+        let list = TaskErrand::List { engine, chat: SessionId::new("ses_1").unwrap() };
+        let is_asked = |book: &mut TaskBook| due(book, Some(engine)).contains(&list);
+        assert!(!book.hears(engine, seen(3, "needs-auth")), "a request of the opening before came back");
+        assert!(is_asked(&mut book) && !is_asked(&mut book));
+        assert_eq!(step(&mut book, Some(engine)), None, "the connector has not said anything");
+        assert!(book.hears(engine, seen(1, "connected")));
+        assert_eq!(step(&mut book, Some(engine)), Some(Some(engine)), "it says that the task goes on");
+
+        assert!(book.hears(engine, seen(2, "connected")));
+        // The one before came to 2 as well, and goes on beside this one: from here on either may tell it.
+        for revision in 3..=4 {
+            assert!(!book.hears(engine, seen(revision, "reconnecting")) && is_asked(&mut book), "{revision}");
+            assert_eq!(now(&book), (revision - 1, TaskConnection::Connected));
+            assert!(book.lists(engine, seen(revision, "connected"), book.openings), "{revision}: that is how it is");
+        }
+        // Once more, and neither of the two before is taken for this one.
+        assert!(book.hears(engine, seen(0, "reconnecting")) && book.hears(engine, seen(1, "connected")));
+        assert!(!book.hears(engine, seen(3, "reconnecting")) && !book.hears(engine, seen(5, "reconnecting")));
+        assert_eq!(now(&book), (1, TaskConnection::Connected));
+        // Nor for longer than until this one tells more, where a list still was of one of them.
+        assert!(book.lists(engine, seen(5, "reconnecting"), book.openings) && book.hears(engine, seen(2, "connected")));
+        assert_eq!(now(&book), (2, TaskConnection::Connected));
+    }
+
+    /// The list came before the engine told of the task by itself, as an answer may. What it tells then is not from another
+    /// opening. Red where any 0 is one: the task would go back to how it was at first.
+    #[test]
+    fn what_is_told_after_a_list_that_overtook_it_opens_nothing() {
+        let engine = EngineGeneration::new(1);
+        let mut book = TaskBook::default();
+        assert!(book.lists(engine, seen(2, "reconnecting"), 0));
+        for revision in 0..=2 {
+            assert!(!book.hears(engine, seen(revision, if revision == 2 { "reconnecting" } else { "connected" })));
+        }
+        assert_eq!((book.of("ses_1")[0].revision, book.openings), (2, 0));
+        assert!(book.hears(engine, seen(3, "connected")) && book.hears(engine, seen(0, "reconnecting")));
+        assert_eq!((book.of("ses_1")[0].revision, book.openings), (0, 1), "this one does");
     }
 
     /// Its engine is asked again as soon as the connector is back, and not before.

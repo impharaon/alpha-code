@@ -252,6 +252,14 @@ test("G5: the shell that was asked again without a supervisor, and nobody knew w
   // The thread that `runtime/` starts for it is where one belongs, and a crew tells its second closure that nobody does it.
   const runtime = "impl Crew {\n    pub(crate) fn begin(&self, work: impl FnOnce() + Send + 'static, undone: impl FnOnce(Undone) + Send + 'static) -> bool {\n        self.place(work).map_err(undone).is_ok()\n    }\n\n    fn place(&self, work: impl FnOnce() + Send + 'static) -> Result<(), Refused> {\n        std::thread::Builder::new().spawn(work).map(drop).map_err(|_| Refused)\n    }\n}\n"
   expect(foundIn({ "composition/login_shell.rs": crew, "runtime/crew.rs": runtime })).toEqual([])
+  // A builder that is handed to somebody else starts the same thread, and whoever asked is told that all is well.
+  const handed = LOGIN_SHELL.replace(/(thread::Builder[^;]*)\.spawn\(again\)\.ok\(\);/, "beside($1, again);")
+    + "\nfn beside(builder: thread::Builder, work: impl FnOnce() + Send + 'static) {\n    builder.spawn(work).ok();\n}\n"
+  expect(handed).toContain("beside(thread::Builder::new()")
+  expect(foundIn({ "composition/login_shell.rs": handed })).toEqual([
+    "composition/login_shell.rs beside: starts a thread",
+    "composition/login_shell.rs beside: drops what the start of a thread says",
+  ])
 })
 
 test("G5: how a task of a connector stands was the binding's to say at d509257920 and is found there; the standing the domain gives is only put into words", () => {
@@ -267,15 +275,23 @@ test("G5: work without a supervisor and a refusal nobody takes are found however
   for (const [name, code, expected] of [
     ["a thread nobody joins", "std::thread::spawn(work);", ["starts a thread", "drops what the start of a thread says"]],
     ["by another name, from a builder that is kept", "let threads = Threads::new().name(String::from(\"looks\"));\n        if threads.spawn(work).is_err() {\n            self.put_back();\n        }", ["starts a thread"]],
+    ["from a builder that somebody keeps", "if self.threads().spawn(work).is_err() {\n            self.put_back();\n        }", ["starts a thread"]],
     ["one that is joined where it starts", "std::thread::scope(|scope| {\n            scope.spawn(work);\n        });", []],
     ["let go by ok", "self.lane.submit(work).ok();", [drops]],
     ["let go by a name that is none", "let _ = self.lane.submit(work);", [drops]],
     ["let go by an assignment", "_ = self.lane.submit(work);", [drops]],
     ["let go by drop", "drop(self.lane.submit(work));", [drops]],
     ["let go in one arm of a choice", "match self.lane.is_open() {\n            true => drop(self.lane.submit(work).is_ok()),\n            false => self.put_back(),\n        }", [drops]],
+    ["let go as another error", "self.lane.submit(work).map_err(HostError::from).ok();", [drops]],
+    ["let go as another error that is made of it", "self.lane.submit(work).map_err(|error| HostError::Busy(error)).ok();", [drops]],
+    ["let go once it was written down", "self.lane.submit(work).unwrap_or_else(|error| {\n            log(&error);\n        });", [drops]],
     ["let go twice", "self.lane.submit(work).ok();\n        self.lane.submit(again).ok();", [drops, drops + " (2)"]],
     ["let go by whoever was told whether it went", "self.looks();", ["drops what looks says"]],
     ["put back", "if self.lane.submit(work).is_err() {\n            self.put_back();\n        }", []],
+    ["put back by what is done on a refusal", "self.lane.submit(work).map_err(|_| self.put_back()).ok();", []],
+    ["put back by hand there", "self.lane.submit(work).unwrap_or_else(|_| {\n            self.is_reading = false;\n        });", []],
+    ["put back by a closure with a name", "let undo = |_| self.put_back();\n        self.lane.submit(work).map_err(undo).ok();", []],
+    ["put back by a closure that is called there", "let undo = || self.put_back();\n        self.lane.submit(work).map_err(|_| undo()).ok();", []],
     ["handed on", "self.lane.submit(work)?;", []],
     ["kept", "self.is_reading = self.lane.submit(work).is_ok();", []],
     ["the `submit` of somebody else, who has nothing to say", "self.form.submit(work);", []],
@@ -286,6 +302,10 @@ use std::thread::Builder as Threads;
 impl Looks {
     fn looks(&mut self) -> bool {
         self.lane.submit(look).is_ok()
+    }
+
+    fn put_back(&mut self) {
+        self.is_reading = false;
     }
 
     fn begin(&mut self, work: Work) -> Result<(), HostError> {
@@ -310,6 +330,11 @@ test("G5: a decision of a domain in the composition or a binding is found howeve
   const state = "use feature_conversation::TaskStateView as State;\n"
   for (const [name, file, code, expected] of [
     ["a refusal by a plain condition", composition, view + "fn gives(is_ours: bool) -> Result<u8, ViewRefusal> {\n    if !is_ours {\n        return Err(ViewRefusal::NotForViews);\n    }\n    Ok(1)\n}", ["gives: ViewRefusal by is_ours"]],
+    ["a refusal on the other side of the condition", composition, view + "fn gives(is_ours: bool) -> Result<u8, ViewRefusal> {\n    if is_ours { Ok(1) } else { Err(ViewRefusal::NotForViews) }\n}", ["gives: ViewRefusal by is_ours"]],
+    ["a refusal of what a condition did not let out before", composition, view + "fn gives(is_ours: bool) -> Result<u8, ViewRefusal> {\n    if is_ours {\n        return Ok(1);\n    }\n    Err(ViewRefusal::NotForViews)\n}", ["gives: ViewRefusal by is_ours"]],
+    ["a refusal by a condition written as a choice", composition, view + "fn gives(is_ours: bool) -> Result<u8, ViewRefusal> {\n    match is_ours {\n        true => Ok(1),\n        false => Err(ViewRefusal::NotForViews),\n    }\n}", ["gives: ViewRefusal by is_ours"]],
+    ["a refusal by a condition written as a chain", composition, view + "fn gives(is_ours: bool) -> Result<u8, ViewRefusal> {\n    is_ours.then_some(1).ok_or(ViewRefusal::NotForViews)\n}", ["gives: ViewRefusal by is_ours"]],
+    ["a refusal by a condition beside an answer", composition, view + "fn gives(owner: Option<&Owner>, me: &Owner) -> Result<u8, ViewRefusal> {\n    if let Some(owner) = owner\n        && owner != me\n    {\n        return Err(ViewRefusal::NotForViews);\n    }\n    Ok(1)\n}", ["gives: ViewRefusal by me, owner"]],
     ["the refusal of whoever was asked", composition, view + "fn gives(asks: &Asks) -> Result<u8, ViewRefusal> {\n    if let Some(why) = asks.refusal() {\n        return Err(ViewRefusal::Failed);\n    }\n    asks.answer().ok_or(ViewRefusal::Failed)\n}", []],
     ["the answer of one, in the words of another", composition, view + "fn told(why: Fault) -> ViewRefusal {\n    match why {\n        Fault::Words => ViewRefusal::BadParams,\n        Fault::Gone => ViewRefusal::Failed,\n    }\n}", []],
     ["one of several, by two facts", composition, view + "fn told(why: Fault, is_ours: bool) -> ViewRefusal {\n    match why {\n        Fault::Words => ViewRefusal::BadParams,\n        Fault::Gone if is_ours => ViewRefusal::Failed,\n        Fault::Gone => ViewRefusal::NotForViews,\n    }\n}", ["told: ViewRefusal by is_ours, why"]],
@@ -317,6 +342,10 @@ test("G5: a decision of a domain in the composition or a binding is found howeve
     ["asked again after a while", composition, "fn waits(asks: impl Fn() -> bool) {\n    while !asks() {\n        std::thread::sleep(A_WHILE);\n    }\n}", ["waits: waits in a loop"]],
     ["one condition inside another", binding, state + "fn state(task: &Task) -> State {\n    if task.is_over {\n        if task.is_lost { State::Lost } else { State::Done }\n    } else {\n        State::Working\n    }\n}", ["state: TaskStateView by task.is_lost, task.is_over"]],
     ["with a return on the way", binding, state + "fn state(task: &Task) -> State {\n    match task.end {\n        End::Over => {\n            if task.is_lost {\n                return State::Lost;\n            }\n            State::Done\n        }\n        End::Open => State::Working,\n    }\n}", ["state: TaskStateView by task.end, task.is_lost"]],
+    ["each on its own way out", binding, state + "fn state(task: &Task) -> State {\n    if task.is_over && task.is_lost {\n        return State::Lost;\n    }\n    if task.is_over {\n        return State::Done;\n    }\n    State::Working\n}", ["state: TaskStateView by task.is_lost, task.is_over"]],
+    ["one that goes out where there is nothing to look at", binding, state + "fn state(task: Option<&Task>) -> State {\n    let Some(task) = task else { return State::Lost };\n    if task.is_over { State::Done } else { State::Working }\n}", ["state: TaskStateView by task, task.is_over"]],
+    ["one that goes out before a name has its value", binding, state + "fn state(task: &Task) -> State {\n    let end = match task.end() {\n        Some(end) => end,\n        None => return State::Working,\n    };\n    if end.is_lost { State::Lost } else { State::Done }\n}", ["state: TaskStateView by end.is_lost, task"]],
+    ["one answer, behind a way out that gives none", binding, state + "fn state(task: &Task) -> Option<State> {\n    if task.is_hidden {\n        return None;\n    }\n    match task.standing() {\n        Standing::Working => Some(State::Working),\n        Standing::Done => Some(State::Done),\n    }\n}", []],
     ["by what a pattern took out of the answer", binding, state + "fn state(task: &Task) -> State {\n    match &task.said {\n        Said::Words(words) if words.is_empty() => State::Working,\n        Said::Words(_) => State::Done,\n        Said::Nothing => State::Lost,\n    }\n}", []],
     ["a member of what a pattern took out", binding, state + "fn state(task: Option<&Task>) -> State {\n    match task {\n        Some(task) if task.is_lost => State::Lost,\n        Some(task) if task.is_over => State::Done,\n        _ => State::Working,\n    }\n}", ["state: TaskStateView by task, task.is_lost, task.is_over"]],
     ["one answer, whatever it took to ask for it", binding, state + "fn state(tasks: &Tasks, chat: &Chat, call: &Call) -> State {\n    match tasks.standing(chat, &call.id) {\n        Standing::Working => State::Working,\n        Standing::Done => State::Done,\n    }\n}", []],

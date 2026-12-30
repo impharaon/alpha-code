@@ -2,18 +2,21 @@
 //   background-work: `runtime/` alone starts threads, and nobody drops that work was refused. Who says whether work was taken is
 //     read off what it answers: a refusal of a lane (`TaskSubmitError`, `Refused`), or what a start or another one of these said.
 //     It is dropped by `.ok();`, `let _ =`, `drop(…)` or by saying nothing of it: whoever asked cannot ask again, and nobody is told.
+//     To turn it into another error before changes nothing of that; to put the work back there, to ask again or to tell somebody does.
 //   composition-decision: the composition connects. It goes round and waits for nothing by itself, no plain condition of it refuses,
-//     and it picks no value that a domain, an adapter or a contract defines by two facts or more.
+//     on whichever side of it and however it is written, and it picks no value that a domain, an adapter or a contract defines by two
+//     facts or more. What follows an `if` that returns is the other side of it, and so part of the same choice.
 //   binding-decision: a binding puts one answer of a domain into words. A state that it picks by two facts or more is the answer
 //     itself, and belongs to who has the facts. Words, signs and colours are its own: they are `codepuppy-ui`'s.
 // A finding is known by its file, its function and `found`, so it counts as another one once what it goes by changes. ANSWERS has
 // those that are right where they stand, each with its reason. UNSETTLED has those nobody judged or moved yet: `check.ts` lists them,
 // nothing joins them, and one that is gone leaves. What the files of OBSERVED have is listed as well, and fails nothing.
 // Not seen: a refusal that travels in another error, work a library or another crate starts, an answer that is taken and then left
-// alone, a choice that comes to a yes or no, a number or a place in a list, one by a single fact, and state kept behind a lock.
+// alone, a choice that comes to a yes or no, a number or a place in a list, one by a single fact, one that somebody writes into a
+// name and gives later, and state kept behind a lock.
 import type { Expr, Pattern } from "./rust-expr"
 import { fileReferences, lineOf, type ModuleNode, type ReferenceOptions, walkModules } from "./rust-items"
-import { below, type Func, functionsOf, partsOf } from "./rust-walk"
+import { below, type Func, functionsOf, paramsOf, partsOf } from "./rust-walk"
 import { ANSWERS, OBSERVED, UNSETTLED } from "./g5-layer-answers"
 
 export type LayerRule = "background-work" | "composition-decision" | "binding-decision"
@@ -26,10 +29,14 @@ type Crate = { name: string; dir: string; layer: string; root: ModuleNode; roots
 
 /** What a lane says of work it did not take. */
 const REFUSALS = ["TaskSubmitError", "Refused"]
+/** Is given what happens when it was refused. */
+const ON_REFUSAL = new Set(["map_err", "inspect_err", "or_else", "unwrap_or_else", "map_or_else", "is_err_and"])
 /** Leaves an answer as it is, or keeps less of it. */
-const PASSES = new Set(["ok", "err", "is_ok", "is_err", "map", "map_err", "and_then", "unwrap_or", "unwrap_or_default"])
+const PASSES = new Set([...ON_REFUSAL, "ok", "err", "is_ok", "is_err", "is_ok_and", "map", "map_or", "inspect", "and", "and_then", "or", "unwrap_or", "unwrap_or_default"])
 const WAITS = new Set(["sleep", "park_timeout", "wait_timeout", "wait_timeout_while", "recv_timeout"])
 const OF_LANGUAGE = new Set(["push", "send", "insert", "remove"])
+/** Says that it cannot be, and does not go on. */
+const STOPS = new Set(["panic!", "unreachable!"])
 /** Wraps an answer without saying anything itself. */
 const WRAPS = new Set(["Some", "Ok", "Err"])
 
@@ -64,6 +71,20 @@ function* endsOf(expr: Expr): Generator<Expr> {
   for (const part of now(expr)) if (part.kind === "return" && part.value) yield part.value
   if (expr.kind === "block" && expr.tail) yield expr.tail
 }
+/** What `expr` comes to when nothing in it decides otherwise. */
+function endOf(expr: Expr | undefined): Expr | undefined {
+  if (expr?.kind === "return" || expr?.kind === "try") return endOf(expr.value)
+  if (expr?.kind !== "block") return expr
+  const last = expr.statements.at(-1)
+  return endOf(expr.tail ?? (last?.kind === "expr" && ["return", "try"].includes(last.value.kind) ? last.value : undefined))
+}
+/** Whether `expr` returns on every way through it. */
+function leaves(expr: Expr | undefined): boolean {
+  if (expr?.kind === "return") return true
+  if (expr?.kind === "if") return leaves(expr.then) && leaves(expr.otherwise)
+  if (expr?.kind === "match") return expr.arms.every(arm => leaves(arm.body))
+  return expr?.kind === "block" && (leaves(expr.tail) || expr.statements.some(step => step.kind === "expr" && leaves(step.value)))
+}
 function namesOf(pattern: Pattern): string[] {
   if (pattern.kind === "bind") return [pattern.name, ...(pattern.inner ? namesOf(pattern.inner) : [])]
   if (pattern.kind === "struct") return pattern.fields.flatMap(field => namesOf(field.pattern))
@@ -89,18 +110,19 @@ export function findInLayers(files: Map<string, string>, crates: Map<string, Cra
     found.set([rule, file, line, what].join("|"), { rule, file, line, fn: one.name, found: what, why })
   }
 
-  /** Whether `expr` starts a thread that nobody joins where it starts. */
-  const isStart = (one: Func, expr: Expr, named = new Set<string>()): boolean => {
-    if (expr.kind === "call") return chainOf(one, expr.callee).slice(-2).join("::") === "thread::spawn"
-    if (expr.kind !== "method" || expr.name !== "spawn") return false
-    const isBuilder = (root: Expr): boolean => {
-      if (root.kind === "call") return chainOf(one, root.callee).slice(-3).join("::") === "thread::Builder::new"
-      if (root.kind !== "path" || root.segments.length !== 1 || named.has(root.segments[0]!)) return false
-      named.add(root.segments[0]!)
-      return [...below(one.body!)].some(part => part.kind === "block" && part.statements.some(step =>
-        step.kind === "let" && step.value && namesOf(step.pattern).includes(root.segments[0]!) && isBuilder(rootOf(step.value))))
-    }
-    return isBuilder(rootOf(expr.receiver))
+  /** The scopes of a function: what is started in one is joined where it ends. */
+  const scopesOf = (one: Func) => new Set([...below(one.body!)].flatMap(expr => (
+    expr.kind === "call" && chainOf(one, expr.callee).slice(-2).join("::") === "thread::scope"
+      ? expr.args.flatMap(arg => (arg.kind === "closure" ? arg.params.flatMap(namesOf) : []))
+      : []
+  )))
+  /** Whether `expr` starts a thread that nobody joins where it starts. Whoever is given something to `spawn` is a builder of threads,
+   *  made here, handed in or kept by somebody, but for a scope. */
+  const isStart = (one: Func, expr: Expr): boolean => {
+    if (expr.kind === "call") return ["thread::spawn", "Builder::spawn"].includes(chainOf(one, expr.callee).slice(-2).join("::"))
+    if (expr.kind !== "method" || expr.name !== "spawn" || expr.args.length !== 1) return false
+    const root = rootOf(expr.receiver)
+    return !(root.kind === "path" && root.segments.length === 1 && scopesOf(one).has(root.segments[0]!))
   }
   /** Who says whether work was taken: by name, and the file that knows it by that name alone. */
   const admits = new Map<string, "bool" | "Result">()
@@ -117,6 +139,33 @@ export function findInLayers(files: Map<string, string>, crates: Map<string, Cra
     if (expr.kind === "match") return says(one, expr.scrutinee) || expr.arms.some(arm => says(one, arm.body))
     if (expr.kind === "if") return [expr.condition, expr.then, expr.otherwise].some(part => says(one, part))
     return expr.kind === "block" && [...endsOf(expr)].some(end => says(one, end))
+  }
+  /** The functions that answer nothing, by a name nobody has who answers: they are called for what they do. */
+  const silent = new Set(functions.filter(one => one.name !== "drop" && !answerOf(one).length).map(one => one.name))
+  for (const one of functions) if (answerOf(one).length) silent.delete(one.name)
+  /** Whether what is done on a refusal does something about it: puts the work back, asks again or tells somebody. What turns it into
+   *  another answer does not, and neither does what has nothing at hand but the refusal itself. */
+  const acts = (one: Func, handler: Expr | undefined, named = new Set<string>()): boolean => {
+    if (handler?.kind === "path" && handler.segments.length === 1) {
+      const name = handler.segments[0]!
+      if (named.has(name)) return false
+      named.add(name)
+      const own = [...below(one.body!)].flatMap(part => (part.kind === "block" ? part.statements : [])).find(step => step.kind === "let" && namesOf(step.pattern).includes(name))
+      return own?.kind === "let" ? own.value?.kind === "closure" && acts(one, own.value, named) : paramsOf(one).includes(name)
+    }
+    if (handler?.kind !== "closure") return false
+    const parts = [...below(handler.body)]
+    const steps = parts.flatMap(part => (part.kind === "block" ? part.statements : []))
+    const own = [...handler.params, ...steps.flatMap(step => (step.kind === "let" ? [step.pattern] : []))].flatMap(namesOf)
+    const isOfOthers = (part: Expr) => [...below(part)].some(inner => inner.kind === "path" && inner.segments.length === 1 && /^[a-z_]/.test(inner.segments[0]!) && !own.includes(inner.segments[0]!))
+    return parts.some(part => {
+      if (part.kind === "assign") return isOfOthers(part.target)
+      if (part.kind === "opaque") return STOPS.has(part.text)
+      if (part.kind !== "method" && part.kind !== "call") return false
+      if (part.kind === "call" && acts(one, part.callee, named)) return true
+      const isDone = OF_LANGUAGE.has(nameOf(part)) || silent.has(nameOf(part)) || (nameOf(part) !== "drop" && steps.some(step => step.kind === "expr" && step.value === part))
+      return isDone && [...(part.kind === "method" ? [part.receiver] : []), ...part.args].some(isOfOthers)
+    })
   }
   const isPrivate = (one: Func) => one.item.visibility === "private"
   for (const one of functions) {
@@ -198,7 +247,7 @@ export function findInLayers(files: Map<string, string>, crates: Map<string, Cra
     }
     if (expr.kind === "assign") return dropped(one, expr.value, !(expr.target.kind === "path" && expr.target.segments.join() === "_"))
     if (expr.kind === "method") {
-      dropped(one, expr.receiver, isTaken || !PASSES.has(expr.name))
+      dropped(one, expr.receiver, isTaken || !PASSES.has(expr.name) || (ON_REFUSAL.has(expr.name) && acts(one, expr.args[0])))
       for (const arg of expr.args) dropped(one, arg, true)
       return
     }
@@ -217,11 +266,12 @@ export function findInLayers(files: Map<string, string>, crates: Map<string, Cra
       tell(rule, one, expr.offset, `${name} by ${by}`, `makes ${name} (${[...names].sort().join(", ")}) out of ${by}; whoever has the facts gives the answer`)
     }
     for (const expr of below(one.body!)) {
-      if (expr.kind !== "match" && expr.kind !== "if") continue
       const refusal = rule === "composition-decision" ? refusalOf(one, expr) : undefined
+      if (expr.kind === "method" && refusal) makes(expr, refusal.type, [refusal.name], refusal.facts)
+      if (expr.kind !== "match" && expr.kind !== "if") continue
       const told = within.get(expr)
       if (told) {
-        if (refusal && expr.kind === "if" && !told.has(refusal.type)) makes(expr, refusal.type, [refusal.name], factsOf(expr.condition, []))
+        if (refusal && !told.has(refusal.type)) makes(expr, refusal.type, [refusal.name], refusal.facts)
         continue
       }
       const [parts, of] = [new Set<Expr>(), new Set<string>()]
@@ -233,6 +283,55 @@ export function findInLayers(files: Map<string, string>, crates: Map<string, Cra
         makes(expr, type, names, facts)
       }
     }
+    for (const block of below(one.body!)) if (block.kind === "block") inSteps(block)
+
+    /** Tells of what the steps of a block come to together: what follows an `if` that returns is the other side of it. */
+    function inSteps(block: Expr & { kind: "block" }) {
+      const ways: Array<Choice & { expr: Expr; parts: Set<Expr> }> = []
+      const bound: string[] = []
+      const add = (expr: Expr, end = expr, facts: string[] = []) => {
+        const [parts, of]: [Set<Expr>, Choice] = [new Set(), { facts: new Set(facts), values: new Map() }]
+        gives(one, end, bound, parts, of)
+        ways.push({ ...of, expr, parts })
+      }
+      const isLeft = (expr: Expr) => [...now(expr)].some(part => part.kind === "return")
+      const goThrough = (expr: Expr & { kind: "block" }) => {
+        for (const step of expr.statements) {
+          if (step.kind === "let" && step.value && step.otherwise) {
+            add(step.value, step.otherwise, factsOf(step.value, bound))
+            bound.push(...namesOf(step.pattern))
+          } else if (step.kind === "let" && step.value && isLeft(step.value)) {
+            add(step.value)
+            // What the name gets is no answer yet: what is returned on the way is.
+            const returned = [...now(step.value)].flatMap(part => (part.kind === "return" ? valuesOf(one, part) : []))
+            const { values } = ways.at(-1)!
+            for (const [type, names] of values) {
+              for (const name of names) if (!returned.some(value => value.type === type && value.name === name)) names.delete(name)
+              if (!names.size) values.delete(type)
+            }
+          }
+          if (step.kind !== "expr") continue
+          if (step.value.kind === "loop" && step.value.body.kind === "block") goThrough(step.value.body)
+          else if (isLeft(step.value)) add(step.value)
+        }
+      }
+      goThrough(block)
+      if (!ways.length) return
+      const last = endOf(block)
+      const [refusal] = rule === "composition-decision" && last?.kind === "call" && nameOf(last) === "Err" ? last.args.flatMap(arg => valuesOf(one, arg)) : []
+      // Refused is what none of the conditions before let go; one that refuses with the same was told of.
+      const by = block.statements.flatMap(step => (step.kind === "expr" && step.value.kind === "if" && isPlain(step.value) && leaves(step.value.then) ? [step.value] : []))
+        .filter(expr => refusalOf(one, expr)?.type !== refusal?.type)
+      if (refusal && by.length) makes(by[0]!, refusal.type, [refusal.name], by.flatMap(expr => factsOf(expr.condition, [])))
+      if (block.tail) add(block.tail)
+      for (const type of new Set(ways.flatMap(way => [...way.values.keys()]))) {
+        const those = ways.filter(way => way.values.has(type))
+        const [facts, names] = [those.flatMap(way => [...way.facts]), those.flatMap(way => [...way.values.get(type)!])]
+        if (those.length < 2 || new Set(facts).size < 2 || new Set(names).size < 2) continue
+        if (those.some(way => [...way.parts].some(part => within.get(part)?.has(type)))) continue
+        makes(those[0]!.expr, type, new Set(names), facts)
+      }
+    }
   }
   type Choice = { facts: Set<string>; values: Map<string, Set<string>> }
   /** What the choice `expr` goes by, and what it may come to. `bound` are the names its surroundings took out of what they went by,
@@ -240,16 +339,6 @@ export function findInLayers(files: Map<string, string>, crates: Map<string, Cra
   function chosen(one: Func, expr: Expr & { kind: "match" | "if" }, bound: string[], parts: Set<Expr>): Choice {
     parts.add(expr)
     const of: Choice = { facts: new Set(), values: new Map() }
-    const gives = (end: Expr, own: string[]): void => {
-      if (end.kind === "match" || end.kind === "if") {
-        const inner = chosen(one, end, own, parts)
-        if (inner.values.size) inner.facts.forEach(fact => of.facts.add(fact))
-        inner.values.forEach((names, type) => of.values.set(type, new Set([...(of.values.get(type) ?? []), ...names])))
-      } else if (end.kind === "block") {
-        for (const step of end.statements) if (step.kind === "expr" && [...now(step.value)].some(part => part.kind === "return")) gives(step.value, own)
-        if (end.tail) gives(end.tail, own)
-      } else for (const { type, name } of valuesOf(one, end)) of.values.set(type, (of.values.get(type) ?? new Set()).add(name))
-    }
     if (expr.kind === "match") {
       for (const item of expr.scrutinee.kind === "tuple" ? expr.scrutinee.items : [expr.scrutinee]) {
         const whole = [...new Set(factsOf(item, bound))].join("+")
@@ -258,20 +347,50 @@ export function findInLayers(files: Map<string, string>, crates: Map<string, Cra
       for (const arm of expr.arms) {
         const own = [...bound, ...namesOf(arm.pattern)]
         if (arm.guard) factsOf(arm.guard, own).forEach(fact => of.facts.add(fact))
-        gives(arm.body, own)
+        gives(one, arm.body, own, parts, of)
       }
       return of
     }
     factsOf(expr.condition, bound).forEach(fact => of.facts.add(fact))
-    gives(expr.then, [...bound, ...[...now(expr.condition)].flatMap(part => (part.kind === "test" ? namesOf(part.pattern) : []))])
-    if (expr.otherwise) gives(expr.otherwise, bound)
+    gives(one, expr.then, [...bound, ...[...now(expr.condition)].flatMap(part => (part.kind === "test" ? namesOf(part.pattern) : []))], parts, of)
+    if (expr.otherwise) gives(one, expr.otherwise, bound, parts, of)
     return of
   }
-  /** What `expr` refuses with when a plain condition of it holds. What `if let` does is to read an answer. */
-  function refusalOf(one: Func, expr: Expr) {
-    if (expr.kind !== "if" || [...now(expr.condition)].some(part => part.kind === "test")) return undefined
-    const ends = [...endsOf(expr.then), expr.then].flatMap(end => (end.kind === "call" && nameOf(end) === "Err" ? end.args : []))
-    return ends.flatMap(value => valuesOf(one, value))[0]
+  /** Adds to `of` what `end` gives, and what the choices in it go by where they give something. */
+  function gives(one: Func, end: Expr, own: string[], parts: Set<Expr>, of: Choice): void {
+    if (end.kind === "match" || end.kind === "if") {
+      const inner = chosen(one, end, own, parts)
+      if (inner.values.size) inner.facts.forEach(fact => of.facts.add(fact))
+      inner.values.forEach((names, type) => of.values.set(type, new Set([...(of.values.get(type) ?? []), ...names])))
+    } else if (end.kind === "block") {
+      for (const step of end.statements) if (step.kind === "expr" && [...now(step.value)].some(part => part.kind === "return")) gives(one, step.value, own, parts, of)
+      if (end.tail) gives(one, end.tail, own, parts, of)
+    } else for (const { type, name } of valuesOf(one, end)) of.values.set(type, (of.values.get(type) ?? new Set()).add(name))
+  }
+  /** Whether `expr` goes by a plain condition, alone or beside an answer. What `if let` does by itself is to read one. */
+  function isPlain(expr: Expr) {
+    if (expr.kind === "match") return expr.arms.every(({ pattern }) => pattern.kind === "any" || (pattern.kind === "literal" && ["true", "false"].includes(pattern.text)))
+    if (expr.kind !== "if") return false
+    const parts = expr.condition.kind === "opaque" && expr.condition.operators ? expr.condition.parts : [expr.condition]
+    return parts.some(part => ![...now(part)].some(inner => inner.kind === "test"))
+  }
+  /** What `expr` refuses with by a plain condition, on whichever side of it, and what that goes by. */
+  function refusalOf(one: Func, expr: Expr): { type: string; name: string; facts: string[] } | undefined {
+    if (expr.kind === "method" && ["ok_or", "ok_or_else"].includes(expr.name)) {
+      const by = askedBy(expr.receiver)
+      const [refusal] = expr.args.flatMap(arg => valuesOf(one, arg.kind === "closure" ? arg.body : arg))
+      return by && refusal && { ...refusal, facts: factsOf(by, []) }
+    }
+    if ((expr.kind !== "if" && expr.kind !== "match") || !isPlain(expr)) return undefined
+    const sides = expr.kind === "if" ? [expr.then, expr.otherwise] : expr.arms.map(arm => arm.body)
+    const ends = [...(expr.kind === "if" ? [...endsOf(expr.then), expr.then] : []), ...sides.flatMap(side => endOf(side) ?? [])]
+    const [refusal] = ends.flatMap(end => (end.kind === "call" && nameOf(end) === "Err" ? end.args : [])).flatMap(value => valuesOf(one, value))
+    return refusal && { ...refusal, facts: factsOf(expr.kind === "if" ? expr.condition : expr.scrutinee, []) }
+  }
+  /** The condition that `expr` is there by: `c.then_some(…)`, `c.then(…)` and `….filter(c)`. */
+  function askedBy(expr: Expr): Expr | undefined {
+    if (expr.kind !== "method") return undefined
+    return ["then", "then_some"].includes(expr.name) ? expr.receiver : expr.name === "filter" ? expr.args[0] : askedBy(expr.receiver)
   }
   /** What a condition looks at: names and members, without what is asked of them. `own` are names for what is one of the facts already;
    *  a member of one is a fact of its own, but for what a closure is `given`. Constants are none. */

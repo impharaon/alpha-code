@@ -27,7 +27,10 @@ impl ExtensionsScope {
             if let Some(page) = own.window(press.window) {
                 page.sign_in.is_with(press.number, pending.of());
             }
-            let sign_in = move || Ok(pending.run(&course));
+            let sign_in = move || match pending.run(&course) {
+                Err(gone @ AuthorizationFailure::Gone) => Err(gone.into()),
+                done => Ok(done),
+            };
             effects.go_on(press.outside(LaneName::ConnectorSignIn, sign_in, move |own, done, effects| match done {
                 Ok(done) => own.goes_into_the_ledger(press, done, effects),
                 Err(failure) => own.not_signed_in(press, failure),
@@ -40,7 +43,14 @@ impl ExtensionsScope {
     pub(super) fn sign_out_connector(&self, press: Press, of: SignInTo) -> Job<Self> {
         let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.sign_out(&of);
         self.step(press, ask, move |own, pending, effects| {
-            let sign_out = move || pending.run().map_err(|_| CustomizationError::NotSignedOut);
+            let sign_out = move || {
+                pending.run().map_err(|why| match why {
+                    AuthorizationFailure::Gone => why.into(),
+                    AuthorizationFailure::Cancelled | AuthorizationFailure::Failed(_) => {
+                        CustomizationError::NotSignedOut
+                    }
+                })
+            };
             effects.go_on(press.outside(own.outside_lane(LaneName::Cloud), sign_out, move |own, done, effects| {
                 own.goes_into_the_ledger(press, done, effects)
             }));

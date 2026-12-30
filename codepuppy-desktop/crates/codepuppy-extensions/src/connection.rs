@@ -117,6 +117,9 @@ pub enum AuthorizationFailure {
     /// The user gave it up, or nothing can come of it any more.
     #[error("the user did not finish the authorization")]
     Cancelled,
+    /// What goes by the name of the connector by now is not the one that was meant, and was asked nothing.
+    #[error("the connector is not the one this was asked of any more")]
+    Gone,
     #[error(transparent)]
     Failed(#[from] SignInFailure),
 }
@@ -146,7 +149,7 @@ pub trait ConnectorAuthorizerPort: Send + Sync {
     /// Takes back what the user signed in with to the connector of `request`: its service is told, and nothing of it is
     /// kept. The connector asks for a sign-in after that. An error when something of it is still there, or nobody knows.
     /// Returns whether the service confirmed that it took everything back.
-    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, SignInFailure>;
+    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, AuthorizationFailure>;
 }
 
 /// One connector authorization as the ledger stores it.

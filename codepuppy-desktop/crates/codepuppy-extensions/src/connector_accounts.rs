@@ -17,7 +17,7 @@ use crate::connection::{
 };
 use crate::definition::ConnectorDefinition;
 use crate::in_use::{AskedSignIn, InUse, SignIns};
-use crate::sign_in::{SignInCourse, SignInFailure, SignInFault};
+use crate::sign_in::{SignInCourse, SignInFault};
 
 mod line;
 
@@ -121,13 +121,14 @@ impl ConnectorAccounts {
         self.unconfirmed.contains(of)
     }
 
-    /// What the ledger has to know of what is `done` as things are `now`, where it has `connected`. Nothing of a sign-out
-    /// after which the user signed in again already.
+    /// What the ledger has to know of what is `done` as things are `now`, where it has `connected` and calls the connector
+    /// `named`, if that is installed. Both are as the ledger has them in the change this goes into: what somebody read of it
+    /// before may have been changed since. Nothing of a sign-out after which the user signed in again already.
     pub fn book(
         &mut self,
         done: AccountDone,
         now: &InUse,
-        connected: &Connections,
+        (connected, named): (&Connections, Option<&str>),
         at: UtcTimestamp,
     ) -> Result<Option<AccountChange>, NotBooked> {
         let AccountDone { carried_out, of, signed_in, is_confirmed } = done;
@@ -149,6 +150,10 @@ impl ConnectorAccounts {
         }
         let mut records = Vec::new();
         if let ConnectorOf::Package { package, entry, login } = &of {
+            if named != Some(asked.name.as_str()) {
+                // The engine keeps it under the name the connector had, and nobody who asks there now finds it.
+                return Err(AuthorizationFailure::Cancelled.into());
+            }
             let record = ConnectionRecordV1::ready(account, (&package.id, &package.scope), entry, at)?;
             if !record.authorizes(entry, login, at) {
                 // An account of another service, or one that is over already, connects nothing.
@@ -192,7 +197,7 @@ impl PendingSignIn {
 
 impl PendingSignOut {
     /// Signs out once whatever was asked of the connector before is over.
-    pub fn run(self) -> Result<AccountDone, SignInFailure> {
+    pub fn run(self) -> Result<AccountDone, AuthorizationFailure> {
         let Self { by, place, request } = self;
         place.wait();
         let is_confirmed = by.sign_out(&request)?;
@@ -201,6 +206,11 @@ impl PendingSignOut {
 }
 
 impl AccountDone {
+    /// The connector it was asked of.
+    pub const fn of(&self) -> &ConnectorOf {
+        &self.of
+    }
+
     /// Only the engine says how the connector is from now on: no ledger has an account with it.
     pub const fn is_up_to_the_engine(&self) -> bool {
         matches!(self.of, ConnectorOf::Written { .. })
@@ -231,6 +241,7 @@ mod tests {
     use crate::definition::{ConnectorEndpoint, ConnectorNeeds, LoginNeed};
     use crate::in_use::ConnectorInUse;
     use crate::key::PackageKey;
+    use crate::sign_in::SignInFailure;
     use crate::standing::{Seen, Works};
     use crate::start::Starts;
     use crate::written::{WrittenConnectors, WrittenWord};
@@ -272,8 +283,8 @@ mod tests {
             Ok(SignedIn { account, is_confirmed: !self.is_unconfirmed.load(Ordering::SeqCst) })
         }
 
-        fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, SignInFailure> {
-            self.outs.lock().unwrap().pop().unwrap_or(Ok(true))
+        fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, AuthorizationFailure> {
+            Ok(self.outs.lock().unwrap().pop().unwrap_or(Ok(true))?)
         }
     }
 
@@ -342,8 +353,14 @@ mod tests {
 
         /// The ledger takes what is `done`. Whether anything of it counts.
         fn books(&mut self, done: AccountDone, now: &InUse) -> Result<bool, NotBooked> {
+            let named = named(&done, now);
+            self.books_as(done, now, named.as_deref())
+        }
+
+        /// The same where it calls the connector `named`.
+        fn books_as(&mut self, done: AccountDone, now: &InUse, named: Option<&str>) -> Result<bool, NotBooked> {
             let connected = self.connected();
-            let Some(change) = self.accounts.book(done, now, &connected, NOON)? else { return Ok(false) };
+            let Some(change) = self.accounts.book(done, now, (&connected, named), NOON)? else { return Ok(false) };
             for record in change.records {
                 self.ledger.retain(|(_, row)| ConnectionRecordV1::read(row).unwrap().id() != record.id());
                 self.ledger.push((Some(package()), record.to_json()));
@@ -354,6 +371,12 @@ mod tests {
         fn is_in(&self, connector: &ConnectorDefinition) -> bool {
             is_signed_in(connector, &self.connected().of(&package()), NOON)
         }
+    }
+
+    /// What the connector `done` is of is called as things are `now`.
+    fn named(done: &AccountDone, now: &InUse) -> Option<String> {
+        let ConnectorOf::Package { entry, .. } = done.of() else { return None };
+        now.connectors.iter().find(|on| on.entry == *entry)?.name.clone()
     }
 
     fn done(pending: PendingSignIn) -> Result<AccountDone, AuthorizationFailure> {
@@ -404,6 +427,21 @@ mod tests {
         assert_eq!(desk.books(finished, &on(&[&notes])), Ok(true), "that is another connector");
     }
 
+    /// The ledger has the other name of the connector already, and whoever books has not read that yet.
+    #[test]
+    fn a_finished_sign_in_counts_only_under_the_name_the_ledger_has_for_its_connector() {
+        let notes = connector("mcp:notes", "notes");
+        let now = on(&[&notes]);
+        for (named, counts) in
+            [(Some("notes-1"), Err(CANCELLED)), (None, Err(CANCELLED)), (Some("mcp:notes"), Ok(true))]
+        {
+            let mut desk = Desk::new();
+            let finished = done(desk.signs_in(&notes)).unwrap();
+            assert_eq!(desk.books_as(finished, &now, named), counts, "{named:?}");
+            assert_eq!(desk.is_in(&notes), counts.is_ok(), "{named:?}");
+        }
+    }
+
     /// The account the user has is theirs until they have the next one or left it.
     #[test]
     fn who_signs_out_ends_the_sign_in_that_goes_on_there_and_no_other() {
@@ -419,7 +457,7 @@ mod tests {
         let out = desk.signs_out(&notes);
         let change = {
             let connected = desk.connected();
-            desk.accounts.book(out.run().unwrap(), &now, &connected, NOON).unwrap().unwrap()
+            desk.accounts.book(out.run().unwrap(), &now, (&connected, Some("mcp:notes")), NOON).unwrap().unwrap()
         };
         assert_eq!(
             change.records.iter().map(ConnectionRecordV1::state).collect::<Vec<_>>(),
@@ -454,7 +492,7 @@ mod tests {
         // What could not be left stays.
         desk.user.outs.lock().unwrap().push(Err(SignInFailure::new(SignInFault::OutOfReach)));
         let kept = desk.signs_out(&notes).run().err();
-        assert_eq!((kept, desk.is_in(&notes)), (Some(SignInFailure::new(SignInFault::OutOfReach)), true));
+        assert_eq!((kept, desk.is_in(&notes)), (Some(SignInFault::OutOfReach.into()), true));
         let out = desk.signs_out(&notes).run().unwrap();
         assert_eq!((desk.books(out, &now), desk.is_in(&notes)), (Ok(true), false));
     }
@@ -525,7 +563,7 @@ mod tests {
         let books = |own: &mut WrittenConnectors, desk: &mut Desk, done: AccountDone| {
             let (now, connected) = (InUse { written: own.on().clone(), ..InUse::default() }, desk.connected());
             assert!(done.is_up_to_the_engine());
-            let change = desk.accounts.book(done, &now, &connected, NOON)?.expect("it counts");
+            let change = desk.accounts.book(done, &now, (&connected, None), NOON)?.expect("it counts");
             assert_eq!(change.records, []);
             own.account_changed(&change, engine);
             Ok::<_, NotBooked>(())

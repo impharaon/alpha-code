@@ -9,6 +9,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
@@ -109,6 +110,8 @@ pub(super) struct ExtensionsScope {
     /// The connectors that are on in the configuration as it was read last, while no lane took them for the extensions
     /// host.
     configuration_due: Option<BTreeMap<String, Sha256Digest>>,
+    /// The name of a connector is free that was to change hands, and the extensions host has yet to go on with it.
+    is_name_free: Arc<AtomicBool>,
     /// How often a window pressed for something that is answered later.
     presses: u64,
     /// Where Claude Code and Codex setups and environment variables are read from.
@@ -461,6 +464,7 @@ impl ExtensionsScope {
             joined: Joined::default(),
             account_due: None,
             configuration_due: None,
+            is_name_free: Arc::default(),
             presses: 0,
             foreign_env: ForeignSourceEnv::system(),
         }
@@ -1311,12 +1315,22 @@ impl HostCore {
         }
     }
 
+    /// Has the extensions host go on with the name of a connector as soon as it can change hands.
+    fn hand_on_free_name(&mut self) {
+        if self.extensions.is_name_free.swap(false, Ordering::SeqCst) && !self.catch_up() {
+            self.extensions.is_name_free.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Has the extensions host go on with what it could not do and nobody pressed for, behind everything that is
-    /// queued.
-    fn catch_up(&mut self) {
-        // A busy ledger or a full lane is asked again at the next look.
-        if self.kernel.lanes.host.pending() > 0 || !self.extensions.host.try_lock().is_ok_and(|host| host.is_behind()) {
-            return;
+    /// queued. Returns whether nothing is left to ask it for: a busy ledger or a full lane is asked again at the next look.
+    fn catch_up(&mut self) -> bool {
+        if self.kernel.lanes.host.pending() > 0 {
+            return false;
+        }
+        let Ok(is_behind) = self.extensions.host.try_lock().map(|host| host.is_behind()) else { return false };
+        if !is_behind {
+            return true;
         }
         let clock = Arc::clone(&self.extensions.clock);
         let go_on = move |host: &mut ExtensionsHost| host.catch_up(clock.now_utc());
@@ -1326,7 +1340,7 @@ impl HostCore {
             }
             None
         });
-        self.submit(go_on).ok();
+        self.submit(go_on).is_ok()
     }
 
     fn tell_ended_notice(&mut self, window: WindowId) {
@@ -1569,6 +1583,7 @@ impl HostCore {
     pub(super) fn sweep_connectors(&mut self) -> bool {
         self.flush_account_due();
         self.flush_configuration_due();
+        self.hand_on_free_name();
         let settled = self.go_by_engine() | self.settle_turned_connectors();
         self.show_open_folders();
         self.ask_about_projects();
@@ -2325,6 +2340,13 @@ impl DesktopHost {
         // By the language of the start: a connector that runs is not told anew because another is picked.
         let mirrors = DownloadMirrors::of(language(core.kernel.locale));
         let services = CustomizationServices { mirrors, ..services };
+        if let Some(launcher) = &services.launcher {
+            let (is_free, waker) = (Arc::clone(&core.extensions.is_name_free), core.kernel.waker.clone());
+            launcher.when_free(Box::new(move || {
+                is_free.store(true, Ordering::SeqCst);
+                waker.wake();
+            }));
+        }
         let runtime = services.launcher.clone().map(|launcher| {
             let (clock, ids) = (Arc::clone(&core.kernel.clock), Arc::clone(&core.kernel.ids));
             ConnectorRuntime::new(launcher, clock, ids, Arc::clone(&core.kernel.diagnostics))
@@ -2443,6 +2465,7 @@ pub(super) mod tests {
 
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -2527,6 +2550,7 @@ pub(super) mod tests {
     };
     use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
+    use crate::composition::connectors::EngineConnectorLauncher;
     use crate::composition::managed_engine::tests::ReportingEngine;
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
@@ -2857,7 +2881,9 @@ pub(super) mod tests {
         /// How the next ones end instead, in order.
         ends: Mutex<VecDeque<AuthorizationFailure>>,
         /// How the next ways out end instead, in order.
-        outs: Mutex<VecDeque<Result<bool, SignInFailure>>>,
+        outs: Mutex<VecDeque<Result<bool, AuthorizationFailure>>>,
+        /// How the user is signed out next, for as long as that takes.
+        goes_out: Mutex<Option<WayOut>>,
         /// Whoever signs in had another account there, and the service does not confirm that it took that back.
         is_unconfirmed: std::sync::atomic::AtomicBool,
         /// What was wanted of them, in order.
@@ -2932,7 +2958,11 @@ pub(super) mod tests {
             Ok(SignedIn { account, is_confirmed: !self.is_unconfirmed.load(Ordering::SeqCst) })
         }
 
-        fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, SignInFailure> {
+        fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, AuthorizationFailure> {
+            let goes_out = self.goes_out.lock().unwrap().take();
+            if let Some(goes_out) = goes_out {
+                return goes_out(request);
+            }
             std::thread::sleep(ENDS_WITHIN);
             self.hears("signed out");
             self.outs.lock().unwrap().pop_front().unwrap_or(Ok(true))
@@ -3004,8 +3034,11 @@ pub(super) mod tests {
         attempts: AtomicUsize,
         /// It knows none of them by now.
         forgot: AtomicBool,
+        /// Who has the names, where an engine takes its time for what it is told of one. Any is free otherwise.
+        names: OnceLock<EngineConnectorLauncher>,
     }
 
+    type WayOut = Box<dyn FnOnce(&AuthorizationRequest) -> Result<bool, AuthorizationFailure> + Send>;
     type Meanwhile = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
     fn happens(meanwhile: &Meanwhile) {
@@ -3132,6 +3165,19 @@ pub(super) mod tests {
                 None => HandOver::NoneRuns,
                 Some(_) if self.is_configured_anew.swap(false, Ordering::SeqCst) => HandOver::Changed,
                 Some(_) => HandOver::Same,
+            }
+        }
+
+        fn leave_to_the_user(&self, written: BTreeMap<String, Sha256Digest>) -> BTreeMap<String, Sha256Digest> {
+            match self.names.get() {
+                Some(names) => names.leave_to_the_user(written),
+                None => written,
+            }
+        }
+
+        fn when_free(&self, go_on: Box<dyn Fn() + Send + Sync>) {
+            if let Some(names) = self.names.get() {
+                names.when_free(go_on);
             }
         }
 
@@ -4617,7 +4663,7 @@ pub(super) mod tests {
             (vec![ConnectionState::Ready], None, None, says(Message::CustomizationStatusEnabled))
         );
         // What could not be left stays, and the page says so.
-        let outs = [Err(SignInFailure::new(SignInFault::OutOfReach)), Ok(false), Ok(true)];
+        let outs = [Err(SignInFault::OutOfReach.into()), Ok(false), Ok(true)];
         desk.user.outs.lock().unwrap().extend(outs);
         let row = menu.strip_suffix(":account").unwrap();
         let about = |rt: &Runtime<WindowShell>| page(rt).component::<SettingRow>(row).unwrap().description.clone();

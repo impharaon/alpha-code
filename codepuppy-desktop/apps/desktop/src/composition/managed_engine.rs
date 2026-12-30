@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use codepuppy_account::{EndpointUrl, ModelAccess, ServiceAt};
+use codepuppy_account::{EndpointUrl, ModelAccess};
 use codepuppy_cloud::{CallUnderWay, RunReturn};
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, MessageId, ServerOwner, SessionId,
@@ -31,26 +31,28 @@ use codepuppy_contracts::layout::{
 };
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
-use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, UtcTimestamp};
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::jsonc::parse_jsonc;
-use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
+use codepuppy_engine::managed::{
+    Confirmation, CredentialNames, CredentialPipe, EngineCredentials, NoTable, OutsideVariables, RevisionDelivery,
+    outside_variables,
+};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
     CloudFailureNext, CloudRunReady, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWays,
-    CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer,
-    DocumentRequest, EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime,
-    HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubDiagnosticsReply, HubInstallRefusal,
-    HubInstallReply, HubInstallSubjectReply, HubRequestReply, HubStatusReply, HubViewReply, InstallSubjectFailure,
-    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageAuthorizationReply,
-    PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment, PackageManagerReply, PermissionStep,
-    PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure, SkillConsentReply, SourcesSearchReply,
-    ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UnfenceRequest, UnmaskedSecret, UserFilesQuestion,
-    VideoUnderstandReply, WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
-    WriteScopeResult, WriteScopeUnavailable,
+    CredentialRefEntry, CredentialsReply, CredentialsSnapshot, DocumentAnswer, DocumentRequest, EgressProxyEnv,
+    EngineHeartbeat, EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply, HostCodeError,
+    HostCodeSettleReply, HostNotice, HubDiagnosticsReply, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
+    HubRequestReply, HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
+    NetworkActivityReply, NetworkActivityReport, PackageAuthorizationReply, PackageLanguageOpen, PackageManagerControl,
+    PackageManagerEnvironment, PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap,
+    ReloadOutcome, SkillConsentFailure, SkillConsentReply, SourcesSearchReply, ToolPolicyWriteReply, UnattendedSession,
+    UnfenceReply, UnfenceRequest, UnmaskedSecret, UserFilesQuestion, VideoUnderstandReply, WorkspaceWriteProbe,
+    WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
@@ -68,9 +70,7 @@ use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::published::PublishedList;
 use codepuppy_extensions::start::Starts;
 use codepuppy_extensions::supervisor::TripReason;
-use codepuppy_models::{
-    KeptOffer, applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, packaged_byok_catalog,
-};
+use codepuppy_models::{KeptOffer, applied_platform_catalog, decode_byok_catalog_v2, packaged_byok_catalog};
 use codepuppy_permissions::directory_fence::{
     CloseFencePlan, FenceRevisionOutcome, OpenFencePlan, OpenedDirectories, directory_covers,
 };
@@ -147,11 +147,6 @@ const USER_WORKSPACE: &str = "code-puppy";
 /// The configuration of an engine the user installed themselves, in their home. Named so the engine
 /// tells it from its own.
 const STANDALONE_CONFIG: &str = ".config/opencode";
-
-/// The credential file names the engine asks for (`codepuppy-secret-files.ts`): the platform's, and
-/// what stands before the id and the address of a custom endpoint. A built-in provider has its own name.
-const PLATFORM_CREDENTIAL: &str = "CODEPUPPY_API_KEY";
-const CUSTOM_PROVIDER_CREDENTIAL: &str = "custom-provider--";
 
 /// The package that operates the windows of this computer, and the connector it brings
 /// (`computer-use-service.ts`).
@@ -344,57 +339,15 @@ impl ManagedEngineConfig {
 
 // ── the host's side of a running engine ──────────────────────────────────────────────────────
 
-/// The credentials an engine was given, told apart without keeping one.
-#[derive(Clone, PartialEq, Eq)]
-struct Given {
-    /// The platform's endpoint, while there is a credential that goes with it.
-    platform: Option<EndpointUrl>,
-    /// Of the entries of the connectors; `None` where they could not be told.
-    connectors: Option<Sha256Digest>,
-    /// Of the whole table; `None` for one without the entries of the connectors.
-    table: Option<Sha256Digest>,
-}
-
-/// Where `models` calls the platform, while it has a credential for it.
-fn usable_endpoint(models: &ModelAccess) -> Option<&EndpointUrl> {
-    models.platform.as_ref().filter(|platform| platform.credential.is_some()).map(|platform| &platform.base_url)
-}
-
-/// Tells the keys the user has for providers of their own from any others.
-fn told_apart(models: &ModelAccess) -> Sha256Digest {
-    let mut keys = Sha256Hasher::new();
-    let known = models.provider_keys.iter().map(|(provider, key)| [provider.as_str(), "", key.expose_secret()]);
-    let services = models.service_keys.iter();
-    let services = services.map(|(at, key)| [at.provider.as_str(), at.address.as_str(), key.expose_secret()]);
-    for part in known.chain(services).flatten() {
-        // Of equal length each, so that no two lists read the same.
-        keys.update(Sha256Digest::hash_bytes(part.as_bytes()).as_bytes());
-    }
-    keys.finalize()
-}
-
-/// The name the engine looks up the key of a service the user added by: of the service and the address the key was
-/// given for (`customProviderSecretName`). An engine that has read another address finds none.
-fn service_credential(service: &ServiceAt) -> String {
-    let address = Sha256Digest::hash_bytes(service.address.as_bytes());
-    format!("{CUSTOM_PROVIDER_CREDENTIAL}{}@{address}", service.provider.as_str())
-}
-
-/// Where the one table of credentials an engine gets comes from. Neither owner of a part of it knows of
-/// the other.
+/// The owners of the credentials an engine gets. Neither knows of the other.
 struct CredentialSources {
-    /// The folder the engine names its credentials in. Nothing is stored there for it: the values travel
-    /// over its pipe only.
-    secrets: PathBuf,
+    /// What its engines call them.
+    names: CredentialNames,
     /// The account its engines call models as, once the composition handed it over.
     account: OnceLock<Arc<AccountLink>>,
     /// The connectors its engines run, once the composition handed them over.
     connectors: OnceLock<Arc<dyn ConnectorCredentials>>,
 }
-
-/// There is no table for an engine now: one of the owners cannot tell its part, or the engine does not run yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NoTable;
 
 impl CredentialSources {
     /// What the engine of `epoch` calls models with; `Err` when no account port was wired, and
@@ -413,49 +366,50 @@ impl CredentialSources {
         let account = self.account.get().ok_or_else(|| StartFailure::clean("engine-not-wired"))?;
         Ok(account_partition(account.account_id(epoch).as_ref()))
     }
+}
 
-    /// Where the engine names the credential `name`.
-    fn path(&self, name: &str) -> Option<String> {
-        self.secrets.join(name).to_str().map(str::to_owned)
+/// What counts for one engine now, by the owners of its credentials, and its pipe.
+struct CredentialsOf<'a> {
+    engine: &'a KnownEngine,
+    sources: &'a CredentialSources,
+}
+
+impl CredentialPipe for CredentialsOf<'_> {
+    fn models(&self) -> Result<Option<ModelAccess>, NoTable> {
+        self.sources.models(self.engine.account_epoch).map_err(|_| NoTable)
     }
 
-    /// The credentials of `models` under the names the engine looks them up by, and those of
-    /// `connectors`. `None` when two of them claim one name: one would be read for the other.
-    fn table(&self, models: ModelAccess, connectors: Vec<CredentialRefEntry>) -> Option<(CredentialsTable, Given)> {
-        let of_connectors = CredentialsTable::new(connectors.clone()).ok()?.digest();
-        let mut entries = connectors;
-        let mut add = |name: &str, value| -> Option<()> {
-            entries.push(CredentialRefEntry::new(self.path(name)?, value, CredentialUse::Inline).ok()?);
-            Some(())
-        };
-        for (provider, key) in models.provider_keys {
-            if let Some(adapter) = byok_adapter(provider.as_str()) {
-                add(adapter.key_env, key)?;
-            }
+    fn connectors(&self) -> Result<Vec<CredentialRefEntry>, NoTable> {
+        self.sources.connectors(self.engine.account_epoch).map_err(|_| NoTable)
+    }
+
+    fn push(&self, snapshot: CredentialsSnapshot) -> Result<Confirmation, NoTable> {
+        let (process, _) = self.engine.running.get().ok_or(NoTable)?;
+        let pushed = process.push_credentials(snapshot).map_err(|_| NoTable)?;
+        Ok(Arc::new(move |limit| pushed.wait(limit)))
+    }
+
+    fn reload(&self, revision: u64) {
+        if let Some((process, _)) = self.engine.running.get() {
+            process.notify(&HostNotice::Reload(EngineReload::Credentials { revision })).ok();
         }
-        for (service, key) in models.service_keys {
-            add(&service_credential(&service), key)?;
+    }
+
+    fn is_gone(&self) -> bool {
+        self.engine.is_gone()
+    }
+
+    fn rest(&self, time: Duration) {
+        let until = Instant::now() + time;
+        while !self.engine.is_gone() && Instant::now() < until {
+            thread::sleep(CANCEL_POLL);
         }
-        let mut platform = None;
-        if let Some(access) = models.platform {
-            platform = access.credential.is_some().then_some(access.base_url);
-            // An empty one says that it has ended: a call waits for the next one (`platform-credential-header.ts`).
-            add(PLATFORM_CREDENTIAL, access.credential.unwrap_or_else(|| Redacted::new(String::new())))?;
-        }
-        let table = CredentialsTable::new(entries).ok()?;
-        let given = Given { platform, connectors: Some(of_connectors), table: Some(table.digest()) };
-        Some((table, given))
     }
 }
 
 /// How long an answer about leaving the fence may take. The engine waits for five seconds and keeps the
 /// call in its fence then, so a yes that comes later would be about nothing.
 const UNFENCE_ANSWER: Duration = Duration::from_secs(4);
-/// How long the extension of an engine may take to work by a table.
-const CREDENTIALS_RECEIPT: Duration = Duration::from_secs(10);
-/// Between two attempts to give an engine credentials it had to load without or did not confirm, at first
-/// and at most (`createCredentialRecovery` of `sidecar-credentials.ts`).
-const RECOVERY_PAUSE: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(10)];
 
 /// One engine of this desktop as its host knows it, from before its start until it is gone.
 struct KnownEngine {
@@ -485,20 +439,14 @@ struct KnownEngine {
     openings: Mutex<BTreeMap<String, u32>>,
     /// The chats it was told of that nobody attends.
     unattended: Mutex<BTreeSet<SessionId>>,
-    /// The platform's endpoint it was started for.
-    endpoint: Option<EndpointUrl>,
-    /// The keys of providers it was started with, as [`told_apart`]. They are part of what it loaded then.
-    provider_keys: Sha256Digest,
-    /// Held from the moment a table is put together until it was sent, so none overtakes a later one.
-    handed: Mutex<Handed>,
+    /// What it calls models and its connectors with.
+    credentials: EngineCredentials,
     /// The variables it was started with, and those of its shells.
     variables: Variables,
     /// What its shells install; `None` where it has no fence or no proxy.
     packages: Option<PackageCommands>,
     /// Itself, once it runs.
     running: OnceLock<(ManagedEngineProcess, EngineConnectionHandle)>,
-    /// It is being given the credentials it had to load without.
-    recovering: AtomicBool,
     /// The last change of the packages it works by, as [`EngineDesk::changes`] counts them.
     loaded: AtomicU64,
     /// The sign of life whose words about the packages the host took in last. Held while it takes in the next.
@@ -512,26 +460,6 @@ struct KnownEngine {
     gone: AtomicBool,
     /// Held while what ran for it is put away.
     put_away: Mutex<()>,
-}
-
-/// The tables an engine was handed since its start.
-struct Handed {
-    /// The last one that was sent, which says nothing yet of what the engine works by.
-    last: Given,
-    /// Those of its connectors in the one it was to load its configuration by last: it reads them only then.
-    loads: Option<Sha256Digest>,
-    /// The number of the last one that was pushed.
-    revision: u64,
-    /// The word of the engine that it works by that one, until it was heard, and since when it is due.
-    receipt: Option<(Arc<PushedRevision>, Instant)>,
-}
-
-impl Handed {
-    /// Whether the engine should have said by now that it works by the last table it was pushed.
-    fn is_overdue(&mut self) -> bool {
-        self.receipt.take_if(|(pushed, _)| pushed.wait(Duration::ZERO) == RevisionDelivery::Applied);
-        self.receipt.as_ref().is_some_and(|(_, since)| since.elapsed() >= RECOVERY_PAUSE[0])
-    }
 }
 
 impl KnownEngine {
@@ -568,16 +496,10 @@ impl KnownEngine {
         installs.and(connectors).and(documents)
     }
 
-    /// Whether it calls the platform, whose credential ended by now.
-    fn has_expired(&self, models: &ModelAccess) -> bool {
-        self.endpoint.is_some() && usable_endpoint(models).is_none()
-    }
-
-    /// Whether it was started for somebody else, or for another endpoint of the platform, than `models` is for. One
-    /// whose credential ended is still for the same.
+    /// Whether it was started for somebody else, or for another endpoint of the platform, than `models` is for.
     fn is_of_another(&self, models: &ModelAccess, sources: &CredentialSources) -> bool {
         sources.policy_account(self.account_epoch).ok() != Some(self.policy_account.clone())
-            || !self.has_expired(models) && usable_endpoint(models) != self.endpoint.as_ref()
+            || self.credentials.is_for_another(models)
     }
 
     fn asking(&self) -> AskingEngine {
@@ -615,119 +537,16 @@ impl KnownEngine {
         Some(Arc::new(process.open_stream().ok()?))
     }
 
-    /// The table that counts for it now. What goes with one endpoint is never handed to an engine that
-    /// calls another, and one whose account is gone has an empty table until it has ended.
-    fn table(&self, sources: &CredentialSources) -> Result<(CredentialsTable, Given), NoTable> {
-        let Some(mut models) = sources.models(self.account_epoch).map_err(|_| NoTable)? else {
-            return sources.table(ModelAccess::default(), Vec::new()).ok_or(NoTable);
-        };
-        models.platform.take_if(|platform| Some(&platform.base_url) != self.endpoint.as_ref());
-        let connectors = sources.connectors(self.account_epoch).map_err(|_| NoTable)?;
-        sources.table(models, connectors).ok_or(NoTable)
-    }
-
-    /// Gives it the table that counts now, which it takes for its next call.
-    fn push(&self, sources: &CredentialSources) -> Result<Arc<PushedRevision>, NoTable> {
-        let mut handed = lock(&self.handed);
-        let (credentials, given) = self.table(sources)?;
-        self.send(&mut handed, credentials, given)
-    }
-
-    /// Gives it the table that counts now when that is another than it was sent, or one it did not
-    /// confirm in time. `false` when it has to load once more for it: it may have loaded without the
-    /// credential of the platform.
-    fn keep_current(&self, sources: &CredentialSources) -> Result<bool, NoTable> {
-        let mut handed = lock(&self.handed);
-        let (credentials, given) = self.table(sources)?;
-        if handed.last == given && !handed.is_overdue() {
-            return Ok(true);
-        }
-        let went_without = handed.last.platform != given.platform;
-        self.send(&mut handed, credentials, given)?;
-        Ok(!went_without)
-    }
-
-    fn send(
-        &self,
-        handed: &mut Handed,
-        credentials: CredentialsTable,
-        given: Given,
-    ) -> Result<Arc<PushedRevision>, NoTable> {
-        let (process, _) = self.running.get().ok_or(NoTable)?;
-        let revision = handed.revision.saturating_add(1);
-        let pushed = process.push_credentials(CredentialsSnapshot { revision, credentials });
-        let pushed = Arc::new(pushed.map_err(|_| NoTable)?);
-        (handed.last, handed.revision) = (given, revision);
-        handed.receipt = Some((Arc::clone(&pushed), Instant::now()));
-        Ok(pushed)
-    }
-
-    /// Answers its question for the credentials that count now, which it asks whenever it loads the
-    /// configuration of a folder: with those, or with none, but never with what it once had.
-    fn tell_credentials(self: &Arc<Self>, sources: &Arc<CredentialSources>, reply: SidecarReply) {
-        let mut handed = lock(&self.handed);
-        let table = self.table(sources);
-        let missing = table.is_err();
-        let answer = table.map_or(CredentialsReply::Unavailable, |(credentials, given)| {
-            handed.last = given;
-            CredentialsReply::Current(credentials)
-        });
-        reply.send(&HostReply::Credentials(answer)).ok();
-        drop(handed);
-        if missing {
-            self.recover(sources);
-        }
-    }
-
-    /// It loaded without credentials. It gets them as soon as they can be told, and is asked to load once
-    /// more when nothing runs in it. Nobody ends it for that.
+    /// Has it given the credentials it had to load without, or that moved since, beside the caller.
     fn recover(self: &Arc<Self>, sources: &Arc<CredentialSources>) {
-        if self.recovering.swap(true, Ordering::SeqCst) {
+        if !self.credentials.is_to_recover() {
             return;
         }
-        let tried = aside((Arc::clone(self), Arc::clone(sources)), |(engine, sources)| {
-            loop {
-                engine.give_again(&sources);
-                engine.recovering.store(false, Ordering::SeqCst);
-                // What moved while it was being told: whoever told it so left it to this thread.
-                if engine.was_told(&sources) || engine.recovering.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-            }
+        let goes = aside((Arc::clone(self), Arc::clone(sources)), |(engine, sources)| {
+            engine.credentials.recover(&CredentialsOf { engine: &engine, sources: &sources });
         });
-        if tried.is_err() {
-            self.recovering.store(false, Ordering::SeqCst);
-        }
-    }
-
-    /// Whether it was sent the table that counts now and was to load what its connectors have there, or nothing is sent to
-    /// it any more. Whoever sent it the table may have had another reason.
-    fn was_told(&self, sources: &CredentialSources) -> bool {
-        let handed = lock(&self.handed);
-        match self.table(sources) {
-            Ok((_, given)) => handed.last == given && handed.loads == given.connectors || self.is_gone(),
-            Err(NoTable) => self.is_gone(),
-        }
-    }
-
-    fn give_again(&self, sources: &CredentialSources) {
-        let [mut pause, longest] = RECOVERY_PAUSE;
-        while !self.is_gone() {
-            match self.push(sources) {
-                Ok(pushed) if pushed.wait(CREDENTIALS_RECEIPT) == RevisionDelivery::Applied => {
-                    let reload = HostNotice::Reload(EngineReload::Credentials { revision: pushed.revision() });
-                    let mut handed = lock(&self.handed);
-                    handed.loads = handed.last.connectors;
-                    self.running.get().map(|(process, _)| process.notify(&reload));
-                    return;
-                }
-                Ok(_) | Err(NoTable) => {}
-            }
-            let until = Instant::now() + pause;
-            while !self.is_gone() && Instant::now() < until {
-                thread::sleep(CANCEL_POLL);
-            }
-            pause = longest.min(pause * 2);
+        if goes.is_err() {
+            self.credentials.nobody_goes();
         }
     }
 
@@ -877,7 +696,12 @@ impl Question {
         }
         let known = match (&self.message, &self.answers, &self.engine) {
             (SidecarInbound::Credentials, _, Some(engine)) => {
-                return engine.tell_credentials(&self.credentials, self.reply);
+                let of = CredentialsOf { engine, sources: &self.credentials };
+                let tell = |answer| drop(self.reply.send(&HostReply::Credentials(answer)));
+                if engine.credentials.tell(&of, tell) {
+                    engine.recover(&self.credentials);
+                }
+                return;
             }
             (SidecarInbound::PinnedFile(asked), _, Some(engine)) => {
                 let progress = |progress| drop(self.reply.progress(&progress));
@@ -1084,8 +908,11 @@ impl EngineDesk {
     /// connector as it connects it.
     fn connectors_moved(&self) {
         let engines: Vec<_> = lock(&self.engines).values().cloned().collect();
-        for engine in engines.iter().filter(|engine| !engine.was_told(&self.credentials)) {
-            engine.recover(&self.credentials);
+        let sources = &self.credentials;
+        for engine in &engines {
+            if !engine.credentials.was_told(&CredentialsOf { engine, sources }) {
+                engine.recover(sources);
+            }
         }
     }
 
@@ -1798,7 +1625,7 @@ impl ManagedEngineActivator {
         owned(layout, ownership)?;
         let layout = resolve_data_layout(layout)?;
         let credentials = CredentialSources {
-            secrets: layout.path(LayoutKey::Secrets).to_path_buf(),
+            names: CredentialNames::below(layout.path(LayoutKey::Secrets).to_path_buf()),
             account: OnceLock::new(),
             connectors: OnceLock::new(),
         };
@@ -1999,7 +1826,7 @@ impl ManagedEngineActivator {
         install: &EngineInstall,
         prepared: &Prepared,
         proxy_port: Option<u16>,
-        models: &ModelAccess,
+        endpoint: Option<&EndpointUrl>,
         account: &AccountPartition,
     ) -> Result<BootstrapInput, StartFailure> {
         let at = |key| text(self.layout.path(key));
@@ -2026,9 +1853,10 @@ impl ManagedEngineActivator {
                 credential_file: self
                     .desk
                     .credentials
-                    .path(PLATFORM_CREDENTIAL)
+                    .names
+                    .platform()
                     .ok_or_else(|| StartFailure::clean("engine-path-not-unicode"))?,
-                model_proxy_base_url: models.platform.as_ref().map(|platform| platform.base_url.to_string()),
+                model_proxy_base_url: endpoint.map(ToString::to_string),
                 direct_model_proxy_base_url: None,
                 route_file: None,
                 default_model_override: None,
@@ -2101,15 +1929,15 @@ impl ManagedEngineActivator {
             };
             login_shell::ask(&self.layout, shell, || !start.cancel.is_cancelled(), self.crew());
         }
-        let mut models = self.models_of(start.account_epoch)?;
-        // One that starts without a good credential is replaced once there is one.
-        models.platform.take_if(|platform| platform.credential.is_none());
-        let provider_keys = told_apart(&models);
+        let models = self.models_of(start.account_epoch)?;
+        let connectors = sources.connectors(start.account_epoch).ok();
+        let (credentials, given) = EngineCredentials::at_start(&sources.names, models, connectors)
+            .ok_or_else(|| StartFailure::clean("engine-credentials-refused"))?;
         // Without a fence every tool writes where it always did.
         let tools = fence.as_ref().map(|_| tool_variables(&prepared.data_root, &prepared.home)).unwrap_or_default();
         let tools = tools.into_iter().chain(program_folders(&self.layout)).collect();
         let tools = PackageManagerEnvironment::new(tools).map_err(|_| refused())?;
-        let mut bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &models, &account)?;
+        let mut bootstrap = self.bootstrap(start, install, &prepared, proxy_port, given.endpoint(), &account)?;
         let services = install.services();
         let services =
             services.and_then(|own| Services::of(own, &self.files, &prepared.data_root, &prepared.home, tools.clone()));
@@ -2134,15 +1962,6 @@ impl ManagedEngineActivator {
             Arc::clone(&self.reach),
         ));
         bootstrap.launchers = launches.launchers().cloned();
-        // Without those of the connectors it starts all the same: a chat needs none of them, and they
-        // follow as soon as they can be told.
-        let connectors = sources.connectors(start.account_epoch);
-        let whole = connectors.is_ok();
-        let table = sources.table(models, connectors.unwrap_or_default());
-        let (credentials, mut given) = table.ok_or_else(|| StartFailure::clean("engine-credentials-refused"))?;
-        if !whole {
-            (given.connectors, given.table) = (None, None);
-        }
         let mut known = KnownEngine {
             generation: start.generation,
             account_epoch: start.account_epoch,
@@ -2159,13 +1978,10 @@ impl ManagedEngineActivator {
             languages: Mutex::default(),
             openings: Mutex::default(),
             unattended: Mutex::default(),
-            endpoint: given.platform.clone(),
-            provider_keys,
-            handed: Mutex::new(Handed { loads: given.connectors, last: given, revision: 0, receipt: None }),
+            credentials: given,
             variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
-            recovering: AtomicBool::new(false),
             loaded: AtomicU64::default(),
             told: Mutex::default(),
             endpoints: FileMark::of(self.layout.path(LayoutKey::CustomProviders)),
@@ -2384,7 +2200,7 @@ impl EngineLivePort for LiveConnection {
     }
 
     fn push_credentials(&self, limit: Duration) -> RevisionDelivery {
-        self.known.push(&self.credentials).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
+        self.known.credentials.push(&CredentialsOf { engine: &self.known, sources: &self.credentials }, limit)
     }
 
     fn package_file_opened(&self, open: PackageLanguageOpen) -> bool {
@@ -2610,7 +2426,7 @@ impl ManagedEngineActivator {
             egress.speak_to(start.generation, Arc::new(tell));
         }
         process.notify(&HostNotice::NetworkAttached).ok();
-        if lock(&known.handed).last.table.is_none() {
+        if known.credentials.started_without() {
             known.recover(&self.desk.credentials);
         }
         let changed = self.desk.changes.load(Ordering::SeqCst);
@@ -2792,7 +2608,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
                 let Ok(Some(models)) = sources.models(engine.account_epoch) else {
                     return true;
                 };
-                engine.is_of_another(&models, sources) || told_apart(&models) != engine.provider_keys
+                engine.is_of_another(&models, sources) || engine.credentials.has_other_keys(&models)
             }
             Aspect::Folders => self.keeps_a_folder(&engine),
             Aspect::Packages => self.desk.missed_by(&engine).is_some() || engine.failed_to_load.load(Ordering::SeqCst),
@@ -2812,16 +2628,17 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let Ok(models) = sources.models(engine.account_epoch) else {
             return;
         };
+        let (credentials, of) = (&engine.credentials, CredentialsOf { engine: &engine, sources });
         let Some(models) = models else {
             // It ends for that, and until then carries nothing of whoever is gone.
-            engine.keep_current(sources).ok();
+            credentials.keep_current(&of);
             return;
         };
-        if engine.has_expired(&models) || engine.is_of_another(&models, sources) || self.keeps_a_folder(&engine) {
+        if credentials.has_expired(&models) || engine.is_of_another(&models, sources) || self.keeps_a_folder(&engine) {
             return;
         }
         // The credentials of a connector are no reason for another engine: it gets them when they can be told.
-        if let Ok(false) | Err(NoTable) = engine.keep_current(sources) {
+        if credentials.keep_current(&of) {
             engine.recover(sources);
         }
     }
@@ -2898,13 +2715,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
-    use std::io::Read;
-
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_engine::sidecar_wire::{
         LaunchIdentity, PermissionCache, PermissionOutcome, PluginRefusal, ReloadReport,
     };
-    use codepuppy_platform::{ManagedChild, ProcessSpec, StopOutcome};
+    use codepuppy_platform::StopOutcome;
 
     use super::super::terminals::tests::sh;
     use super::*;
@@ -2916,7 +2731,7 @@ pub(crate) mod tests {
             watcher: Mutex::default(),
             answers: OnceLock::new(),
             credentials: Arc::new(CredentialSources {
-                secrets: PathBuf::new(),
+                names: CredentialNames::below(PathBuf::new()),
                 account: OnceLock::new(),
                 connectors: OnceLock::new(),
             }),
@@ -2935,6 +2750,8 @@ pub(crate) mod tests {
         let files = Arc::new(PinnedFiles::new(PathBuf::new(), &resolve_data_layout(&layout).unwrap(), None));
         let computer = ComputerDriver::new(DriverPlan::of(PathBuf::new(), PathBuf::new(), None), || false, None);
         let reach = LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), PathBuf::new()));
+        let names = CredentialNames::below(PathBuf::new());
+        let credentials = EngineCredentials::at_start(&names, ModelAccess::default(), None).unwrap();
         KnownEngine {
             generation,
             account_epoch: AccountEpoch::new(0),
@@ -2951,18 +2768,10 @@ pub(crate) mod tests {
             languages: Mutex::default(),
             openings: Mutex::default(),
             unattended: Mutex::default(),
-            endpoint: None,
-            provider_keys: Sha256Digest::from_bytes([0; 32]),
-            handed: Mutex::new(Handed {
-                last: Given { platform: None, connectors: None, table: None },
-                loads: None,
-                revision: 0,
-                receipt: None,
-            }),
+            credentials: credentials.1,
             variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
-            recovering: AtomicBool::new(false),
             loaded: AtomicU64::default(),
             told: Mutex::default(),
             endpoints: FileMark::of(Path::new("")),
@@ -3236,47 +3045,6 @@ pub(crate) mod tests {
         let nothing = (0, None, None);
         assert_eq!((while_unread, gone, knows(5)), ([whole.clone(), whole.clone()], nothing.clone(), nothing));
         assert!(whole.0 > 0 && whole.1 == Some(1_000_000) && whole.2.as_deref() == Some("remote"), "{whole:?}");
-    }
-
-    /// The engine reads by itself where a service of the user is, and asks for the key by that address: of the keys
-    /// a service has while it moves it takes the one of the address it read, and without that one none.
-    #[test]
-    fn the_engine_asks_for_the_key_of_the_address_it_has_read() {
-        let root = own_executable().unwrap().with_extension("key-names");
-        let service = |address: &str| ServiceAt {
-            provider: codepuppy_contracts::models::ProviderId::new("relay").unwrap(),
-            address: format!("https://{address}.example.com/v1"),
-        };
-        let asks = |read: &str, keyed: &[&str]| -> Option<String> {
-            let names: Vec<String> = keyed.iter().map(|address| service_credential(&service(address))).collect();
-            let input = serde_json::json!({
-                "root": root.to_str().unwrap(), "names": names, "document": { "v": 1, "providers": [
-                    { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": service(read).address, "models": ["m"] }
-                ] },
-            });
-            let imports = "import { mkdirSync, writeFileSync } from 'node:fs'\n\
-                import { basename, dirname } from 'node:path'\n\
-                import { buildCodePuppyModelConfig } from './host/main/codepuppy-models'\n\
-                import { customProviderTruthPath } from './host/main/custom-provider-truth'";
-            let main = "const path = customProviderTruthPath(root)\n\
-                mkdirSync(dirname(path), { recursive: true })\n\
-                writeFileSync(path, JSON.stringify(document) + '\\n')\n\
-                const credential = (file) => (names.includes(basename(file)) ? 'sk-some' : undefined)\n\
-                const { provider } = buildCodePuppyModelConfig(root, { credential })\n\
-                const key = provider.relay?.options.apiKey\n\
-                console.log(JSON.stringify(key ? basename(key.slice(0, -1)) : null))";
-            let script = format!("{imports}\nconst {{ root, names, document }} = {input}\n{main}");
-            let ext = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ext");
-            let bun = ProcessSpec::new("/bin/sh", ext).arg("-c").arg("exec \"${BUN:-bun}\" -e \"$1\"").arg("sh");
-            let bun = bun.arg(&script).inherit_env(&["PATH", "TMPDIR", "BUN"]);
-            let mut printed = String::new();
-            ManagedChild::spawn(&bun).unwrap().take_stdout().unwrap().read_to_string(&mut printed).unwrap();
-            serde_json::from_str(&printed).unwrap()
-        };
-        assert_eq!(asks("a", &["a", "b"]), Some(service_credential(&service("a"))), "it has not moved yet");
-        assert_eq!(asks("b", &["a", "b"]), Some(service_credential(&service("b"))));
-        assert_eq!(asks("a", &["b"]), None, "an engine that read the address before gets no key of the new one");
-        sh("rm -r \"$1\"", &root);
     }
 
     /// AC-09: the engine hears of all the folders of one request in one revision, or of none.
@@ -3843,39 +3611,5 @@ pub(crate) mod tests {
         let told = serde_json::to_value(kept.unmasked()).unwrap();
         assert_eq!((told.as_array().unwrap().len(), told[0]["errorCode"].as_str()), (1, Some("EIO")));
         assert!(told[0]["at"].as_u64().unwrap() > 1_700_000_000_000, "{told}");
-    }
-
-    /// While package credentials cannot be told, the table is refused rather than built without them.
-    #[test]
-    fn unavailable_connector_credentials_withhold_the_whole_table_until_available() {
-        struct Toggle(Mutex<Option<&'static str>>);
-        impl ConnectorCredentials for Toggle {
-            fn entries(&self, _: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
-                let value = lock(&self.0).ok_or(ConnectorCredentialsUnavailable)?;
-                let entry = CredentialRefEntry::new(
-                    "/connectors/notes",
-                    Redacted::new(value.to_owned()),
-                    CredentialUse::Inline,
-                )
-                .unwrap();
-                Ok(vec![entry])
-            }
-        }
-        let toggle = Arc::new(Toggle(Mutex::new(None)));
-        let sources = CredentialSources {
-            secrets: PathBuf::from("/secrets"),
-            account: OnceLock::new(),
-            connectors: OnceLock::new(),
-        };
-        let known = engine(EngineGeneration::new(1));
-        assert!(known.table(&sources).is_err(), "unwired sources must never produce a default table");
-        sources.account.set(Arc::new(AccountLink::default())).ok().unwrap();
-        assert!(known.table(&sources).is_err(), "unwired connectors must never produce an empty table");
-        sources.connectors.set(toggle.clone()).ok().unwrap();
-        assert!(known.table(&sources).is_err(), "partial table must not be returned while connectors cannot tell");
-        *lock(&toggle.0) = Some("ready");
-        let (table, given) = known.table(&sources).unwrap();
-        assert_eq!(table.len(), 1);
-        assert!(given.table.is_some());
     }
 }

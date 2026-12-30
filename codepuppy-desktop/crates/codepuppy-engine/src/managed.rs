@@ -41,10 +41,12 @@ use crate::sidecar_wire::{
 };
 use crate::sse::EngineEventStream;
 
+mod credentials;
 mod environment;
 mod link;
 mod tool_policy;
 
+pub use self::credentials::{Confirmation, CredentialNames, CredentialPipe, EngineCredentials, NoTable};
 pub use self::environment::{OutsideVariables, outside_variables};
 pub(crate) use self::link::PipeTo;
 pub use self::link::{

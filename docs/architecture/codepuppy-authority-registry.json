@@ -3133,7 +3133,7 @@
         },
         {
           "file": "packages/core/test/codepuppy-mcp-oauth.test.ts",
-          "name": "a completed login that replaces %s says whether that was confirmed, and one given up says nothing"
+          "name": "says whether that was confirmed, and one given up says nothing"
         },
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",

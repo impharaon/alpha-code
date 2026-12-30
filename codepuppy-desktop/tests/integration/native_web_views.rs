@@ -2200,6 +2200,8 @@ mod macos {
         }
         assert_eq!(for_nobody.map(|key| host.container.reached(key)), [0; 2], "WebKit gave them back");
         host.carrier.close(wallet).unwrap();
+        host.sign_in(SECOND, "anna");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
 
         // A document has no script to use a key with, and is no other view.
         let host = Host::new(desk, "shortcuts-of-a-document", None);

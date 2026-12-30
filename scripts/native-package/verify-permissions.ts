@@ -14,7 +14,8 @@
 // `--scene` plays only the scenes it names, whether an item names them or not, and leaves one record of them (`permission-scenes.ts`).
 // `--replay` judges such a run again by what is kept of it, and starts nothing. With `--bundle` it has to be a run of that application.
 //
-// Docker, the applications, the proxies and every server are played on this computer; nothing of the user is touched.
+// Docker, the applications, the proxies and every server are played on this computer; nothing of the user is touched. What a scene uses of
+// this computer all the same is named by whoever starts it (`NAMED`), and without that name it is not played.
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { userInfo } from "node:os"
 import { join, resolve } from "node:path"
@@ -72,8 +73,26 @@ export function scenesNamed(names: string[]) {
   return [...new Set(names)]
 }
 
+/** The scenes that use something of this computer nobody plays, each with the variable that names it. */
+export const NAMED: Record<string, string> = {
+  a_connector_in_a_real_docker_container_isolates_loopback_from_host: "CODEPUPPY_DOCKER_IMAGE",
+}
+
+/** What of the environment `given` the program of `scenes` is told: what they are named, and nothing else. Without a name a scene is blocked. */
+export function toldTo(scenes: string[], given: Record<string, string | undefined>) {
+  return Object.fromEntries(scenes.flatMap((scene) => {
+    const variable = NAMED[scene]
+    if (!variable) return []
+    const name = given[variable]
+    if (!name) throw new Error(`environment-blocked: ${scene} uses something of this computer, and ${variable} does not name it`)
+    return [[variable, name]]
+  }))
+}
+
 /** Plays the scenes of each program on the candidate, and gives what every program said and what the scenes counted. */
 async function playOn(opened: Opened, evidence: string, programs: Map<string, string[]>) {
+  // Said before a run of minutes in which such a scene could show nothing.
+  const told = toldTo([...programs.values()].flat(), process.env)
   const { channel, buildId } = opened.candidate
   const folder = detachedFolder("native-permissions")
   try {
@@ -83,7 +102,7 @@ async function playOn(opened: Opened, evidence: string, programs: Map<string, st
     // The computer of a scene that installs something has a user, who has a name (`tests/support/computer.rs`).
     const { username } = userInfo()
     const played = await inAHomeOfItsOwn(evidence, async (home) => {
-      const play = player(folder, app, { ...home, USER: username, LOGNAME: username, CODEPUPPY_PERMISSION_FACTS: facts, CODEPUPPY_PERMISSION_RUN: run })
+      const play = player(folder, app, { ...home, ...told, USER: username, LOGNAME: username, CODEPUPPY_PERMISSION_FACTS: facts, CODEPUPPY_PERMISSION_RUN: run })
       const ended: Awaited<ReturnType<typeof play>>[] = []
       for (const [program, tests] of programs) {
         const built = await buildReleaseTest(program, channel, buildId)

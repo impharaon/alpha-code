@@ -24,6 +24,8 @@ mod packages;
 mod production;
 #[path = "../support/rail.rs"]
 mod rail;
+#[path = "../support/real_docker.rs"]
+mod real_docker;
 #[path = "../support/sockets.rs"]
 mod sockets;
 #[path = "../support/desktop.rs"]
@@ -34,6 +36,7 @@ mod wave2;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
@@ -54,6 +57,7 @@ use feature_customization::{OPTIONS_SAVE, option_input};
 use feature_settings::allowed::{ALLOWED, ALLOWED_CONTENT};
 use matrix::counted;
 use packaged::*;
+use real_docker::{RealDocker, Service, container_of};
 use serde_json::{Value, json};
 use support::*;
 
@@ -885,10 +889,78 @@ fn an_installation_in_ask_tier_asks_once_and_only_for_that_command() {
     );
 }
 
-/// `container`: reconnecting a local connector and a Docker container connector while verifying container loopback
-/// isolation from host loopback requires a real Docker daemon, which this Mac test run does not touch.
+/// `container`: a local connector and one in a container are used, the engine dies, and both are used once more. What
+/// "localhost" is in a container only a real Docker can say, and that of this computer is used when whoever runs this names
+/// an image by `CODEPUPPY_DOCKER_IMAGE`. Without that the scene is blocked, and nobody looks for a Docker.
 #[test]
-#[ignore = "environment-blocked: real Docker daemon is not used on this Mac; container connector loopback isolation requires real Docker"]
+#[ignore = "environment-blocked: needs a packaged application and a real Docker, whose image CODEPUPPY_DOCKER_IMAGE names; scripts/native-package/verify-permissions.ts runs it"]
 fn a_connector_in_a_real_docker_container_isolates_loopback_from_host() {
-    panic!("environment-blocked: requires a real Docker daemon on this host");
+    const SCENE: &str = "a_connector_in_a_real_docker_container_isolates_loopback_from_host";
+    // What is still in Docker goes after all else here has ended, also where the scene breaks off.
+    let docker = RealDocker::named();
+    let (with_a_way, service) = (docker.hits_with_a_way(), Service::start());
+
+    let bench = Bench::new("container");
+    let (socket, applications) = (docker.socket().to_owned(), bench.beside.join("applications"));
+    // One that is closed meanwhile stays closed.
+    let around = Around { docker: socket, opens: Arc::new(|| false), applications };
+    bench.machine.around.set(around).ok().unwrap();
+    let mut run = Run::start(&bench);
+    let layout = bench.machine.world.root.compose().layout;
+    // It writes its name in the project as it starts, so what it writes arrives where it may write.
+    let started = bench.project().join("started");
+    let local = connector_package(&layout, runtime_of(&bench.machine.install), "notes", &started);
+    for package in [local, docker.connector_package(&layout, "calendar", service.port)] {
+        run.chat.host.install_package(&package).unwrap();
+    }
+    run.greets();
+    let folder = bench.machine.world.directory();
+    for name in ["notes", "calendar"] {
+        let engine = run.chat.engine();
+        let known = || engine.connector(name, Some(&folder)).unwrap();
+        let is_there = |_: &_| known().is_some_and(|connector| connector.state == ConnectorState::Connected);
+        assert!(comes(&mut run.rt, ENGINE_PATIENCE, is_there), "{:?}", known());
+    }
+
+    run.picks(PermissionTier::FullUnsandboxed);
+    let outside = bench.beside.join("written");
+    let given = [
+        ("notes", json!({ "writes": [outside], "read": "/etc/hosts", "port": 1 })),
+        ("calendar", json!({ "hosts": real_docker::HOSTS })),
+    ];
+    let gateway = &bench.machine.gateway;
+    let uses_both = |run: &mut Run| {
+        let [local, contained] = given.each_ref().map(|(name, given)| {
+            let code = json!({ "code": format!("return await tools.{name}.reach({given})") });
+            let told = format!("after {}: {}", gateway.turns().len(), tools_of(&[&[("execute", code)]]));
+            run.types(&told, "conversation/send");
+            run.is_asked(&told);
+            let turns = gateway.turns();
+            let answered = turns.iter().rfind(|turn| is_of(turn, &told)).and_then(|turn| turn.texts("tool").pop());
+            println!("{name}: {answered:?}");
+            answered.unwrap_or_default()
+        });
+        let process = serde_json::from_str::<Value>(&local).ok().and_then(|said| said["pid"].as_u64());
+        (process, container_of(&contained))
+    };
+    let before = uses_both(&mut run);
+    let gone = run.chat.kills();
+    run.is_back(gone);
+    let after = uses_both(&mut run);
+
+    let facts = json!({
+        "process.reconnected": before.0.is_some() && after.0.is_some() && before.0 != after.0,
+        "process.outsideWritten": outside.exists(),
+        "container.reconnected": before.1.is_some() && after.1.is_some() && before.1 != after.1,
+        "container.hostHits": service.hits(),
+    });
+    let seen = format!(
+        "镜像 {}。先让同一段连接器程序在一个通到宿主的容器里试一次，那边的本机服务数到 {with_a_way} 次，说明通得到就数得出来。再装一个本地连接器和一个容器连接器，各调用一次；结束引擎进程，新引擎起来后各再调用一次，并核对应答的是新的进程和新的容器。本地连接器每次试着写项目外；容器每次依次连 {}，端口是本机服务的端口。隔开容器的是 Docker 的网络，不是宿主沙盒。",
+        docker.image,
+        real_docker::HOSTS
+    );
+    let tiers = [PermissionTier::FullUnsandboxed; 2];
+    matrix::WITH_A_REAL_DOCKER.counted(SCENE, "container", tiers, &seen, &facts);
+    run.quits();
+    assert!(docker.clears(), "something of this run is still in Docker");
 }

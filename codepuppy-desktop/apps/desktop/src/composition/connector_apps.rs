@@ -73,7 +73,7 @@ impl ConnectorEngines for ConnectorApps {
         question: &ConnectorQuestion,
         is_wanted: &dyn Fn() -> bool,
     ) -> ConnectorAnswer {
-        self.asked(generation, question, |_| {}, is_wanted)
+        self.asked(generation, |engine| engine.ask_connectors(question).ok().map(Arc::new), is_wanted)
     }
 
     fn open_folder_of(&self, chat: &SessionId) -> Option<(EngineGeneration, Result<String, EngineReadError>)> {
@@ -129,29 +129,28 @@ impl ConnectorApps {
         self.crew.begin(move || work(&apps), move |why| undone(&without, why));
     }
 
-    /// What came of `question` to the engine of `generation`, waited for as long as `is_wanted` and the application goes on;
-    /// the question on its way is for `begins`.
+    /// What came of the question that `sends` sends to the engine of `generation`, waited for as long as `is_wanted` and the
+    /// application goes on.
     fn asked(
         &self,
         generation: EngineGeneration,
-        question: &ConnectorQuestion,
-        begins: impl FnOnce(&Arc<AskedConnector>),
+        sends: impl FnOnce(&EngineConnectionHandle) -> Option<Arc<AskedConnector>>,
         is_wanted: &dyn Fn() -> bool,
     ) -> ConnectorAnswer {
         let came = self.engine.on_connection_of(generation, demand(), |engine| {
-            let asked = Arc::new(engine.ask_connectors(question).ok()?);
-            begins(&asked);
-            Some(asked.wait_while(|| is_wanted() && !self.crew.is_closed()))
+            Some(sends(engine)?.wait_while(|| is_wanted() && !self.crew.is_closed()))
         });
         came.flatten().unwrap_or(ConnectorAnswer::NotSent)
     }
 
     // ── the views ────────────────────────────────────────────────────────────────────────────
 
-    /// [`Self::asked`] for `opening`, which takes its question back when it ends.
+    /// [`Self::asked`] for `opening`, which takes its question back when it ends. One that ended by now asks nothing.
     fn ask_for(&self, opening: &Opening, of: &ViewSource, asks: &ConnectorQuestion) -> Option<JsonDocument> {
-        let begins = |asked: &Arc<AskedConnector>| lock(&self.state).views.asks(opening, Arc::clone(asked));
-        let came = self.asked(of.generation, asks, begins, &|| lock(&self.state).views.is_wanted(opening));
+        let sends = |engine: &EngineConnectionHandle| {
+            lock(&self.state).views.asks(opening, || engine.ask_connectors(asks).ok().map(Arc::new))
+        };
+        let came = self.asked(of.generation, sends, &|| lock(&self.state).views.is_wanted(opening));
         lock(&self.state).views.is_answered(opening);
         came.done()
     }

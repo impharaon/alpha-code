@@ -14,8 +14,9 @@ import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, NOTICE_FILE, RUNTIME_MANIFE
 import { detachedEnvironment, detachedFolder, developerFolders, openCandidate, unpack as unpackOpened } from "./detached"
 import { repository } from "./engine-runtime"
 import { NODE_VERSION } from "./node-runtime"
+import { Texts } from "./notices"
 import { MANIFEST_FILE, RELEASED_VERSION, TRUST_FILE, artifact, publishedTrust, testTrust, writeRelease } from "./release"
-import { billedLocks, buildSbom, type RuntimeManifest } from "./sbom"
+import { billedCrates, billedLocks, buildSbom, type RuntimeManifest } from "./sbom"
 import { linked } from "./verify-candidate"
 
 const folder = realpathSync(mkdtempSync(join(tmpdir(), "candidate-gate-")))
@@ -50,6 +51,8 @@ const edit = (file: string, change: (text: string) => string) => {
   writeFileSync(file, change(was), "latin1")
 }
 
+/** One that every part of the small release can be under. */
+const LICENCE = "Permission is hereby granted, free of charge, to any person"
 interface Other {
   /** The Cargo.lock the bill is made of. */
   billed?: (lock: string) => string
@@ -94,6 +97,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   for (const file of [...Object.values(ENGINE_FILES), "node/LICENSE", "assets/web-tree-sitter/tree-sitter.wasm"]) write(engine(file), `${file} of ${buildId}\n`)
   for (const { destination, requiredFiles } of SERVICES) for (const file of requiredFiles.length > 0 ? requiredFiles : ["a file"]) write(engine(/\.\w+$/.test(destination) ? destination : join(destination, file)), `${destination}\n`)
   for (const list of [ENGINE_FILES.packed, ENGINE_FILES.drawingComponents, ENGINE_FILES.driverComponents, ENGINE_FILES.videoComponents]) write(engine(list), JSON.stringify([{ name: `in-${dirname(list)}-of-${buildId}`, version: "1.0.0", license: "MIT" }]))
+  write(engine("pinned-files.json"), JSON.stringify({ files: [] }))
   // As the Python of the Office service names itself.
   rmSync(engine("office-runtime/bin/python3"))
   symlinkSync("python3.11", engine("office-runtime/bin/python3"))
@@ -109,8 +113,10 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   const billed = { ...locks, cargoLock: other.billed?.(cargoLock) ?? cargoLock }
   const sbom = buildSbom({ name: BILL_NAME, version: other.bill ?? VERSION, channel: CHANNEL, timestamp, ...billed, runtime })
   write(join(bundle, "Contents/Resources", SBOM_FILE), sbom)
-  const named = [{ name: "opencode", version: runtime.engine }, ...(runtime.components ?? [])].map((part) => (part.version ? `${part.name}@${part.version}` : part.name))
-  write(join(bundle, "Contents/Resources", NOTICE_FILE), ["The Rust standard library", `node@${runtime.node}: runtimes/engine/node/LICENSE`, ...named, "", "the text of a licence", ""].join("\n"))
+  const parts = [{ name: "opencode", version: runtime.engine }, ...(runtime.components ?? [])].map((part) => (part.version ? `${part.name}@${part.version}` : part.name))
+  const texts = new Texts()
+  for (const name of ["The Rust standard library", ...parts, ...billedCrates(billedLocks(runtime, source)).map((crate) => `${crate.name} ${crate.version}`)]) texts.add(name, LICENCE)
+  write(join(bundle, "Contents/Resources", NOTICE_FILE), `node@${runtime.node}: runtimes/engine/node/LICENSE\n${texts}`)
   other.last?.(bundle)
   // As a candidate is: anybody can sign like this, so it stops nobody.
   execFileSync("codesign", ["--force", "--sign", "-", bundle], { stdio: "ignore" })
@@ -233,8 +239,9 @@ onMac("a candidate that does not run here or is not all there is refused by name
     ["a Node that is a script", { made: (bundle) => write(node(bundle), "#!/bin/sh\n", 0o755) }, [`${inEngine(ENGINE_FILES.node)}: is no program`]],
     ["no licence of Node", { made: (bundle) => rmSync(engineFile("node/LICENSE")(bundle)) }, [`${inEngine("node/LICENSE")}: missing`]],
     ["no assets", { made: (bundle) => rmSync(engineFile("assets")(bundle), { recursive: true }) }, [`${inEngine("assets")}: missing`]],
-    ["a notice that is silent about the program", notice((text) => text.replace("The Rust standard library", "")), ["Contents/Resources/NOTICE.txt: names no crate of the program"]],
+    ["a notice that is silent about the program", notice((text) => text.replace("The Rust standard library\n", "")), ["Contents/Resources/NOTICE.txt: names no crate of the program"]],
     ["a notice that is silent about what is packed", notice((text) => text.replace("in-cua-mcp-of-native267@1.0.0\n", "")), ["Contents/Resources/NOTICE.txt: does not name in-cua-mcp-of-native267@1.0.0"]],
+    ["a notice that has the name of what is packed and no text", notice((text) => `in-cua-mcp-of-native267@1.0.0\n${text.replace("in-cua-mcp-of-native267@1.0.0\n", "")}`), ["Contents/Resources/NOTICE.txt: names in-cua-mcp-of-native267@1.0.0, and has neither the text of its licence nor the place of it"]],
     ["a notice of what is not there", notice((text) => `electron@43.1.0\n${text}`), ["Contents/Resources/NOTICE.txt: names electron@43.1.0, which is not in the application"]],
     ["a notice that names a wrong place", notice((text) => text.replace("engine/node/LICENSE", "engine/node_modules/node/LICENSE")), [`Contents/Resources/NOTICE.txt: says that the licence of node@${NODE_VERSION} lies in runtimes/engine/node_modules/node/LICENSE, and nothing does`]],
     ["no list of what is packed", { made: (bundle) => rmSync(engineFile(ENGINE_FILES.videoComponents)(bundle)) }, [`${inEngine(ENGINE_FILES.videoComponents)}: missing`]],
@@ -251,6 +258,8 @@ onMac("a candidate that does not run here or is not all there is refused by name
     const bundle = candidate(name, "native267", other)
     expect(reasons(bundle), name).toEqual(expected)
   }
+  // The bill lists the crates, so the notice names each of them.
+  expect(reasons(candidate("a notice that is silent about a crate", "native267", notice((text) => text.replace(/^serde \d.*\n/m, ""))))).toEqual([expect.stringMatching(/^Contents\/Resources\/NOTICE\.txt: does not name serde \d/)])
   // A notarized one has its ticket.
   expect(reasons(candidate("a ticket of Apple", "native267", { ticket: "s8ch, and the rest", stapled: true }))).toEqual([])
   // One for both processors runs here.

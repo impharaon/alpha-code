@@ -16,7 +16,7 @@ import { repository } from "./engine-runtime"
 import { changedInputs, inputsAt } from "./inputs"
 import { noticeProblems } from "./notices"
 import { MANIFEST_FILE, TRUST_FILE, publishedTrust, releaseProblems } from "./release"
-import { billedLocks, checkSbom, type RuntimeManifest } from "./sbom"
+import { billedCrates, billedLocks, checkSbom, type RuntimeManifest } from "./sbom"
 
 const run = (command: string, args: string[], cwd = "/") => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 })
 
@@ -101,7 +101,7 @@ export function openCandidate(path: string) {
     // It is put in after the application was signed, so no seal is of it. The release says whether macOS took it for one.
     ...((archive?.signing.stapled === true) === files.some((file) => file.path === TICKET_FILE) ? [] : ["the release and the application do not agree on the ticket of Apple"]),
     ...identityProblems(manifest.channel, bundle, said.plist),
-    ...noticeProblems(readFileSync(join(bundle, "Contents/Resources", NOTICE_FILE), "utf8"), runtime, new Set(files.map((file) => file.path))),
+    ...noticeProblems(readFileSync(join(bundle, "Contents/Resources", NOTICE_FILE), "utf8"), runtime, new Set(files.map((file) => file.path)), billedCrates(locks)),
     ...versionProblems(version, said),
     ...(candidate.buildId === runtime.buildId && candidate.sdkMode === runtime.sdkMode
       ? [] : [`${candidate.buildId} (${candidate.sdkMode}) was asked for, and the engine is that of ${runtime.buildId} (${runtime.sdkMode})`]),

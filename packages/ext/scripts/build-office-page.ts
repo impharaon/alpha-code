@@ -21,7 +21,7 @@ import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import { parseArgs } from "node:util"
 import { OFFICE_PREVIEW_ASSETS } from "../office-page/wire"
-import { closureOf, packedByBun, type PackedPackage } from "./packed"
+import { asPackedIn, closureOf, packedByBun, type PackedPackage } from "./packed"
 
 const PACKAGE_ROOT = path.resolve(import.meta.dir, "..")
 
@@ -73,12 +73,15 @@ const installed = (name: string) => path.join(PACKAGE_ROOT, "node_modules", name
 /**
  * 两个渲染库的 worker 是**独立文件**(它们按 URL 起 worker,不是打包进主 chunk),搬过来;宿主页用 workerUrl 指到这里。pptx 的那份在副本上做
  * L1 改写。表格的要搬打包好的那一份:`dist/spreadsheet/worker/` 下的同名文件还要去找旁边的 parser.js,单独搬来起不了。它用的库 app.js 里
- * 也有(worker 起不来时由页面自己解析),所以清单里已经有它们。
+ * 也有(worker 起不来时由页面自己解析),所以清单里已经有它们,只差 JSZip 可能是另一版。
  */
 export const OFFICE_WORKERS: ReadonlyArray<readonly [from: string, to: string, patch?: (source: string) => string]> = [
   ["@file-viewer/pptx/dist/worker/pptx.worker.js", "pptx.worker.js", patchPptxWorker],
   ["@file-viewer/renderer-spreadsheet/dist/worker/sheet.worker.js", "sheet.worker.js"],
 ]
+
+/** 两个 worker 里的 JSZip 各自写着是哪一版。装着的、也就是打进 app.js 的,可能更新。 */
+export const WORKER_SAYS = { jszip: /JSZip v(?<version>\d+\.\d+\.\d+) - / }
 
 /** 能力包解析到的 billboard.js 样式表(与它在 app.js 里的脚本同一份安装)。 */
 async function chartStyles(): Promise<string> {
@@ -92,7 +95,7 @@ async function versionOf(name: string): Promise<string> {
   return manifest.version
 }
 
-/** `packed` 收下打进这一页的每一个包。渲染库的 worker 是发布者自己先打好的,里面有什么只能按它的依赖算。 */
+/** `packed` 收下打进这一页的每一个包。渲染库的 worker 是发布者自己先打好的,里面有什么按它的依赖算,版本以文件自己写的为准。 */
 export async function buildOfficePage(outDir: string, packed: PackedPackage[] = []): Promise<string> {
   assertPptxChartsPinned(await versionOf("@file-viewer/pptx"), await versionOf("@file-viewer/capability-pptx-charts"))
 
@@ -109,7 +112,7 @@ export async function buildOfficePage(outDir: string, packed: PackedPackage[] = 
   })
   const [said, code] = await Promise.all([new Response(app.stderr).text(), app.exited])
   if (code !== 0) throw new Error(`office-page: 宿主页没打出来\n${said}`)
-  packed.push(...packedByBun(await Bun.file(metafile).json()), ...closureOf(["@file-viewer/pptx"], PACKAGE_ROOT))
+  packed.push(...packedByBun(await Bun.file(metafile).json()))
   await fs.rm(metafile)
   await Bun.write(
     path.join(outDir, "host.html"),
@@ -122,6 +125,11 @@ export async function buildOfficePage(outDir: string, packed: PackedPackage[] = 
     if (patch) await Bun.write(path.join(outDir, to), patch(await Bun.file(src).text()))
     else await fs.copyFile(src, path.join(outDir, to))
   }
+  const inside = closureOf(["@file-viewer/pptx"], PACKAGE_ROOT)
+  packed.push(
+    ...asPackedIn(path.join(outDir, "pptx.worker.js"), inside, WORKER_SAYS),
+    ...asPackedIn(path.join(outDir, "sheet.worker.js"), inside.filter(({ name }) => name in WORKER_SAYS), WORKER_SAYS),
+  )
 
   // 自检:产物与资产表必须**逐条相同**。少了 = 装载 404;多了 = 有个文件永远不会被服务,
   // 那是「打了但没接上」,同样是缺陷。

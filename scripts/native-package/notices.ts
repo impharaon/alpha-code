@@ -2,17 +2,17 @@
 // The notice of a package: whose work is in it, and under what licence. What became a part of a program or of a script has its text here:
 // every crate that is linked into the desktop program and into the Rust AI SDK, whether it came from a registry or out of a repository,
 // the fonts, drawings and data they build in, the library of Rust, and every package of npm that was packed into a file of the engine or
-// of a page. Each text is there once, under the names of all it covers. What lies in the application as its publisher made it brings its
-// text along, and the notice names the place. The way is that of upstream's `packages/cli-rs/script/notices.ts`, which is bound to its
-// own program.
+// of a page. Each text is there once, under the names of all it covers. A crate that is in the bill and in no program is named, and why. What
+// lies in the application as its publisher made it brings its text along, and the notice names the place. The way is that of upstream's
+// `packages/cli-rs/script/notices.ts`, which is bound to its own program.
 //
 //   bun scripts/native-package/notices.ts --out <file> [--build native267RustAi] [--engine <a folder `engine` as a candidate has it>]
 //
 // writes it to a file, for whoever wants to read it without building a candidate; without an engine, the part about the crates.
 //
 // The texts are those of what was unpacked to build from. For a package that has none, `licences` beside this file is asked, and no other place:
-// what comes without its text ends the build with its name, and so does a crate under a licence that asks for more than to be named. A package
-// or a program under such a one is told by name to whoever builds, for the owner decides what becomes of it.
+// what comes without its text ends the build with its name. So does what is under a licence that asks for more than to be named, unless
+// `WITH_SOURCE` says how that is met.
 import { execFileSync } from "node:child_process"
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, posix, relative } from "node:path"
@@ -22,7 +22,7 @@ import { bundleFiles } from "./bundle-files"
 import { BUILDS, ENGINE_VERSION, SHIPPED, type BuildId } from "./builds"
 import { DESKTOP_CRATE, ENGINE_DIRECTORY, NOTICE_FILE } from "./candidate"
 import { NODE_VERSION } from "./node-runtime"
-import type { Component, License, RuntimeManifest } from "./sbom"
+import { billedCrates, billedLocks, type Component, type License, type RuntimeManifest } from "./sbom"
 import { engineParts, type Part } from "./services"
 
 const repository = join(import.meta.dir, "../..")
@@ -110,18 +110,26 @@ export const KEPT: Readonly<Record<string, KeptText>> = {
   },
 }
 
+/** An archive with source, as whoever made it offers it, and as it is offered beside the application. */
+export interface SourceArchive {
+  file: string
+  from: string
+  sha256: string
+}
 /** Something under a licence that asks for its source as well: the notice has the licence in full, and says where the source is. */
 export interface WithSource {
   /** The part of the bill it is, or lies in, of exactly the version its source was looked up for. */
   part: string
   /** What it is, when it is not that part itself. */
   what?: string
-  /** Where the texts of its licence lie in the engine, and which one the compiler brings along. */
-  texts: readonly string[]
+  /** Where the texts of its licence lie in the engine, and which one the compiler brings along. The words have the address of any other. */
+  texts?: readonly string[]
   standard?: string
-  /** The files in the engine that are its source or that it is linked into. */
-  at: string
+  /** The files in the engine that are its source or that it is linked into. What is fetched later has none. */
+  at?: string
   words: string
+  /** The source that has to be had from the place the application is from. No release is offered without it (`scripts/native-release/offered.ts`). */
+  archives?: readonly SourceArchive[]
 }
 /** Where what is installed in the Python for documents lies. */
 const SITE = "office-runtime/lib/python3.11/site-packages"
@@ -149,12 +157,27 @@ source, which FontForge opens. DarkGardenMK.pfb and DarkGardenMK.afm beside it a
     what: "libiconv 1.18",
     texts: ["video-mcp/licenses/ffmpeg-LGPL2.1.txt"],
     at: `${SITE}/lxml/{etree,objectify}.*.so`,
-    words: `Under the GNU Lesser General Public License, version 2.1. It is linked into these files of lxml.
-Its source: https://ftp.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz
-That of lxml, which links it in: https://pypi.org/project/lxml/6.1.3/#files
-What is built from the two, with a libiconv that was changed or another one, can be put in the place of these files.`,
+    words: `Under the GNU Lesser General Public License, version 2.1. It is linked into these files of lxml. What is built from the source of the two,
+with a libiconv that was changed or another one, can be put in their place.`,
+    archives: [
+      { file: "libiconv-1.18.tar.gz", from: "https://ftp.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz", sha256: "3b08f5f4f9b4eb82f151a7040bfd6fe6c6fb922efe4b1659c66ea933276965e8" },
+      {
+        file: "lxml-6.1.3.tar.gz",
+        from: "https://files.pythonhosted.org/packages/23/ad/28ecd7cb894d172f3c9c80a075eeeb2017ac62e3632cee05a5f9493547eb/lxml-6.1.3.tar.gz",
+        sha256: "45222d94ddd511536f3b2f7d9deae3b2339b4ce0f075f1ca25703b07cad9dd21",
+      },
+    ],
+  },
+  {
+    part: "libreoffice@26.8.3",
+    words: `Under the Mozilla Public License, version 2.0, whose text is at https://mozilla.org/MPL/2.0/
+What is fetched is the image The Document Foundation made of it, with the texts of all its licences in it.
+Its source: https://download.documentfoundation.org/libreoffice/src/26.8.3/`,
   },
 ]
+/** What stands below the name and the places of one. */
+const explanation = ({ words, archives = [] }: WithSource) =>
+  [words, ...(archives.length > 0 ? ["The source lies beside the download of this version of the application:", ...archives.map(({ file, from }) => `${file}, which is from ${from}`)] : [])].join("\n")
 
 /** Whether the SPDX `expression` can be met by licences that `holds`: of a choice one is enough. What is no expression cannot. */
 function met(expression: string, holds: (licence: string) => boolean) {
@@ -192,6 +215,9 @@ const without = (name: string, expression: string) => `${name} is under ${expres
 const wordsOf = (text: string) => text.replace(/\s+/g, " ").trim()
 /** Whether the licence `expression` can be met by what `texts` say. */
 const heldBy = (expression: string, texts: readonly string[]) => met(expression, (id) => texts.some((text) => NOTICE_ONLY[id]?.test(wordsOf(text))))
+/** The same of a part of the bill. Some say one of these licences in their manifest and bring the text of another. It is what they bring that is passed on. */
+const isCovered = (licence: string, texts: readonly string[]) =>
+  heldBy(licence, texts) || (Object.hasOwn(NOTICE_ONLY, licence) && Object.keys(NOTICE_ONLY).some((id) => heldBy(id, texts)))
 
 /** Whether a file is there for its words about a licence, and is no code or data that speaks of one. */
 const isLicence = (file: string) => /(^|[-_.])(un)?licen[sc]e|^copying|^copyright|^notice|^third[-_]party/i.test(basename(file)) && !/\.(rs|json|toml|[cm]?[jt]sx?|py)$/.test(file)
@@ -232,6 +258,9 @@ function libraryNotices(page: string) {
 /** The text of a licence as the compiler in `toolchain` brings it along. */
 const standard = (toolchain: string, name: string) => readFileSync(join(toolchain, "share/doc/rust/licenses", `${name}.txt`), "utf8")
 
+/** What a section of the notice begins with: the names of what it covers, and after an empty line the text. */
+const SECTION = `\n${"=".repeat(80)}\n`
+
 /** Every text by its words, however its lines are broken, with the names of what it covers. */
 export class Texts {
   private readonly covers = new Map<string, { text: string; names: Set<string> }>()
@@ -245,8 +274,30 @@ export class Texts {
 
   /** Each text once, under the names of all it covers. */
   toString() {
-    return [...this.covers.values()].map(({ text, names }) => `\n${"=".repeat(80)}\n${[...names].sort().join("\n")}\n\n${text}\n`).sort().join("")
+    return [...this.covers.values()].map(({ text, names }) => `${SECTION}${[...names].sort().join("\n")}\n\n${text}\n`).sort().join("")
   }
+}
+
+/** The texts in `notice` by the name of each thing they are of. */
+function textsIn(notice: string) {
+  const texts = new Map<string, string[]>()
+  for (const section of notice.split(SECTION).slice(1)) {
+    const [names, ...paragraphs] = section.split("\n\n")
+    const text = paragraphs.join("\n\n").trim()
+    for (const name of names!.split("\n")) texts.set(name, [...(texts.get(name) ?? []), ...(text ? [text] : [])])
+  }
+  return texts
+}
+
+/** What is said of a crate of our own, and of one that is in the bill and not in a program. */
+const OURS = "A part of Code Puppy itself."
+const NOT_LINKED = `The bill of the application lists what a Cargo.lock pins. This only builds the programs, or is for another system, and nothing of it is in the
+application.`
+
+/** Adds to `texts` the names of the crates a bill lists and none of the programs is made of, which are `linked`. */
+export function otherCrates(billed: readonly { name: string; version: string; source?: string }[], linked: readonly Pick<Crate, "name" | "version">[], texts: Texts) {
+  const told = new Set(linked.map(({ name, version }) => `${name} ${version}`))
+  for (const { name, version, source } of billed) if (!told.has(`${name} ${version}`)) texts.add(`${name} ${version}`, source ? NOT_LINKED : OURS)
 }
 
 /** Adds to `texts` those about a program that is made of `crates` by the compiler in `toolchain`. */
@@ -256,7 +307,10 @@ export function programNotices(crates: readonly Crate[], toolchain: string, text
     const found = licenceTexts(crate).map((text) => texts.add(name, text))
     for (const { what, ...of } of BUILT_IN.filter((built) => built.crate === crate.name)) texts.add(`${what}, in ${name}`, "words" in of ? of.words : standard(toolchain, of.licence))
     // Our own come without one, and what they include has its own.
-    if (crate.source === null) return []
+    if (crate.source === null) {
+      texts.add(name, OURS)
+      return []
+    }
     return asked(name, crate.license) ?? (heldBy(crate.license!, found) ? [] : without(name, crate.license!))
   })
   if (problems.length > 0) throw new Error(`the licences of the program do not hold:\n${problems.join("\n")}`)
@@ -290,7 +344,12 @@ export function desktopNotices(buildId: BuildId = SHIPPED) {
   const programs: [folder: string, crate: string][] = [[workspace, DESKTOP_CRATE]]
   if (BUILDS[buildId] === "rust") programs.push([join(repository, dirname(candidateManifest)), candidatePackage])
   const texts = new Texts()
-  for (const [folder, crate] of programs) programNotices(linkedCrates(folder, crate, TARGET), compilerOf(folder), texts)
+  const linked = programs.flatMap(([folder, crate]) => {
+    const crates = linkedCrates(folder, crate, TARGET)
+    programNotices(crates, compilerOf(folder), texts)
+    return crates
+  })
+  otherCrates(billedCrates(billedLocks({ sdkMode: BUILDS[buildId] }, (path) => readFileSync(join(repository, path), "utf8"))), linked, texts)
   return texts
 }
 
@@ -317,14 +376,14 @@ interface From {
 }
 const FROM = (): From => ({ toolchain: compilerOf(workspace), store: STORE, kept: KEPT, withSource: WITH_SOURCE })
 
-/** Which parts come without a text, which are under a licence that asks for more, and where in the application each text lies that is not one of `texts`. */
+/** Which parts come without what their licence asks for, and where in the application each text lies that is not one of `texts`. */
 function partNotices(texts: Texts, engine: string, parts: readonly Part[], { toolchain, store, kept, withSource }: From) {
   const installed = readdirSync(store)
   const needed = new Set<string>()
   /** Where a package lies: in the application, or where it was unpacked before it became a part of a file. */
-  const folderOf = ({ component: { name, version }, at }: Part) => {
+  const folderOf = ({ component: { name, version }, at, installed: other }: Part) => {
     if (typeof at === "string") return join(engine, at)
-    const kept = `${name.replace("/", "+")}@${version}`
+    const kept = `${name.replace("/", "+")}@${other ?? version}`
     const entry = installed.find((entry) => entry === kept || entry.startsWith(`${kept}+`))
     return entry && join(store, entry, "node_modules", name)
   }
@@ -358,10 +417,10 @@ function partNotices(texts: Texts, engine: string, parts: readonly Part[], { too
   }
 
   const places = new Map<string, { later: boolean; files: Set<string> }>()
-  const askMore = new Set<string>()
   const problems = parts.flatMap((part) => {
     const [name, licence] = [partName(part.component), licenceOf(part.component)]
     const found = said(part, licence)
+    if (part.installed) texts.add(name, `This version is in a file that its publisher had packed before. The text of its licence is given as ${partName({ ...part.component, version: part.installed })} has it.`)
     for (const { file, text } of found) {
       if (part.at === undefined || !file?.startsWith(`${engine}/`)) texts.add(name, text)
       else {
@@ -371,19 +430,15 @@ function partNotices(texts: Texts, engine: string, parts: readonly Part[], { too
     }
     // The bill names the file itself where the text is under no name of SPDX.
     if (Array.isArray(part.at) && part.at.includes(licence)) return found.length > 0 ? [] : [without(name, licence)]
+    // What one asks for that is settled is looked at with its source.
+    if (withSource.some((one) => one.part === name && !one.what)) return []
     const more = asked(name, licence)
-    if (more && licence && found.length > 0) {
-      if (!withSource.some((one) => one.part === name && !one.what)) askMore.add(more)
-      return []
-    }
-    // Some say one of these licences in their manifest and bring the text of another. It is what they bring that is passed on.
-    const [brought, one] = [found.map(({ text }) => text), Object.hasOwn(NOTICE_ONLY, licence)]
-    if (!licence) return more ?? []
-    return heldBy(licence, brought) || (one && Object.keys(NOTICE_ONLY).some((id) => heldBy(id, brought))) ? [] : [without(name, licence)]
+    if (more) return [licence ? `${more}. WITH_SOURCE in scripts/native-package/notices.ts has to say how it is met: with the text of that licence, and with the place of the source` : more]
+    return isCovered(licence, found.map(({ text }) => text)) ? [] : [without(name, licence)]
   })
   for (const [name, { file }] of Object.entries(kept)) if (!needed.has(name)) problems.push(`${name} needs the text no more that is kept for it in ${file}`)
   const lines = (later: boolean) => [...places].filter(([, place]) => place.later === later).map(([name, { files }]) => `${name}: ${[...files].sort().join(", ")}`).sort().join("\n")
-  return { problems: [...new Set(problems)].sort(), askMore: [...askMore].sort(), here: lines(false), later: lines(true) }
+  return { problems: [...new Set(problems)].sort(), here: lines(false), later: lines(true) }
 }
 
 /** The name of what is under a licence that asks for its source. */
@@ -391,24 +446,25 @@ const sharedName = ({ part, what }: WithSource) => (what ? `${what}, in ${part}`
 /** What the notice says of those, and why it cannot. The texts of their licences go to `texts`. */
 function sourceNotices(texts: Texts, engine: string, parts: readonly Part[], { toolchain, withSource }: From) {
   const there = new Set(parts.map(({ component }) => partName(component)))
-  const [problems, names]: [string[], string[]] = [[], []]
-  const words = withSource.flatMap((shared) => {
+  const [problems, names, here, later]: [string[], string[], string[], string[]] = [[], [], [], []]
+  for (const shared of withSource) {
     const name = sharedName(shared)
     if (!there.has(shared.part)) {
       problems.push(`${name}: that part is not in the application, so its source is to be looked up again`)
-      return []
+      continue
     }
-    const files = [...new Bun.Glob(shared.at).scanSync({ cwd: engine })].sort()
-    if (files.length === 0) problems.push(`${name}: nothing lies at ${shared.at}`)
-    for (const file of shared.texts) {
+    const files = shared.at ? [...new Bun.Glob(shared.at).scanSync({ cwd: engine })].sort() : []
+    if (shared.at && files.length === 0) problems.push(`${name}: nothing lies at ${shared.at}`)
+    for (const file of shared.texts ?? []) {
       if (existsSync(join(engine, file))) texts.add(name, readFileSync(join(engine, file), "utf8"))
       else problems.push(`${name}: the text of its licence is not at ${file}`)
     }
     if (shared.standard) texts.add(name, standard(toolchain, shared.standard))
     names.push(name)
-    return [`${name}: ${files.map((file) => posix.join("runtimes/engine", file)).join(", ")}\n${shared.words}`]
-  })
-  return { words, problems, names }
+    if (shared.at) here.push(`${name}: ${files.map((file) => posix.join("runtimes/engine", file)).join(", ")}\n${explanation(shared)}`)
+    else later.push(`${name}\n${explanation(shared)}`)
+  }
+  return { here, later, problems, names }
 }
 
 /** What of the engine is made after the work of others, and stands in no list: the file that `says` so, and its words or ours. */
@@ -444,7 +500,7 @@ export function applicationNotice(texts: Texts, engine: string, runtime: Pick<Ru
     if (licence) texts.add(`${what}, in ${opencode}`, standard(from.toolchain, licence))
   }
   const node: Part = { component: { type: "application", "bom-ref": "engine:node", name: "node", version: runtime.node, licenses: [{ license: { id: "MIT" } }] }, at: ["node/LICENSE"] }
-  const { problems, askMore, here, later } = partNotices(texts, engine, [node, ...parts], from)
+  const { problems, here, later } = partNotices(texts, engine, [node, ...parts], from)
   const shared = sourceNotices(texts, engine, parts, from)
   const rule = "-".repeat(80)
   const chapter = (heading: string, ...paragraphs: string[]) => `\n${rule}\n${heading}\n${rule}\n${paragraphs.join("\n\n")}\n`
@@ -457,11 +513,11 @@ the text of its licence or with the place where that text lies. The places are t
 `,
     chapter("What lies in the application as its publishers made it", here),
     chapter("What is under the GNU LGPL or GPL", `Each of these can be changed, and replaced by what you made of it. macOS then wants the application signed anew, which "codesign" does on
-your own Mac. The whole text of its licence stands below, under its name.`, ...shared.words),
-    chapter("What the application fetches when it is asked for it the first time", `None of this is in the application. The texts of the licences are.\n\n${later}`,
+your own Mac. The whole text of its licence stands below, under its name.`, ...shared.here),
+    chapter("What the application fetches when it is asked for it the first time", `None of this is in the application. The texts of the licences are, where a place is given.\n\n${later}`,
       `FFmpeg is built without GPL or nonfree libraries, and uses OpenH264 for H.264 and libdav1d for software AV1 decoding. What is fetched holds
 its licences and a SOURCE.json. The release that names has the original source archives, the locked build tools, the configuration and
-BUILD.sh, on the same public page as the programs.`),
+BUILD.sh, on the same public page as the programs.`, ...shared.later),
     chapter("Skills in the catalogue", `The archives of the catalogue lie in runtimes/engine/catalog-v2/packages/. Two of them hold work of Anthropic under the Apache License 2.0,
 with its whole text in them:
 
@@ -474,11 +530,14 @@ review. skills/office-docs/document-skills.lock.json records every source hash, 
     chapter("What the programs and the scripts of the application are made of", "Each section names what it covers, and gives the text of its licence. A name with an @ is a package of npm, and one without is a crate of Rust."),
     texts,
   ].join("")
-  return { notice, problems: [...problems, ...shared.problems], askMore, withSource: shared.names }
+  return { notice, problems: [...problems, ...shared.problems], withSource: shared.names }
 }
 
-/** Why `notice` does not tell of all an application is made of, whose files are `paths`, or tells of something it does not hold. */
-export function noticeProblems(notice: string, { node, engine, components = [] }: Pick<RuntimeManifest, "node" | "engine" | "components">, paths: ReadonlySet<string>) {
+/**
+ * Why `notice` does not tell of all an application is made of, whose files are `paths` and whose bill lists `crates`, or tells of something it
+ * does not hold. A name alone is not enough: of everything the text of its licence is there, or the place of it.
+ */
+export function noticeProblems(notice: string, { node, engine, components = [] }: Pick<RuntimeManifest, "node" | "engine" | "components">, paths: ReadonlySet<string>, crates: readonly { name: string; version: string }[]) {
   const [resources, file] = [posix.dirname(posix.dirname(ENGINE_DIRECTORY)), NOTICE_FILE]
   const said = (reason: string) => `${resources}/${file}: ${reason}`
   /** What each line names, with the places it gives. */
@@ -487,17 +546,26 @@ export function noticeProblems(notice: string, { node, engine, components = [] }
     const [name, places] = line.split(/: (?=runtimes\/engine\/)/)
     told.set(name!, [...(told.get(name!) ?? []), ...(places?.split(", ") ?? [])])
   }
-  const billed = new Set([{ name: "node", version: node }, { name: "opencode", version: engine }, ...components].map(partName))
+  const texts = textsIn(notice)
+  /** What has to be told, by its name, with the licence the bill says it is under. It says none of a crate. */
+  const billed = new Map<string, string>([
+    ...crates.map(({ name, version }) => [`${name} ${version}`, ""] as const),
+    ...[{ name: "node", version: node }, { name: "opencode", version: engine }].map((one) => [partName(one), "MIT"] as const),
+    ...components.map((one) => [partName(one), licenceOf(one)] as const),
+  ])
   const shared = WITH_SOURCE.filter(({ part }) => billed.has(part))
-  for (const one of shared) billed.add(sharedName(one))
-  /** Whether the words about one stand below the line with its places. */
+  /** Whether what is said of one stands below the line with its name and its places. */
   const isExplained = (one: WithSource) => {
-    const at = notice.indexOf(`\n${one.words}`)
-    return at > 0 && notice.slice(notice.lastIndexOf("\n", at - 1) + 1, at).startsWith(`${sharedName(one)}: `)
+    const at = notice.indexOf(`\n${explanation(one)}\n`)
+    return at > 0 && notice.slice(notice.lastIndexOf("\n", at - 1) + 1, at).split(": ")[0] === sharedName(one)
   }
+  const settled = new Set(shared.map(sharedName))
+  const isTold = (name: string, licence: string) => told.get(name)!.length > 0 || settled.has(name) || Boolean(licence ? isCovered(licence, texts.get(name) ?? []) : texts.get(name)?.length)
+  for (const name of settled) if (!billed.has(name)) billed.set(name, "")
   return [
     ...(told.has("The Rust standard library") ? [] : [said("names no crate of the program")]),
-    ...[...billed].filter((name) => !told.has(name)).map((name) => said(`does not name ${name}`)),
+    ...[...billed].filter(([name]) => !told.has(name)).map(([name]) => said(`does not name ${name}`)),
+    ...[...billed].filter(([name, licence]) => told.has(name) && !isTold(name, licence)).map(([name]) => said(`names ${name}, and has neither the text of its licence nor the place of it`)),
     ...shared.filter((one) => !isExplained(one)).map((one) => said(`does not say where the source of ${sharedName(one)} is`)),
     ...[...told].flatMap(([name, places]) => [
       ...((places.length > 0 || /^(@[\w.-]+\/)?[\w.-]+@\d+\.\d+\.\d[\w.+-]*$/.test(name)) && !billed.has(name) ? [said(`names ${name}, which is not in the application`)] : []),
@@ -513,10 +581,9 @@ if (import.meta.main) {
   const texts = desktopNotices(values.build as BuildId)
   if (values.engine) {
     const parts = engineParts(bundleFiles(values.engine), (path) => readFileSync(join(repository, path), "utf8"))
-    const { notice, problems, askMore, withSource } = applicationNotice(texts, values.engine, { node: NODE_VERSION, engine: ENGINE_VERSION }, parts)
+    const { notice, problems, withSource } = applicationNotice(texts, values.engine, { node: NODE_VERSION, engine: ENGINE_VERSION }, parts)
     writeFileSync(values.out, notice)
     for (const name of withSource) console.log(`asks for its source, and the notice says where that is: ${name}`)
-    for (const line of askMore) console.log(`for the owner to decide: ${line}`)
     if (problems.length > 0) throw new Error(`the licences of the application do not hold:\n${problems.join("\n")}`)
   } else writeFileSync(values.out, `${texts}`)
 }

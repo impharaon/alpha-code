@@ -112,10 +112,34 @@ function pythonPackage(file: BundleFile): Component {
 export interface Part {
   component: Component
   at?: string | readonly string[]
+  /** The version of it that is installed, when somebody else packed another one into a file (`asPackedIn`). */
+  installed?: string
 }
 
-/** What the parts for video need and the application does not hold: it fetches them when they are first asked for (`packages/ext/resources/video-mcp/asset-recipes.ts`). */
-const FETCHED = /^(3dspeaker|OpenH264|SenseVoiceSmall|dav1d|ffmpeg|leptonica|libjpeg|openai-whisper|pyannote|silero|tessdata|tesseract)/
+/** The package the Excel operations are taken from: its own folder has no data of a package, and what is said of it lies here. */
+const EXCEL = /^(.*\/)excel-mcp-server-sources\.json$/
+
+/** What the application fetches when it is first asked for: one list for every system, which it reads itself. */
+const PINS = "pinned-files.json"
+/** By the pin that fetches it, whose text in `video-mcp/licenses` is of what is fetched. */
+const FETCHED: readonly [pin: RegExp, texts: RegExp][] = [
+  [/^speech-model\/any\/sensevoice-/, /^SenseVoiceSmall/],
+  [/^speech-model\/any\/whisper-/, /^openai-whisper/],
+  [/^speech-model\/any\/silero-/, /^silero-vad/],
+  [/^speech-model\/any\/pyannote-/, /^pyannote/],
+  [/^speech-model\/any\/3dspeaker-/, /^3dspeaker/],
+  [/^ffmpeg\//, /^(ffmpeg|OpenH264|dav1d)/],
+  [/^ocr-model\//, /^tessdata/],
+]
+/** What reads the text in a picture where the system does not do it, and the texts of what it is made of. */
+const [READER, OF_READER] = ["video-mcp/helpers/tesseract.exe", /^(tesseract|leptonica|libjpeg)/]
+/** The programs that are fetched and stand in no list with a text, by the family of the pin. */
+const FETCHED_PROGRAMS: Readonly<Record<string, { name: string; license: string; texts: readonly string[] }>> = {
+  // The same licence as that of the Python that lies in the application.
+  python: { name: "cpython", license: "PSF-2.0", texts: ["office-runtime/lib/python3.11/LICENSE.txt"] },
+  // It brings the texts of its licences. `WITH_SOURCE` in `notices.ts` says where its source is.
+  libreoffice: { name: "libreoffice", license: "MPL-2.0", texts: [] },
+}
 
 const LAUNCHERS = "packages/ext/resources/connector-launchers/lock.json"
 const PYTHON = "packages/ext/resources/office-runtime/office-runtime.lock"
@@ -143,20 +167,42 @@ export function engineParts(files: readonly BundleFile[], read: (path: string) =
     program("ripgrep", `pkg:github/BurntSushi/ripgrep@${search.version}`, search.version, search.sha256, [{ expression: "MIT OR Unlicense" }], "ripgrep/COPYING", "ripgrep/LICENSE-MIT", "ripgrep/UNLICENSE"),
     program("noto-cjk", `pkg:github/notofonts/noto-cjk@${fonts.commit}`, fonts.commit, undefined, spdx("OFL-1.1"), ...["OFL-NotoSansSC", "OFL-NotoSerifSC", "FONT-MODIFICATIONS"].map((name) => `document-assets/licenses/${name}.txt`)),
   ]
-  // The video parts are built from sources that say nothing in a common form. The full texts are carried, and one list names them.
-  const list = files.find((file) => file.path === "video-mcp/licenses.json")
-  const parts = list ? (JSON.parse(list.bytes.toString("utf8")).licences as { name: string; file: string; provenanceUrl: string }[]) : []
-  const video = parts.map(({ name, file, provenanceUrl }): Part => {
+  const json = (path: string) => {
+    const file = files.find((file) => file.path === path)
+    return file && JSON.parse(file.bytes.toString("utf8"))
+  }
+  // What is for this system only. A pin nobody names a licence for would be fetched, and nobody would be told whose it is.
+  const pins = ((json(PINS)?.files ?? []) as { id: string; family: string; target: string; version: string; sha256: string }[]).filter(({ target }) => target === "any" || target === `${SERVICE_TARGET.platform}-${SERVICE_TARGET.arch}`)
+  const unknown = pins.filter(({ id, family }) => !Object.hasOwn(FETCHED_PROGRAMS, family) && !FETCHED.some(([pin]) => pin.test(id)))
+  if (unknown.length > 0) throw new Error(`${PINS} has the application fetch ${unknown.map(({ id }) => id).join(", ")}, and FETCHED in services.ts does not say under what licence that is`)
+  const fetched = pins.flatMap(({ family, version, sha256 }): Part[] => {
+    if (!Object.hasOwn(FETCHED_PROGRAMS, family)) return []
+    const { name, license, texts } = FETCHED_PROGRAMS[family]!
+    const { component, at } = program(name, `pkg:generic/${name}@${version}`, version, sha256, spdx(license), ...texts)
+    return [{ component: { ...component, "bom-ref": `service:fetched:${name}`, scope: "optional" }, at }]
+  })
+  // The video parts are built from sources that say nothing in a common form. The full texts are carried, and one list names them, for every system.
+  const parts = (json("video-mcp/licenses.json")?.licences ?? []) as { name: string; file: string; provenanceUrl: string }[]
+  const video = parts.flatMap(({ name, file, provenanceUrl }): Part[] => {
+    const pin = FETCHED.find(([, texts]) => texts.test(file))?.[0]
+    if (pin ? !pins.some(({ id }) => pin.test(id)) : OF_READER.test(file) && !files.some(({ path }) => path === READER)) return []
     const at = `video-mcp/licenses/${file}`
-    return { component: { type: "library", "bom-ref": `service:video:${file}`, name, ...(FETCHED.test(file) ? { scope: "optional" } : {}), licenses: [inWords(at, provenanceUrl)] }, at: [at] }
+    return [{ component: { type: "library", "bom-ref": `service:video:${file}`, name, ...(pin ? { scope: "optional" } : {}), licenses: [inWords(at, provenanceUrl)] }, at: [at] }]
+  })
+  const excel = files.flatMap(({ path, bytes }): Part[] => {
+    const beside = path.match(EXCEL)?.[1]
+    if (beside === undefined) return []
+    const { version } = JSON.parse(bytes.toString("utf8")) as { version: string }
+    const purl = `pkg:pypi/excel-mcp-server@${version}`
+    return [{ component: { type: "library", "bom-ref": purl, name: "excel-mcp-server", version, purl, licenses: spdx("MIT") }, at: [`${beside}excel-mcp-server-LICENSE`] }]
   })
   const packages = files.flatMap((file): Part[] => {
     const component = /(^|\/)node_modules\/(.*\/)?package\.json$/.test(file.path) ? npmPackage(file) : /\.dist-info\/METADATA$/.test(file.path) ? pythonPackage(file) : undefined
     return component ? [{ component, at: posix.dirname(file.path) }] : []
   })
   const packed = files.filter((file) => /^([\w-]+\/)?[^/]+$/.test(file.path) && posix.basename(file.path) === COMPONENTS_FILE)
-    .flatMap((list) => (JSON.parse(list.bytes.toString("utf8")) as PackedPackage[]).map((one): Part => ({ component: npmComponent(one) })))
-  return [...programs, ...video, ...packages, ...packed]
+    .flatMap((list) => (JSON.parse(list.bytes.toString("utf8")) as PackedPackage[]).map((one): Part => ({ component: npmComponent(one), ...(one.installed ? { installed: one.installed } : {}) })))
+  return [...programs, ...fetched, ...video, ...excel, ...packages, ...packed]
 }
 
 /** The same for the bill, which names each of them once. */

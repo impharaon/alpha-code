@@ -47,7 +47,7 @@ import { buildEngineRuntime, repository } from "./engine-runtime"
 import { applicationNotice, desktopNotices, noticeProblems } from "./notices"
 import { exchange, holding, strangers } from "./place"
 import { MANIFEST_FILE, TRUST_FILE, artifact, releaseProblems, testTrust, writeRelease } from "./release"
-import { billedLocks, buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
+import { billedCrates, billedLocks, buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
 import { engineParts, serviceComponents } from "./services"
 
 const workspace = join(repository, "codepuppy-desktop")
@@ -263,9 +263,8 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
     const source = (path: string) => readFileSync(join(repository, path), "utf8")
     const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion, repaired: facts.repaired }, source)
     writeFileSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), `${JSON.stringify(runtime, null, 2)}\n`)
-    const { notice, problems: unnamed, askMore, withSource } = applicationNotice(texts, engineDirectory(bundle), runtime, engineParts(bundleFiles(engineDirectory(bundle)), source))
+    const { notice, problems: unnamed, withSource } = applicationNotice(texts, engineDirectory(bundle), runtime, engineParts(bundleFiles(engineDirectory(bundle)), source))
     for (const name of withSource) console.log(`asks for its source, and the notice says where that is: ${name}`)
-    for (const line of askMore) console.log(`for the owner to decide: ${line}`)
     if (unnamed.length > 0) throw new Error(`the licences of the application do not hold:\n${unnamed.join("\n")}`)
     writeFileSync(join(bundle, "Contents/Resources", NOTICE_FILE), notice)
     const billed = { name: BILL_NAME, version, channel, timestamp, ...billedLocks(runtime, source), runtime }
@@ -282,7 +281,7 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
     const program = run(executable(bundle), ["--headless-smoke", "--data-root", join(staging, "asked")])
     const plist = readFileSync(join(bundle, "Contents/Info.plist"), "utf8")
     const versions = versionProblems(version, { program, plist, runtimeManifest: runtime.version, bill: JSON.parse(sbom).metadata.component.version })
-    const problems = [...missingContents(paths, channel), ...forbiddenContents(files, folders), ...processorProblems(files), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...noticeProblems(notice, runtime, paths), ...manifestProblems(runtime), ...versions]
+    const problems = [...missingContents(paths, channel), ...forbiddenContents(files, folders), ...processorProblems(files), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...noticeProblems(notice, runtime, paths, billedCrates(billed)), ...manifestProblems(runtime), ...versions]
     if (problems.length > 0) throw new Error(`this is no candidate:\n${problems.join("\n")}`)
 
     const release = join(made, "release")

@@ -2,7 +2,7 @@
 // it then, in a `components.json` beside what was made. The bill of the native package and its notice are made from these lists
 // (`scripts/native-package/services.ts`, `scripts/native-package/notices.ts`).
 import { existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 
 export const COMPONENTS_FILE = "components.json"
 
@@ -11,6 +11,8 @@ export interface PackedPackage {
   name: string
   version: string
   license?: string
+  /** The version that is installed, and has the text of the licence, when the file its publisher packed has another (`asPackedIn`). */
+  installed?: string
 }
 
 interface Manifest extends PackedPackage {
@@ -27,7 +29,8 @@ function named({ name, version, license }: Manifest, folder: string): PackedPack
 
 /** The package of npm that has `file`: the nearest folder above it that names itself, for a folder inside of one may have a manifest that does not. */
 function packageOf(file: string): PackedPackage | undefined {
-  for (let at = dirname(file); at.includes("/node_modules/"); at = dirname(at)) {
+  // Windows writes a path with the other stroke, and reads either.
+  for (let at = dirname(file.replaceAll("\\", "/")); at.includes("/node_modules/"); at = dirname(at)) {
     if (!existsSync(join(at, "package.json"))) continue
     const manifest = manifestIn(at)
     if (manifest.name && manifest.version) return named(manifest, at)
@@ -64,6 +67,24 @@ export function closureOf(names: readonly string[], from: string): PackedPackage
   }
   for (const name of names) visit(name, from)
   return sorted(found.values())
+}
+
+/**
+ * `packages` as they are in `file`, which its publisher had packed before we got it. Of those he took in, others may be installed by now, so a
+ * library that writes its version into the file is of that one: `says` finds it there as `version`, by the name of the library. A file that does
+ * not say it any more ends the build, for nobody can tell then what is in it.
+ */
+export function asPackedIn(file: string, packages: readonly PackedPackage[], says: Readonly<Record<string, RegExp>>): PackedPackage[] {
+  const text = readFileSync(file, "utf8")
+  const versions = new Map(Object.entries(says).map(([name, words]) => {
+    const version = text.match(words)?.groups?.version
+    if (!version) throw new Error(`${basename(file)} does not say any more which ${name} is in it`)
+    return [name, version]
+  }))
+  return packages.map((one) => {
+    const version = versions.get(one.name) ?? one.version
+    return version === one.version ? one : { ...one, version, installed: one.version }
+  })
 }
 
 /** The folder of `name` as whatever lies in `from` finds it when it runs. */

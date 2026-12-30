@@ -16,15 +16,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::pipe_frame::StreamCloseReason;
+use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_engine::EngineStreamChannel;
 use codepuppy_engine::sidecar_wire::{
     ConnectorLaunchFailure, ContainerStart, ContainerStarted, DockerFault, LaunchIdentity,
 };
 use codepuppy_extensions::container::{
-    ContainerOwner, ContainerRun, ContainerWords, DOCKER_APP, DOCKER_NAME, DockerCall, DockerState, PinnedImage,
-    RELAY_HOST, RELAY_PORT, exit_code, left_behind, made_id, may_open, refused, relay_image,
+    ContainerOwner, ContainerRun, ContainerWords, DOCKER_APP, DOCKER_NAME, DockerCall, DockerOpening, DockerState,
+    DockerSteps, NoDocker, PinnedImage, RELAY_HOST, RELAY_PORT, exit_code, left_behind, made_id, refused, relay_image,
 };
+use codepuppy_platform::SystemClock;
 use codepuppy_platform::applications::Applications;
 use codepuppy_platform::crypto::{OsSecretSource, mint_token};
 use codepuppy_platform::docker::{
@@ -40,11 +42,6 @@ use crate::runtime::Crew;
 
 /// A Docker that runs answers at once.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
-/// Docker Desktop starts a whole system first.
-const OPENS_WITHIN: Duration = Duration::from_secs(120);
-const LOOKS_EVERY: Duration = Duration::from_secs(1);
-/// Between two looks at whether somebody still waits.
-const HEARS_WITHIN: Duration = Duration::from_millis(100);
 /// A container whose output has ended is about to be gone.
 const ENDS_WITHIN: Duration = Duration::from_secs(10);
 /// How long this app stays for what it made.
@@ -182,10 +179,9 @@ struct Running {
 pub(super) struct Containers {
     plan: DockerPlan,
     owner: ContainerOwner,
-    /// Until when Docker may take that somebody is waiting for to open.
-    opening: Mutex<Option<Instant>>,
-    /// Docker was open at some time in the life of this process.
-    has_answered: AtomicBool,
+    /// Whether it is opened for a start, and who waits for that, by this clock.
+    opening: DockerOpening,
+    clock: SystemClock,
     /// What is left of earlier processes was looked for, or is being looked for.
     is_swept: AtomicBool,
     /// What Docker did not take away when it was asked to.
@@ -213,8 +209,8 @@ impl Containers {
         Arc::new(Self {
             plan,
             owner: ContainerOwner { process, born: born.unwrap_or_default() },
-            opening: Mutex::default(),
-            has_answered: AtomicBool::new(false),
+            opening: DockerOpening::default(),
+            clock: SystemClock::new(),
             // Where no process can be told from a later one of its number, one that runs would lose its own.
             is_swept: AtomicBool::new(born.is_none()),
             left: Arc::default(),
@@ -339,46 +335,14 @@ impl Containers {
         Ok((started, channel))
     }
 
-    /// Docker, once it answers. One that is installed and not open is opened behind what the user looks at, unless
-    /// they closed it and nobody asks for this start.
+    /// Docker, once it answers, which is [waited for](DockerOpening::ready).
     fn ready(self: &Arc<Self>, held: &Held, around: &ContainerSurroundings<'_>) -> Result<DockerEngine, NotMade> {
-        let (state, docker) = self.look(around.may_write)?;
-        if let Some(docker) = docker {
-            return Ok(docker);
-        }
-        if state == DockerState::Missing {
-            return Err(NotMade::docker(DockerFault::NotInstalled));
-        }
-        let until = {
-            let mut opening = lock(&self.opening);
-            match *opening {
-                // Somebody is waiting for the same.
-                Some(until) if until > Instant::now() => until,
-                _ if may_open(state, around.is_asked_for, self.has_answered.load(Ordering::SeqCst))
-                    && (self.plan.opens)() =>
-                {
-                    *opening.insert(Instant::now() + OPENS_WITHIN)
-                }
-                _ => return Err(NotMade::docker(DockerFault::NotRunning)),
-            }
-        };
-        loop {
-            let looks = Instant::now() + LOOKS_EVERY;
-            while Instant::now() < looks {
-                if !held.is_wanted() {
-                    return Err(NotMade::GivenBack);
-                }
-                thread::sleep(HEARS_WITHIN);
-            }
-            if let (_, Some(docker)) = self.look(around.may_write)? {
-                // Closed again, it is opened anew.
-                *lock(&self.opening) = None;
-                return Ok(docker);
-            }
-            if Instant::now() >= until {
-                return Err(NotMade::docker(DockerFault::NotRunning));
-            }
-        }
+        self.opening.ready(&Waiting { containers: self, held, around }).map_err(|why| match why {
+            NoDocker::GivenBack => NotMade::GivenBack,
+            NoDocker::NotInstalled => NotMade::docker(DockerFault::NotInstalled),
+            NoDocker::NotRunning => NotMade::docker(DockerFault::NotRunning),
+            NoDocker::Unseen(why) => why,
+        })
     }
 
     /// Has what earlier processes left behind taken away, if a Docker answers. None is opened for that.
@@ -412,7 +376,7 @@ impl Containers {
         };
         let docker = own.iter().map(|(_, socket)| DockerEngine::at(socket.clone())).find(answers);
         if let Some(docker) = &docker {
-            self.has_answered.store(true, Ordering::SeqCst);
+            self.opening.answered();
             self.sweep(docker);
         } else if let ([], Some((place, _))) = (&*own, reached.first()) {
             // Whoever answers there may be anybody, and would be handed the secrets of the connector.
@@ -456,6 +420,42 @@ impl Containers {
         };
         // Where nobody looks for it now, that is done the next time Docker answers.
         host.begin(looks, move |_| unswept.is_swept.store(false, Ordering::SeqCst));
+    }
+}
+
+/// One start while it has no Docker yet.
+struct Waiting<'a> {
+    containers: &'a Arc<Containers>,
+    held: &'a Held,
+    around: &'a ContainerSurroundings<'a>,
+}
+
+impl DockerSteps for Waiting<'_> {
+    type Docker = DockerEngine;
+    type Error = NotMade;
+
+    fn look(&self) -> Result<(DockerState, Option<DockerEngine>), NotMade> {
+        self.containers.look(self.around.may_write)
+    }
+
+    fn open(&self) -> bool {
+        (self.containers.plan.opens)()
+    }
+
+    fn is_asked_for(&self) -> bool {
+        self.around.is_asked_for
+    }
+
+    fn is_wanted(&self) -> bool {
+        self.held.is_wanted()
+    }
+
+    fn now(&self) -> MonotonicInstant {
+        self.containers.clock.monotonic()
+    }
+
+    fn pause(&self, time: Duration) {
+        thread::sleep(time);
     }
 }
 

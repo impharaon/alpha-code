@@ -121,9 +121,6 @@ export const UNSETTLED: LayerList = {
   "bindings/tool_rules.rs": [
     "held: RulesHeld by inventory.managed, inventory.user",
   ],
-  "composition/containers.rs": [
-    "ready: waits in a loop",
-  ],
   "composition/documents/checks.rs": [
     "admitted: DeferredCheckState by admission, check.notification, check.request.path",
   ],

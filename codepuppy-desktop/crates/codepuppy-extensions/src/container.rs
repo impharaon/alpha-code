@@ -17,6 +17,10 @@ use serde_json::{Value, json};
 
 use crate::decoder::image_name;
 
+mod opening;
+
+pub use self::opening::{DockerOpening, DockerSteps, NoDocker};
+
 /// The application Docker comes as.
 pub const DOCKER_APP: &str = "com.docker.docker";
 /// What it is called where it is installed.
@@ -369,14 +373,6 @@ impl DockerState {
             None => Self::Unclear,
         }
     }
-}
-
-/// Whether Docker may be opened for a start. The first one that needs it opens it (`connector-local-reach` C-2). What
-/// the user closed after it `has_answered` stays closed for what the engine starts by itself: only a use of the
-/// connector or a test opens it again, which `is_asked_for` says. Nor does the engine by itself open one that is
-/// not known to be here.
-pub const fn may_open(state: DockerState, is_asked_for: bool, has_answered: bool) -> bool {
-    is_asked_for || (matches!(state, DockerState::Stopped) && !has_answered)
 }
 
 #[cfg(test)]

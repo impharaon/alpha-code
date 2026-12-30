@@ -690,6 +690,7 @@ pub fn turns(
             kept: tokens.and_then(|tokens| tokens.kept()),
             is_whole: span.ended.is_some(),
             is_stopped_by_user: timeline.message(&row.message).is_some_and(|begun| session.is_stopped_by_user(begun)),
+            files_go_again: timeline.files_go_again(&row.message),
             files: files(&row.message, &made).into_iter().map(turn_file).collect(),
         };
         (row.message.clone(), view)
@@ -1422,10 +1423,15 @@ mod tests {
                 parts: vec![HistoryPart { id: PartId::new(format!("prt_{number}")).unwrap(), payload: said }],
             }
         });
+        chat_of(messages.collect(), execution)
+    }
+
+    /// The chat `ses_1` with `messages`.
+    fn chat_of(messages: Vec<HistoryMessage>, execution: HistoryExecution) -> SessionTimeline {
         let history = HistorySnapshot {
             generation: EngineGeneration::new(1),
             seq: EventSeq::new(1),
-            messages: messages.collect(),
+            messages,
             execution,
             inbox: Vec::new(),
             checkpoint: None,
@@ -1524,6 +1530,7 @@ mod tests {
             kept: Some(75),
             is_whole: true,
             is_stopped_by_user: false,
+            files_go_again: false,
             files: vec![file(FileMuch::Bytes(9), true), file(FileMuch::Lines { added: 0, removed: 2 }, false)],
         };
         let second = TurnView {
@@ -1537,6 +1544,7 @@ mod tests {
             kept: None,
             is_whole: false,
             is_stopped_by_user: false,
+            files_go_again: false,
             files: Vec::new(),
         };
         let all = [(message(1), first.clone()), (message(4), second), (message(6), TurnView::default())];
@@ -1544,6 +1552,33 @@ mod tests {
         // A page that begins within a turn says who wrote it, and not when it was asked.
         let cut = TurnView { time: TimeView::default(), hour: None, tokens: Some(617), files: Vec::new(), ..first };
         assert_eq!(told(2..3), BTreeMap::from([(message(3), cut)]));
+    }
+
+    /// A message of files alone is edited for these. So the page hears of each whether they can go out once more.
+    #[test]
+    fn a_turn_says_whether_the_files_of_its_question_can_go_again() {
+        let sent = |number, url: &str| HistoryMessage {
+            id: message(number),
+            role: MessageRole::User,
+            turn_id: None,
+            facts: MessageFacts::default(),
+            parts: vec![HistoryPart {
+                id: PartId::new(format!("prt_{number}")).unwrap(),
+                payload: PartPayload::Attachment(AttachmentPart { url: url.to_owned(), ..AttachmentPart::default() }),
+            }],
+        };
+        let chat = chat_of(vec![sent(1, "file:///work/a.csv"), sent(2, "")], HistoryExecution::Idle);
+        let rows = chat.rows(0..2).into_iter().map(|row| TimelineRowView {
+            part: row.part.id.clone(),
+            message: row.message.id.clone(),
+            is_users: true,
+            begins_turn: row.begins_turn(),
+            item: TimelineItemView::Attachment(feature_conversation::AttachmentChipView::default()),
+        });
+        let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
+        let models = ModelsSnapshot::initial(AccountEpoch::new(1));
+        let told = turns(&page, &SessionSnapshot::default(), &chat, &models, |_| String::new(), |_, _| Vec::new());
+        assert_eq!([1, 2].map(|number| told[&message(number)].files_go_again), [true, false]);
     }
 
     /// The engine stores of a turn that it was stopped, and not by whom. What an earlier run kept of the press says that,

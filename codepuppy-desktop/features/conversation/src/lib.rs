@@ -546,6 +546,8 @@ pub struct TurnView {
     pub is_whole: bool,
     /// Whether the user stopped it, also where its engine was gone before it said so.
     pub is_stopped_by_user: bool,
+    /// Whether files the user sent with its question can go out once more.
+    pub files_go_again: bool,
     /// The files it left.
     pub files: Vec<TurnFileView>,
 }
@@ -1464,7 +1466,8 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                     item:
                         TimelineItemView::UserText { .. }
                         | TimelineItemView::Commented { .. }
-                        | TimelineItemView::Called { .. },
+                        | TimelineItemView::Called { .. }
+                        | TimelineItemView::Attachment(_),
                     ..
                 },
                 _,

@@ -897,6 +897,12 @@ impl EngineDesk {
         self.admitted().map(|(answers, admitted)| answers.builtin_config(&admitted)).unwrap_or_default()
     }
 
+    /// Has the host settle whose the names are in what the user wrote by now. Returns whether an engine that starts may
+    /// read it.
+    fn settle_names(&self) -> bool {
+        self.admitted().is_none_or(|(answers, admitted)| answers.settle_names(&admitted))
+    }
+
     /// Has the packages of the host say so to an engine that starts when none was ever installed.
     fn tell_nothing_installed(&self) {
         if let Some((answers, admitted)) = self.admitted() {
@@ -1713,6 +1719,12 @@ impl ManagedEngineActivator {
         handed(&self.user_config.renew_layers(&layers))
     }
 
+    /// Hands an engine that starts what it is to read, with `layers` around the user's own configuration. While it is not
+    /// settled whose the names in that are by now, it has what the others have of it, and is handed the rest with them.
+    fn hand_over_at_start(&self, is_settled: bool, layers: &ConfigLayers) -> Result<HandOver, StartFailure> {
+        if is_settled { self.hand_over_user_config(layers) } else { handed(&self.user_config.renew_layers(layers)) }
+    }
+
     /// Has `engine` load its configuration again for `change`, once that was `handed` over. When it was not, the
     /// engine would take up the one it has and call that a success.
     fn have_loaded(&self, engine: &KnownEngine, change: u64, handed: &Result<HandOver, StartFailure>) {
@@ -2287,29 +2299,37 @@ impl ManagedEngineActivator {
     }
 
     fn start_configured_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        // Before it counts as one that starts: what the others have to load for that, this one reads already.
+        let is_settled = self.desk.settle_names();
         let changes = self.desk.changes.starts(start.generation);
-        self.start_with_packages(start, changes).inspect_err(|_| {
+        self.start_with_packages(start, changes, is_settled).inspect_err(|_| {
             // One that does not start has nothing to take up.
             self.desk.changes.ended(start.generation);
             self.desk.tell_loaded();
         })
     }
 
-    /// Starts an engine that reads the packages as they are with `changes`, or later.
-    fn start_with_packages(&self, start: &EngineStart, changes: u64) -> Result<EngineRuntimePorts, StartFailure> {
+    /// Starts an engine that reads the packages as they are with `changes`, or later, and what the user wrote where it
+    /// `is_settled` whose the names in it are.
+    fn start_with_packages(
+        &self,
+        start: &EngineStart,
+        changes: u64,
+        is_settled: bool,
+    ) -> Result<EngineRuntimePorts, StartFailure> {
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
         self.desk.tell_nothing_installed();
+        let listed = live_packages(&self.layout);
+        let is_unlisted = listed.is_err();
+        let packages = listed.unwrap_or_default();
+        self.hand_over_at_start(is_settled, &self.layers(packages.skill_folders(), builtin)?)?;
         // It starts beside what is still there of those before it, which is told so once more.
         self.desk.ending.tell_aside();
         if self.desk.ownership.end_left_behind(self.config.limits.drain) != EndState::Ended {
             return Err(StartFailure::clean(StartError::PredecessorRunning.code()));
         }
         let Plan { mut spec, known, fence } = self.plan(start)?;
-        let listed = live_packages(&self.layout);
-        let is_unlisted = listed.is_err();
-        let packages = listed.unwrap_or_default();
-        self.hand_over_user_config(&self.layers(packages.skill_folders(), builtin)?)?;
         known.launches.ways_to(|| self.connector_addresses(), |_, ways| spec.connector_ways = ways);
         self.write_instructions(SessionCapabilities {
             web_search_killed: spec.bootstrap.web_search_kill_switch,
@@ -2910,6 +2930,13 @@ pub(crate) mod tests {
         assert_eq!((seen(), reads("written-since")), (true, false));
         assert!(activator.user_config.is_written_since(), "the next message is answered by an engine that reads it");
         assert_eq!((activator.hand_over_configuration(Map::new()), reads("written-since")), (HandOver::Changed, true));
+
+        // Red where an engine that starts reads that file though a name in it has yet to change hands.
+        let written = written.replace("written-since", "written-later");
+        sh(&format!("cat > \"$1\" <<'EOF'\n{written}\nEOF"), activator.layout.path(LayoutKey::Config));
+        let layers = activator.layers(BTreeSet::new(), Map::new()).unwrap();
+        let starts = |is_settled| (activator.hand_over_at_start(is_settled, &layers).is_ok(), reads("written-later"));
+        assert_eq!([starts(false), starts(true)], [(true, false), (true, true)]);
     }
 
     /// AC-09: the engine hears of all the folders of one request in one revision, or of none.

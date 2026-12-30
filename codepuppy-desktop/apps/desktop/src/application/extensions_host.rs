@@ -1559,7 +1559,7 @@ impl ExtensionsHost {
         let are_others = self.now_written(written, &starts);
         self.leave_to_the_user(&were_on, &starts);
         self.make_room(at);
-        if self.written.due().is_some() {
+        if self.is_name_due() {
             return are_others;
         }
         // What was noted while one was due. What could not be published yet is loaded once it is.
@@ -1575,10 +1575,14 @@ impl ExtensionsHost {
         are_others
     }
 
-    /// From when the user's own configuration counts as it is stored. While a name in it has yet to change hands no engine
-    /// was handed it.
+    /// Whether a name in what the user wrote has yet to change hands. No engine is handed any of it before.
+    pub const fn is_name_due(&self) -> bool {
+        self.written.due().is_some()
+    }
+
+    /// From when the user's own configuration counts as it is stored.
     const fn in_effect(&self) -> InEffect {
-        if self.written.due().is_some() { InEffect::OnceIdle } else { self.configuration.in_effect() }
+        if self.is_name_due() { InEffect::OnceIdle } else { self.configuration.in_effect() }
     }
 
     /// How far the engine that runs works by the user's own configuration as it is stored: nothing is to be said of that

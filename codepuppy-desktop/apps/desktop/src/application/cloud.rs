@@ -2493,6 +2493,44 @@ pub(super) mod tests {
         assert_eq!(links, ["codepuppy://extensions"]);
     }
 
+    /// The lane that shows notices has no place as something ends. The user hears of it at the next look, and once. Of a
+    /// question that nobody waits for by then they hear nothing.
+    #[test]
+    fn what_the_user_is_to_hear_of_waits_for_a_place_in_its_lane() {
+        use codepuppy_platform::system::notifications::{Notice, NotificationPage, NotificationTarget};
+        use feature_settings::AlertKind;
+
+        use crate::application::system::alerts::Alert;
+
+        let cloud = Cloud::start(|_| (404, Vec::new()));
+        let (host, _engine) = application("told-late", connected(&cloud));
+        let center = Center::with(NotificationPermission::Allowed);
+        host.notify_by(center.notices());
+        let tells = |id: &str, kind| {
+            let notice = Notice {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                body: String::new(),
+                group: None,
+                sound: false,
+                target: NotificationTarget::Page(NotificationPage::Settings),
+            };
+            host.tell(Alert { kind, notice, is_always_shown: true });
+        };
+        let held = host.core.borrow_mut().fill_lane(LaneName::Host);
+        tells("done", AlertKind::Agent);
+        tells("per_1", AlertKind::Permissions);
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Host);
+        assert_eq!(center.shown(), [], "there was no place");
+        for look in ["the first", "the second"] {
+            host.poll_background();
+            host.flush_background();
+            let told: Vec<_> = center.shown().into_iter().map(|notice| notice.id).collect();
+            assert_eq!(told, ["done"], "{look} look");
+        }
+    }
+
     /// The files of a job may come much later than its end, also after a restart; the user heard of the end when it was.
     #[test]
     fn a_job_that_ended_in_an_earlier_run_of_the_application_is_not_told_of_again() {

@@ -10,6 +10,8 @@ pub enum Welcome {
     Asked,
     /// The user is led now.
     Due,
+    /// The user left the guide in this run, which is still to be kept.
+    Left,
     Over,
 }
 
@@ -38,9 +40,27 @@ impl Welcome {
         }
     }
 
-    /// The user leaves the guide. Returns whether that has to be kept now.
+    /// The user leaves the guide. Returns whether they were led until now.
     pub fn leave(&mut self) -> bool {
-        std::mem::replace(self, Self::Over) == Self::Due
+        let is_led = self.is_due();
+        if is_led {
+            *self = Self::Left;
+        } else if !self.is_left() {
+            *self = Self::Over;
+        }
+        is_led
+    }
+
+    /// Whether it is still to be kept that the user left the guide.
+    pub const fn is_left(self) -> bool {
+        matches!(self, Self::Left)
+    }
+
+    /// Somebody keeps now that the user left it.
+    pub fn kept(&mut self) {
+        if self.is_left() {
+            *self = Self::Over;
+        }
     }
 }
 
@@ -59,7 +79,9 @@ mod tests {
         welcome.told(Some(false));
         assert!(welcome.is_due());
         assert!(welcome.leave() && !welcome.is_due());
-        assert!(!welcome.leave(), "it is kept once");
+        assert!(!welcome.leave() && welcome.is_left(), "it is to be kept until somebody does");
+        welcome.kept();
+        assert!(!welcome.leave() && !welcome.is_left(), "it is kept once");
         welcome.asked();
         welcome.told(Some(false));
         assert!(!welcome.is_due(), "and does not come back in this run");

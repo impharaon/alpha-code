@@ -52,6 +52,8 @@ pub(super) struct Alerts {
     approvals: BTreeSet<ApprovalRequestId>,
     /// The jobs the user was told of that the cloud domain still names.
     jobs: BTreeSet<CloudJobId>,
+    /// What the user is still to be told: no lane took it. Of one notice the newest.
+    untold: VecDeque<Alert>,
 }
 
 impl SystemScope {
@@ -83,15 +85,45 @@ impl HostCore {
         codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(message).to_owned()
     }
 
-    /// Tells the user of `alert`, as far as they want that. Reloads `settings.json` on the host lane before
-    /// deciding so external edits take effect even when no window has focus. Returns whether work was queued.
+    /// Tells the user of `alert`, as far as they want that: now, or at a later look when the lane has no place for it.
+    /// Returns whether there is anything to tell them by.
     pub(in crate::application) fn tell_user(&mut self, alert: Alert) -> bool {
+        let alerts = &mut self.system.alerts;
+        if alerts.notices.is_none() && alerts.sounds.is_none() {
+            return false;
+        }
+        alerts.untold.retain(|other| other.notice.id != alert.notice.id);
+        alerts.untold.push_back(alert);
+        self.tell_untold();
+        true
+    }
+
+    /// Tells the user of what no lane took before. An approval that waits for nobody by now is none of it. Returns
+    /// whether there was anything.
+    pub(in crate::application) fn tell_again(&mut self) -> bool {
+        let waiting = &self.approvals.view().pending;
+        let waits = |id: &str| waiting.iter().any(|card| card.request.as_str() == id);
+        let untold = &mut self.system.alerts.untold;
+        untold.retain(|alert| alert.kind != AlertKind::Permissions || waits(&alert.notice.id));
+        let is_any = !untold.is_empty();
+        self.tell_untold();
+        is_any
+    }
+
+    fn tell_untold(&mut self) {
+        while let Some(alert) = self.system.alerts.untold.pop_front() {
+            if self.submit(self.telling(alert.clone())).is_err() {
+                return self.system.alerts.untold.push_front(alert);
+            }
+        }
+    }
+
+    /// Has the host lane tell of `alert`. It reloads `settings.json` before deciding so external edits take effect even
+    /// when no window has focus.
+    fn telling(&self, alert: Alert) -> Job<SystemScope> {
         let Alert { kind, mut notice, is_always_shown } = alert;
         let sounds = self.system.alerts.sounds.clone();
         let notices = self.system.alerts.notices.clone();
-        if notices.is_none() && sounds.is_none() {
-            return false;
-        }
         let is_seen = match kind {
             AlertKind::Permissions => ApprovalRequestId::new(&notice.id)
                 .ok()
@@ -114,7 +146,7 @@ impl HostCore {
             }
             Box::new(|_, _, _| None)
         };
-        self.submit(Job::on(LaneName::Host, tell).within(&[])).is_ok()
+        Job::on(LaneName::Host, tell).within(&[])
     }
 
     /// Whether a focused window currently shows (or queues right behind its open card) the approval request `request`

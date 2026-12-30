@@ -98,16 +98,6 @@ export const UNSETTLED: LayerList = {
   "application/startup.rs": [
     "resume_background_schedule: drops what restore_schedule says",
   ],
-  "application/system/alerts.rs": [
-    "turn_over: drops what tell_user says",
-    "tell_of_approvals: drops what tell_user says",
-    "tell_of_jobs: drops what tell_user says",
-    "chats_backed_up: drops what tell_user says",
-    "tell: drops what tell_user says",
-  ],
-  "application/system/welcome.rs": [
-    "leave_guide: drops what submit says",
-  ],
   "application/workspace.rs": [
     "takes_folder: drops what submit says",
   ],

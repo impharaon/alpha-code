@@ -161,6 +161,8 @@ impl DesktopHost {
             core.submit_due_fence();
             core.look_for_lost();
             core.stop_calls_of_gone_chats();
+            core.tell_again();
+            core.keep_guide_left();
             core.follow_tool_rules();
             core.follow_calls();
             core.follow_sites();

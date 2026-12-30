@@ -633,7 +633,7 @@ impl DesktopHost {
         core.system.updates().stop();
         core.runtimes.stop();
         core.take_back_sends(|_| true);
-        core.put_comments_down();
+        core.own::<ConversationScope>().put_comments_down();
         core.kept_is_due();
         core.store_kept();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.

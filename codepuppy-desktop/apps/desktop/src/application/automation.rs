@@ -992,7 +992,7 @@ impl DesktopHost {
                 }));
             }
             AutomationAction::ShowResult(RunRef::Here(run)) => begun = core.open_run(window, run),
-            AutomationAction::CloseRun => core.close_run(window),
+            AutomationAction::CloseRun => core.own::<AutomationScope>().close_run(window),
             AutomationAction::LookAtRun(run) => begun = core.look_at_run(window, run),
             AutomationAction::ReadRun(run) => begun = core.read_run_again(window, &run),
             AutomationAction::ShowReport(run) => begun = core.open_run_report(window, &run),

@@ -444,8 +444,8 @@ impl HostCore {
                     Wanted::Chats if is_refused => self.chats_unlisted(None),
                     // The next engine lists them all.
                     Wanted::Chats if !runs => self.server.news.chats.forget(&()),
-                    Wanted::Changes(session) => self.changes_engine_started(session, !is_refused),
-                    Wanted::Files(session) => self.files_engine_started(session, !is_refused),
+                    Wanted::Changes(session) => self.workspace.changes_engine_started(&session, !is_refused),
+                    Wanted::Files(session) => self.workspace.files_engine_started(&session, !is_refused),
                     Wanted::History(_) | Wanted::Chats => {}
                 }
                 self.kernel.redraw();

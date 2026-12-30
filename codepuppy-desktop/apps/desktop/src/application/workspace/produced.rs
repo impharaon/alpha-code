@@ -42,14 +42,96 @@ impl ProducedFiles {
 const PRODUCED: ChatReader<ChatOutput> =
     ChatReader { kept: |own| &mut own.produced.chats, subject: "conversation.files", wanted: Wanted::Files };
 
+impl WorkspaceScope {
+    /// Where the file `name` of the task `run`, which the cloud calls `id`, is saved in `project`, as far as somebody looked.
+    pub(in crate::application) fn saved_file(
+        &self,
+        project: &CanonicalDirectory,
+        run: &str,
+        id: Option<&str>,
+        name: &str,
+    ) -> Option<String> {
+        let ProjectFound::Is(output) = self.produced.projects.of(project) else { return None };
+        output.saved(run, id, name).map(|file| file.path.clone())
+    }
+
+    /// The files of the turn of `session` that `opened` began, whose calls say that they `made` some in `folder`.
+    pub(in crate::application) fn files_of_turn(
+        &self,
+        session: &SessionId,
+        opened: &MessageId,
+        made: (Option<&CanonicalDirectory>, &[String]),
+    ) -> Vec<TurnFile> {
+        self.turn_files.listed(session, opened, made, is_document)
+    }
+
+    /// What names the files an automation run wrote or changed in the folder it worked in, off the UI thread.
+    pub(in crate::application) fn files_of_a_run(
+        &self,
+    ) -> impl FnOnce(&CanonicalDirectory, Vec<ToolWrite>) -> Vec<String> + Send + 'static {
+        let disk = self.disk.clone();
+        move |folder, writes| disk.written(folder, writes).into_iter().map(|file| file.path).collect()
+    }
+
+    /// The engine that was started to say what `session` wrote runs, or does not.
+    pub(in crate::application) fn files_engine_started(&mut self, session: &SessionId, runs: bool) {
+        self.produced.chats.engine_started(session, runs);
+    }
+}
+
+impl Own<'_, WorkspaceScope> {
+    /// What the engine said of the last turns of `chats` is known of these turns from now on.
+    pub(super) fn hear_of_turns(&mut self, chats: &BTreeSet<SessionId>) {
+        self.turn_files.keep(chats);
+        for session in chats {
+            let WorkspaceScope { reviews, turn_files, .. } = &mut **self;
+            if reviews.known(session).is_some_and(|review| turn_files.hear(session, review)) {
+                self.redraw_chat(session);
+            }
+        }
+    }
+
+    /// The user looks at what was made in the folder of `window` now: it may be more than there was.
+    pub(super) fn look_at_made(&mut self, window: WindowId) {
+        if let Some(project) = self.chat(window).map(|chat| chat.directory.clone()) {
+            self.produced.projects.look_again(&project);
+        }
+    }
+
+    /// Checks the documents of `workspace` again of which `changed` names one: it may not be the file its
+    /// tool checked any more.
+    pub(super) fn check_produced(&mut self, workspace: &WorkspaceId, changed: impl Fn(&str) -> bool) {
+        let shares = self.windows().into_iter().filter_map(|window| self.chat(window));
+        let sessions: BTreeSet<SessionId> =
+            shares.filter(|chat| chat.workspace == *workspace).filter_map(|chat| chat.session.clone()).collect();
+        for session in sessions {
+            let is_one = |output: &ChatOutput| output.files.iter().any(|file| changed(&file.path));
+            self.produced.chats.look_again(&session, is_one);
+        }
+    }
+
+    /// Reads what could not be read of what was made.
+    pub(super) fn read_produced_again(&mut self, window: WindowId) -> Result<(), HostError> {
+        let session = self.chat(window).ok_or(HostError::NoWorkspace)?.session.clone();
+        if let Some(session) =
+            session.filter(|session| matches!(self.produced.chats.of(session), Some(ChatFound::Failed)))
+        {
+            self.produced.chats.start_over(&session);
+        }
+        self.look_at_made(window);
+        Ok(())
+    }
+}
+
 impl HostCore {
-    /// The tasks for `project` that the account runs or ran in the cloud.
+    /// The tasks for `project` that the account runs or ran in the cloud. Joins the cloud with who is signed in.
     fn tasks_in(&self, project: &CanonicalDirectory) -> Vec<RunActivity> {
         let is_for = |task: &RunActivity| task.order.as_ref().is_some_and(|order| order.folder == *project);
         self.runs_of_mine().into_iter().filter(is_for).collect()
     }
 
     /// The documents and the tasks a window lists of what was made in the folder of its chat; `None` without one.
+    /// Joins what the workspace found with the tasks of the cloud and the clock of the shell.
     pub(super) fn produced_state(&self, state: &WindowState) -> Option<(ProducedState, TasksView)> {
         let chat = state.chat.as_ref()?;
         let found = Produced {
@@ -63,39 +145,7 @@ impl HostCore {
         Some(binding::produced(scope, &found, &clock, &I18nCatalog::new(state.summary.locale)))
     }
 
-    /// Where the file `name` of the task `run`, which the cloud calls `id`, is saved in `project`, as far as somebody looked.
-    pub(in crate::application) fn saved_file(
-        &self,
-        project: &CanonicalDirectory,
-        run: &str,
-        id: Option<&str>,
-        name: &str,
-    ) -> Option<String> {
-        let ProjectFound::Is(output) = self.workspace.produced.projects.of(project) else { return None };
-        output.saved(run, id, name).map(|file| file.path.clone())
-    }
-
-    /// The files of the turn of `session` that `opened` began, whose calls say that they `made` some in `folder`.
-    pub(in crate::application) fn files_of_turn(
-        &self,
-        session: &SessionId,
-        opened: &MessageId,
-        made: (Option<&CanonicalDirectory>, &[String]),
-    ) -> Vec<TurnFile> {
-        self.workspace.turn_files.listed(session, opened, made, is_document)
-    }
-
-    /// What the engine said of the last turns of `chats` is known of these turns from now on.
-    pub(super) fn hear_of_turns(&mut self, chats: &BTreeSet<SessionId>) {
-        self.workspace.turn_files.keep(chats);
-        for session in chats {
-            let WorkspaceScope { reviews, turn_files, .. } = &mut self.workspace;
-            if reviews.known(session).is_some_and(|review| turn_files.hear(session, review)) {
-                self.windows.redraw_chat(session);
-            }
-        }
-    }
-
+    /// Has the engine say what the chat `session` wrote. Joins the workspace with the engine and how far the chat is.
     pub(super) fn read_produced(&mut self, window: WindowId, session: SessionId, directory: CanonicalDirectory) {
         let disk = self.workspace.disk.clone();
         self.read_chat(&PRODUCED, window, session, true, move |engine, session, generation| {
@@ -106,7 +156,8 @@ impl HostCore {
         });
     }
 
-    /// Looks at the files of the tasks in `project`, unless none went on since it was looked at.
+    /// Looks at the files of the tasks in `project`, unless none went on since it was looked at. Joins the workspace
+    /// with the tasks of the cloud.
     pub(super) fn read_project(&mut self, project: &CanonicalDirectory) {
         let mark_of = |task: RunActivity| (task.request_id, task.delivery, task.saved_files.len());
         let mark: Vec<TaskMark> = self.tasks_in(project).into_iter().map(mark_of).collect();
@@ -132,57 +183,14 @@ impl HostCore {
         }
     }
 
-    /// The user looks at what was made in the folder of `window` now: it may be more than there was.
-    pub(super) fn look_at_made(&mut self, window: WindowId) {
-        if let Ok(chat) = self.chat_of(window) {
-            self.workspace.produced.projects.look_again(&chat.directory);
-        }
-    }
-
-    /// Has the files fetched that the cloud still has of the task `run` in the folder of `window`.
+    /// Has the files fetched that the cloud still has of the task `run` in the folder of `window`. Joins that folder
+    /// with the tasks of the cloud.
     pub(super) fn fetch_run(&mut self, window: WindowId, run: &str) -> Result<(), HostError> {
         let project = self.chat_of(window)?.directory;
         let is_it = |task: &RunActivity| task.job.as_ref().is_some_and(|job| job.as_str() == run);
         if let Some(task) = self.tasks_in(&project).into_iter().find(is_it) {
             self.retry_task(window, None, &task.request_id);
         }
-        Ok(())
-    }
-
-    /// What names the files an automation run wrote or changed in the folder it worked in, off the UI thread.
-    pub(in crate::application) fn files_of_a_run(
-        &self,
-    ) -> impl FnOnce(&CanonicalDirectory, Vec<ToolWrite>) -> Vec<String> + Send + 'static {
-        let disk = self.workspace.disk.clone();
-        move |folder, writes| disk.written(folder, writes).into_iter().map(|file| file.path).collect()
-    }
-
-    /// The engine that was started to say what `session` wrote runs, or does not.
-    pub(in crate::application) fn files_engine_started(&mut self, session: SessionId, runs: bool) {
-        self.workspace.produced.chats.engine_started(&session, runs);
-    }
-
-    /// Checks the documents of `workspace` again of which `changed` names one: it may not be the file its
-    /// tool checked any more.
-    pub(super) fn check_produced(&mut self, workspace: &WorkspaceId, changed: impl Fn(&str) -> bool) {
-        let shares = self.windows.values().filter_map(|state| state.chat.as_ref());
-        let sessions: BTreeSet<SessionId> =
-            shares.filter(|chat| chat.workspace == *workspace).filter_map(|chat| chat.session.clone()).collect();
-        for session in sessions {
-            let is_one = |output: &ChatOutput| output.files.iter().any(|file| changed(&file.path));
-            self.workspace.produced.chats.look_again(&session, is_one);
-        }
-    }
-
-    /// Reads what could not be read of what was made.
-    pub(super) fn read_produced_again(&mut self, window: WindowId) -> Result<(), HostError> {
-        let session = self.chat_of(window)?.session;
-        if let Some(session) =
-            session.filter(|session| matches!(self.workspace.produced.chats.of(session), Some(ChatFound::Failed)))
-        {
-            self.workspace.produced.chats.start_over(&session);
-        }
-        self.look_at_made(window);
         Ok(())
     }
 }

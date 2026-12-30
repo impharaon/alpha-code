@@ -108,6 +108,17 @@ impl<S: UseCase> Own<'_, S> {
         self.windows.redraw(window);
     }
 
+    /// `window` has the system do `ask`.
+    pub(super) fn ask_system(&mut self, window: WindowId, ask: SystemAsk) {
+        self.windows.ask_system(window, ask);
+    }
+
+    /// Takes what the input method composes in the field `key` of `window` and has not put there yet.
+    pub(super) fn take_composed(&mut self, window: WindowId, key: &str) -> Option<String> {
+        let open = self.windows.get_mut(&window)?.page_composing.as_mut().filter(|open| open.field == key)?;
+        Some(std::mem::take(&mut open.shown))
+    }
+
     /// `window` shows the settings `shown`: its next edit is based on them.
     pub(super) fn settings_shown(&mut self, window: WindowId, shown: &Option<SettingsAuthority>) {
         self.windows.settings_shown(window, shown);

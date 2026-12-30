@@ -354,7 +354,8 @@ impl DesktopHost {
         };
         let asked = core.conversation.elicitation_text(state, focused).or_else(option);
         let asked = asked.or_else(|| core.automation_text(window, focused));
-        let asked = asked.or_else(|| core.comment_text(window, focused).filter(|_| state.shows(Surface::Workspace)));
+        let asked = asked
+            .or_else(|| core.conversation.comment_text(window, focused).filter(|_| state.shows(Surface::Workspace)));
         if let Some(asked) = asked.or_else(|| core.cloud_task_text(window, focused)) {
             return Some(asked);
         }
@@ -369,7 +370,7 @@ impl DesktopHost {
             PageTextField::CustomProvider(field) => core.type_in_form(window, field, text),
             PageTextField::PlatformSearch => core.search_platform(window, text),
             PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
-            PageTextField::LineComment => core.type_comment(window, text),
+            PageTextField::LineComment => core.own::<ConversationScope>().type_comment(window, text),
             PageTextField::Attachment => core.own::<ConversationScope>().type_attachment(window, text),
             PageTextField::Automation(input) => core.type_automation(window, input, text),
             PageTextField::ChatSearch => core.own::<ConversationScope>().type_chat_search(window, text),
@@ -497,7 +498,7 @@ impl DesktopHost {
             let (field, text) = core.windows.get(&window)?.kept_text(open.field)?;
             Some((field, text.to_owned()))
         };
-        let comment = || core.comment_text(window, open.field);
+        let comment = || core.conversation.comment_text(window, open.field);
         let left = option.or_else(automation).or_else(comment).or_else(kept);
         drop(core);
         match left {

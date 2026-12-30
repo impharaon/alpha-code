@@ -186,6 +186,16 @@ fn a_tool_that_asks_by_default_says_in_which_tiers_it_does_not() {
     let install = json!({ "source": "plugin", "origin": "", "name": "codepuppy_hub_install" });
     let page = Made::default().page(&inventory(|answer| answer["services"][0]["tools"][0]["identity"] = install));
     assert_eq!(row(&page, "tool:mcp:files:open").why, None);
+    // A click of our own driver is refused in read-only. Red before: the row said that it is asked for there.
+    let page = Made::default().page(&inventory(|answer| {
+        let tool = &mut answer["services"][0]["tools"][0];
+        tool["identity"] = json!({ "source": "mcp", "origin": "codepuppy-computer-use", "name": "click" });
+        tool["authority"] = json!({ "kind": "codepuppy-bundled", "bindingId": "b", "evidenceDigest": digest("ab") });
+    }));
+    let words = Message::SettingsToolsReasonNotInReadOnly;
+    assert_eq!(row(&page, "tool:mcp:files:open").why, Some(words.into()));
+    let said = I18nCatalog::new(Locale::ZhCn).text(words);
+    assert_eq!(said, "默认，自动和全部批准档直接执行，请求审批档询问，只读档不执行");
 }
 
 /// A project has rules of its own beside those of every place, and a service may have changed since it was let

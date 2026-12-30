@@ -880,6 +880,10 @@ messages! {
         zh: "默认，自动和全部批准档直接执行，其它档询问",
         en: "default, runs directly in Auto and Approve all; asks in other modes"
     }
+    SettingsToolsReasonNotInReadOnly = "settings.tools.reason.not-in-read-only" {
+        zh: "默认，自动和全部批准档直接执行，请求审批档询问，只读档不执行",
+        en: "default, runs directly in Auto and Approve all; asks in Ask approval, does not run in Read-only"
+    }
     SettingsToolsReasonChanged = "settings.tools.reason.changed" {
         zh: "服务配置已变更，你之前的「启用」不再沿用",
         en: "the service configuration changed, your earlier Enable no longer carries over"

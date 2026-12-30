@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use codepuppy_contracts::entities::{ToolAuthority, ToolOrigin};
 use codepuppy_engine::ToolRulesError;
 use codepuppy_permissions::tool_inventory::{
-    BoundLevel, InventoryService, InventoryTool, RuleOf, RulesHeld as Held, ToolInventory, ToolRuleReason,
+    BoundLevel, ByTier, InventoryService, InventoryTool, RuleOf, RulesHeld as Held, ToolInventory, ToolRuleReason,
 };
 use codepuppy_permissions::tool_policy::{ToolClass, ToolPolicyState};
 use codepuppy_ui::components::SaveStatus;
@@ -289,7 +289,10 @@ impl<'a> Page<'a> {
         let mut row = self.row(of, title.clone(), title, inherited);
         let reason = &tool.effective.reason;
         row.icon = icon;
-        let by_tier = tool.asks_by_tier().then_some(Message::SettingsToolsReasonDefault);
+        let by_tier = tool.by_tier().map(|decides| match decides {
+            ByTier::Asked => Message::SettingsToolsReasonDefault,
+            ByTier::RefusedInReadOnly => Message::SettingsToolsReasonNotInReadOnly,
+        });
         row.why = why(reason).or(by_tier).map(Into::into);
         row.is_locked = reason.is_locked();
         row.is_changed = *reason == ToolRuleReason::BindingChanged { level: BoundLevel::Tool };

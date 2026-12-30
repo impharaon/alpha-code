@@ -804,8 +804,11 @@ impl HostCore {
         if !known.is_empty() || !snapshot.is_gone(chat) || self.windows.ids().into_iter().any(shows_it) {
             return false;
         }
-        match snapshot.timeline(session).and_then(SessionTimeline::is_heard_running) {
-            None if engine.running_turns().contains(session) => return false,
+        let timeline = snapshot.timeline(session);
+        // While the stream was not broken it says the end by itself.
+        let may_be_unheard = timeline.is_none_or(SessionTimeline::awaiting_snapshot);
+        match timeline.and_then(SessionTimeline::is_heard_running) {
+            None if may_be_unheard && engine.running_turns().contains(session) => return false,
             Some(false) => self.server.follow_turn(session, TurnChange::Ended(self.server.generation)),
             _ => {}
         }
@@ -4379,9 +4382,11 @@ mod tests {
         engine.histories.lock().unwrap().extend([Ok(answer().1), Ok(answer().1)]);
         let is_kept = begins_a_turn(&host);
         let gone = EngineLiveNotification::ChatGone { session: session("ses_1"), is_deleted: false };
-        engine.says.lock().unwrap().push_back(gone);
+        let changed = EngineLiveNotification::HistoryRequired { session: session("ses_1") };
+        engine.says.lock().unwrap().extend([gone, changed]);
         settle(&host);
-        assert!(is_kept(), "it goes on");
+        let unread = engine.histories.lock().unwrap().len();
+        assert_eq!((is_kept(), unread), (true, 2), "it goes on, and the stream is there to say when it ends");
         for _ in 0..2 {
             comes_back(&host, &engine);
             assert_eq!((is_kept(), engine.histories.lock().unwrap().len()), (false, 1));

@@ -84,7 +84,7 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     host.conversation_action(window, ConversationAction::ToggleChats).unwrap();
     let mut core = host.core.borrow_mut();
     core.own::<ModelsScope>().type_in_form(window, CustomProviderField::ApiKey, String::from("sk-typed"));
-    core.type_in_workspace(window, String::from("/project"));
+    core.own::<WorkspaceScope>().type_in_workspace(window, String::from("/project"));
     core.own::<ConversationScope>().type_attachment(window, String::from("/project/a.png"));
     core.own::<ConversationScope>().type_chat_search(window, String::from("定价"));
     core.own::<ExtensionsScope>().type_import(window, String::from("/project/plugin.zip"));

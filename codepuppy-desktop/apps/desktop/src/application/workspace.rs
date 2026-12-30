@@ -355,6 +355,54 @@ impl WorkspaceScope {
         self.service.with_work(window, |work| work.drafts.contains_key(file))
     }
 
+    /// What the preview of `window` is on.
+    fn shown_resource(&self, window: WindowId) -> Option<PreviewResourceRef> {
+        self.previews.service.pane(window)?.current().map(|shown| shown.resource.clone())
+    }
+
+    /// The leases `window` holds now.
+    pub(super) fn leases_of(&self, window: WindowId) -> Vec<ResourceLease> {
+        let held = self.leases.owned_by(&LeaseOwner::Window { id: window });
+        held.into_iter().map(|held| held.lease).collect()
+    }
+
+    /// Attaches `window` to the workspace of `directory` on this thread. It is a project of the user when they
+    /// went there `by_user`.
+    pub(super) fn attach(
+        &self,
+        directory: &CanonicalDirectory,
+        window: WindowId,
+        by_user: bool,
+    ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
+        let make = self.folders.maker();
+        let attached = make(directory.as_str());
+        let attached = attached.and_then(|()| attach_window(&self.service, directory.as_str(), window));
+        let attached = opened(attached, by_user.then_some(&self.projects));
+        self.sync_roots();
+        if let Ok((_, folder)) = &attached {
+            self.service.last_folder_is(folder.clone());
+        }
+        attached
+    }
+
+    /// Nothing was removed after [`HostCore::workspaces_cleared`]: what is stored of the folders is read again.
+    pub(super) fn folders_returned(&mut self) {
+        self.folders.unread();
+    }
+
+    /// `look` into `workspace` is on its way.
+    fn is_looked_at(&mut self, workspace: &WorkspaceId, folders: Option<BTreeSet<String>>) {
+        let facts = self.facts.entry(workspace.clone()).or_default();
+        match folders {
+            Some(folders) => {
+                for folder in folders {
+                    facts.folders.entry(folder).or_insert(FolderLook::Asked);
+                }
+            }
+            None => facts.is_git_asked = true,
+        }
+    }
+
     /// What hands files to other applications, if anything here can.
     pub(super) fn system_files(&self) -> Option<Arc<dyn codepuppy_platform::system::files::SystemFilesPort>> {
         self.folders.system()
@@ -510,7 +558,7 @@ impl WorkspaceScope {
     }
 
     /// Takes a closed `window` out of every workspace; the domain takes back the leases it held.
-    fn leave(&mut self, window: WindowId) {
+    pub(super) fn leave(&mut self, window: WindowId) {
         // Detaching a closed window from every workspace cannot fail.
         if let Ok(outcome) = self.service.handle(WorkspaceCommand::CloseWindow { window }) {
             self.forget_released(&outcome);
@@ -588,9 +636,29 @@ impl Own<'_, WorkspaceScope> {
         Some(scope.service.with_work(window, |work| act(work, &mut part.typed)))
     }
 
-    /// Gives the typed line back to the page.
-    fn type_for_page(&mut self, window: WindowId) {
+    /// Gives the typed line back to the page. A `window` that closes has it go to what it was typed for.
+    pub(super) fn type_for_page(&mut self, window: WindowId) {
         self.typing(window, WindowWork::type_for_page);
+    }
+
+    /// `window` typed `text` in the line of its workspace page.
+    pub(super) fn type_in_workspace(&mut self, window: WindowId, text: String) {
+        self.typing(window, |work, typed| {
+            work.type_line(&text);
+            *typed = text;
+        });
+    }
+
+    /// Gives back the terminals of every window, each ending what runs in it.
+    pub(super) fn release_terminals(&mut self) {
+        for window in self.windows() {
+            for held in self.leases.owned_by(&LeaseOwner::Window { id: window }) {
+                // A session that could not be released is still the supervisor's, which ends it.
+                self.release_terminal(&held.workspace, &held.lease).ok();
+                self.leases.release(held.lease.lease_id, held.lease.generation);
+            }
+        }
+        self.terminals.clear();
     }
 
     /// What was typed in the file `window` shows, in a window that closed since, is there again, and what is typed
@@ -782,11 +850,6 @@ impl HostCore {
         }
     }
 
-    /// Nothing was removed after [`Self::workspaces_cleared`]: what is stored of the folders is read again.
-    pub(super) fn workspaces_returned(&mut self) {
-        self.workspace.folders.unread();
-    }
-
     /// Tells the engine that runs which folders the windows have open, each when its turn comes, so that it
     /// does not take them for idle. None is started or kept for it.
     pub(super) fn report_viewed_folders(&mut self, engine: &Arc<LazyEngine>) {
@@ -814,63 +877,9 @@ impl HostCore {
         }
     }
 
-    /// Gives back the terminals of every window, each ending what runs in it.
-    pub(super) fn release_terminals(&mut self) {
-        for window in self.windows.ids() {
-            for held in self.workspace.leases.owned_by(&LeaseOwner::Window { id: window }) {
-                // A session that could not be released is still the supervisor's, which ends it.
-                self.workspace.release_terminal(&held.workspace, &held.lease).ok();
-                self.workspace.leases.release(held.lease.lease_id, held.lease.generation);
-            }
-        }
-        self.workspace.terminals.clear();
-    }
-
-    /// The leases `window` holds now.
-    pub(super) fn leases_of(&self, window: WindowId) -> Vec<ResourceLease> {
-        let held = self.workspace.leases.owned_by(&LeaseOwner::Window { id: window });
-        held.into_iter().map(|held| held.lease).collect()
-    }
-
-    /// `window` is about to close: the line that is typed in goes to what it was typed for.
-    pub(super) fn end_typing(&mut self, window: WindowId) {
-        self.own::<WorkspaceScope>().type_for_page(window);
-    }
-
-    /// Takes a closed `window` out of every workspace.
-    pub(super) fn leave_workspaces(&mut self, window: WindowId) {
-        self.workspace.leave(window);
-    }
-
-    /// `window` typed `text` in the line of its workspace page.
-    pub(super) fn type_in_workspace(&mut self, window: WindowId, text: String) {
-        self.own::<WorkspaceScope>().typing(window, |work, typed| {
-            work.type_line(&text);
-            *typed = text;
-        });
-    }
-
     /// The chat of `window`, as the workspace knows its file by.
     fn file_shown_in(&self, window: WindowId) -> Option<DraftKey> {
         self.workspace.shown_file(window, self.windows.get(&window)?.chat.as_ref())
-    }
-    /// Attaches `window` to the workspace of `directory` on this thread. It is a project of the user when they
-    /// went there `by_user`.
-    pub(super) fn attach(
-        &self,
-        directory: &CanonicalDirectory,
-        window: WindowId,
-        by_user: bool,
-    ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
-        let make = self.workspace.folders.maker();
-        let attached = make(directory.as_str());
-        let attached = attached.and_then(|()| attach_window(&self.workspace.service, directory.as_str(), window));
-        let attached = opened(attached, by_user.then_some(&self.workspace.projects));
-        self.workspace.sync_roots();
-        if let Ok((_, folder)) = &attached {
-            self.workspace.service.last_folder_is(folder.clone());
-        }
-        attached
     }
 
     /// [`Self::store_kept`] for the folder opened last, where the next start goes on, and for the projects the user
@@ -929,7 +938,7 @@ impl HostCore {
                 }
                 self.open_waiting(window);
             } else {
-                let found = self.attach(&default, window, false);
+                let found = self.workspace.attach(&default, window, false);
                 self.begun(window, found);
             }
         }
@@ -983,7 +992,7 @@ impl HostCore {
         self.workspace.sync_roots();
         for (window, (workspace, directory)) in found {
             let Some(state) = self.windows.get(&window) else {
-                self.leave_workspaces(window);
+                self.workspace.leave(window);
                 continue;
             };
             match &state.chat {
@@ -1017,11 +1026,11 @@ impl HostCore {
                         self.land(window, &route, by_user);
                     }
                     Some(Opening::File { folder, path }) => {
-                        let found = self.attach(&folder, window, true);
+                        let found = self.workspace.attach(&folder, window, true);
                         self.file_folder_found(window, path, found);
                     }
                     Some(Opening::Question { folder, question }) => {
-                        let found = way(folder).and_then(|folder| self.attach(&folder, window, false));
+                        let found = way(folder).and_then(|folder| self.workspace.attach(&folder, window, false));
                         self.ask_assistant(window, question, found);
                     }
                     Some(Opening::Folder { .. }) | None => {}
@@ -1062,7 +1071,7 @@ impl HostCore {
     fn folder_settled(&mut self, window: WindowId, found: FolderFound) {
         let Some(state) = self.windows.get_mut(&window) else {
             // The window closed during the lookup, which attached it all the same.
-            return self.leave_workspaces(window);
+            return self.workspace.leave(window);
         };
         state.looking_up = false;
         let asked = state.opening.pop_front();
@@ -1729,7 +1738,7 @@ impl HostCore {
         let folders = if let LookAt::Tree { folders, .. } = &look.at { Some(folders.clone()) } else { None };
         let workspace = chat.workspace.clone();
         self.submit(look_job(chat, look).asked_in(window))?;
-        self.is_looked_at(&workspace, folders);
+        self.workspace.is_looked_at(&workspace, folders);
         Ok(())
     }
 
@@ -1757,19 +1766,6 @@ impl HostCore {
             Some(WorkspaceTab::Files) => facts.folders.contains_key(&view.folder),
             Some(WorkspaceTab::Review) => view.review_shown == ReviewShown::Turn || facts.is_git_asked,
             Some(WorkspaceTab::Terminal | WorkspaceTab::Preview) | None => true,
-        }
-    }
-
-    /// `look` into `workspace` is on its way.
-    fn is_looked_at(&mut self, workspace: &WorkspaceId, folders: Option<BTreeSet<String>>) {
-        let facts = self.workspace.facts.entry(workspace.clone()).or_default();
-        match folders {
-            Some(folders) => {
-                for folder in folders {
-                    facts.folders.entry(folder).or_insert(FolderLook::Asked);
-                }
-            }
-            None => facts.is_git_asked = true,
         }
     }
 
@@ -1910,11 +1906,6 @@ impl HostCore {
         self.own::<WorkspaceScope>().view(window)?.tab = WorkspaceTab::Preview;
         self.follow_region(window);
         Ok(())
-    }
-
-    /// What the preview of `window` is on.
-    fn shown_resource(&self, window: WindowId) -> Option<PreviewResourceRef> {
-        self.workspace.previews.service.pane(window)?.current().map(|shown| shown.resource.clone())
     }
 
     /// Closes the file that is open; its tab goes with it.
@@ -2384,7 +2375,7 @@ impl DesktopHost {
             WorkspaceAction::Zoom(step) => core.zoom_preview(window, step)?,
             WorkspaceAction::CopyImage => core.copy_image(window)?,
             WorkspaceAction::ShowSource(shows) => {
-                let shown = core.shown_resource(window).filter(|_| shows);
+                let shown = core.workspace.shown_resource(window).filter(|_| shows);
                 core.own::<WorkspaceScope>().view(window)?.source_of = shown;
             }
             WorkspaceAction::OpenLink(link) => core.follow_link_of_file(window, &link)?,
@@ -2758,7 +2749,7 @@ mod tests {
         assert_eq!(host.job_error(window), None);
         unselected(&host);
         for wrong in ["not/absolute", "/nowhere/at/all"] {
-            host.core.borrow_mut().type_in_workspace(window, String::new());
+            host.core.borrow_mut().own::<WorkspaceScope>().type_in_workspace(window, String::new());
             type_text(&mut rt, wrong);
             press(&mut rt, "workspace/open-folder");
             assert!(matches!(host.job_error(window), Some(HostError::Workspace(DomainError::Identity(_)))));
@@ -3029,7 +3020,7 @@ mod tests {
         let mut rt = shell.headless((1280.0, 1800.0), Env::new(false, 2.0));
         draw(&mut rt);
         type_text(&mut rt, "/nowhere");
-        host.core.borrow_mut().type_in_workspace(window, folder.0.to_str().unwrap().to_owned());
+        host.core.borrow_mut().own::<WorkspaceScope>().type_in_workspace(window, folder.0.to_str().unwrap().to_owned());
         press_as_drawn(&mut rt, "workspace/open-folder");
         host.flush_background();
         assert_eq!(host.chat(window).unwrap().directory, folder.directory());
@@ -3690,7 +3681,7 @@ mod tests {
         let window = host.open_window(Surface::Workspace).window();
         host.poll_background();
         let path = chosen.0.to_str().unwrap().to_owned();
-        host.core.borrow_mut().attach(&chosen.directory(), window, true).unwrap();
+        host.core.borrow_mut().workspace.attach(&chosen.directory(), window, true).unwrap();
         let workspace = host
             .workspaces_snapshot()
             .open
@@ -3800,7 +3791,7 @@ mod tests {
             settle(&host);
         };
         let type_line = |text: &str| {
-            host.core.borrow_mut().type_in_workspace(window, text.to_owned());
+            host.core.borrow_mut().own::<WorkspaceScope>().type_in_workspace(window, text.to_owned());
         };
         let a = || String::from("a.txt");
         act(WorkspaceAction::OpenFile { path: a() });
@@ -4307,7 +4298,7 @@ mod tests {
         host.workspace_action(window, WorkspaceAction::SaveFile { path: String::from("a.txt") }).unwrap();
         {
             let mut core = host.core.borrow_mut();
-            let (workspace, directory) = core.attach(&next.directory(), window, true).unwrap();
+            let (workspace, directory) = core.workspace.attach(&next.directory(), window, true).unwrap();
             core.enter_chat(window, workspace, directory, None);
         }
         settle(&host);
@@ -4577,7 +4568,7 @@ mod tests {
         act(WorkspaceAction::EditFile { path: log() });
         assert_eq!(props(&host, window).draft.unwrap().line_count, lines);
         act(WorkspaceAction::EditLine { path: log(), index: lines - 1 });
-        host.core.borrow_mut().type_in_workspace(window, String::from("the end"));
+        host.core.borrow_mut().own::<WorkspaceScope>().type_in_workspace(window, String::from("the end"));
         act(WorkspaceAction::SaveFile { path: log() });
         assert_eq!(
             props(&host, window).auto_save,
@@ -4916,7 +4907,7 @@ mod tests {
             settle(&host);
         };
         let type_line = |line: &str| {
-            host.core.borrow_mut().type_in_workspace(window, line.to_owned());
+            host.core.borrow_mut().own::<WorkspaceScope>().type_in_workspace(window, line.to_owned());
         };
         act(WorkspaceAction::ShowFolder { path: String::from("src") });
         act(WorkspaceAction::OpenFile { path: String::from("src/one.md") });
@@ -6354,7 +6345,7 @@ mod tests {
         assert_eq!(props(&host, window).edit, feature_workspace::FileEdit::Yes);
         host.workspace_action(window, WorkspaceAction::EditFile { path: String::from("current") }).unwrap();
         settle(&host);
-        host.core.borrow_mut().type_in_workspace(window, String::from("# Updated"));
+        host.core.borrow_mut().own::<WorkspaceScope>().type_in_workspace(window, String::from("# Updated"));
         host.workspace_action(window, WorkspaceAction::SaveFile { path: String::from("current") }).unwrap();
         settle(&host);
         assert_eq!(folder.read("notes.md"), "# Updated\nhello\n");

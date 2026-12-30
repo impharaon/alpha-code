@@ -144,7 +144,7 @@ impl DesktopHost {
             chosen => (chosen, None),
         };
         let chat = now
-            .and_then(|(directory, by_user)| core.attach(&directory, window, by_user).ok())
+            .and_then(|(directory, by_user)| core.workspace.attach(&directory, window, by_user).ok())
             .map(|(workspace, directory)| ChatSlot { workspace, directory, session: None });
         let mut state = WindowState::new(summary, chat);
         state.opening.extend(later.map(|(directory, by_user)| Opening::Folder { directory, by_user }));
@@ -167,7 +167,7 @@ impl DesktopHost {
     /// window's) as it detaches and keeps the files it did not save, and every draft it composed is discarded.
     pub fn close_window(&self, window: WindowId) {
         let mut core = self.core.borrow_mut();
-        core.end_typing(window);
+        core.own::<WorkspaceScope>().type_for_page(window);
         core.own::<ConversationScope>().hold_comment(window);
         core.windows.remove(window);
         core.links.window_gone(window);
@@ -178,7 +178,7 @@ impl DesktopHost {
         if let Some(drawings) = core.workspace.drawings() {
             drawings.close(window);
         }
-        core.leave_workspaces(window);
+        core.workspace.leave(window);
         core.conversation.discard_drafts(window);
         core.kernel.redraw();
     }
@@ -190,7 +190,7 @@ impl DesktopHost {
 
     /// The leases `window` holds now (its terminals); they go back when it closes.
     pub fn window_leases(&self, window: WindowId) -> Vec<ResourceLease> {
-        self.core.borrow().leases_of(window)
+        self.core.borrow().workspace.leases_of(window)
     }
 
     /// Every open window, the oldest first.

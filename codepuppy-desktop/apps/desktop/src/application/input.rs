@@ -369,7 +369,7 @@ impl DesktopHost {
         match field {
             PageTextField::CustomProvider(field) => core.own::<ModelsScope>().type_in_form(window, field, text),
             PageTextField::PlatformSearch => core.own::<ModelsScope>().search_platform(window, text),
-            PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
+            PageTextField::WorkspaceFolder => core.own::<WorkspaceScope>().type_in_workspace(window, text),
             PageTextField::LineComment => core.own::<ConversationScope>().type_comment(window, text),
             PageTextField::Attachment => core.own::<ConversationScope>().type_attachment(window, text),
             PageTextField::Automation(input) => core.own::<AutomationScope>().type_automation(window, input, text),

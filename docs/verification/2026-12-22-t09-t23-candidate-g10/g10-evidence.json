@@ -48,7 +48,7 @@
     },
     "macOS-arm64": {
       "status": "verified-detached-candidate",
-      "checkedAt": "2026-12-29T14:52:59.082Z",
+      "checkedAt": "2026-12-30T01:18:21.021Z",
       "host": {
         "platform": "darwin",
         "arch": "arm64",
@@ -62,22 +62,22 @@
         "buildId": "native267",
         "sdkMode": "ts",
         "bundleId": "com.tide.codepuppy",
-        "sourceCommit": "de8e8a0c57f87f97de51acafa2a43d5dc370926f",
+        "sourceCommit": "d50925792018cf75a2d7de13389661e208b31524",
         "modified": [],
         "node": "24.24.0",
         "engine": "2.6.7",
         "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
         "bun": "1.4.4",
-        "desktopBytes": 83224912,
-        "bundleBytes": 646775156,
+        "desktopBytes": 83859792,
+        "bundleBytes": 647683642,
         "files": 7281,
-        "bundleSha256": "599d1cca2e2720c0fd47969dc055b64938eda9377371609703b3bbb2c29a62e1",
+        "bundleSha256": "46198a41fb890d98c042f221f6f3b536fc876e36afa59d4ebff0f101d6074179",
         "sbom": {
-          "components": 7719,
-          "sha256": "b7c6fdfe36ffd3ad14d1923d87d65f096830da2fba5ba0b8b856b32c507ae5d1"
+          "components": 7720,
+          "sha256": "90bb7609f463e6a6a9755cded378c01c2e8382a2bb8d4b74e9dc7a0ae4ce73a5"
         },
         "manifest": {
-          "keyId": "c24abdfed1a1635262deb182fedf44fcabbdd2a9911376b5adbc71a0c1b75cc8",
+          "keyId": "a647f6be0ce3421513c04e8b4df9bee3629409b6e9db7eafcfe46cf7be1d8289",
           "testKey": true
         },
         "macSigning": {
@@ -88,13 +88,13 @@
           "stapled": false
         },
         "productTrees": {
-          "codepuppy-desktop": "3084ec0d1d4abcead905ed2a181a7c2df8770395",
-          "packages": "5b890e9d7ae3b6f84c2235c8707528b0e717af41",
+          "codepuppy-desktop": "c0d3cb1f9eb7df5fc610afd64f1f9677aa5aa362",
+          "packages": "ce50da93c1579768a11270a3142ae0b32e3359bc",
           "patches": "f4325199588b3f8154322ba91f9ea45298ebd25e",
-          "scripts/native-package": "b814b877b215fd619eebbd2459e20a937b6a3b12",
+          "scripts/native-package": "e71847175c04f33eef7560da213960faf3bb3798",
           "scripts/native-architecture/baseline": "383457731bb2a2612d67ca8de945008b5e9ed1b6",
           "scripts/north-star-guard.sh": "e085be3d097f762970d8a657382d00efbae83d69",
-          "scripts/test-isolation": "5b34457b82334f0168091ad153b3eff008b58f80",
+          "scripts/test-isolation": "c3c62109c45158aa96467fe192c74bb00167152e",
           "bun.lock": "72f8fefb6e1457d7e9916954ee1651a8d5340148",
           "package.json": "cb7a9c688166f8270df40856582edaf5373bc7fd"
         },
@@ -108,20 +108,20 @@
         "node": "Contents/Resources/runtimes/engine/node/bin/node"
       },
       "release": {
-        "manifestSha256": "2ee395b1b037a170c80f17b1ce50fea107ea01e9776fc171c33e7283cac2adce",
-        "sbomSha256": "b7c6fdfe36ffd3ad14d1923d87d65f096830da2fba5ba0b8b856b32c507ae5d1",
-        "candidateBuildCommit": "de8e8a0c57f87f97de51acafa2a43d5dc370926f",
-        "cargoLockSha256": "476fa7fd4a0b66d5f002f4d9738de55fb2761f2dc7a931ac64c98eb1a1258114",
+        "manifestSha256": "2b8498de5dac2a010b852495365a15d484e4fece22e285c3f17790bfa51d684d",
+        "sbomSha256": "90bb7609f463e6a6a9755cded378c01c2e8382a2bb8d4b74e9dc7a0ae4ce73a5",
+        "candidateBuildCommit": "d50925792018cf75a2d7de13389661e208b31524",
+        "cargoLockSha256": "02e15d6766a994b572568fecd0c85e3b01fa93c69c18590baed5cc73a8f6141a",
         "artifacts": [
           {
             "filename": "codepuppy-mac-arm64.dmg",
-            "size": 243028263,
-            "sha256": "b132d5061dc8c65d2bb8842ca5613226aa4cf63175adf0be6062b1d941df44ef"
+            "size": 243376171,
+            "sha256": "4580b1c386bff49527411bd6634d145f5629a0be52906304cab1f38617cd7d6f"
           },
           {
             "filename": "codepuppy-mac-arm64.zip",
-            "size": 251909436,
-            "sha256": "ac2739137ae7a56b5caff703beb5f197385824529142edb9308699b9da7b5d5b"
+            "size": 252192185,
+            "sha256": "5282a06089d30eb2edd842435130ad68121c77195d4137931146457d0fcb357b"
           }
         ],
         "acceptedByTestTrust": true,
@@ -142,8 +142,8 @@
           "programs": [
             "/Applications/Code Puppy.app/Contents/MacOS/Code Puppy"
           ],
-          "samples": 13,
-          "openedFiles": 4,
+          "samples": 12,
+          "openedFiles": 5,
           "openedOutsideItsOwnFolder": [
             "/dev/null",
             "/usr/lib/dyld"
@@ -165,7 +165,7 @@
             "/Applications/Code Puppy.app/Contents/MacOS/Code Puppy",
             "/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/node/bin/node"
           ],
-          "samples": 25,
+          "samples": 26,
           "openedFiles": 24,
           "openedOutsideItsOwnFolder": [
             "/",
@@ -625,7 +625,7 @@
         "olderClient": {
           "dataRoot": "Library/Application Support/com.tide.codepuppy",
           "filesChanged": 0,
-          "ledgerWritesMeanwhile": 191,
+          "ledgerWritesMeanwhile": 200,
           "ledgerIntegrity": "ok"
         },
         "ownedChildrenAfterExit": 0

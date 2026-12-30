@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout, ExitStatus};
+use std::process::{ChildStdin, ExitStatus};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ use crate::fs_identity::{
 use crate::hardening::{copy_extended_attributes, create_empty_exclusive, is_executable, make_executable};
 use crate::network::cloud::output::{OutputRefusal, ProjectFolder};
 use crate::network::cloud::runs::saved_runs;
-use crate::process::{ManagedChild, ProcessSpec};
+use crate::process::{End, ManagedChild, ProcessSpec, Said};
 use crate::{HostTarget, host_target};
 
 /// Default bytes per preview chunk.
@@ -1178,7 +1178,7 @@ impl WorkspaceGit {
         &self,
         args: &[&str],
         timeout: Duration,
-        take: impl FnOnce(ChildStdout) -> T + Send + 'static,
+        take: impl FnOnce(Said) -> T + Send + 'static,
     ) -> Result<(ExitStatus, Option<T>), GitError> {
         let no_stdin: Option<fn(ChildStdin)> = None;
         let (status, _, out) = self.run_io(args, timeout, no_stdin, take)?;
@@ -1191,7 +1191,7 @@ impl WorkspaceGit {
         args: &[&str],
         timeout: Duration,
         feed: Option<impl FnOnce(ChildStdin) -> I + Send + 'static>,
-        take: impl FnOnce(ChildStdout) -> T + Send + 'static,
+        take: impl FnOnce(Said) -> T + Send + 'static,
     ) -> Result<(ExitStatus, Option<I>, Option<T>), GitError>
     where
         I: Send + 'static,
@@ -1225,6 +1225,7 @@ impl WorkspaceGit {
         let options = ["--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"];
         let spec = options.iter().chain(args).fold(base, |spec, arg| spec.arg(*arg));
         let failed = |error: std::io::Error| GitError::NotRun(failure_of(error.kind()));
+        let end = End::new().map_err(failed)?;
         let mut child = ManagedChild::spawn(&spec).map_err(failed)?;
         let writer = match (feed, child.take_stdin()) {
             (Some(feed), Some(stdin)) => Some(thread::spawn(move || feed(stdin))),
@@ -1233,9 +1234,10 @@ impl WorkspaceGit {
                 None
             }
         };
-        let answer = child.take_stdout().map(|pipe| thread::spawn(move || take(pipe)));
+        let answer = child.take_stdout().map(|pipe| end.of(pipe)).map(|said| thread::spawn(move || take(said)));
         // Read so that git never waits for it, and shown nowhere.
-        let complaint = child.take_stderr().map(|pipe| thread::spawn(move || read_at_most(pipe, 0)));
+        let complaint = child.take_stderr().map(|pipe| end.of(pipe));
+        let complaint = complaint.map(|said| thread::spawn(move || read_at_most(said, 0)));
         let deadline = Instant::now() + timeout;
         let status = loop {
             match child.try_status().map_err(failed)? {
@@ -1247,6 +1249,7 @@ impl WorkspaceGit {
                 None => thread::sleep(Duration::from_millis(5)),
             }
         };
+        end.has_come();
         if let Some(complaint) = complaint {
             complaint.join().ok();
         }

@@ -586,6 +586,26 @@ fn listed(git: &WorkspaceGit) -> Vec<(String, GitChangeKind, u32, u32)> {
     changes.map(|change| (change.path, change.kind, change.additions.unwrap(), change.deletions)).collect()
 }
 
+/// What git leaves behind may keep its pipes, and is not waited for.
+#[cfg(unix)]
+#[test]
+fn git_is_heard_to_its_end_though_its_pipes_stay_open() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::process::{Left, within};
+    let (scratch, mut git) = repository("held", &[("a.txt", "a\n")]);
+    put(&scratch, "a.txt", "b\n");
+    let changed = listed(&git);
+    assert_eq!(changed.len(), 1);
+    let left = Left::new("git");
+    let leaves = left.folder().join("git");
+    let script = format!("#!/bin/sh\n{}\nexec '{}' \"$@\"\n", left.silent(":"), git.git.display());
+    std::fs::write(&leaves, script).unwrap();
+    std::fs::set_permissions(&leaves, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git.git = leaves;
+    assert_eq!(within(move || listed(&git)), Some(changed));
+}
+
 /// The contracts carry no path that is not UTF-8. That one is left out, and those after it are listed as they are.
 #[test]
 fn a_path_that_is_no_text_leaves_the_other_changes_as_they_are() {

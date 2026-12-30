@@ -6,9 +6,9 @@
 #![allow(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_int, c_short, c_ulong, c_void};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 
 use super::{ProcessBirth, ProcessStamp, TreeSignal};
@@ -19,11 +19,54 @@ const SIGTERM: c_int = 15;
 const SIGKILL: c_int = 9;
 const ESRCH: i32 = 3;
 
+const POLLIN: c_short = 1;
+#[cfg(target_os = "macos")]
+const FIONREAD: c_ulong = 0x4004_667f;
+#[cfg(not(target_os = "macos"))]
+const FIONREAD: c_ulong = 0x541b;
+#[cfg(target_os = "macos")]
+type HowMany = std::ffi::c_uint;
+#[cfg(not(target_os = "macos"))]
+type HowMany = c_ulong;
+
+/// The system's `pollfd`.
+#[repr(C)]
+struct Looked {
+    at: c_int,
+    wanted: c_short,
+    found: c_short,
+}
+
 unsafe extern "C" {
     fn getsockopt(of: c_int, level: c_int, name: c_int, value: *mut c_void, bytes: *mut u32) -> c_int;
     fn getpgid(pid: c_int) -> c_int;
     fn getpgrp() -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn ioctl(of: c_int, request: c_ulong, ...) -> c_int;
+    fn poll(looked: *mut Looked, how_many: HowMany, within: c_int) -> c_int;
+}
+
+/// Waits until `end` was told, or `pipe` has something to read or closes. Whether it is the end.
+pub(super) fn has_ended_or_said_more(end: BorrowedFd<'_>, pipe: BorrowedFd<'_>) -> io::Result<bool> {
+    let mut looked = [end, pipe].map(|one| Looked { at: one.as_raw_fd(), wanted: POLLIN, found: 0 });
+    // SAFETY: a writable array of two, whose descriptors stay open while they are borrowed.
+    while unsafe { poll(looked.as_mut_ptr(), 2, -1) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(looked[0].found != 0)
+}
+
+/// How much lies in `pipe`.
+pub(super) fn bytes_in(pipe: BorrowedFd<'_>) -> io::Result<usize> {
+    let mut bytes: c_int = 0;
+    // SAFETY: this request writes one int to where its argument points.
+    if unsafe { ioctl(pipe.as_raw_fd(), FIONREAD, &raw mut bytes) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(usize::try_from(bytes).unwrap_or_default())
 }
 
 /// One live (non-zombie) Unix process observed in the kernel process table.

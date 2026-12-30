@@ -22,6 +22,7 @@ use super::SystemFailure;
 use super::new_file::put_in_place;
 use crate::crypto::sha256;
 use crate::hardening::{restrict_file_to_owner, sync_directory};
+use crate::process::start;
 use crate::single_instance::HandedLaunch;
 use crate::subprocess::{RunError, ToolRun, run};
 use crate::{HostTarget, host_target};
@@ -149,7 +150,7 @@ pub fn step_out_of_job() -> io::Result<bool> {
     // The system ends the group of the job with it.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut beside, 0);
-    beside.spawn()?;
+    start(&mut beside)?;
     Ok(true)
 }
 

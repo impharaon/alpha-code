@@ -6,18 +6,15 @@
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::process::{ManagedChild, ProcessSpec};
+use crate::process::{End, ManagedChild, ProcessSpec, start};
 
 /// Interval between exit checks of a running tool.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
-/// How long the rest of what a program said is waited for once it has ended: another one it left running may hold the
-/// pipe for good.
-const REST: Duration = Duration::from_millis(200);
 /// How long a killed tool is given to be reaped before it is left behind.
 const KILL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 /// Bytes read of what a program complains of when that is told ([`printed_or_complained`]).
@@ -72,28 +69,24 @@ pub(crate) fn run_hearing(
     goes_on: &mut dyn FnMut() -> bool,
     hears: Complaints,
 ) -> Result<RunOutput, RunError> {
-    let mut child = Command::new(tool.program)
-        .args(&tool.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| RunError::Spawn(error.kind()))?;
-    let stdout = child.stdout.take().map(|pipe| drain(pipe, tool.stdout_cap));
-    let stderr = child.stderr.take().map(|pipe| drain_stderr(pipe, hears));
-    // Written on its own thread so a tool that stops reading cannot hold the caller past the
-    // deadline; a tool that exits without reading closes the pipe and the exit status decides.
-    let writer = child.stdin.take().map(|mut pipe| {
+    let failed = |error: io::Error| RunError::Spawn(error.kind());
+    let end = End::new().map_err(failed)?;
+    let mut command = Command::new(tool.program);
+    command.args(&tool.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = start(&mut command).map_err(failed)?;
+    let stdout = child.stdout.take().map(|pipe| drain(end.of(pipe), tool.stdout_cap));
+    let stderr = child.stderr.take().map(|pipe| drain_stderr(end.of(pipe), hears));
+    // Written on its own thread so a tool that stops reading cannot hold the caller past the deadline. One that exits
+    // without reading need not close the pipe, as others may hold it too: the exit status decides, not the thread.
+    if let Some(mut pipe) = child.stdin.take() {
         let input = tool.stdin;
         thread::spawn(move || {
             let _ = pipe.write_all(&input);
-        })
-    });
+        });
+    }
     let deadline = Instant::now() + tool.timeout;
     let status = wait_until(&mut child, deadline, goes_on)?;
-    if let Some(handle) = writer {
-        let _ = handle.join();
-    }
+    end.has_come();
     let (stdout, truncated) = stdout.and_then(|handle| handle.join().ok()).unwrap_or_default();
     if let Some(handle) = stderr {
         let _ = handle.join();
@@ -118,22 +111,29 @@ pub(crate) fn printed_by(
     cap: usize,
     is_waited_for: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, Silent> {
+    let end = End::new().map_err(|_| Silent::Failed)?;
     let mut child = ManagedChild::spawn(spec).map_err(|_| Silent::Failed)?;
     // What it complains about is read so that it never waits for that, and kept nowhere.
-    drop(child.take_stderr().map(|pipe| follow(pipe, usize::MAX)));
-    let printed = child.take_stdout().map(|pipe| follow(pipe, cap)).ok_or(Silent::Failed)?;
-    if ended_well(&mut child, limit, is_waited_for)? { Ok(heard(&printed)) } else { Err(Silent::Failed) }
+    drop(child.take_stderr().map(|pipe| follow(end.of(pipe), usize::MAX)));
+    let printed = child.take_stdout().map(|pipe| follow(end.of(pipe), cap)).ok_or(Silent::Failed)?;
+    let is_well = ended_well(&mut child, limit, is_waited_for)?;
+    end.has_come();
+    if is_well { Ok(heard(printed)) } else { Err(Silent::Failed) }
 }
 
 /// [`printed_by`] for a program whose failure is told: with what it complained about, which is nothing when it never
 /// came to say why.
 pub(crate) fn printed_or_complained(spec: &ProcessSpec, limit: Duration, cap: usize) -> Result<Vec<u8>, Vec<u8>> {
-    let mut child = ManagedChild::spawn(spec).map_err(|error| error.to_string().into_bytes())?;
-    let complaints = child.take_stderr().map(|pipe| follow(pipe, STDERR_CAP)).ok_or_else(Vec::new)?;
-    let printed = child.take_stdout().map(|pipe| follow(pipe, cap)).ok_or_else(Vec::new)?;
-    match ended_well(&mut child, limit, &|| true) {
-        Ok(true) => Ok(heard(&printed)),
-        Ok(false) | Err(Silent::Failed) => Err(heard(&complaints)),
+    let failed = |error: io::Error| error.to_string().into_bytes();
+    let end = End::new().map_err(failed)?;
+    let mut child = ManagedChild::spawn(spec).map_err(failed)?;
+    let complaints = child.take_stderr().map(|pipe| follow(end.of(pipe), STDERR_CAP)).ok_or_else(Vec::new)?;
+    let printed = child.take_stdout().map(|pipe| follow(end.of(pipe), cap)).ok_or_else(Vec::new)?;
+    let ended = ended_well(&mut child, limit, &|| true);
+    end.has_come();
+    match ended {
+        Ok(true) => Ok(heard(printed)),
+        Ok(false) | Err(Silent::Failed) => Err(heard(complaints)),
         Err(Silent::TooLate) => Err(Vec::new()),
     }
 }
@@ -155,13 +155,9 @@ fn ended_well(child: &mut ManagedChild, limit: Duration, is_waited_for: &dyn Fn(
     }
 }
 
-/// All that came through a pipe of a program that ended.
-fn heard(told: &mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
-    let mut said = Vec::new();
-    while let Ok(part) = told.recv_timeout(REST) {
-        said.extend(part);
-    }
-    said
+/// All that a program that ended said through a pipe, which [`follow`] reads.
+fn heard(told: mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+    told.into_iter().collect::<Vec<_>>().concat()
 }
 
 /// Reads `pipe` on a thread of its own up to its end, or until it told more than `cap` bytes.
@@ -210,7 +206,7 @@ fn kill(child: &mut Child) {
     }
 }
 
-fn drain(mut pipe: ChildStdout, cap: usize) -> JoinHandle<(Vec<u8>, bool)> {
+fn drain(mut pipe: impl Read + Send + 'static, cap: usize) -> JoinHandle<(Vec<u8>, bool)> {
     thread::spawn(move || {
         let mut kept = Vec::new();
         let mut truncated = false;
@@ -230,7 +226,7 @@ fn drain(mut pipe: ChildStdout, cap: usize) -> JoinHandle<(Vec<u8>, bool)> {
     })
 }
 
-fn drain_stderr(mut pipe: ChildStderr, mut hears: Complaints) -> JoinHandle<()> {
+fn drain_stderr(mut pipe: impl Read + Send + 'static, mut hears: Complaints) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut chunk = [0u8; 4 * 1024];
         while let Ok(read @ 1..) = pipe.read(&mut chunk) {
@@ -255,6 +251,8 @@ pub(crate) fn windows_system_tool(relative: &str) -> PathBuf {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::process::{Left, within};
 
     #[cfg(unix)]
     #[test]
@@ -270,6 +268,72 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"0123");
         assert!(output.truncated);
+    }
+
+    /// What the tool leaves behind keeps all three of its pipes, and reads nothing of what the tool was given.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_has_ended_is_not_waited_for_though_what_it_left_holds_its_pipes() {
+        let left = Left::new("tool");
+        let alive = left.folder().join("alive");
+        let after = format!("echo late; echo late >&2; echo > '{}'", alive.display());
+        let script = format!("{}; printf said; printf complained >&2; exit 3", left.silent(&after));
+        let ran = within(move || {
+            let (hears, complaints) = mpsc::channel();
+            let tool = ToolRun {
+                program: Path::new("/bin/sh"),
+                args: vec![OsString::from("-c"), OsString::from(script)],
+                stdin: vec![b'x'; 1_000_000],
+                timeout: Duration::from_secs(60),
+                stdout_cap: 1_000,
+            };
+            let output = run_hearing(tool, &mut || true, Box::new(move |said| hears.send(said.to_vec()).unwrap()));
+            (output.unwrap(), complaints.into_iter().collect::<Vec<_>>().concat())
+        });
+        let (output, complaints) = ran.expect("it waits for the pipes to close");
+        assert_eq!((output.status.code(), output.truncated), (Some(3), false));
+        assert_eq!((output.stdout, complaints), (b"said".to_vec(), b"complained".to_vec()));
+        // Somebody still reads what it says, else it would be ended for saying it.
+        left.lets_go();
+        let until = Instant::now() + Duration::from_secs(20);
+        while !alive.exists() {
+            assert!(Instant::now() < until, "it was ended for what it said");
+            thread::yield_now();
+        }
+    }
+
+    /// Its last words fill the pipe many times over, and it ends right after them.
+    #[cfg(unix)]
+    #[test]
+    fn a_large_output_right_before_the_end_is_complete_though_its_pipe_stays_open() {
+        const SAID: usize = 1_000_000;
+        let left = Left::new("large");
+        let script = format!("{}; exec /usr/bin/head -c {SAID} /dev/zero", left.silent(":"));
+        let spec = ProcessSpec::new("/bin/sh", std::env::temp_dir()).arg("-c").arg(&script);
+        let said = within(move || {
+            let tool = ToolRun {
+                program: Path::new("/bin/sh"),
+                args: vec![OsString::from("-c"), OsString::from(script)],
+                stdin: Vec::new(),
+                timeout: Duration::from_secs(60),
+                stdout_cap: 2 * SAID,
+            };
+            let user = printed_or_complained(&spec, Duration::from_secs(60), 2 * SAID);
+            (run(tool).unwrap().stdout.len(), user.unwrap().len())
+        });
+        assert_eq!(said, Some((SAID, SAID)));
+    }
+
+    /// It is never silent for as long as anybody might wait for that.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_of_the_user_is_heard_to_its_end_and_no_longer_though_what_it_left_goes_on_talking() {
+        let left = Left::new("talking");
+        let script = format!("printf said; {}; exit 0", left.talking());
+        let spec = ProcessSpec::new("/bin/sh", std::env::temp_dir()).arg("-c").arg(script);
+        let said = within(move || printed_by(&spec, Duration::from_secs(60), usize::MAX, &|| true));
+        let said = said.expect("it listens on").unwrap();
+        assert!(said.starts_with(b"said"), "{}", String::from_utf8_lossy(&said));
     }
 
     #[cfg(unix)]

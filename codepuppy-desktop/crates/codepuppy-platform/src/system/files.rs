@@ -21,6 +21,7 @@ use super::SystemFailure;
 use super::editors::{InstalledEditor, installed};
 use super::new_file::{commit_save, io_file_failure, put_in_place, put_where_free};
 use crate::fs_identity::{canonical_path, file_revision, identity_of};
+use crate::process::start;
 use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
 use crate::{HostTarget, host_target};
 
@@ -210,15 +211,14 @@ impl SystemFilesPort for SystemFiles {
         let mut look = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         end_look(&mut look);
         // It runs until the user closes it.
-        *look = Some(
+        *look = Some(start(
             Command::new(looker)
                 .arg("-p")
                 .arg(absolute(path)?)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?,
-        );
+                .stderr(Stdio::null()),
+        )?);
         Ok(())
     }
 

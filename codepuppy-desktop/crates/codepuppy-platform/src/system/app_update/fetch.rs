@@ -8,6 +8,7 @@ use std::process::{Child, Command, Stdio};
 use super::UpdateFailure;
 use crate::network::TransportFailure;
 use crate::network::http::{HttpUrl, config_value, curl_failure};
+use crate::process::start;
 
 /// Seconds without an address, and seconds without a byte, after which a server is given up. A download
 /// as a whole has no limit: how long it takes is the user's connection.
@@ -60,13 +61,10 @@ pub(super) fn fetch(
         config.push_str(&format!("continue-at = {from}\n"));
     }
     // `--disable` must come first: no user `.curlrc` may add options.
-    let child = Command::new(curl)
-        .args(["--disable", "--config", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| network(TransportFailure::NotPermitted))?;
+    let mut command = Command::new(curl);
+    command.args(["--disable", "--config", "-"]);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let child = start(&mut command).map_err(|_| network(TransportFailure::NotPermitted))?;
     let mut running = Running(child);
     if let Some(mut stdin) = running.0.stdin.take() {
         // A curl that does not read it says why with its status.

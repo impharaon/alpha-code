@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 
 use super::*;
 
@@ -1103,4 +1103,29 @@ fn tracked_group_rechecks_exact_birth_stamp_before_every_signal() {
     assert_eq!(group.end(Duration::from_millis(80)), EndState::Ended);
     let _ = reaped.join().unwrap();
     assert_eq!(process_birth(child_pid), ProcessBirth::Ended);
+}
+
+/// A pipe that is just being made is taken along by whatever is started meanwhile, so nothing is.
+#[cfg(unix)]
+#[test]
+#[allow(unsafe_code)]
+fn no_program_is_started_while_another_one_is() {
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    let (mut here, there) = UnixStream::pair().unwrap();
+    let mut command = Command::new("/usr/bin/true");
+    // SAFETY: before the program begins this only writes to and reads from a socket that is open already.
+    unsafe {
+        command.pre_exec(move || {
+            (&there).write_all(b"1")?;
+            (&there).read_exact(&mut [0])
+        });
+    }
+    let starts = thread::spawn(move || start(&mut command).unwrap().wait().unwrap());
+    // It is being started, and stays there until it is let go.
+    here.read_exact(&mut [0]).unwrap();
+    let is_alone = STARTS.try_lock().is_err();
+    here.write_all(b"1").unwrap();
+    assert!(starts.join().unwrap().success());
+    assert!(is_alone, "another program could be started meanwhile");
 }

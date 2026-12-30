@@ -53,16 +53,16 @@ cargo test --manifest-path codepuppy-desktop/Cargo.toml -p codepuppy-desktop --t
 
 |  | `native267` |
 | --- | --- |
-| 应用 | 647.7 MB，7281 个文件 |
-| 其中桌面程序 | 83.9 MB |
-| zip / dmg | 252.2 MB / 243.4 MB |
-| `build` | 1/1 通过，74 秒 |
+| 应用 | 648.1 MB，7281 个文件 |
+| 其中桌面程序 | 84.3 MB |
+| zip / dmg | 252.4 MB / 243.5 MB |
+| `build` | 1/1 通过，50 秒 |
 | `verify` | 1/1 通过，42 秒 |
-| `services` | 1/1 通过，226 秒 |
-| `upgrade` | 1/1 通过，193 秒 |
+| `services` | 1/1 通过，228 秒 |
+| `upgrade` | 1/1 通过，199 秒 |
 | `prepare` | 1/1 通过，2 秒 |
-| `cases` | 1/1 通过，1111 秒 |
-| `benchmarks` | 1/1 通过，610 秒 |
+| `cases` | 1/1 通过，1040 秒 |
+| `benchmarks` | 1/1 通过，608 秒 |
 | `journey` | 1/1 通过，88 秒 |
 
 <!-- /candidates -->

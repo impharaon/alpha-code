@@ -117,6 +117,9 @@ pub enum AuthorizationFailure {
     /// The user gave it up, or nothing can come of it any more.
     #[error("the user did not finish the authorization")]
     Cancelled,
+    /// What goes by the name of the connector by now is not the one that was meant, and was asked nothing.
+    #[error("the connector is not the one this was asked of any more")]
+    Gone,
     #[error(transparent)]
     Failed(#[from] SignInFailure),
 }
@@ -146,7 +149,7 @@ pub trait ConnectorAuthorizerPort: Send + Sync {
     /// Takes back what the user signed in with to the connector of `request`: its service is told, and nothing of it is
     /// kept. The connector asks for a sign-in after that. An error when something of it is still there, or nobody knows.
     /// Returns whether the service confirmed that it took everything back.
-    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, SignInFailure>;
+    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, AuthorizationFailure>;
 }
 
 /// One connector authorization as the ledger stores it.
@@ -350,6 +353,14 @@ impl Connections {
             None => record.was_made_for(&key.id, &key.scope),
         };
         self.0.iter().filter(own).map(|(_, record)| record.clone()).collect()
+    }
+
+    /// What is another of those of the package `key` once nobody is signed in with its `components` any more.
+    pub(crate) fn without(&self, key: &PackageKey, components: &[&str], at: UtcTimestamp) -> Vec<ConnectionRecordV1> {
+        let is_meant =
+            |record: &ConnectionRecordV1| record.components.iter().any(|bound| components.contains(&bound.as_str()));
+        let without = |record| components.iter().fold(record, |record: ConnectionRecordV1, of| record.without(of, at));
+        self.of(key).into_iter().filter(is_meant).map(without).collect()
     }
 
     /// `record` as it takes the place of the one that is there of the same account.

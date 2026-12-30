@@ -14,7 +14,7 @@
 // OpenCode are red by design, because a decision of ours takes the place of what they expect: they are named in the record with that
 // decision, and prove none. And a signal that ends `bun` is no result of a case: the file runs once more, the record has both runs, and
 // one that is ended twice does not hold. A Rust test program that a signal ends is our own code, and does not run again.
-import { outcomes } from "./evidence/runner"
+import { outcomes, wholeRun } from "./evidence/runner"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { constants, tmpdir } from "node:os"
 import { basename, dirname, join, relative, resolve } from "node:path"
@@ -111,7 +111,9 @@ async function runRust(metadata: Metadata, home: string, file: string, names: st
   const ran = await ask([...cargo, "--exact", ...known, "--test-threads", "4"])
   const said = saidByRust(ran.out)
   const became = full.map((name) => (name && said.get(name)) ?? NEVER)
-  return ran.exit === 0 ? { became } : { became, problem: `ended with ${ran.exit}` }
+  // What it says of a case counts in a run that holds together, and in no other.
+  const problems = ran.exit === 0 ? wholeRun(ran.out).problems : [`ended with ${ran.exit}`]
+  return problems.length === 0 ? { became } : { became, problem: problems.join(", ") }
 }
 
 /** What became of the cases of one source file. */

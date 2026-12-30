@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
+use codepuppy_platform::process::EndState;
 use codepuppy_platform::system::scheduled_wake::wake_launch;
 use codepuppy_storage::CredentialLook;
 
@@ -420,9 +421,10 @@ impl HostCore {
     }
 
     /// Ends every background worker, all of them by `deadline`. One that does not return is left
-    /// behind.
-    fn stop_lanes(&mut self, deadline: Instant) {
+    /// behind. Returns how many of those worked beside the lanes.
+    fn stop_lanes(&mut self, deadline: Instant) -> usize {
         // None accepts anything more before the first is waited for, so they end side by side.
+        self.kernel.crew.close();
         self.settings.close();
         for lane in LaneName::all() {
             self.kernel.lane(lane).close();
@@ -433,6 +435,7 @@ impl HostCore {
             let soon = deadline.min(Instant::now() + DROP_GRACE);
             self.kernel.lane(lane).stop_until(if lane.is_left() { soon } else { deadline });
         }
+        self.kernel.crew.stop_until(deadline)
     }
 
     /// Waits until everything the start restores is there. Off the frame only.
@@ -484,6 +487,10 @@ impl DesktopHost {
         core.restore_schedule().ok();
         let ended = core.kernel.lanes.automation.finish();
         core.absorb_jobs(ended);
+        if std::mem::take(&mut core.start.schedule_due) {
+            // The lane did not take it, and it may be all this process is there for.
+            core.open_automations_here();
+        }
         let scheduled = core.has_schedule();
         if scheduled {
             core.finish_jobs();
@@ -573,6 +580,11 @@ impl DesktopHost {
         }
     }
 
+    /// Has `work` done beside the lanes ([`crate::runtime::Crew`]). Returns whether somebody is at it.
+    pub(crate) fn beside(&self, work: impl FnOnce() + Send + 'static) -> bool {
+        self.core.borrow().kernel.crew.begin(work, |_| ())
+    }
+
     /// Has `wake` called, on any thread, when a lane has finished something or a terminal has output: a
     /// window nobody touches draws nothing by itself.
     pub(crate) fn wake_on_news(&self, wake: impl Fn() + Send + Sync + 'static) {
@@ -628,12 +640,13 @@ impl DesktopHost {
         if let Some(instance) = &core.kernel.instance {
             instance.close();
         }
-        // Nothing due starts any more.
+        // Nothing due starts any more, and what waits for somebody outside waits no longer.
         core.kernel.ticker = None;
+        core.kernel.crew.close();
         core.system.updates().stop();
         core.runtimes.stop();
         core.take_back_sends(|_| true);
-        core.put_comments_down();
+        core.own::<ConversationScope>().put_comments_down();
         core.kept_is_due();
         core.store_kept();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.
@@ -650,17 +663,25 @@ impl DesktopHost {
         // what ended last, and what the end of that work left unsent is written, too. So is what a write that was on its
         // way did not get onto the disk.
         core.kept_is_due();
-        if core.tell_when_to_wake() | core.tell_of_ended_runs() | core.store_kept() {
+        let is_late = core.tell_again() | core.keep_guide_left();
+        if is_late | core.tell_when_to_wake() | core.tell_of_ended_runs() | core.store_kept() {
             core.finish_lanes(deadline);
         }
         let unwiped = core.finish_epoch_wipe(deadline);
-        core.stop_lanes(deadline);
+        let beside = core.stop_lanes(deadline);
+        // What was decided in an engine that ended earlier may still be on its way to the disk. That of one that ended now is
+        // counted with it.
+        let unwritten =
+            core.server.engine().is_some_and(|engine| engine.decisions_written(deadline) != EndState::Ended);
         // A lane may have opened one that was asked for before.
         let terminals = end_terminals();
         let left = core.end_lanes();
         ShutdownReport {
             owned_children_remaining: engines.owned_children_remaining + terminals,
-            unconfirmed_work: left.unconfirmed + usize::from(unwiped),
+            unconfirmed_work: engines.unconfirmed_work.max(usize::from(unwritten))
+                + left.unconfirmed
+                + beside
+                + usize::from(unwiped),
             work_not_begun: left.not_begun,
             ..engines
         }
@@ -680,13 +701,26 @@ impl DesktopHost {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::entities::CanonicalDirectory;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, ServerOwner};
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_platform::process::EndState;
     use codepuppy_platform::{InstanceClaim, claim_root};
     use codepuppy_ui::host::Env;
 
     use crate::HostEnvironment;
-    use crate::bootstrap::{LaunchMode, LaunchOptions, application, claim_data_root, desktop_host, run_at};
+    use crate::bootstrap::{
+        LaunchMode, LaunchOptions, application, claim_data_root, desktop_host, launch_config, run_at,
+    };
     use crate::composition::CompositionError;
+    use crate::composition::engine::{
+        Aspect, EngineActivatorPort, EngineInstanceId, EngineRuntimePorts, EngineSite, EngineStart, LazyEngine,
+    };
+    use crate::runtime::resource_registry::DataRootKey;
+    use crate::runtime::{StartFailure, StopReport};
     use crate::windows::WINDOW_SIZE;
 
     /// What the program makes of a data root once it has it, at its start or in the place of a process that
@@ -735,5 +769,83 @@ mod tests {
         assert!(claim_root(&other).unwrap().is_some(), "a place nobody goes by is still taken");
         host.answer_launches(claim(&own)).unwrap();
         assert!(host.core.borrow().kernel.root_ownership().is_some_and(|ownership| ownership.is_of(&own)));
+    }
+
+    /// What waits for somebody outside is told to end with the host, and waited for. Red where it has a thread nobody knows
+    /// of: the host would be gone while it goes on. What does not end is said to be left.
+    #[test]
+    fn the_end_of_a_host_waits_for_what_is_done_beside_its_lanes() {
+        let name = HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let open = |which: &str| {
+            let root = std::env::temp_dir().join(format!("cp-beside-{}-{which}", name.as_str()));
+            desktop_host(&run_at(Some(&root)).unwrap(), None).unwrap()
+        };
+        let host = open("rests");
+        let (crew, has_ended) = (host.core.borrow().kernel.crew.clone(), Arc::new(AtomicBool::new(false)));
+        let (rests, ends) = (crew.clone(), Arc::clone(&has_ended));
+        let work = move || {
+            // As whoever asks an engine once more after a while.
+            while rests.rest(Duration::from_secs(60)) {}
+            ends.store(true, Ordering::SeqCst);
+        };
+        assert!(host.beside(work));
+        let report = host.shutdown(Duration::from_secs(30));
+        assert!(has_ended.load(Ordering::SeqCst), "the host is gone before it");
+        assert_eq!((report.unconfirmed_work, crew.at_work()), (0, 0));
+        assert!(!host.beside(|| panic!("the host has ended")));
+
+        let host = open("does-not-end");
+        let (goes_on, waits) = mpsc::channel::<()>();
+        let work = move || {
+            waits.recv().ok();
+        };
+        assert!(host.beside(work));
+        assert_eq!(host.shutdown(Duration::from_secs(1)).unconfirmed_work, 1);
+        drop(goes_on);
+    }
+
+    /// Red where only the engine that ends with the host is asked: none runs here, and what was decided in an earlier one
+    /// would be cut off on its way to the disk, and nobody would say so.
+    #[test]
+    fn the_end_of_a_host_names_what_is_still_written_for_an_engine_that_ended_before() {
+        struct Writes(EndState);
+        impl EngineActivatorPort for Writes {
+            fn engine_owner(&self) -> ServerOwner {
+                ServerOwner::Managed
+            }
+            fn activate_engine(&self, _: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+                Err(StartFailure::clean("not-asked-for"))
+            }
+            fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
+                StopReport::Released
+            }
+            fn decisions_written(&self, _: Instant) -> EndState {
+                self.0
+            }
+            fn disconnect_engine(&self, _: EngineInstanceId) {}
+            fn is_behind(&self, _: EngineInstanceId, _: Aspect) -> bool {
+                false
+            }
+        }
+
+        let name = HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let left = |writes: EndState| {
+            let root = std::env::temp_dir().join(format!("cp-decided-{}-{writes:?}", name.as_str()));
+            let site = EngineSite {
+                channel: BuildChannel::Dev,
+                data_root: DataRootKey::of_path(&root),
+                account_epoch: AccountEpoch::new(1),
+                generation: EngineGeneration::new(1),
+            };
+            let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+            let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            let mut environment = HostEnvironment::system(|_| None);
+            let (clock, ids) = (environment.clock.clone(), environment.ids.clone());
+            let engine = LazyEngine::new(Arc::new(Writes(writes)), site, clock, ids, environment.diagnostics.clone());
+            environment.engine = Some(Arc::new(engine));
+            let host = composition.desktop_host(launch_config(None).unwrap(), environment);
+            host.shutdown(Duration::from_secs(30)).unconfirmed_work
+        };
+        assert_eq!([EndState::Ended, EndState::StillThere].map(left), [0, 1]);
     }
 }

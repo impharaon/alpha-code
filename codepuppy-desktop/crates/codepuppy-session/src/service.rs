@@ -269,6 +269,16 @@ impl PromptReceipt {
     pub const fn definitely_refused(&self) -> bool {
         matches!(self.admission, PromptAdmission::Rejected { failure: SendFailure::Definite { .. } })
     }
+
+    /// Whether the engine has the message, as far as that is known by now: by its own answer, or by what was looked up
+    /// where it gave none.
+    pub fn found(&self) -> ReconcileOutcome {
+        match self.admission {
+            PromptAdmission::Admitted => ReconcileOutcome::Accepted,
+            _ if self.definitely_refused() => ReconcileOutcome::Absent,
+            _ => self.probed.unwrap_or(ReconcileOutcome::StillUnknown),
+        }
+    }
 }
 
 /// Where `parts` have what is said in the attached clip `url`: right behind it.
@@ -472,6 +482,11 @@ impl SessionService {
     /// The messages to be looked for since this was asked last ([`probe_submission`]): their chat has something new.
     pub fn take_lost(&mut self) -> Vec<MessageId> {
         std::mem::take(&mut self.lost).into_iter().collect()
+    }
+
+    /// Nobody took the question what became of `message`: it is to be looked for as before.
+    pub fn is_still_lost(&mut self, message: MessageId) {
+        self.lost.insert(message);
     }
 
     pub fn apply(&mut self, command: Command) -> Result<&Snapshot, DomainError> {

@@ -16,7 +16,7 @@
 //
 // It writes a line for each check, `ok`, `red` or `not run` and why, the pictures and what the programs said. It ends with 0 only when every
 // check ran on the screen and passed, with 1 when one is red and with 2 when one did not run.
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -154,8 +154,9 @@ export const summary = (results: Results, asked: string[]) => {
 export interface Eyes {
   /** The state now, or why it cannot be told. */
   look(hand: string): State
-  /** Calls `gone` once somebody touches the computer or its screen is no longer to be seen, but not for what `hand` says the run did. */
-  watch(hand: string, gone: (why: string) => void): { end(): void }
+  /** Calls `gone` once somebody touches the computer or its screen is no longer to be seen, but not for what `hand` says the run did. `id` is
+   * the program that watches: it names the folder of the run and is none of what the run leaves. */
+  watch(hand: string, gone: (why: string) => void): { id?: number; end(): void }
 }
 
 const GONE: Record<string, string> = {
@@ -184,7 +185,7 @@ export function eyes(outside: string): Eyes {
       })
       // Nobody watches any more: that is no moment for a window. It ends by itself too, once it has told why.
       program.on("exit", () => ends("nothing tells any more whether somebody is there"))
-      return { end: () => ((over = true), program.kill("SIGKILL"), undefined) }
+      return { id: program.pid, end: () => ((over = true), program.kill("SIGKILL"), undefined) }
     },
   }
 }
@@ -205,8 +206,8 @@ export interface Play {
   now?: () => Date
 }
 
-/** Ends everything of a run that is still there: the group of its program, and what the system started for it out of `folder`. */
-async function clear(group: number | undefined, folder: string) {
+/** Ends everything of a run that is still there, but not the program `watching`: the group of its program, and what the system started for it out of `folder`. */
+async function clear(group: number | undefined, folder: string, watching: number | undefined) {
   const signal = (name: NodeJS.Signals) => {
     if (group) {
       try {
@@ -215,7 +216,7 @@ async function clear(group: number | undefined, folder: string) {
     }
     const rows = execFileSync("/bin/ps", ["-axwwo", "pid=,command="], { encoding: "utf8", maxBuffer: 1 << 26 }).split("\n")
     // By the folder of this run alone, which no other program knows.
-    const ours = rows.filter((row) => row.includes(`${folder}/`)).map((row) => Number.parseInt(row, 10)).filter((id) => id !== process.pid)
+    const ours = rows.filter((row) => row.includes(`${folder}/`)).map((row) => Number.parseInt(row, 10)).filter((id) => id !== process.pid && id !== watching)
     for (const id of ours) {
       try {
         process.kill(id, name)
@@ -275,7 +276,7 @@ export async function play({ suites, programOf, environment, folder, logs, eyes,
         await ended
         const code = program.exitCode
         stop = undefined
-        await clear(program.pid, folder)
+        await clear(program.pid, folder, watching?.id)
         closeSync(out)
         const seconds = Math.round((Date.now() - started) / 100) / 10
         const said = readFileSync(file, "utf8")
@@ -419,8 +420,8 @@ async function main() {
     console.log(`${text}, in ${seconds} s${values.unseen ? ", on no screen: this counts for nothing" : ""}: ${file}`)
     return code
   } finally {
-    // The system is not to know an application that is gone.
-    for (const app of new Bun.Glob("**/*.app").scanSync({ cwd: folder, onlyFiles: false })) execFileSync(REGISTER, ["-u", join(folder, app)], { stdio: "ignore" })
+    // The system is not to know an application that is gone. It has nothing to forget about one it never heard of, and says so with an error.
+    for (const app of new Bun.Glob("**/*.app").scanSync({ cwd: folder, onlyFiles: false })) spawnSync(REGISTER, ["-u", join(folder, app)], { stdio: "ignore" })
     rmSync(folder, { recursive: true, force: true })
   }
 }

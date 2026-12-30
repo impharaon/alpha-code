@@ -51,6 +51,7 @@ struct Bench {
     layout: ResolvedDataLayout,
     servers: Arc<Servers>,
     files: Arc<PinnedFiles>,
+    crew: Crew,
 }
 
 impl Drop for Bench {
@@ -87,11 +88,16 @@ impl Bench {
         let servers = Arc::new(Servers { answer: Mutex::new(Ok(String::new())), is_held: AtomicBool::new(false) });
         let fetcher: Arc<dyn FileFetchPort> = servers.clone();
         let files = Arc::new(PinnedFiles::new(folder.join("app/pinned-files.json"), &layout, Some(fetcher)));
-        Self { folder, layout, servers, files }
+        Self { folder, layout, servers, files, crew: Crew::new("test-runtimes", 4) }
+    }
+
+    /// The two over `files`, fetched by whoever is in `crew`.
+    fn port(&self, files: &Arc<PinnedFiles>, crew: &Crew) -> Arc<PinnedRuntimes> {
+        Arc::new(PinnedRuntimes::of(files, &self.folder.join("app"), &self.layout, crew.clone()))
     }
 
     fn runtimes(&self) -> Arc<Runtimes> {
-        let runtimes = Runtimes::new(Arc::new(PinnedRuntimes::of(&self.files, &self.folder.join("app"), &self.layout)));
+        let runtimes = Runtimes::new(self.port(&self.files, &self.crew));
         runtimes.look();
         runtimes
     }
@@ -259,6 +265,27 @@ fn a_fetch_the_user_gives_up_leaves_nothing_and_goes_on_for_an_engine_that_waits
     assert!(is(RuntimeState::Ready));
 }
 
+/// Red where whoever refused the fetch keeps it: the page would show it on its way for good, and nobody could press again.
+#[test]
+fn a_part_nobody_can_fetch_now_is_not_on_its_way_and_is_fetched_when_the_user_presses_again() {
+    let bench = Bench::new("nobody-fetches", "darwin-arm64");
+    bench.answers(Ok(content(MODEL)));
+    let (crew, (goes_on, waits)) = (Crew::new("test-one-place", 1), std::sync::mpsc::channel::<()>());
+    let work = move || {
+        waits.recv().ok();
+    };
+    assert!(crew.begin(work, |_| ()), "it takes the place");
+    let runtimes = Runtimes::new(bench.port(&bench.files, &crew));
+    runtimes.look();
+    for _ in 0..2 {
+        assert!(runtimes.fetch(RuntimeId::Speech), "it can be pressed");
+        assert_eq!(of(&runtimes, RuntimeId::Speech).0, RuntimeState::Missing, "it is not on its way");
+    }
+    drop(goes_on);
+    waits_for("a free place", || crew.at_work() == 0);
+    assert_eq!(fetched(&runtimes, RuntimeId::Speech).0, RuntimeState::Ready);
+}
+
 #[test]
 fn the_office_program_is_ready_once_it_was_unpacked_and_tried_out() {
     let bench = Bench::new("unpacked", "darwin-arm64");
@@ -351,7 +378,7 @@ fn a_data_clear_waits_for_real_pinned_runtime_fetch_mid_write_and_aborts_if_stuc
     let stuck: Arc<dyn FileFetchPort> =
         Arc::new(StuckMidWrite { entered: Mutex::new(Some(entered_tx)), release: Mutex::new(release_rx) });
     let files = Arc::new(PinnedFiles::new(bench.folder.join("app/pinned-files.json"), &bench.layout, Some(stuck)));
-    let port: Arc<dyn RuntimesPort> = Arc::new(PinnedRuntimes::of(&files, &bench.folder.join("app"), &bench.layout));
+    let port: Arc<dyn RuntimesPort> = bench.port(&files, &bench.crew);
 
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.folder.join("data")).unwrap() };
     let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
@@ -423,7 +450,7 @@ fn a_credentials_clear_does_not_wait_for_or_stop_an_active_download() {
         cancelled: Arc::clone(&cancelled),
     });
     let files = Arc::new(PinnedFiles::new(bench.folder.join("app/pinned-files.json"), &bench.layout, Some(slow)));
-    let port: Arc<dyn RuntimesPort> = Arc::new(PinnedRuntimes::of(&files, &bench.folder.join("app"), &bench.layout));
+    let port: Arc<dyn RuntimesPort> = bench.port(&files, &bench.crew);
 
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.folder.join("data")).unwrap() };
     let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
@@ -501,7 +528,7 @@ fn a_data_clear_stops_and_drains_real_pinned_runtime_fetch_before_wiping() {
     let fetcher: Arc<dyn FileFetchPort> =
         Arc::new(MidWriteCancellable { entered: Mutex::new(Some(entered_tx)), exited: Arc::clone(&exited) });
     let files = Arc::new(PinnedFiles::new(bench.folder.join("app/pinned-files.json"), &bench.layout, Some(fetcher)));
-    let port: Arc<dyn RuntimesPort> = Arc::new(PinnedRuntimes::of(&files, &bench.folder.join("app"), &bench.layout));
+    let port: Arc<dyn RuntimesPort> = bench.port(&files, &bench.crew);
 
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.folder.join("data")).unwrap() };
     let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
@@ -559,7 +586,7 @@ fn a_slow_worker_finishing_after_clear_sign_out_and_restart_resurrects_nothing()
     let fetcher: Arc<dyn FileFetchPort> =
         Arc::new(LateReturningFetch { entered: Mutex::new(Some(entered_tx)), release: Mutex::new(release_rx) });
     let files = Arc::new(PinnedFiles::new(bench.folder.join("app/pinned-files.json"), &bench.layout, Some(fetcher)));
-    let port: Arc<dyn RuntimesPort> = Arc::new(PinnedRuntimes::of(&files, &bench.folder.join("app"), &bench.layout));
+    let port: Arc<dyn RuntimesPort> = bench.port(&files, &bench.crew);
 
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.folder.join("data")).unwrap() };
     let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();

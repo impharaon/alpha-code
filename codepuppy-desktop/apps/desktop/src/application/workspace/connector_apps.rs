@@ -19,10 +19,10 @@ pub trait ConnectorAppsPort: Send + Sync {
     fn take_news(&self) -> bool;
     /// The engine of `generation` tells what happened at its connectors.
     fn told(&self, generation: EngineGeneration, news: ConnectorNews);
-    /// What is known of the tasks of `chat`. The engine that runs is asked for them once.
+    /// What is known of the tasks of `chat`. The engine that runs is asked for them until it said which there are.
     fn tasks_of(&self, chat: &SessionId) -> Vec<ConnectorTask>;
-    /// The icon of `tool` of `connector` in `chat`, whose folder that is, for a dark window or a light one. The connector
-    /// is asked for its icons once.
+    /// The icon of `tool` of `connector` in `chat`, whose folder that is, for a dark window or a light one. The engine that
+    /// runs is asked for those of the connector until it said which there are.
     fn icon(&self, folder: &CanonicalDirectory, connector: &str, tool: &str, is_dark: bool) -> Option<Picture>;
     /// Has the connector end the task `id`. What becomes of it is news.
     fn end_task(&self, id: &str);

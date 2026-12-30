@@ -10,4 +10,8 @@ G12 通过只证明采集与误判反例成立。项目要求来自原生升级�
 
 G12 可在干净的本机检出中执行 `bun scripts/native-architecture/g12.ts --requirements FILE --target TARGET --out DIR`。核对当前平台和 HEAD 后，只记录实际运行过的静态反例，目录应在仓库外。用 `governance acceptance validate --requirements FILE --target TARGET --requirement AC-15.g12 --receipt BUNDLE --github` 核对该项。省略单项筛选时其余适用要求仍会显示缺证。
 
+只跑点名的权限场景用 `bun scripts/native-package/verify-permissions.ts --bundle APP --evidence DIR --scene NAME`，`--scene` 可重复，程序里没有的名字直接拒绝。一次运行留一份 `permission-scenes.json`：候选包身份（平台、源码提交、包摘要）、测试程序摘要、退出码、外层与内层汇总、场景数到的事实，另有标准输出和标准错误两份原文及摘要。`notInExpectations` 列出 `permission-expectations.json` 还没有登记的场景，验收表里的条目不能引用它们。场景会再启动一次自己的程序，原文里就有套在里面的一次运行：最外层必须恰好一次、有头有尾、与点名和退出码相符，里面的每一次也必须跑完并全部通过，两者分开写。不论套在第几层，每次运行都按自己的逐条结果核对：开始时说几条就要有几条结果，并与自己的汇总一致。一条事实只算一次，只认条目自己的场景。
+
+`--replay DIR` 按留存的原文、退出码和事实重新判定，不启动任何程序，在旁边另写 `permission-scenes.replay-N.json` 并列出所读文件的摘要，旧文件不改不删。它先核对两份原文的摘要、记录里的 `bound`（候选包、测试程序、场景、事实、判定文件和原文摘要合成的一个摘要）和现在的判定文件，同时给出 `--bundle APP` 时还要与这个包一致。对不上判为 invalid；缺少源码提交、包摘要、测试程序摘要、原文或 `bound` 时写明缺什么，判为 partial。两者都不算通过。
+
 对旧权限回执运行 `bun scripts/native-package/evidence/diagnose.ts --permissions FILE`，逐项统计之外单列整次运行异常。对单次测试程序的原始输出用 `--log LOG --tests EXPECTED_JSON --exit CODE`，从独立计划提供预期测试名数组及进程实际退出码。仅供诊断，缺项或无效时返回非零；即使执行无异常，也须另查身份、子分支和实际断言。

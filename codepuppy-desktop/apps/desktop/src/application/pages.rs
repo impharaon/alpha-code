@@ -72,6 +72,26 @@ pub(super) struct Drawing<'a> {
     pub(super) problems: &'a [ProblemView],
 }
 
+impl Drawing<'_> {
+    /// The page `surface`.
+    fn shows(&self, surface: Surface) -> Option<Node> {
+        let Drawing { state, page, .. } = *self;
+        Some(match surface {
+            Surface::Conversation if state.misses_chat() => gone::view(),
+            Surface::Conversation => feature_conversation::view(page?.conversation()?),
+            Surface::Models => match page? {
+                PresentedPage::Providers(props) => feature_models::providers::view(props),
+                page => feature_models::view(page.models()?),
+            },
+            Surface::Workspace => feature_workspace::view(&self.workspace?.props),
+            Surface::Customization => feature_customization::view(page?.customization()?),
+            Surface::Automations => feature_automation::view(page?.automations()?),
+            Surface::Settings => feature_settings::view(&page?.settings()?.props),
+            Surface::Account => feature_account::view(page?.account()?),
+        })
+    }
+}
+
 impl HostCore {
     /// Whether `fact` is in `window` still what the page was drawn for that a press was made on. Before anything was
     /// drawn an action is about what is there now.
@@ -105,8 +125,8 @@ impl HostCore {
     /// What `place` shows under `settings`; `None` leaves it out of the window.
     pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
         match place {
-            Place::Page => self.draw_page(drawing.state.summary.surface, drawing),
-            Place::Rail => self.draw_page(Surface::Workspace, drawing),
+            Place::Page => drawing.shows(drawing.state.summary.surface),
+            Place::Rail => drawing.shows(Surface::Workspace),
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
             Place::Account => {
                 Some(feature_account::menu::view(&self.account_menu_from(drawing.account, drawing.state, settings)))
@@ -165,24 +185,6 @@ impl HostCore {
                 (!tools.is_empty()).then(|| row.children(tools).into())
             }
         }
-    }
-
-    /// The page `surface`.
-    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>) -> Option<Node> {
-        let Drawing { state, page, .. } = *drawing;
-        Some(match surface {
-            Surface::Conversation if state.misses_chat() => gone::view(),
-            Surface::Conversation => feature_conversation::view(page?.conversation()?),
-            Surface::Models => match page? {
-                PresentedPage::Providers(props) => feature_models::providers::view(props),
-                page => feature_models::view(page.models()?),
-            },
-            Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
-            Surface::Customization => feature_customization::view(page?.customization()?),
-            Surface::Automations => feature_automation::view(page?.automations()?),
-            Surface::Settings => feature_settings::view(&page?.settings()?.props),
-            Surface::Account => feature_account::view(page?.account()?),
-        })
     }
 
     /// Why the last send from the chat of a window went nowhere. The conversation page itself shows only what

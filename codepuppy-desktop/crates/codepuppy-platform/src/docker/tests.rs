@@ -146,16 +146,16 @@ fn a_request_docker_does_not_answer_ends_and_an_image_takes_its_time() {
         std::thread::sleep(patience * 4);
         assert!(!fetched.is_finished());
         // Nothing of the start is there, and something may still come.
-        assert_eq!(engine.take_away(&run().whats_left(), |made| made), (true, EndState::Unknown));
+        assert_eq!(engine.take_away(&run().whats_left(), |made| made, ON), (true, EndState::Unknown));
         docker.change(|state| state.holds = None);
         assert_eq!(fetched.join().unwrap(), 200);
     });
     docker.until("it is made after all", |state| state.networks.len() == 1);
-    assert_eq!(engine.take_away(&run().whats_left(), |made| made), (true, EndState::Unknown));
+    assert_eq!(engine.take_away(&run().whats_left(), |made| made, ON), (true, EndState::Unknown));
     assert!(docker.is_empty());
     // By then nothing comes any more.
     *engine.owes_since.lock().unwrap() = Instant::now().checked_sub(DockerEngine::LATE_WITHIN);
-    assert_eq!(engine.take_away(&run().whats_left(), |made| made), (true, EndState::Ended));
+    assert_eq!(engine.take_away(&run().whats_left(), |made| made, ON), (true, EndState::Ended));
 }
 
 /// Nobody listens where Docker did. It has quit when it hung up before that, and what ran in it has ended; otherwise it is
@@ -177,14 +177,14 @@ fn docker_that_is_out_of_reach_has_not_quit() {
     assert_eq!((cut.read().unwrap(), engine.state()), (None, EndState::StillThere));
     let aside = folder.0.join("aside.sock");
     fs::rename(&docker.socket, &aside).unwrap();
-    let away = (engine.state(), engine.take_away(&run().whats_left(), |made| made));
+    let away = (engine.state(), engine.take_away(&run().whats_left(), |made| made, ON));
     fs::rename(&aside, &docker.socket).unwrap();
     assert_eq!(away, (EndState::Unknown, (false, EndState::StillThere)));
 
     let mut runs = attached(&engine);
     docker.quits();
     assert_eq!(runs.read().unwrap(), None);
-    assert_eq!((engine.state(), engine.take_away(&run().whats_left(), |made| made).0), (EndState::Ended, true));
+    assert_eq!((engine.state(), engine.take_away(&run().whats_left(), |made| made, ON).0), (EndState::Ended, true));
 }
 
 /// It quit while nothing was asked of it, so nobody heard it hang up. Its process is gone all the same.

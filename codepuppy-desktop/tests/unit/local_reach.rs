@@ -25,6 +25,7 @@ use super::super::containers::{GONE_WITHIN, LinePipe};
 use super::super::launches::{AskingLaunch, ConnectorPrograms, Launches, Proxied};
 use super::super::pinned_files::PinnedFiles;
 use super::*;
+use crate::runtime::Crew;
 
 #[path = "../support/docker.rs"]
 mod docker;
@@ -705,6 +706,88 @@ fn what_a_process_that_is_gone_left_behind_goes_and_nothing_else() {
         ["of-a-process-that-runs", "of-an-unreadable-running-process", "of-nobody-we-know", "of-the-user"]
     );
     assert_eq!(state.networks.len(), 4);
+}
+
+/// Red where what is left behind counts as looked for although nobody could look: it would stay for as long as this process
+/// lives.
+#[test]
+fn what_is_left_behind_is_looked_for_again_where_nobody_could_look() {
+    let bench = Bench::new("unswept");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    let (reach, host) = (bench.reach(|| false), Crew::new("test-host", 1));
+    host.close();
+    reach.containers.work_beside(host);
+    let launches = bench.launches(reach);
+    for look in 1..=2 {
+        let before = docker.state().pings;
+        launches.clean_up(&|_| false);
+        assert!(docker.state().pings > before, "{look}: Docker was not asked");
+    }
+    assert_eq!(launches.close(), EndState::Ended);
+}
+
+/// The host ends while Docker takes its time with what an earlier process left behind, and nothing of its own runs there. Red
+/// where the end of the host does not know of that: Docker would be waited for behind its back, and nobody would tell.
+#[test]
+fn what_is_cleaned_up_as_the_host_ends_counts_as_its_work_and_comes_back_before_docker_answers() {
+    let bench = Bench::new("swept-last");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    let labels = json!({ "codepuppy.connector.role": "connector", "codepuppy.connector.owner": "999999.5" });
+    docker.change(|state| {
+        let body = json!({ "Labels": labels });
+        state.containers.insert("left".to_owned(), Container { body, is_running: true, code: None });
+        state.holds = Some("/containers/left");
+    });
+    let (reach, host) = (bench.reach(|| false), Crew::new("test-host", 1));
+    reach.containers.work_beside(host.clone());
+    let launches = bench.launches(reach);
+    launches.clean_up(&|_| false);
+    docker.until("it is to go", |state| state.log.iter().any(|asked| asked == "DELETE /containers/left"));
+    assert_eq!((launches.close(), host.at_work()), (EndState::Ended, 1), "no start is held, and this is at work");
+    // Docker has longer than that to answer, and does not.
+    assert_eq!(host.stop_until(Instant::now() + GONE_WITHIN), 0);
+    assert!(!docker.is_empty());
+    docker.change(|state| state.holds = None);
+}
+
+/// Red where a number says how many may run beside each other: the next connector would not start until another one ends,
+/// however much room Docker has.
+#[test]
+fn a_container_starts_however_many_run_already() {
+    let bench = Bench::new("many");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    docker.change(has_image);
+    let reach = bench.reach(|| false);
+    // Each stands for one that runs: its lines are handed on until it ends.
+    let (runs, ends) = mpsc::channel::<()>();
+    let ends = Arc::new(Mutex::new(ends));
+    for _ in 0..256 {
+        let ends = Arc::clone(&ends);
+        assert!(reach.containers.crew.begin(move || _ = lock(&ends).recv(), |_| ()));
+    }
+    let launches = bench.launches(reach);
+    let started = contain(&launches, "one", &Engine::new());
+    drop(runs);
+    assert!(is_started(&started), "{started:?}");
+    assert_eq!(launches.close(), EndState::Ended);
+    assert!(docker.is_empty());
+}
+
+/// Red where a container counts as started before anybody hands its lines on: it would run for good, and its connector would
+/// never answer.
+#[test]
+fn a_container_nobody_can_hand_on_the_lines_of_is_no_start_and_leaves_nothing_behind() {
+    let bench = Bench::new("nobody-hands-on");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    docker.change(has_image);
+    let reach = bench.reach(|| false);
+    reach.containers.crew.close();
+    let launches = bench.launches(reach);
+    let refused = why(contain(&launches, "one", &Engine::new()));
+    assert!(refused["detail"].as_str().unwrap().contains("hand on"), "{refused}");
+    docker.until("taken away", |state| state.containers.is_empty() && state.networks.is_empty());
+    assert_eq!(launches.close(), EndState::Ended);
+    assert!(docker.is_empty());
 }
 
 #[test]

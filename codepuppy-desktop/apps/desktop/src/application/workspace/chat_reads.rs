@@ -102,7 +102,7 @@ impl HostCore {
         let projects = self.windows.values().filter_map(|state| Some(state.chat.as_ref()?.directory.clone()));
         let projects = projects.collect();
         self.workspace.produced.keep(&chats, &projects);
-        self.hear_of_turns(&chats);
+        self.own::<WorkspaceScope>().hear_of_turns(&chats);
         for window in self.windows.ids() {
             let Some(state) = self.windows.get(&window) else { continue };
             let view = &state.parts.workspace().view;

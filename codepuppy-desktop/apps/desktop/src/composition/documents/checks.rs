@@ -284,6 +284,7 @@ impl Documents {
         }
         for location in waiting {
             self.need_office(&location);
+            self.needs_no_more_if_gone(&location);
         }
         for check in due {
             self.tell(DocumentNotice::CheckReady(Box::new(check)));

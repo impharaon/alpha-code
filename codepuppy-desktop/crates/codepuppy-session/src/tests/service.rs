@@ -9,7 +9,7 @@ use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptDel
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::prompt::PromptOrigin;
 use crate::recovery::PromptRecoveryAction;
-use crate::service::{SessionService, SubmitOutcome};
+use crate::service::{PromptReceipt, SessionService, SubmitOutcome};
 use crate::{AttachmentRef, Command, DomainError, Draft, DraftKey, OutgoingStep, ReconcileOutcome, SubmissionState};
 
 const TEXT: &str = "请把附件里的表格整理成周报 📊";
@@ -53,6 +53,22 @@ fn message_of(outcome: &SubmitOutcome) -> MessageId {
         | SubmitOutcome::Rejected { message_id, .. }
         | SubmitOutcome::Unconfirmed { message_id, .. } => message_id.clone(),
     }
+}
+
+/// Red where what was looked up counts for more than the answer of the engine, or none at all counts as a refusal: the turn
+/// would be given up while the engine works on it.
+#[test]
+fn what_a_send_came_to_goes_by_the_answer_and_without_one_by_what_was_looked_up() {
+    let found = |admission, probed| PromptReceipt { probed, ..PromptReceipt::from(admission) }.found();
+    let looked_up = [None, Some(ReconcileOutcome::Accepted), Some(ReconcileOutcome::Absent)];
+    assert_eq!(looked_up.map(|probed| found(PromptAdmission::Admitted, probed)), [ReconcileOutcome::Accepted; 3]);
+    let refused = || definite(DefiniteSendError::Conflict);
+    assert_eq!(looked_up.map(|probed| found(refused(), probed)), [ReconcileOutcome::Absent; 3]);
+    let silent = || ambiguous(AmbiguousCause::DurabilityUnconfirmed);
+    assert_eq!(
+        looked_up.map(|probed| found(silent(), probed)),
+        [ReconcileOutcome::StillUnknown, ReconcileOutcome::Accepted, ReconcileOutcome::Absent]
+    );
 }
 
 #[test]

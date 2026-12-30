@@ -111,6 +111,18 @@ while :; do sleep 0.1; done`
   for (const check of [first, second]) expect(results[`use/${check}`]).toMatchObject({ outcome: "not run", why: "somebody touched the computer" })
 }, 15_000)
 
+test("the program that watches goes on when what a check left is ended", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "eyes-"))
+  folders.push(folder)
+  const outside = join(folder, "outside.sh")
+  // Like the real one it is told the folder of the run, and tells nothing while nobody is there.
+  writeFileSync(outside, `#!/bin/sh\nwhile [ "$1" = watch ]; do sleep 1; done\necho '${JSON.stringify({ said: QUIET })}'\n`, { mode: 0o755 })
+  const { folder: own, results, run } = await played(RUNS, eyes(outside), two)
+  await run
+  expect(results).toMatchObject({ [`use/${first}`]: { outcome: "ok" }, [`use/${second}`]: { outcome: "ok" } })
+  expect(readFileSync(join(own, "started"), "utf8")).toBe(`${first}\n${second}\n`)
+})
+
 test("a program is told on ok only when it ended well, and a red step leaves those after it for another run", () => {
   const steps = ["login", "choose", "send"]
   const panic = "thread 'main' panicked at tests/walk.rs:7:5:\nthe chosen model did not happen\nnote: run with"

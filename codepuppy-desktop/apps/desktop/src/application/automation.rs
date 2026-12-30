@@ -191,8 +191,25 @@ pub(super) struct AutomationScope {
     changes: Changes,
     /// Open cloud wishes currently executing on a direct user press, excluded from concurrent background looks.
     in_flight_wishes: InFlightCloudWishSet,
+    /// What is still to be recorded: no lane took it.
+    unrecorded: Unrecorded,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
+}
+
+/// What the ledger is to say as soon as its lane has a place for that. Nobody says it a second time.
+#[derive(Clone, Default)]
+struct Unrecorded {
+    /// How far the cloud said jobs are.
+    heard: Vec<JobStatus>,
+    /// When what was due got no engine, and why.
+    unstarted: Vec<(UtcTimestamp, RunFailureReason)>,
+}
+
+impl Unrecorded {
+    const fn is_empty(&self) -> bool {
+        self.heard.is_empty() && self.unstarted.is_empty()
+    }
 }
 
 /// What a window keeps of the automations.
@@ -278,6 +295,7 @@ impl AutomationScope {
             ending: Vec::new(),
             changes: Changes::default(),
             in_flight_wishes: InFlightCloudWishSet::default(),
+            unrecorded: Unrecorded::default(),
             ids,
             clock,
         }
@@ -506,7 +524,7 @@ impl HostCore {
     /// `window` was asked for the automation `id` and for what became of `run`, which waits until the
     /// automations are read.
     pub(super) fn show_automation(&mut self, window: WindowId, id: Option<AutomationId>, run: Option<AutomationRunId>) {
-        self.select_automation(window, id);
+        self.own::<AutomationScope>().select_automation(window, id);
         let Some(run) = run else { return };
         let is_known = self.automation.view.service().is_some_and(|service| service.run(&run).is_some());
         if !is_known {
@@ -532,6 +550,7 @@ impl HostCore {
     pub(super) fn automations_cleared(&mut self, view: AutomationView) {
         self.automation.view = view;
         self.automation.reports.clear();
+        self.automation.unrecorded = Unrecorded::default();
     }
 
     /// Runs an automation change on the UI thread after the worker finished, and publishes it.
@@ -673,14 +692,19 @@ impl HostCore {
     fn poll_automations(&mut self, woke: bool) -> bool {
         self.keep_automations_current();
         self.sync_automation_context();
-        self.may_begin().is_ok()
-            && (self.poll_schedule(woke)
-                | self.follow_awaited_jobs()
-                | self.follow_cloud_schedules()
-                | self.follow_start_at_login()
-                | self.follow_questions()
-                | self.tell_when_to_wake()
-                | self.tell_of_ended_runs())
+        if self.may_begin().is_err() {
+            return false;
+        }
+        // Before the schedule, which gives up on a job that ended when nobody says how, and goes on to the next slot when
+        // one is past.
+        self.record_what_is_left();
+        (self.automation.unrecorded.is_empty() && self.poll_schedule(woke))
+            | self.follow_awaited_jobs()
+            | self.follow_cloud_schedules()
+            | self.follow_start_at_login()
+            | self.follow_questions()
+            | self.tell_when_to_wake()
+            | self.tell_of_ended_runs()
     }
 
     /// Tells the user of the runs that ended, as far as their tasks want that. Returns whether it handed
@@ -799,11 +823,10 @@ impl HostCore {
         queued.is_ok()
     }
 
-    /// Has the ledger say that what was due at `at` got no engine, for whoever looks at it later. A lane that
-    /// cannot take it is offered it again after the next attempt.
+    /// Has the ledger say that what was due at `at` got no engine, for whoever looks at it later.
     fn record_unstarted(&mut self, at: UtcTimestamp, reason: RunFailureReason) {
-        let record = AutomationJob::unasked(move |host, ids, clock| host.record_unstarted(at, reason, ids, clock));
-        self.automation_job(record).ok();
+        self.automation.unrecorded.unstarted.push((at, reason));
+        self.record_what_is_left();
     }
 
     /// Queues the restore of the stored sign-in, which a start without a window leaves alone until
@@ -847,14 +870,31 @@ impl HostCore {
 
     /// Records how far the cloud said these jobs are, for the runs that started them.
     fn cloud_jobs_heard(&mut self, heard: Vec<JobStatus>) {
-        if heard.is_empty() {
+        self.automation.unrecorded.heard.extend(heard);
+        self.record_what_is_left();
+    }
+
+    /// Has the ledger say what is [left](Unrecorded). What the lane does not take is due at the next look.
+    fn record_what_is_left(&mut self) {
+        let left = std::mem::take(&mut self.automation.unrecorded);
+        if left.is_empty() {
             return;
         }
+        let Unrecorded { heard, unstarted } = left.clone();
         // What could not be written stays part of the state and is written with the next change.
         let job = AutomationJob::unasked(move |host, ids, clock| {
-            heard.iter().try_for_each(|status| host.record_cloud_progress(&linked(status), ids, clock))
+            let mut done = Ok(());
+            for (at, reason) in unstarted {
+                done = done.and(host.record_unstarted(at, reason, ids, clock));
+            }
+            for status in &heard {
+                done = done.and(host.record_cloud_progress(&linked(status), ids, clock));
+            }
+            done
         });
-        self.automation_job(job).ok();
+        if self.automation_job(job).is_err() {
+            self.automation.unrecorded = left;
+        }
     }
 
     /// The page of the automations in the window of `state` under `settings`.
@@ -964,7 +1004,11 @@ impl DesktopHost {
             AutomationAction::UseTemplate(index) => {
                 let locale = core.windows.get(&window).map(|state| state.summary.locale).unwrap_or_default();
                 if let Some(template) = automation_binding::templates(locale).nth(index) {
-                    core.type_automation(window, feature_automation::TextInput::Sentence, template.sentence);
+                    core.own::<AutomationScope>().type_automation(
+                        window,
+                        feature_automation::TextInput::Sentence,
+                        template.sentence,
+                    );
                 }
             }
             AutomationAction::ShowTab(id, tab) => {
@@ -992,7 +1036,7 @@ impl DesktopHost {
                 }));
             }
             AutomationAction::ShowResult(RunRef::Here(run)) => begun = core.open_run(window, run),
-            AutomationAction::CloseRun => core.close_run(window),
+            AutomationAction::CloseRun => core.own::<AutomationScope>().close_run(window),
             AutomationAction::LookAtRun(run) => begun = core.look_at_run(window, run),
             AutomationAction::ReadRun(run) => begun = core.read_run_again(window, &run),
             AutomationAction::ShowReport(run) => begun = core.open_run_report(window, &run),
@@ -2666,6 +2710,20 @@ mod tests {
         assert_eq!(world.inbox().counts(), (1, 1, 1));
     }
 
+    /// The system starts the process for its schedule, and the lane has no place to read that. It is read all the same:
+    /// what is due now is all the process is there for.
+    #[test]
+    fn a_schedule_is_resumed_though_its_lane_has_no_place_to_read_it() {
+        let world = World::new("resumed-full").with_hourly();
+        let host = world.start();
+        // What it has done takes its places until somebody takes it back, which only the resume does here.
+        drop(host.core.borrow_mut().fill_lane(LaneName::Automation));
+        let plan = BackgroundPlan { id: String::from("schedule"), revision: 1 };
+        assert_eq!(host.resume_background_schedule(&plan), BackgroundResume::Resumed);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+    }
+
     #[test]
     fn a_due_slot_is_left_to_the_process_that_has_the_data_root() {
         let world = World::new("not-its-own").with_hourly();
@@ -2824,6 +2882,34 @@ mod tests {
         drive(&host, "the run", runs_now);
         assert_eq!((world.inbox().counts(), asked()), ((1, 1, 1), 2));
         assert_eq!(runs(&host).len(), 1, "it takes the place of what was on record");
+    }
+
+    /// No engine starts for what is due, and the lane has no place for that just then. It is on record at the next look
+    /// all the same: soon after, the slot is so long past that nobody tries it again.
+    #[test]
+    fn a_start_that_failed_is_on_record_once_the_lane_has_a_place() {
+        let world = World::new("unstarted-full").with_hourly();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        let warmed_up = world.engines.starts().len();
+        world.engines.fail_next();
+        world.engines.hold(true);
+        // Ten seconds before it is late.
+        world.clock.advance_millis(HOUR + 110_000);
+        drive(&host, "the start", |_| world.engines.starts().len() > warmed_up);
+        // Nothing from before gives its place back in the meantime.
+        host.core.borrow_mut().empty_lane(LaneName::Automation);
+        let held = host.core.borrow_mut().fill_lane(LaneName::Automation);
+        world.engines.hold(false);
+        drive(&host, "the refusal", |host| host.job_error(window).is_some());
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Automation);
+        assert_eq!(runs(&host), [], "there was no place");
+        rest(&host);
+        assert_eq!(only_run(&host).phase, RunPhase::Failed { reason: RunFailureReason::NotStarted });
+        world.pass(RETRY_AFTER);
+        rest(&host);
+        assert_eq!(runs(&host).len(), 1, "nobody starts it any more, and it is still told of");
     }
 
     #[test]
@@ -4129,7 +4215,7 @@ mod tests {
         host.upsert_automation(task.clone()).unwrap();
         let (second, mut other) = open(&host);
         for window in [first, second] {
-            host.core.borrow_mut().select_automation(window, Some(task.id.clone()));
+            host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(task.id.clone()));
         }
         press(&mut other, "automation/more");
         let (x, y) = other.find(&codepuppy_ui::components::menu_item_key("automation/more", 0)).unwrap();
@@ -4602,7 +4688,7 @@ mod tests {
         }
         assert_eq!((runs(&host).len(), world.inbox().counts()), (3, (1, 1, 1)), "{:?}", runs(&host));
         assert_eq!(host.job_error(window), None);
-        host.core.borrow_mut().select_automation(window, Some(named("digest").id));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(named("digest").id));
         redraw(&mut rt);
         assert_eq!(drawn(&mut rt, "automation/run-0-status"), Some(said(Message::AutomationRunPending)));
         assert_eq!(drawn(&mut rt, "automation/run-0-result").as_deref(), Some("等前面的任务结束"));
@@ -5274,7 +5360,7 @@ mod tests {
         rest(&host);
         // A notice shows another one, whose texts have the same keys.
         compose(&mut rt, NAME, "ing");
-        host.core.borrow_mut().select_automation(window, Some(other.id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(other.id.clone()));
         assert!(system_ended(&mut rt), "the system goes on with it in the other one");
         rest(&host);
         let texts = |id: &AutomationId| {
@@ -5519,6 +5605,38 @@ mod tests {
         world.pass(CLOUD_EVERY);
         rest(&host);
         assert_eq!(world.cloud.asked(), asked, "nobody waits for a job any more");
+    }
+
+    /// The cloud says once that a job ended, and the lane has no place for that just then. The run hears of it at the next
+    /// look, and is not over with a job that runs for good.
+    #[test]
+    fn the_end_of_a_cloud_job_reaches_its_run_once_the_lane_has_a_place() {
+        let world = World::new("cloud-heard-late").with_hourly();
+        let host = world.start_for_schedule();
+        somebody_is_in(&host);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        rest(&host);
+        world.cloud.accepts(job("job_9"));
+        let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
+        host.cloud_dispatch(&call).unwrap();
+        let queued = LinkedCloudJob { job: job("job_9"), state: CloudJobState::Queued, steps: None };
+        host.automation_cloud_job(&only_run(&host).staged.session_id, queued).unwrap();
+        rest(&host);
+        let stands = || only_run(&host).cloud_jobs[0].state;
+
+        world.cloud.moves(job("job_9"), "completed");
+        world.pass(CLOUD_EVERY);
+        let held = host.core.borrow_mut().fill_lane(LaneName::Automation);
+        host.poll_automation_schedule();
+        host.core.borrow_mut().empty_lane(LaneName::Cloud);
+        let is_left = !host.core.borrow().automation.unrecorded.heard.is_empty();
+        assert!(is_left, "the cloud said it, and the lane had no place");
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Automation);
+        assert_eq!(stands(), CloudJobState::Queued);
+        rest(&host);
+        assert_eq!(stands(), CloudJobState::Completed);
     }
 
     /// All that still runs of it is in the cloud, and costs the user. What a chat has there goes on.
@@ -7112,7 +7230,7 @@ mod tests {
 
         // 1. Open `MoveToCloud` wish (answer unknown): must hide local 09:00 next time and show "待确认".
         *world.cloud.schedules_override.lock().unwrap() = Some(Err(false));
-        host.core.borrow_mut().select_automation(window, Some(move_id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(move_id.clone()));
         host.automation_action(
             window,
             AutomationAction::Set { id: Some(move_id.clone()), setting: feature_automation::Setting::InCloud(true) },
@@ -7124,7 +7242,7 @@ mod tests {
 
         // 2. Open `BringHome` wish (answer unknown): must show "待确认" on page and sidebar (not "—").
         world.cloud.schedule_end_ambiguous.store(true, Ordering::SeqCst);
-        host.core.borrow_mut().select_automation(window, Some(home_id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(home_id.clone()));
         host.automation_action(
             window,
             AutomationAction::Set { id: Some(home_id.clone()), setting: feature_automation::Setting::InCloud(false) },
@@ -7145,7 +7263,7 @@ mod tests {
         *world.cloud.fired_override.lock().unwrap() =
             Some(Ok(vec![(String::from("sch_rem"), String::from("job_rem"), 1_765_000_010_000)]));
         world.cloud.moves(job("job_rem"), "running");
-        host.core.borrow_mut().select_automation(window, Some(rem_id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(rem_id.clone()));
         host.automation_action(window, AutomationAction::Delete(rem_id.clone())).unwrap();
         rest(&host);
         let removing =
@@ -7168,7 +7286,7 @@ mod tests {
         seed_cloud_task(&host, &pause_cloud_id, "sch_pause", "acct_a", true);
         world.cloud.schedule_change_ambiguous.store(true, Ordering::SeqCst);
         *world.cloud.schedules_override.lock().unwrap() = Some(Err(false));
-        host.core.borrow_mut().select_automation(window, Some(local_id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(local_id.clone()));
         host.core.borrow_mut().pause_automations(window, true).unwrap();
         rest(&host);
         let pausing =
@@ -7266,11 +7384,11 @@ mod tests {
         world.clock.advance_millis(5_000);
         rest(&host);
 
-        host.core.borrow_mut().select_automation(window, Some(served_id));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(served_id));
         rest(&host);
         let served_page = (drawn(&mut rt, "automation/next-run"), drawn(&mut rt, "automation/run-0-status"));
 
-        host.core.borrow_mut().select_automation(window, Some(unknown_id));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(unknown_id));
         rest(&host);
         let unknown_page = (
             drawn(&mut rt, "automation/next-run"),
@@ -7439,7 +7557,7 @@ mod tests {
         *world.cloud.schedules_override.lock().unwrap() = Some(Ok(Vec::new()));
         world.cloud.schedule_make_ambiguous.store(true, Ordering::SeqCst);
         for id in [&retried_id, &disabled_id, &paused_id, &switched_id] {
-            host.core.borrow_mut().select_automation(window, Some(id.clone()));
+            host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(id.clone()));
             world.cloud.fail_next_schedules.store(0, Ordering::SeqCst);
             let cloud = Arc::clone(&world.cloud);
             *world.cloud.on_schedule_make.lock().unwrap() = Some(Box::new(move || {
@@ -7483,7 +7601,7 @@ mod tests {
         // Hold `fired_override` temporarily failing so any opportunistic `look()` does not settle yet.
         let saved_fired = world.cloud.fired_override.lock().unwrap().clone();
         *world.cloud.fired_override.lock().unwrap() = Some(Err(false));
-        host.core.borrow_mut().select_automation(window, Some(retried_id.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(window, Some(retried_id.clone()));
         host.automation_action(
             window,
             AutomationAction::SaveAgain { id: retried_id, row: feature_automation::Row::Place },
@@ -7775,7 +7893,7 @@ mod tests {
 
         let (w1, mut rt1) = open(&host);
         let (w2, _rt2) = open(&host);
-        host.core.borrow_mut().select_automation(w1, Some(id_a.clone()));
+        host.core.borrow_mut().own::<AutomationScope>().select_automation(w1, Some(id_a.clone()));
         redraw(&mut rt1);
 
         // Window 2 deletes `auto_a`. The shortcut was pressed in window 1 before it drew that, and is handed on before

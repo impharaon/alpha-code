@@ -8,9 +8,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use codepuppy_contracts::entities::InboxItemId;
 use codepuppy_contracts::models::{PreflightBlockReason, ReasoningVariantId, SendBlockReason};
-use codepuppy_models::{ChatChoice, MessageModel, SessionBinding};
+use codepuppy_models::{ChatChoice, MessageModel, SendPress, SessionBinding};
 use codepuppy_session::outgoing::{
-    OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
+    OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call,
 };
 use codepuppy_session::{
     AttachmentRef, HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, Question, QueuedProbe, StartedChat,
@@ -277,18 +277,14 @@ impl HostCore {
     fn send_composed(&mut self, key: DraftKey, dir: CanonicalDirectory, how: PromptDelivery) -> Result<(), HostError> {
         self.draft_passes(&key)?;
         let (words, asked) = (self.draft_words(&key), self.chat_choice(&key, &self.settings.shared_snapshot()));
-        if words.trim().is_empty() || self.may_begin() == Err(NotNow::Ending) {
-            return Ok(());
-        }
-        let ((model, variant), verdict) = self.message_model(Some(&key), &asked, None);
-        let is_sent = self.conversation.session.is_sent_by_its_press(&key);
-        let decided = match verdict {
-            Some(Ok(())) => true,
-            Some(Err(r)) if !is_sent && !(an_engine_may_help(r) && self.server.engine().is_some()) => {
+        let ((model, variant), decided) = match self.press_of_send(&key, &asked) {
+            SendPress::Nothing => return Ok(()),
+            SendPress::Goes(model) => (model, true),
+            SendPress::Waits(model) => (model, false),
+            SendPress::Stays(r) => {
                 self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Stopped(SendNotice::Blocked(r))));
                 return Ok(());
             }
-            None | Some(Err(_)) => false,
         };
         if decided
             && self.server.live().is_some_and(|e| !e.fence_taken_back)
@@ -304,6 +300,18 @@ impl HostCore {
         self.note_files(&id);
         self.conversation.host_sends.insert(id, HostSend::new(asked));
         Ok(())
+    }
+
+    /// What becomes of what is in the composer of `key`, sent now on what was `asked`: a file or a comment alone goes as
+    /// words do. A question that was pressed for elsewhere has left where it could stay.
+    pub(in crate::application) fn press_of_send(&self, key: &DraftKey, asked: &ChatChoice) -> SendPress {
+        if !self.conversation.has_a_draft(key) || self.may_begin() == Err(NotNow::Ending) {
+            return SendPress::Nothing;
+        }
+        SendPress::of(self.message_model(Some(key), asked, None), |reason| {
+            self.conversation.session.is_sent_by_its_press(key)
+                || (an_engine_may_help(reason) && self.server.engine().is_some())
+        })
     }
 
     fn message_model(
@@ -351,12 +359,15 @@ impl HostCore {
         Ok(())
     }
 
+    /// Asks what became of the messages without an answer whose chat has something new. A question the lane does not
+    /// take is asked at the next look: the chat may never have anything new again.
     pub(in crate::application) fn look_for_lost(&mut self) {
         let Some(prompts) = self.server.prompts().cloned() else { return };
         for id in self.conversation.session.take_lost() {
             let snapshot = self.conversation.snapshot();
-            if let Some(r) = snapshot.submissions.get(&id) {
-                self.submit(probe_job(Arc::clone(&prompts), (snapshot, r), None, false)).ok();
+            let Some(r) = snapshot.submissions.get(&id) else { continue };
+            if self.submit(probe_job(Arc::clone(&prompts), (snapshot, r), None, false)).is_err() {
+                self.conversation.session.is_still_lost(id);
             }
         }
     }
@@ -669,7 +680,7 @@ impl HostCore {
 
     fn verify_outgoing_model(&mut self, id: &MessageId, rec: &OutgoingRecord, ans: bool) -> Option<bool> {
         let asked = self.conversation.host_sends.get(id).map(|h| h.asked.clone()).unwrap_or_default();
-        let nothing = submission_words(&rec.submission).trim().is_empty() || self.may_begin() == Err(NotNow::Ending);
+        let nothing = !rec.says_something() || self.may_begin() == Err(NotNow::Ending);
         let (model, verdict) = self.message_model(Some(&rec.key), &asked, rec.decided_model());
         let (runs, blocked) = verdict.filter(|_| !nothing).map_or((false, None), |said| (said.is_ok(), said.err()));
         let model = runs.then_some(model);
@@ -858,11 +869,11 @@ impl HostCore {
         &mut self,
         window: WindowId,
         message: &MessageId,
-        admission: codepuppy_contracts::session::PromptAdmission,
+        receipt: impl Into<PromptReceipt>,
     ) {
         let (_, done) = self.with_own::<ConversationScope, _>(|own, effects| {
             let sent_in = SendCtx(Some(window), None);
-            own.prompt_ended(sent_in, message, PromptReceipt::from(admission), Standing::Current, effects);
+            own.prompt_ended(sent_in, message, receipt.into(), Standing::Current, effects);
         });
         done.unwrap_or_else(|failed| unreachable!("{failed}"));
     }

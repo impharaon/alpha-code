@@ -11,17 +11,22 @@
 //! started for. What the engine only reads (its instructions, its configuration, the models of the
 //! platform) is written before the process exists. The connection that comes back is every engine port
 //! at once.
+//!
+//! What stays here joins several owners for one process: its files, folders, fence and rules in one start, and what it
+//! asks and says with whoever answers and takes that in. What it is given, works by and said is kept in
+//! [`codepuppy_engine::managed`]; here somebody only goes for it. [`LiveFence`] and the order in which what an engine set
+//! going is ended stay as well: both are one order over parts of this folder, which no crate below knows all of.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use codepuppy_account::{EndpointUrl, ModelAccess, ServiceAt};
+use codepuppy_account::ModelAccess;
 use codepuppy_cloud::{CallUnderWay, RunReturn};
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, MessageId, ServerOwner, SessionId,
@@ -31,46 +36,37 @@ use codepuppy_contracts::layout::{
 };
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
-use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
-use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
+use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::jsonc::parse_jsonc;
-use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
+use codepuppy_engine::managed::{
+    Confirmation, CredentialNames, CredentialPipe, EngineCredentials, EngineWord, Line, NoTable, OutsideVariables,
+    PackageChanges, RevisionDelivery, ToolSettings, Turn, outside_variables,
+};
 use codepuppy_engine::sidecar_wire::{
-    BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
-    CloudFailureNext, CloudRunReady, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWays,
-    CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer,
-    DocumentRequest, EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime,
-    HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubDiagnosticsReply, HubInstallRefusal,
-    HubInstallReply, HubInstallSubjectReply, HubRequestReply, HubStatusReply, HubViewReply, InstallSubjectFailure,
-    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageAuthorizationReply,
-    PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment, PackageManagerReply, PermissionStep,
-    PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure, SkillConsentReply, SourcesSearchReply,
-    ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UnfenceRequest, UnmaskedSecret, UserFilesQuestion,
-    VideoUnderstandReply, WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
-    WriteScopeResult, WriteScopeUnavailable,
+    BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessState, CloudRunReady, ConnectorLaunchRequest,
+    ConnectorWays, CredentialRefEntry, CredentialsSnapshot, DocumentRequest, EgressProxyEnv, EngineHeartbeat,
+    EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime, HostNotice, LaunchHolding, NetworkActivityReply,
+    NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment, PackageManagerReply,
+    PermissionStep, PlatformBootstrap, ReloadOutcome, UnattendedSession, UnfenceRequest, UnmaskedSecret,
+    UserFilesQuestion, WorkspaceWriteProbe, WriteProbeOutcome,
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
     EngineElicitation, EngineEventStream, EngineLiveNotification, EngineLost, EngineReadError, HostReply,
     LiveEngineRegistrationSource, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,
     ManagedNodeRuntime, PerceptionFiles, ProjectionOutcome, SessionCapabilities, SessionLine, SidecarCall, SidecarHost,
-    SidecarInbound, SidecarReply, StartError, StartedEngine, UnattendedDelivery, factory_commands, plan_instructions,
-    prepare_engine_directory, project_user_engine_config, resolve_engine_storage,
+    SidecarInbound, SidecarReply, StartError, StartedEngine, UnattendedDelivery, factory_commands, pin_catalog,
+    plan_instructions, prepare_engine_directory, project_user_engine_config, resolve_engine_storage,
 };
-use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::host_code::CodeTools;
-use codepuppy_extensions::language_service::LanguageReport;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::published::PublishedList;
 use codepuppy_extensions::start::Starts;
 use codepuppy_extensions::supervisor::TripReason;
-use codepuppy_models::{
-    KeptOffer, applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, packaged_byok_catalog,
-};
 use codepuppy_permissions::directory_fence::{
     CloseFencePlan, FenceRevisionOutcome, OpenFencePlan, OpenedDirectories, directory_covers,
 };
@@ -80,7 +76,7 @@ use codepuppy_permissions::network_activity::{EngineWork, RunningWork, WorkRepor
 use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::AccountPartition;
-use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
+use codepuppy_permissions::unfence::{EngineSessions, WorkOrigin};
 use codepuppy_platform::package_managers::{Destination, Variables, helper_beside};
 use codepuppy_platform::plugin_code::SystemCodeTools;
 use codepuppy_platform::process::LetGo;
@@ -103,11 +99,10 @@ use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
 use codepuppy_storage::runtime_snapshot::read_what_counts;
 use codepuppy_storage::{
     ExtensionRuntimeSnapshotStore, FileMark, PolicyJsonStores, ProjectsFileStore, read_raw, relative_path,
-    resolve_data_layout, write_durable,
+    resolve_data_layout,
 };
 use codepuppy_ui::system::show_screen_access;
 use codepuppy_workspace::{ChatWrites, TurnPatches};
-use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::account_link::AccountLink;
@@ -128,14 +123,14 @@ use super::local::{data_root_fence_of, protected_in};
 use super::local_reach::LocalReach;
 use super::login_shell;
 use super::package_commands::PackageCommands;
-use super::pinned_files::{NotThere, PINNED_FILES_MANIFEST, PinnedFiles};
+use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::runtimes::PinnedRuntimes;
 use super::services::{Installed, Services};
 use super::system::engine_logs;
-use super::{CompositionError, PlatformWriteHardening, owned};
+use super::{CompositionError, PlatformWriteHardening, host_crew, owned};
 use crate::application::approval_desk::{EgressDesk, WriteFence};
 use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
-use crate::runtime::{AcquireError, RuntimeDiagnostics, StartFailure, StopReport};
+use crate::runtime::{AcquireError, Crew, RuntimeDiagnostics, StartFailure, StopReport, Undone};
 
 /// How often a start under way looks whether anybody still waits for it.
 const CANCEL_POLL: Duration = Duration::from_millis(10);
@@ -147,11 +142,6 @@ const USER_WORKSPACE: &str = "code-puppy";
 /// The configuration of an engine the user installed themselves, in their home. Named so the engine
 /// tells it from its own.
 const STANDALONE_CONFIG: &str = ".config/opencode";
-
-/// The credential file names the engine asks for (`codepuppy-secret-files.ts`): the platform's, and
-/// what stands before the id and the address of a custom endpoint. A built-in provider has its own name.
-const PLATFORM_CREDENTIAL: &str = "CODEPUPPY_API_KEY";
-const CUSTOM_PROVIDER_CREDENTIAL: &str = "custom-provider--";
 
 /// The package that operates the windows of this computer, and the connector it brings
 /// (`computer-use-service.ts`).
@@ -302,16 +292,15 @@ pub fn chats_were_not_copied(error: &AcquireError) -> bool {
     matches!(error, AcquireError::StartFailed(failure) if failure.code.as_str() == CHATS_NOT_COPIED)
 }
 
-/// What a start says that was not begun because an engine that ran before may still run.
-const PREDECESSOR_RUNNING: &str = "engine-predecessor-running";
-
 /// Whether the start that ended with `error` was not begun because nobody could confirm that the engine before
 /// it has gone: the system did not say so, or its stop failed or is overdue. The next start looks for that anew, so
 /// asking again helps.
 pub fn predecessor_may_run(error: &AcquireError) -> bool {
     match error {
         AcquireError::Quarantined | AcquireError::StopTimedOut => true,
-        AcquireError::StartFailed(failure) => failure.cleaned_up && failure.code.as_str() == PREDECESSOR_RUNNING,
+        AcquireError::StartFailed(failure) => {
+            failure.cleaned_up && failure.code.as_str() == StartError::PredecessorRunning.code()
+        }
         _ => false,
     }
 }
@@ -344,57 +333,15 @@ impl ManagedEngineConfig {
 
 // ── the host's side of a running engine ──────────────────────────────────────────────────────
 
-/// The credentials an engine was given, told apart without keeping one.
-#[derive(Clone, PartialEq, Eq)]
-struct Given {
-    /// The platform's endpoint, while there is a credential that goes with it.
-    platform: Option<EndpointUrl>,
-    /// Of the entries of the connectors; `None` where they could not be told.
-    connectors: Option<Sha256Digest>,
-    /// Of the whole table; `None` for one without the entries of the connectors.
-    table: Option<Sha256Digest>,
-}
-
-/// Where `models` calls the platform, while it has a credential for it.
-fn usable_endpoint(models: &ModelAccess) -> Option<&EndpointUrl> {
-    models.platform.as_ref().filter(|platform| platform.credential.is_some()).map(|platform| &platform.base_url)
-}
-
-/// Tells the keys the user has for providers of their own from any others.
-fn told_apart(models: &ModelAccess) -> Sha256Digest {
-    let mut keys = Sha256Hasher::new();
-    let known = models.provider_keys.iter().map(|(provider, key)| [provider.as_str(), "", key.expose_secret()]);
-    let services = models.service_keys.iter();
-    let services = services.map(|(at, key)| [at.provider.as_str(), at.address.as_str(), key.expose_secret()]);
-    for part in known.chain(services).flatten() {
-        // Of equal length each, so that no two lists read the same.
-        keys.update(Sha256Digest::hash_bytes(part.as_bytes()).as_bytes());
-    }
-    keys.finalize()
-}
-
-/// The name the engine looks up the key of a service the user added by: of the service and the address the key was
-/// given for (`customProviderSecretName`). An engine that has read another address finds none.
-fn service_credential(service: &ServiceAt) -> String {
-    let address = Sha256Digest::hash_bytes(service.address.as_bytes());
-    format!("{CUSTOM_PROVIDER_CREDENTIAL}{}@{address}", service.provider.as_str())
-}
-
-/// Where the one table of credentials an engine gets comes from. Neither owner of a part of it knows of
-/// the other.
+/// The owners of the credentials an engine gets. Neither knows of the other.
 struct CredentialSources {
-    /// The folder the engine names its credentials in. Nothing is stored there for it: the values travel
-    /// over its pipe only.
-    secrets: PathBuf,
+    /// What its engines call them.
+    names: CredentialNames,
     /// The account its engines call models as, once the composition handed it over.
     account: OnceLock<Arc<AccountLink>>,
     /// The connectors its engines run, once the composition handed them over.
     connectors: OnceLock<Arc<dyn ConnectorCredentials>>,
 }
-
-/// There is no table for an engine now: one of the owners cannot tell its part, or the engine does not run yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NoTable;
 
 impl CredentialSources {
     /// What the engine of `epoch` calls models with; `Err` when no account port was wired, and
@@ -413,49 +360,47 @@ impl CredentialSources {
         let account = self.account.get().ok_or_else(|| StartFailure::clean("engine-not-wired"))?;
         Ok(account_partition(account.account_id(epoch).as_ref()))
     }
+}
 
-    /// Where the engine names the credential `name`.
-    fn path(&self, name: &str) -> Option<String> {
-        self.secrets.join(name).to_str().map(str::to_owned)
+/// What counts for one engine now, by the owners of its credentials, and its pipe.
+struct CredentialsOf<'a> {
+    engine: &'a KnownEngine,
+    sources: &'a CredentialSources,
+}
+
+impl CredentialPipe for CredentialsOf<'_> {
+    fn models(&self) -> Result<Option<ModelAccess>, NoTable> {
+        self.sources.models(self.engine.account_epoch).map_err(|_| NoTable)
     }
 
-    /// The credentials of `models` under the names the engine looks them up by, and those of
-    /// `connectors`. `None` when two of them claim one name: one would be read for the other.
-    fn table(&self, models: ModelAccess, connectors: Vec<CredentialRefEntry>) -> Option<(CredentialsTable, Given)> {
-        let of_connectors = CredentialsTable::new(connectors.clone()).ok()?.digest();
-        let mut entries = connectors;
-        let mut add = |name: &str, value| -> Option<()> {
-            entries.push(CredentialRefEntry::new(self.path(name)?, value, CredentialUse::Inline).ok()?);
-            Some(())
-        };
-        for (provider, key) in models.provider_keys {
-            if let Some(adapter) = byok_adapter(provider.as_str()) {
-                add(adapter.key_env, key)?;
-            }
+    fn connectors(&self) -> Result<Vec<CredentialRefEntry>, NoTable> {
+        self.sources.connectors(self.engine.account_epoch).map_err(|_| NoTable)
+    }
+
+    fn push(&self, snapshot: CredentialsSnapshot) -> Result<Confirmation, NoTable> {
+        let (process, _) = self.engine.running.get().ok_or(NoTable)?;
+        let pushed = process.push_credentials(snapshot).map_err(|_| NoTable)?;
+        Ok(Arc::new(move |limit| pushed.wait(limit)))
+    }
+
+    fn reload(&self, revision: u64) {
+        if let Some((process, _)) = self.engine.running.get() {
+            process.notify(&HostNotice::Reload(EngineReload::Credentials { revision })).ok();
         }
-        for (service, key) in models.service_keys {
-            add(&service_credential(&service), key)?;
-        }
-        let mut platform = None;
-        if let Some(access) = models.platform {
-            platform = access.credential.is_some().then_some(access.base_url);
-            // An empty one says that it has ended: a call waits for the next one (`platform-credential-header.ts`).
-            add(PLATFORM_CREDENTIAL, access.credential.unwrap_or_else(|| Redacted::new(String::new())))?;
-        }
-        let table = CredentialsTable::new(entries).ok()?;
-        let given = Given { platform, connectors: Some(of_connectors), table: Some(table.digest()) };
-        Some((table, given))
+    }
+
+    fn is_gone(&self) -> bool {
+        self.engine.is_gone()
+    }
+
+    fn rest(&self, time: Duration) {
+        self.engine.rest(time);
     }
 }
 
 /// How long an answer about leaving the fence may take. The engine waits for five seconds and keeps the
 /// call in its fence then, so a yes that comes later would be about nothing.
 const UNFENCE_ANSWER: Duration = Duration::from_secs(4);
-/// How long the extension of an engine may take to work by a table.
-const CREDENTIALS_RECEIPT: Duration = Duration::from_secs(10);
-/// Between two attempts to give an engine credentials it had to load without or did not confirm, at first
-/// and at most (`createCredentialRecovery` of `sidecar-credentials.ts`).
-const RECOVERY_PAUSE: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(10)];
 
 /// One engine of this desktop as its host knows it, from before its start until it is gone.
 struct KnownEngine {
@@ -471,6 +416,8 @@ struct KnownEngine {
     documents: Option<Arc<Documents>>,
     /// Where its extension reads the user's tool settings.
     tool_policy: PathBuf,
+    /// Who writes them now, of all the engines of this data root.
+    tool_settings: Arc<ToolSettings>,
     /// What it writes under now; `None` where this system has no fence.
     fence: Mutex<Option<WriteFence>>,
     sessions: Mutex<EngineSessions>,
@@ -479,59 +426,27 @@ struct KnownEngine {
     egress: Option<Arc<EgressDesk>>,
     /// The folders it has opened that nobody was told of yet, by its own names for them.
     opened: Mutex<VecDeque<String>>,
-    /// What it said of language services that the host has not taken in yet, the oldest first.
-    languages: Mutex<VecDeque<LanguageReport>>,
     /// How often it opened each folder, by its own names for them.
     openings: Mutex<BTreeMap<String, u32>>,
     /// The chats it was told of that nobody attends.
     unattended: Mutex<BTreeSet<SessionId>>,
-    /// The platform's endpoint it was started for.
-    endpoint: Option<EndpointUrl>,
-    /// The keys of providers it was started with, as [`told_apart`]. They are part of what it loaded then.
-    provider_keys: Sha256Digest,
-    /// Held from the moment a table is put together until it was sent, so none overtakes a later one.
-    handed: Mutex<Handed>,
+    /// What it calls models and its connectors with.
+    credentials: EngineCredentials,
     /// The variables it was started with, and those of its shells.
     variables: Variables,
     /// What its shells install; `None` where it has no fence or no proxy.
     packages: Option<PackageCommands>,
     /// Itself, once it runs.
     running: OnceLock<(ManagedEngineProcess, EngineConnectionHandle)>,
-    /// It is being given the credentials it had to load without.
-    recovering: AtomicBool,
-    /// The last change of the packages it works by, as [`EngineDesk::changes`] counts them.
-    loaded: AtomicU64,
-    /// The sign of life whose words about the packages the host took in last. Held while it takes in the next.
+    /// The sign of life whose words about the packages the host took in last.
     told: Mutex<Option<EngineHeartbeat>>,
     /// The user's own endpoints as they were before it started, which is when it reads them.
     endpoints: FileMark,
-    /// It had nothing to do when it was asked to take up a change that only another engine does.
-    waits_for_another: AtomicBool,
-    /// It could not load its configuration again the last time it was to.
-    failed_to_load: AtomicBool,
-    gone: AtomicBool,
+    gone: Mutex<bool>,
+    /// It runs by now, or it is gone.
+    moved: Condvar,
     /// Held while what ran for it is put away.
     put_away: Mutex<()>,
-}
-
-/// The tables an engine was handed since its start.
-struct Handed {
-    /// The last one that was sent, which says nothing yet of what the engine works by.
-    last: Given,
-    /// Those of its connectors in the one it was to load its configuration by last: it reads them only then.
-    loads: Option<Sha256Digest>,
-    /// The number of the last one that was pushed.
-    revision: u64,
-    /// The word of the engine that it works by that one, until it was heard, and since when it is due.
-    receipt: Option<(Arc<PushedRevision>, Instant)>,
-}
-
-impl Handed {
-    /// Whether the engine should have said by now that it works by the last table it was pushed.
-    fn is_overdue(&mut self) -> bool {
-        self.receipt.take_if(|(pushed, _)| pushed.wait(Duration::ZERO) == RevisionDelivery::Applied);
-        self.receipt.as_ref().is_some_and(|(_, since)| since.elapsed() >= RECOVERY_PAUSE[0])
-    }
 }
 
 impl KnownEngine {
@@ -556,28 +471,24 @@ impl KnownEngine {
         }
     }
 
-    /// Ends what it set going beside its own process: its installations, which have until `until`, its connectors and
-    /// what was brought here for its documents, which have the time each of them says.
+    /// Ends what it set going beside its own process: what of the tool settings is still being written and its
+    /// installations, which have until `until`, its connectors and what was brought here for its documents, which have the
+    /// time each of them says.
     fn put_away(&self, until: Instant) -> EndState {
         let _alone = lock(&self.put_away);
         self.close_packages();
+        let settings = self.tool_settings.end(self.generation, until);
         let left = until.saturating_duration_since(Instant::now());
         let installs = self.packages.as_ref().map_or(EndState::Ended, |packages| packages.have_ended(left));
         let connectors = self.launches.close();
         let documents = self.documents.as_ref().map_or(EndState::Ended, |documents| documents.close());
-        installs.and(connectors).and(documents)
+        settings.and(installs).and(connectors).and(documents)
     }
 
-    /// Whether it calls the platform, whose credential ended by now.
-    fn has_expired(&self, models: &ModelAccess) -> bool {
-        self.endpoint.is_some() && usable_endpoint(models).is_none()
-    }
-
-    /// Whether it was started for somebody else, or for another endpoint of the platform, than `models` is for. One
-    /// whose credential ended is still for the same.
+    /// Whether it was started for somebody else, or for another endpoint of the platform, than `models` is for.
     fn is_of_another(&self, models: &ModelAccess, sources: &CredentialSources) -> bool {
         sources.policy_account(self.account_epoch).ok() != Some(self.policy_account.clone())
-            || !self.has_expired(models) && usable_endpoint(models) != self.endpoint.as_ref()
+            || self.credentials.is_for_another(models)
     }
 
     fn asking(&self) -> AskingEngine {
@@ -586,7 +497,46 @@ impl KnownEngine {
     }
 
     fn is_gone(&self) -> bool {
-        self.gone.load(Ordering::SeqCst)
+        *lock(&self.gone)
+    }
+
+    /// From here on nobody waits for it any more.
+    fn goes(&self) {
+        *lock(&self.gone) = true;
+        self.moved.notify_all();
+    }
+
+    /// It runs from here on, for whoever waited for that.
+    fn runs(&self, process: ManagedEngineProcess, connection: EngineConnectionHandle) {
+        self.running.set((process, connection)).ok();
+        // Whoever looked before this waits by now.
+        drop(lock(&self.gone));
+        self.moved.notify_all();
+    }
+
+    /// For whoever tries something with it once more after a while: `time`, or until it is gone.
+    fn rest(&self, time: Duration) {
+        let rested = self.moved.wait_timeout_while(lock(&self.gone), time, |is_gone| !*is_gone);
+        drop(rested.unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Whether `beat` says of the published list it goes by, or of the plugins it would not run, what the host does not
+    /// know yet.
+    fn is_news(&self, beat: &EngineHeartbeat) -> bool {
+        let told = lock(&self.told);
+        let told = told.as_ref().map(|told| (told.revision, &told.refusals));
+        told != Some((beat.revision, &beat.refusals))
+    }
+
+    /// It ended before anybody began with `asked`. What was reserved for that as it asked is free again.
+    fn never_began(&self, asked: &SidecarInbound) {
+        if let SidecarInbound::ConnectorLaunch(asked @ ConnectorLaunchRequest::ContainerStart { identity, .. }) = asked
+        {
+            self.launches.ended(LaunchHolding::Container, identity);
+            // Given back, it is not made any more: whoever is about to finds that, and lets its place go.
+            let (report, may_write): (_, &dyn Fn(&Path) -> bool) = (Arc::new(|_| ()), &|_| false);
+            self.launches.answer(asked, &AskingLaunch { programs: &|_| None, report, may_write, opens: &|| None });
+        }
     }
 
     /// Whether it may write at `path` itself, as it is told when it asks that.
@@ -608,127 +558,10 @@ impl KnownEngine {
 
     /// A stream to it. Its connectors start as it does, and one may be ready before it is known to run.
     fn open_stream(&self) -> Option<Arc<dyn LinePipe>> {
-        while self.running.get().is_none() && !self.is_gone() {
-            thread::sleep(Duration::from_millis(20));
-        }
+        let is_neither = |is_gone: &mut bool| !*is_gone && self.running.get().is_none();
+        drop(self.moved.wait_while(lock(&self.gone), is_neither).unwrap_or_else(PoisonError::into_inner));
         let (process, _) = self.running.get()?;
         Some(Arc::new(process.open_stream().ok()?))
-    }
-
-    /// The table that counts for it now. What goes with one endpoint is never handed to an engine that
-    /// calls another, and one whose account is gone has an empty table until it has ended.
-    fn table(&self, sources: &CredentialSources) -> Result<(CredentialsTable, Given), NoTable> {
-        let Some(mut models) = sources.models(self.account_epoch).map_err(|_| NoTable)? else {
-            return sources.table(ModelAccess::default(), Vec::new()).ok_or(NoTable);
-        };
-        models.platform.take_if(|platform| Some(&platform.base_url) != self.endpoint.as_ref());
-        let connectors = sources.connectors(self.account_epoch).map_err(|_| NoTable)?;
-        sources.table(models, connectors).ok_or(NoTable)
-    }
-
-    /// Gives it the table that counts now, which it takes for its next call.
-    fn push(&self, sources: &CredentialSources) -> Result<Arc<PushedRevision>, NoTable> {
-        let mut handed = lock(&self.handed);
-        let (credentials, given) = self.table(sources)?;
-        self.send(&mut handed, credentials, given)
-    }
-
-    /// Gives it the table that counts now when that is another than it was sent, or one it did not
-    /// confirm in time. `false` when it has to load once more for it: it may have loaded without the
-    /// credential of the platform.
-    fn keep_current(&self, sources: &CredentialSources) -> Result<bool, NoTable> {
-        let mut handed = lock(&self.handed);
-        let (credentials, given) = self.table(sources)?;
-        if handed.last == given && !handed.is_overdue() {
-            return Ok(true);
-        }
-        let went_without = handed.last.platform != given.platform;
-        self.send(&mut handed, credentials, given)?;
-        Ok(!went_without)
-    }
-
-    fn send(
-        &self,
-        handed: &mut Handed,
-        credentials: CredentialsTable,
-        given: Given,
-    ) -> Result<Arc<PushedRevision>, NoTable> {
-        let (process, _) = self.running.get().ok_or(NoTable)?;
-        let revision = handed.revision.saturating_add(1);
-        let pushed = process.push_credentials(CredentialsSnapshot { revision, credentials });
-        let pushed = Arc::new(pushed.map_err(|_| NoTable)?);
-        (handed.last, handed.revision) = (given, revision);
-        handed.receipt = Some((Arc::clone(&pushed), Instant::now()));
-        Ok(pushed)
-    }
-
-    /// Answers its question for the credentials that count now, which it asks whenever it loads the
-    /// configuration of a folder: with those, or with none, but never with what it once had.
-    fn tell_credentials(self: &Arc<Self>, sources: &Arc<CredentialSources>, reply: SidecarReply) {
-        let mut handed = lock(&self.handed);
-        let table = self.table(sources);
-        let missing = table.is_err();
-        let answer = table.map_or(CredentialsReply::Unavailable, |(credentials, given)| {
-            handed.last = given;
-            CredentialsReply::Current(credentials)
-        });
-        reply.send(&HostReply::Credentials(answer)).ok();
-        drop(handed);
-        if missing {
-            self.recover(sources);
-        }
-    }
-
-    /// It loaded without credentials. It gets them as soon as they can be told, and is asked to load once
-    /// more when nothing runs in it. Nobody ends it for that.
-    fn recover(self: &Arc<Self>, sources: &Arc<CredentialSources>) {
-        if self.recovering.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let tried = aside((Arc::clone(self), Arc::clone(sources)), |(engine, sources)| {
-            loop {
-                engine.give_again(&sources);
-                engine.recovering.store(false, Ordering::SeqCst);
-                // What moved while it was being told: whoever told it so left it to this thread.
-                if engine.was_told(&sources) || engine.recovering.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-            }
-        });
-        if tried.is_err() {
-            self.recovering.store(false, Ordering::SeqCst);
-        }
-    }
-
-    /// Whether it was sent the table that counts now and was to load what its connectors have there, or nothing is sent to
-    /// it any more. Whoever sent it the table may have had another reason.
-    fn was_told(&self, sources: &CredentialSources) -> bool {
-        let handed = lock(&self.handed);
-        match self.table(sources) {
-            Ok((_, given)) => handed.last == given && handed.loads == given.connectors || self.is_gone(),
-            Err(NoTable) => self.is_gone(),
-        }
-    }
-
-    fn give_again(&self, sources: &CredentialSources) {
-        let [mut pause, longest] = RECOVERY_PAUSE;
-        while !self.is_gone() {
-            match self.push(sources) {
-                Ok(pushed) if pushed.wait(CREDENTIALS_RECEIPT) == RevisionDelivery::Applied => {
-                    let reload = HostNotice::Reload(EngineReload::Credentials { revision: pushed.revision() });
-                    let mut handed = lock(&self.handed);
-                    handed.loads = handed.last.connectors;
-                    self.running.get().map(|(process, _)| process.notify(&reload));
-                    return;
-                }
-                Ok(_) | Err(NoTable) => {}
-            }
-            let until = Instant::now() + pause;
-            while !self.is_gone() && Instant::now() < until {
-                thread::sleep(CANCEL_POLL);
-            }
-            pause = longest.min(pause * 2);
-        }
     }
 
     /// Asks it to load its configuration once more for `change`, when nothing runs in it. One that still
@@ -826,8 +659,8 @@ pub(crate) fn end_engines_left_behind(ownership: &RootOwnership) -> EndState {
 
 /// Answers what a running engine asks its host: the host's own state through [`SidecarAnswers`], the
 /// pinned files from the installation and the credentials from their owners. A question nobody can
-/// answer (before the host took over, or once it is gone) is told so in its own words at once, so the
-/// engine never waits for an answer that will not come, and nothing is reported as done.
+/// answer (before the host took over, or once it is gone) is told so in its own words, so the engine
+/// never waits for an answer that will not come, and nothing is reported as done.
 struct EngineDesk {
     /// This process as the one of the data root the engines run on. It goes with the last of them.
     ownership: RootOwnership,
@@ -842,19 +675,84 @@ struct EngineDesk {
     engines: Mutex<HashMap<EngineGeneration, Arc<KnownEngine>>>,
     /// Those that were let go, each until everything it set going is known to have ended.
     ending: Arc<LetGo>,
-    /// How often the packages changed in a way an engine that runs has to load its configuration again for.
-    changes: AtomicU64,
-    /// Those of the changes that were of the code of a package. An engine takes it as it starts, and only then.
-    code_changes: Mutex<BTreeSet<u64>>,
+    changes: PackageChanges,
+    tool_settings: Arc<ToolSettings>,
+    /// What the thread that reads a pipe must not wait for.
+    line: Arc<Line<Asked, Heard>>,
+    /// Those who come for it. The line says how many, so nobody it calls finds no place.
+    crew: Crew,
+    /// Itself, for what the crew does for it. That keeps no data root from being given up.
+    own: Weak<Self>,
+}
+
+/// How much is done for the engines at once. What they ask beyond that waits for its turn.
+const MOST_AT_ONCE: usize = 256;
+
+/// The host's answers and their leave for one of them; `None` before the host took over and while its data root is
+/// cleared.
+type Leave = Option<(SidecarAnswers, AdmittedAnswer)>;
+
+/// What an engine waits for.
+enum Asked {
+    Question(Box<Question>),
+    /// This one is to have the credentials it had to load without, or that moved since.
+    Credentials(Arc<KnownEngine>),
+}
+
+/// Who said a word, and the leave to take it in, both as it was heard.
+struct Heard {
+    /// `None` for what is said of all of them.
+    engine: Option<Arc<KnownEngine>>,
+    leave: Leave,
+}
+
+impl Heard {
+    fn take_in(self, word: EngineWord, desk: &Weak<EngineDesk>) {
+        match (word, self.engine, self.leave) {
+            (EngineWord::Loaded(change), _, Some((answers, admitted))) => answers.packages_loaded(&admitted, change),
+            (EngineWord::NotLoaded(change), _, Some((answers, admitted))) => {
+                answers.packages_not_loaded(&admitted, change);
+            }
+            (EngineWord::ConnectorsMoved, ..) => {
+                if let Some(desk) = desk.upgrade() {
+                    desk.connectors_moved();
+                }
+            }
+            (EngineWord::Lives(beat), Some(engine), Some((answers, admitted))) => {
+                // What the host could not take in is news again with the next one.
+                if engine.is_news(&beat) && answers.engine_says(&admitted, engine.generation, &beat) {
+                    *lock(&engine.told) = Some(beat);
+                }
+            }
+            (EngineWord::Language(said), Some(engine), Some((answers, admitted))) => {
+                answers.language_services(&admitted, engine.generation, iter::once(said));
+            }
+            (EngineWord::CloudTask(said), Some(engine), Some((answers, admitted))) => {
+                answers.cloud_task_answered(&admitted, engine.generation, &said);
+            }
+            (EngineWord::LaunchStopped(start), Some(engine), _) => engine.launches.look_into(&start),
+            // The next engine tells the chat again of a check that was not settled by this one.
+            (EngineWord::Check(location, admission), Some(engine), Some(_)) if !engine.is_gone() => {
+                if let Some(documents) = &engine.documents {
+                    documents.admitted(&location, &admission);
+                }
+            }
+            (EngineWord::ChecksGoOn, Some(engine), Some(_)) => {
+                if let Some(documents) = &engine.documents {
+                    documents.go_on_with_checks();
+                }
+            }
+            // The host takes nothing in while its data root is cleared.
+            _ => {}
+        }
+    }
 }
 
 /// One question on its way, with everything its answer needs.
 struct Question {
-    /// The host's answers and their leave to answer this question; `None` before the host took over
-    /// and while its data root is cleared.
-    answers: Option<(SidecarAnswers, AdmittedAnswer)>,
-    engine: Option<Arc<KnownEngine>>,
-    credentials: Arc<CredentialSources>,
+    answers: Leave,
+    engine: Arc<KnownEngine>,
+    desk: Weak<EngineDesk>,
     asked_at: Instant,
     message: SidecarInbound,
     /// The cloud call it is, from the moment it was read.
@@ -875,15 +773,23 @@ impl Question {
             }
             return;
         }
-        let known = match (&self.message, &self.answers, &self.engine) {
-            (SidecarInbound::Credentials, _, Some(engine)) => {
-                return engine.tell_credentials(&self.credentials, self.reply);
+        let engine = &self.engine;
+        let known = match (&self.message, &self.answers) {
+            (SidecarInbound::Credentials, _) => {
+                let Some(sources) = self.desk.upgrade().map(|desk| Arc::clone(&desk.credentials)) else { return };
+                let goes_without = engine.credentials.tell(&CredentialsOf { engine, sources: &sources }, |answer| {
+                    self.reply.send(&HostReply::Credentials(answer)).ok();
+                });
+                if goes_without && let Some(desk) = self.desk.upgrade() {
+                    desk.recover(engine);
+                }
+                return;
             }
-            (SidecarInbound::PinnedFile(asked), _, Some(engine)) => {
+            (SidecarInbound::PinnedFile(asked), _) => {
                 let progress = |progress| drop(self.reply.progress(&progress));
                 Some(HostReply::PinnedFile(engine.launches.file(self.reply.request(), asked, &progress)))
             }
-            (SidecarInbound::ConnectorLaunch(asked), answers, Some(engine)) => {
+            (SidecarInbound::ConnectorLaunch(asked), answers) => {
                 let of = Arc::downgrade(engine);
                 let report = move |evidence| {
                     if let Some((process, _)) = of.upgrade().as_ref().and_then(|engine| engine.running.get()) {
@@ -898,16 +804,17 @@ impl Question {
                 };
                 Some(HostReply::ConnectorLaunch(engine.launches.answer(asked, &by)))
             }
-            (SidecarInbound::NetworkActivity(report), _, Some(engine)) => {
+            (SidecarInbound::NetworkActivity(report), _) => {
                 Some(HostReply::NetworkActivity(engine.confirm(report.clone())))
             }
-            (SidecarInbound::PackageManager(asked), _, Some(engine)) => {
+            (SidecarInbound::PackageManager(asked), _) => {
                 Some(HostReply::PackageManager(engine.package_manager(asked)))
             }
-            (SidecarInbound::ToolPolicyWrite(asked), Some((answers, admitted)), Some(engine)) => {
-                Some(HostReply::ToolPolicyWrite(answers.write_tool_policy(admitted, &engine.tool_policy, asked)))
+            (SidecarInbound::ToolPolicyWrite(asked), Some((answers, admitted))) => {
+                let write = || answers.write_tool_policy(admitted, &engine.tool_policy, asked);
+                Some(HostReply::ToolPolicyWrite(engine.tool_settings.write(engine.generation, asked, write)))
             }
-            (SidecarInbound::Document(asked), Some((answers, admitted)), Some(engine)) => {
+            (SidecarInbound::Document(asked), Some((answers, admitted))) => {
                 engine.documents.as_ref().map(|documents| {
                     let writes = |path: &Path| engine.may_write(answers, admitted, path);
                     let files = |asked: &UserFilesQuestion| {
@@ -919,7 +826,7 @@ impl Question {
                     HostReply::Document(documents.answer(asked, &host))
                 })
             }
-            (SidecarInbound::Unfence(asked), Some((answers, admitted)), Some(engine)) => {
+            (SidecarInbound::Unfence(asked), Some((answers, admitted))) => {
                 let sessions = || lock(&engine.sessions).clone();
                 let decided = answers.unfence(admitted, &engine.asking(), asked, || engine.origin(asked), sessions);
                 if decided.0.is_ok() {
@@ -928,7 +835,7 @@ impl Question {
                 // Later than that nobody waits for it.
                 (self.asked_at.elapsed() < UNFENCE_ANSWER).then_some(HostReply::Unfence(decided))
             }
-            (asked, Some((answers, admitted)), Some(engine)) => {
+            (asked, Some((answers, admitted))) => {
                 let docker = || engine.launches.docker_state(&|place| engine.reaches(place));
                 answers.answer_admitted(admitted, &engine.asking(), asked).map(|answer| answer.with_docker(docker))
             }
@@ -939,27 +846,11 @@ impl Question {
 
     /// Tells the engine what is known, or that nobody can answer. One that ended meanwhile needs no answer.
     fn send(self, known: Option<HostReply>) {
-        if let Some(answer) = known.or_else(|| not_served(&self.message))
-            && self.engine.is_some_and(|engine| !engine.is_gone())
+        if let Some(answer) = known.or_else(|| HostReply::not_served(&self.message))
+            && !self.engine.is_gone()
         {
             self.reply.send(&answer).ok();
         }
-    }
-}
-
-/// Runs `work` with `given` on a thread of its own; hands `given` back when there is none to have.
-fn aside<T: Send + 'static>(given: T, work: impl FnOnce(T) + Send + 'static) -> Result<(), T> {
-    let handed = Arc::new(Mutex::new(Some(given)));
-    let taken = Arc::clone(&handed);
-    let run = move || {
-        let given = lock(&taken).take();
-        if let Some(given) = given {
-            work(given);
-        }
-    };
-    match thread::Builder::new().name(String::from("codepuppy-engine-answer")).spawn(run) {
-        Ok(_) => Ok(()),
-        Err(_) => lock(&handed).take().map_or(Ok(()), Err),
     }
 }
 
@@ -969,89 +860,30 @@ const COMPUTER_DRIVER: &str = "computer-use";
 /// The folder of the packages an installation comes with, beside its entry.
 const PREINSTALLED_PACKAGES: &str = "catalog-v2";
 
-const NOT_SERVED: &str = "this host does not serve the request";
 const NOT_READY: &str = "the engine is still starting";
 
-fn not_served(message: &SidecarInbound) -> Option<HostReply> {
-    let error = || NOT_SERVED.to_owned();
-    Some(match message {
-        SidecarInbound::WriteProbe(_) => HostReply::WriteProbe(WorkspaceWriteProbeReply {
-            outcome: WriteProbeOutcome::Unknown,
-            detail: Some(error()),
-        }),
-        SidecarInbound::HostCodeBegin(_) => {
-            HostReply::HostCodeBegin(HostCodeBeginReply::refused(HostCodeError::RuntimeUnavailable))
-        }
-        SidecarInbound::HostCodeSettle(_) => HostReply::HostCodeSettle(HostCodeSettleReply { ok: false }),
-        SidecarInbound::HubView(_) => HostReply::HubView(HubViewReply::Failed { error: error() }),
-        SidecarInbound::HubStatus(_) => HostReply::HubStatus(HubStatusReply::Failed { error: error() }),
-        SidecarInbound::HubRequest(_) => HostReply::HubRequest(HubRequestReply::Failed { error: error() }),
-        SidecarInbound::HubDiagnostics(_) => HostReply::HubDiagnostics(HubDiagnosticsReply::Failed { error: error() }),
-        SidecarInbound::SourcesSearch(_) => HostReply::SourcesSearch(SourcesSearchReply::Failed { error: error() }),
-        SidecarInbound::PackageAuthorization(_) => {
-            HostReply::PackageAuthorization(PackageAuthorizationReply::failed(error()))
-        }
-        SidecarInbound::HubInstallSubject(_) => {
-            HostReply::HubInstallSubject(HubInstallSubjectReply::failed(InstallSubjectFailure::Unavailable))
-        }
-        SidecarInbound::WriteScope(_) => HostReply::WriteScope(WriteScopeReply {
-            result: WriteScopeResult::Failed { error: WriteScopeUnavailable::Unavailable },
-        }),
-        SidecarInbound::PackageManager(_) => HostReply::PackageManager(PackageManagerReply::UNAVAILABLE),
-        SidecarInbound::CloudAccess => {
-            HostReply::CloudAccess(CloudAccessReply { state: CloudAccessState::LoggedOut, host: None })
-        }
-        SidecarInbound::CloudCall(_) => HostReply::CloudCall(CloudCallReply::failed(
-            CloudToolFailure::new("unavailable", NOT_SERVED, CloudFailureNext::None),
-            None,
-        )),
-        SidecarInbound::PackageSource(_) => HostReply::PackageSource(NativeFileSyncReply::Failed {
-            code: NativeFileSyncFailure::Unavailable,
-            message: error(),
-        }),
-        SidecarInbound::PinnedFile(_) => {
-            let NotThere { error, failure } = NotThere::unknown(NOT_SERVED);
-            HostReply::PinnedFile(PinnedFileDelivery::Failed { error, failure })
-        }
-        SidecarInbound::ConnectorLaunch(_) => HostReply::ConnectorLaunch(ConnectorLaunchReply::Failed(error())),
-        SidecarInbound::Document(_) => HostReply::Document(DocumentAnswer::Failed(error())),
-        SidecarInbound::Credentials => HostReply::Credentials(CredentialsReply::Unavailable),
-        // Whatever nobody knows stays in the fence.
-        SidecarInbound::Unfence(_) => HostReply::Unfence(UnfenceReply(Err(UnfenceRefusal::UnknownSession))),
-        SidecarInbound::NetworkActivity(report) => {
-            HostReply::NetworkActivity(NetworkActivityReply { seq: report.seq, ok: false })
-        }
-        SidecarInbound::ToolPolicyWrite(_) => HostReply::ToolPolicyWrite(ToolPolicyWriteReply::failed(NOT_SERVED)),
-        SidecarInbound::HubInstall(_) => {
-            HostReply::HubInstall(HubInstallReply::refused(HubInstallRefusal::Unavailable))
-        }
-        SidecarInbound::SkillConsent(_) => {
-            HostReply::SkillConsent(SkillConsentReply::failed(SkillConsentFailure::StoreUnavailable))
-        }
-        SidecarInbound::VideoUnderstand(_) => HostReply::VideoUnderstand(VideoUnderstandReply::failed("unavailable")),
-        SidecarInbound::Ready(_)
-        | SidecarInbound::Heartbeat(_)
-        | SidecarInbound::FatalStartup(_)
-        | SidecarInbound::UnattendedAck(_)
-        | SidecarInbound::CredentialsUnavailable
-        | SidecarInbound::CredentialsPublished(_)
-        | SidecarInbound::Reloaded(_)
-        | SidecarInbound::FenceRevised(_)
-        | SidecarInbound::FolderReady(_)
-        | SidecarInbound::Connectors(_)
-        | SidecarInbound::LanguageService(_)
-        | SidecarInbound::LaunchChanged(_)
-        | SidecarInbound::LaunchEnded { .. }
-        | SidecarInbound::PinnedFileCancelled { .. }
-        | SidecarInbound::DocumentCancelled { .. }
-        | SidecarInbound::CloudCallCancelled { .. }
-        | SidecarInbound::CloudRunAdmitted(_)
-        | SidecarInbound::OfficeTried(_)
-        | SidecarInbound::CheckAdmitted { .. } => return None,
-    })
-}
-
 impl EngineDesk {
+    /// The desk of the data root of `ownership`, where `most` are at work for the engines at once.
+    fn new(ownership: &RootOwnership, secrets: PathBuf, clock: Arc<dyn ClockPort>, most: usize) -> Arc<Self> {
+        let names = CredentialNames::below(secrets);
+        let credentials = CredentialSources { names, account: OnceLock::new(), connectors: OnceLock::new() };
+        Arc::new_cyclic(|own| Self {
+            ownership: ownership.clone(),
+            watcher: Mutex::default(),
+            answers: OnceLock::new(),
+            credentials: Arc::new(credentials),
+            diagnostics: OnceLock::new(),
+            clock,
+            engines: Mutex::default(),
+            ending: Arc::default(),
+            changes: PackageChanges::default(),
+            tool_settings: Arc::default(),
+            line: Arc::new(Line::new(most)),
+            crew: Crew::new("codepuppy-engine-answer", usize::MAX),
+            own: own.clone(),
+        })
+    }
+
     /// The host's answers, with the leave to give one now. It is taken on the thread that was asked, so
     /// a data clear knows of every answer from the moment its question arrived.
     fn admitted(&self) -> Option<(SidecarAnswers, AdmittedAnswer)> {
@@ -1083,10 +915,22 @@ impl EngineDesk {
     /// what counts no more, and loads once more for it when nothing runs in it: it reads those of a
     /// connector as it connects it.
     fn connectors_moved(&self) {
-        let engines: Vec<_> = lock(&self.engines).values().cloned().collect();
-        for engine in engines.iter().filter(|engine| !engine.was_told(&self.credentials)) {
-            engine.recover(&self.credentials);
+        for engine in &self.running() {
+            if !engine.credentials.was_told(&CredentialsOf { engine, sources: &self.credentials }) {
+                self.recover(engine);
+            }
         }
+    }
+
+    /// Has `engine` given the credentials it had to load without, or that moved since.
+    fn recover(&self, engine: &Arc<KnownEngine>) {
+        if engine.credentials.is_to_recover() {
+            self.asks(engine, Asked::Credentials(Arc::clone(engine)));
+        }
+    }
+
+    fn running(&self) -> Vec<Arc<KnownEngine>> {
+        lock(&self.engines).values().cloned().collect()
     }
 
     /// Nothing asks for `engine` any more, and nothing is given to it. That is so once this returns, whoever began with
@@ -1099,70 +943,82 @@ impl EngineDesk {
         let known = Arc::clone(engine);
         let ending = self.ending.add(move || known.put_away(until));
         lock(&self.engines).remove(&engine.generation);
-        engine.gone.store(true, Ordering::SeqCst);
+        self.changes.ended(engine.generation);
+        engine.goes();
         engine.vouch();
+        self.waits_no_more(engine);
         self.ending.tell(&ending)
     }
 
-    /// Notes that the packages changed: the number of that, and the engines it is a change for.
-    fn note_change(&self, is_new: bool) -> (u64, Vec<Arc<KnownEngine>>) {
-        let change = self.changes.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-        if is_new {
-            lock(&self.code_changes).insert(change);
+    /// `engine` is gone. What it left waiting is given up, and nobody hears of that.
+    fn waits_no_more(&self, engine: &KnownEngine) {
+        for left in self.line.ended(engine.generation) {
+            if let Turn::Asked(Asked::Question(question)) = left {
+                engine.never_began(&question.message);
+            }
         }
-        (change, lock(&self.engines).values().cloned().collect())
     }
 
-    /// The first change `engine` did not take and never will.
-    fn missed_by(&self, engine: &KnownEngine) -> Option<u64> {
-        let next = engine.loaded.load(Ordering::SeqCst).saturating_add(1);
-        lock(&self.code_changes).range(next..).next().copied()
-    }
-
-    /// `engine` loaded its configuration again for `change`, as nothing ran in it. It has the code of the packages
-    /// that it started with.
-    fn loaded(&self, engine: &KnownEngine, change: u64) {
-        let missed = self.missed_by(engine).filter(|missed| *missed <= change);
-        engine.loaded.fetch_max(missed.map_or(change, |missed| missed.saturating_sub(1)), Ordering::SeqCst);
-        engine.waits_for_another.fetch_or(missed.is_some(), Ordering::SeqCst);
-        engine.failed_to_load.store(false, Ordering::SeqCst);
-        self.tell_loaded();
-    }
-
-    /// `engine` could not load its configuration again for `change`. It may try a few times more by itself; the
-    /// next message has another engine in its place at the latest.
+    /// `engine` could not load its configuration again for `change`.
     fn not_loaded(&self, engine: &KnownEngine, change: u64) {
-        engine.failed_to_load.store(true, Ordering::SeqCst);
-        if let Some(admitted) = self.admitted() {
-            aside(admitted, move |(answers, admitted)| answers.packages_not_loaded(&admitted, change)).ok();
-        }
+        self.changes.could_not(engine.generation);
+        self.hears(None, EngineWord::NotLoaded(change));
     }
 
-    /// Tells the host which change of the packages every engine works by. One that starts later reads them as
-    /// they are.
+    /// Tells the host which change of the packages every engine works by.
     fn tell_loaded(&self) {
-        let changes = self.changes.load(Ordering::SeqCst);
-        let loaded = lock(&self.engines).values().map(|engine| engine.loaded.load(Ordering::SeqCst)).min();
-        let loaded = loaded.unwrap_or(changes);
-        if let Some(admitted) = self.admitted().filter(|_| loaded > 0) {
-            aside(admitted, move |(answers, admitted)| answers.packages_loaded(&admitted, loaded)).ok();
+        if let Some(change) = self.changes.all_have() {
+            self.hears(None, EngineWord::Loaded(change));
         }
     }
 
-    /// `engine` says with a sign of life which list of the packages it goes by and which plugins it would not run.
-    /// What the host has no leave to take in now, or comes while it takes in the last, is told with a later one.
-    fn hear(&self, engine: Arc<KnownEngine>, beat: EngineHeartbeat) {
-        let is_told = |told: &EngineHeartbeat| (told.revision, &told.refusals) == (beat.revision, &beat.refusals);
-        let is_news = engine.told.try_lock().is_ok_and(|told| !told.as_ref().is_some_and(is_told));
-        if is_news && let Some((answers, admitted)) = self.admitted() {
-            let tell = move |(engine, answers, admitted): (Arc<KnownEngine>, SidecarAnswers, _)| {
-                let mut told = lock(&engine.told);
-                if answers.engine_says(&admitted, engine.generation, &beat) {
-                    *told = Some(beat);
-                }
-            };
-            aside((engine, answers, admitted), tell).ok();
+    /// The host takes in `word` beside whoever heard it: from `engine`, or `None` of all of them.
+    fn hears(&self, engine: Option<&Arc<KnownEngine>>, word: EngineWord) {
+        let heard = Heard { engine: engine.cloned(), leave: self.admitted() };
+        self.come(self.line.hears(engine.map(|engine| engine.generation), word, heard));
+        self.look_whether_gone(engine);
+    }
+
+    /// `engine` has `asked` done beside whoever reads its pipe, as soon as it is its turn.
+    fn asks(&self, engine: &Arc<KnownEngine>, asked: Asked) {
+        self.come(self.line.asks(engine.generation, asked));
+        self.look_whether_gone(Some(engine));
+    }
+
+    /// One that ended while it still asked or said something waits for nothing either.
+    fn look_whether_gone(&self, engine: Option<&Arc<KnownEngine>>) {
+        if let Some(engine) = engine.filter(|engine| engine.is_gone()) {
+            self.waits_no_more(engine);
         }
+    }
+
+    /// Has somebody come for what waits, where that `is_called` for.
+    fn come(&self, is_called: bool) {
+        if !is_called {
+            return;
+        }
+        let (desk, line) = (self.own.clone(), Arc::clone(&self.line));
+        let serves = move || {
+            line.serve(|turn| match turn {
+                Turn::Asked(Asked::Question(question)) => question.answer(),
+                Turn::Asked(Asked::Credentials(engine)) => {
+                    if let Some(sources) = desk.upgrade().map(|desk| Arc::clone(&desk.credentials)) {
+                        engine.credentials.recover(&CredentialsOf { engine: &engine, sources: &sources });
+                    }
+                }
+                Turn::Said(word, heard) => heard.take_in(word, &desk),
+            });
+        };
+        let (desk, line) = (self.own.clone(), Arc::clone(&self.line));
+        self.crew.begin(serves, move |undone| match undone {
+            // Without a thread now it waits on. Every sign of life of an engine has somebody look again.
+            Undone::Refused(_) => line.nobody_comes(),
+            Undone::BrokeOff => {
+                if let Some(desk) = desk.upgrade() {
+                    desk.come(line.calls());
+                }
+            }
+        });
     }
 
     /// The start of the engine of `generation` broke. Whether a package it was loading is to blame is the host's to find
@@ -1185,43 +1041,37 @@ impl SidecarHost for EngineDesk {
     fn receive(&self, call: SidecarCall) {
         let SidecarCall { generation, message, reply } = call;
         let engine = lock(&self.engines).get(&generation).cloned();
-        let credentials = Arc::clone(&self.credentials);
         let Some(reply) = reply else {
             match (message, engine) {
-                (SidecarInbound::Heartbeat(beat), Some(engine)) => self.hear(engine, beat),
-                (SidecarInbound::CredentialsUnavailable, Some(engine)) => engine.recover(&credentials),
+                (SidecarInbound::Heartbeat(beat), Some(engine)) => {
+                    self.come(self.line.calls());
+                    if engine.is_news(&beat) {
+                        self.hears(Some(&engine), EngineWord::Lives(beat));
+                    }
+                }
+                (SidecarInbound::CredentialsUnavailable, Some(engine)) => self.recover(&engine),
                 (SidecarInbound::FolderReady(ready), Some(engine)) => {
                     *lock(&engine.openings).entry(ready.directory.clone()).or_default() += 1;
                     lock(&engine.opened).push_back(ready.directory);
                 }
-                (SidecarInbound::CloudRunAdmitted(said), Some(_)) => {
-                    if let Some(answers) = self.admitted() {
-                        aside(answers, move |(answers, admitted)| {
-                            answers.cloud_task_answered(&admitted, generation, &said);
-                        })
-                        .ok();
-                    }
+                (SidecarInbound::CloudRunAdmitted(said), Some(engine)) => {
+                    self.hears(Some(&engine), EngineWord::CloudTask(said));
                 }
                 (SidecarInbound::LanguageService(report), Some(engine)) => {
-                    // In line here, so that nothing older is taken in after it.
-                    lock(&engine.languages).push_back(report);
-                    let tell = |(engine, (answers, admitted)): (Arc<KnownEngine>, (SidecarAnswers, _))| {
-                        let said = iter::from_fn(|| lock(&engine.languages).pop_front());
-                        answers.language_services(&admitted, engine.generation, said);
-                    };
-                    if let Some(answers) = self.admitted() {
-                        aside((engine, answers), tell).ok();
-                    }
+                    self.hears(Some(&engine), EngineWord::Language(report));
                 }
                 (SidecarInbound::Reloaded(report), Some(engine)) => match (report.request, report.outcome) {
-                    (EngineReload::Packages { change }, ReloadOutcome::Reloaded) => self.loaded(&engine, change),
+                    (EngineReload::Packages { change }, ReloadOutcome::Reloaded) => {
+                        self.changes.taken_up(engine.generation, change);
+                        self.tell_loaded();
+                    }
                     (EngineReload::Packages { change }, ReloadOutcome::Failed) => self.not_loaded(&engine, change),
                     (EngineReload::Packages { .. }, ReloadOutcome::Waiting) | (EngineReload::Credentials { .. }, _) => {
                     }
                 },
                 (SidecarInbound::LaunchChanged(snapshot), Some(engine)) => {
                     if engine.launches.changed(&snapshot) {
-                        aside(engine, move |engine| engine.launches.look_into(&snapshot.identity)).ok();
+                        self.hears(Some(&engine), EngineWord::LaunchStopped(snapshot.identity));
                     }
                 }
                 (SidecarInbound::LaunchEnded { holding, identity }, Some(engine)) => {
@@ -1249,63 +1099,53 @@ impl SidecarHost for EngineDesk {
                     }
                 }
                 (SidecarInbound::CheckAdmitted { location, admission }, Some(engine)) => {
-                    let write = move |(engine, _admitted): (Arc<KnownEngine>, _)| {
-                        if let Some(documents) = &engine.documents {
-                            documents.admitted(&location, &admission);
-                        }
-                    };
-                    if let Some(admitted) = self.admitted() {
-                        aside((engine, admitted), write).ok();
-                    }
+                    self.hears(Some(&engine), EngineWord::Check(location, admission));
                 }
                 _ => {}
             }
             return;
         };
+        // One that ended meanwhile needs no answer.
+        let Some(engine) = engine else { return };
         let (mut answers, asked_at) = (self.admitted(), Instant::now());
-        let documents = engine.as_ref().and_then(|engine| engine.documents.clone());
-        if let (SidecarInbound::Document(asked), Some(documents), Some(_)) = (&message, &documents, &answers) {
+        let documents = engine.documents.as_ref();
+        if let (SidecarInbound::Document(asked), Some(documents), Some(_)) = (&message, documents, &answers) {
             // Here, so that a folder that is closed and opened again is open in the end.
             if let Some(answer) = documents.at_once(asked) {
                 reply.send(&HostReply::Document(answer)).ok();
                 if matches!(asked, DocumentRequest::ReadyRegister { .. }) {
-                    aside((Arc::clone(documents), answers), |(documents, _)| documents.go_on_with_checks()).ok();
+                    self.hears(Some(&engine), EngineWord::ChecksGoOn);
                 }
                 return;
             }
         }
         if let (SidecarInbound::Document(DocumentRequest::RenderPage { .. }), Some(documents), Some(_)) =
-            (&message, &documents, &answers)
+            (&message, documents, &answers)
         {
             // Here, so that nothing that takes it back is read before it.
             documents.pages().awaits(reply.request());
         }
-        if let (SidecarInbound::PinnedFile(_), Some(engine)) = (&message, &engine) {
+        if let SidecarInbound::PinnedFile(_) = &message {
             // Here, so that nothing that takes it back is read before it.
             engine.launches.awaits(reply.request());
             // It may be on its way for minutes, which nothing of the host waits for.
             answers = None;
         }
-        if let (
-            SidecarInbound::ConnectorLaunch(ConnectorLaunchRequest::ContainerStart { identity, .. }),
-            Some(engine),
-        ) = (&message, &engine)
-        {
+        if let SidecarInbound::ConnectorLaunch(ConnectorLaunchRequest::ContainerStart { identity, .. }) = &message {
             // So is an image, and a Docker that has to be opened first.
             engine.launches.awaits_container(identity);
             answers = None;
         }
-        let call = match (&message, &answers, &engine) {
+        let call = match (&message, &answers) {
             // Here, so that nothing that takes it back is read before it.
-            (SidecarInbound::CloudCall(_), Some((answers, _)), Some(engine)) => {
+            (SidecarInbound::CloudCall(_), Some((answers, _))) => {
                 Some(answers.accept_cloud_call(generation, reply.request(), engine.account_epoch))
             }
             _ => None,
         };
-        let question = Question { answers, engine, credentials, asked_at, message, call, reply };
-        if let Err(question) = aside(question, Question::answer) {
-            question.send(None);
-        }
+        let (asks, desk) = (Arc::clone(&engine), self.own.clone());
+        let question = Question { answers, engine, desk, asked_at, message, call, reply };
+        self.asks(&asks, Asked::Question(Box::new(question)));
     }
 
     fn printed(&self, generation: EngineGeneration, line: &str) {
@@ -1343,6 +1183,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ── the activator ────────────────────────────────────────────────────────────────────────────
 
+/// What the engine was handed by a projection that came to `outcome`.
+fn handed(outcome: &ProjectionOutcome) -> Result<HandOver, StartFailure> {
+    match outcome {
+        ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
+        ProjectionOutcome::Written => Ok(HandOver::Changed),
+        ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => Ok(HandOver::Same),
+    }
+}
+
 /// Starts the engines of one data root as processes of their own, on [`ManagedEngineSupervisor`].
 pub struct ManagedEngineActivator {
     supervisor: ManagedEngineSupervisor,
@@ -1373,6 +1222,8 @@ pub struct ManagedEngineActivator {
     page_drawer: PageDrawer,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
+    /// Does what a start does not wait for, once the composition handed it over.
+    crew: OnceLock<Crew>,
     /// The one its supervisor tells the time by.
     clock: Arc<dyn ClockPort>,
     next: AtomicU64,
@@ -1614,29 +1465,6 @@ fn is_open(wanted: &[CanonicalDirectory], in_force: &Mutex<Option<WriteFence>>) 
     lock(in_force).as_ref().is_some_and(is_open)
 }
 
-/// The models an engine is started with (`codepuppy-applied-catalog.json`). Without a list of the direct
-/// providers it takes those it was built with, which are the ones this application comes with.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AppliedCatalog<'a, P> {
-    generation: u64,
-    /// Whose list `platform` is, by the name of their rules.
-    account: Option<&'a str>,
-    platform: Option<P>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    byok: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    byok_source: Option<&'static str>,
-}
-
-/// The list of direct providers a fetch kept in `bytes`, when it is newer than the one this application
-/// comes with.
-fn fetched_providers(bytes: &[u8]) -> Option<Value> {
-    let kept = decode_byok_catalog_v2(std::str::from_utf8(bytes).ok()?).ok()?;
-    kept.in_place_of(packaged_byok_catalog().as_ref())?;
-    serde_json::from_slice(bytes).ok()
-}
-
 /// What the installed packages mean for an engine that starts now, as the extension reads the same list.
 fn live_packages(layout: &ResolvedDataLayout) -> Result<PublishedList, StartFailure> {
     let counts = read_what_counts(layout.path(LayoutKey::RuntimeSnapshot));
@@ -1665,33 +1493,6 @@ struct Prepared {
 
 fn text(path: &Path) -> Result<String, StartFailure> {
     path.to_str().map(str::to_owned).ok_or_else(|| StartFailure::clean("engine-path-not-unicode"))
-}
-
-/// What a start that failed is called in the diagnostics; the engine's own words stay out of them.
-const fn failure_code(cause: &StartError) -> &'static str {
-    match cause {
-        StartError::Retired => "engine-start-superseded",
-        StartError::Cancelled => "engine-start-cancelled",
-        StartError::PredecessorRunning => PREDECESSOR_RUNNING,
-        StartError::Command(_) => "engine-start-refused",
-        StartError::Launch(_) => "engine-spawn-failed",
-        StartError::Fatal(_) => "engine-startup-failed",
-        StartError::Exited => "engine-exited",
-        StartError::TimedOut => "engine-start-timed-out",
-        StartError::OtherAddress => "engine-other-address",
-        StartError::Connection(_) | StartError::Handshake(_) => "engine-connect-failed",
-        StartError::NoEvents => "engine-no-events",
-    }
-}
-
-/// How a start that broke counts against what the engine was loading; `None` for a start that did not
-/// happen or that the engine gave up by itself, for a reason it names.
-const fn broken_by(cause: &StartError) -> Option<TripReason> {
-    match cause {
-        StartError::Exited => Some(TripReason::SidecarUnexpectedExit),
-        StartError::TimedOut => Some(TripReason::HandshakeTimeout),
-        _ => None,
-    }
 }
 
 impl ManagedEngineActivator {
@@ -1795,24 +1596,9 @@ impl ManagedEngineActivator {
     ) -> Result<Self, CompositionError> {
         owned(layout, ownership)?;
         let layout = resolve_data_layout(layout)?;
-        let credentials = CredentialSources {
-            secrets: layout.path(LayoutKey::Secrets).to_path_buf(),
-            account: OnceLock::new(),
-            connectors: OnceLock::new(),
-        };
         let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
-        let desk = Arc::new(EngineDesk {
-            ownership: ownership.clone(),
-            watcher: Mutex::default(),
-            answers: OnceLock::new(),
-            credentials: Arc::new(credentials),
-            diagnostics: OnceLock::new(),
-            clock: Arc::clone(&clock),
-            engines: Mutex::default(),
-            ending: Arc::default(),
-            changes: AtomicU64::default(),
-            code_changes: Mutex::default(),
-        });
+        let secrets = layout.path(LayoutKey::Secrets).to_path_buf();
+        let desk = EngineDesk::new(ownership, secrets, Arc::clone(&clock), MOST_AT_ONCE);
         let supervisor = ManagedEngineSupervisor::new(
             Arc::new(EngineConnections::new()),
             Arc::clone(&desk) as Arc<dyn SidecarHost>,
@@ -1837,6 +1623,7 @@ impl ManagedEngineActivator {
             homebrew: HOMEBREW.map(PathBuf::from).to_vec(),
             asks_login_shell: false,
             egress: OnceLock::new(),
+            crew: OnceLock::new(),
             clock,
             next: AtomicU64::new(0),
             taken_back: AtomicU64::new(0),
@@ -1900,31 +1687,30 @@ impl ManagedEngineActivator {
         self.instructions.materialize(&plan, None).map(drop).map_err(|_| unwritten())
     }
 
-    /// Hands the user's own configuration to the engine, which reads a copy of it: with the skills and the
-    /// commands the application comes with and the skills in `installed` below it, and `builtin` above it,
-    /// which is what the user decided on the pages. One that is broken leaves what the last one that was not
-    /// said.
-    fn hand_over_user_config(
-        &self,
-        installed: BTreeSet<String>,
-        builtin: Map<String, Value>,
-    ) -> Result<HandOver, StartFailure> {
+    /// What the engine reads around the user's own configuration: the skills and the commands the application comes with
+    /// and the skills in `installed` below it, and `builtin` above it, which is what the user decided on the pages.
+    fn layers(&self, installed: BTreeSet<String>, builtin: Map<String, Value>) -> Result<ConfigLayers, StartFailure> {
         let factory = self.config.install.factory_skills().iter().map(|skills| text(skills)).collect::<Vec<_>>();
         let factory = factory.into_iter().collect::<Result<Vec<_>, _>>()?;
         let skills: Vec<_> = factory.into_iter().chain(installed).chain([PROJECT_SKILLS.to_owned()]).collect();
         let commands = Value::Object(factory_commands());
         let below = [(String::from("skills"), Value::from(skills)), (String::from("commands"), commands)];
-        let layers = ConfigLayers { below: below.into_iter().collect(), above: builtin };
-        match project_user_engine_config(&self.user_config, Some(&layers)).outcome {
-            ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
-            ProjectionOutcome::Written => Ok(HandOver::Changed),
-            ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => Ok(HandOver::Same),
-        }
+        Ok(ConfigLayers { below: below.into_iter().collect(), above: builtin })
     }
 
-    /// The same with what is installed now. While nobody can say what that is, the engine keeps what it has.
+    /// Hands the user's own configuration as it is now to the engine, which reads a copy of it, with `layers` around it.
+    /// One that is broken leaves what the last one that was not said.
+    fn hand_over_user_config(&self, layers: &ConfigLayers) -> Result<HandOver, StartFailure> {
+        handed(&project_user_engine_config(&self.user_config, Some(layers)).outcome)
+    }
+
+    /// Hands the engine what is installed now, around what it has of the user's configuration: whose the names are that
+    /// they wrote since is for the host to settle first, which has it handed over then
+    /// ([`EngineActivatorPort::hand_over_configuration`]). While nobody can say what is installed, the engine keeps what
+    /// it has.
     fn hand_over_packages(&self, builtin: Map<String, Value>) -> Result<HandOver, StartFailure> {
-        self.hand_over_user_config(live_packages(&self.layout)?.skill_folders(), builtin)
+        let layers = self.layers(live_packages(&self.layout)?.skill_folders(), builtin)?;
+        handed(&self.user_config.renew_layers(&layers))
     }
 
     /// Has `engine` load its configuration again for `change`, once that was `handed` over. When it was not, the
@@ -1948,55 +1734,12 @@ impl ManagedEngineActivator {
         connector_addresses(std::str::from_utf8(&read).ok()?).ok()
     }
 
-    /// Writes the platform's models and the direct providers as the engine of `generation` gets to know them.
-    /// An engine reads them as it starts, from a copy of its own: the kept lists may be replaced by a fetch
-    /// meanwhile (`pinAppliedCatalog` of `codepuppy-live-allowlist.ts`). Without a catalog of `account` it knows none
-    /// of the platform's. A list that is there and cannot be read is the one the engine before had for `account`.
-    fn pin_catalog(&self, generation: EngineGeneration, account: &AccountPartition) -> Result<(), StartFailure> {
-        let (path, hardening) = (self.layout.path(LayoutKey::AppliedCatalog), &PlatformWriteHardening);
-        let unwritten = || StartFailure::clean("engine-catalog-unwritable");
-        let before = |list: &str| match read_raw(path) {
-            Ok(RawReadOutcome::Bytes(bytes)) => {
-                Some(serde_json::from_slice::<Value>(&bytes).ok()?.get_mut(list)?.take())
-            }
-            Ok(RawReadOutcome::Missing) | Err(_) => None,
-        };
-        let account = (*account != AccountPartition::Anonymous).then(|| account.key());
-        let kept = self.layout.path(LayoutKey::LiveModels);
-        let platform = match read_raw(kept) {
-            Ok(RawReadOutcome::Bytes(bytes)) => {
-                // It is written once, when it was fetched.
-                let written = kept.metadata().and_then(|file| file.modified()).ok();
-                let fetched =
-                    written.and_then(|at| i64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok());
-                let fetched = format_iso_utc(UtcTimestamp::from_epoch_millis(fetched.unwrap_or_default()));
-                let catalog = KeptOffer::read(&bytes).and_then(|kept| kept.seen_by(account));
-                let applied = catalog.map(|catalog| serde_json::to_value(applied_platform_catalog(&catalog, &fetched)));
-                applied.transpose().map_err(|_| unwritten())?
-            }
-            Ok(RawReadOutcome::Missing) => None,
-            Err(_) => before("account").filter(|of| of.as_str() == account).and_then(|_| before("platform")),
-        };
-        let byok = match read_raw(self.layout.path(LayoutKey::ByokCatalog)) {
-            Ok(RawReadOutcome::Bytes(bytes)) => fetched_providers(&bytes),
-            Ok(RawReadOutcome::Missing) => None,
-            // The application may come with a newer one by now.
-            Err(_) => before("byok").and_then(|had| fetched_providers(had.to_string().as_bytes())),
-        };
-        let byok_source = byok.is_some().then_some("remote");
-        let applied =
-            serde_json::to_vec(&AppliedCatalog { generation: generation.get(), account, platform, byok, byok_source });
-        write_durable(path, &applied.map_err(|_| unwritten())?, Confidentiality::Ordinary, hardening)
-            .map_err(|_| unwritten())
-    }
-
     fn bootstrap(
         &self,
         start: &EngineStart,
         install: &EngineInstall,
         prepared: &Prepared,
         proxy_port: Option<u16>,
-        models: &ModelAccess,
         account: &AccountPartition,
     ) -> Result<BootstrapInput, StartFailure> {
         let at = |key| text(self.layout.path(key));
@@ -2023,9 +1766,11 @@ impl ManagedEngineActivator {
                 credential_file: self
                     .desk
                     .credentials
-                    .path(PLATFORM_CREDENTIAL)
+                    .names
+                    .platform()
                     .ok_or_else(|| StartFailure::clean("engine-path-not-unicode"))?,
-                model_proxy_base_url: models.platform.as_ref().map(|platform| platform.base_url.to_string()),
+                // Said once it is known what it calls models with.
+                model_proxy_base_url: None,
                 direct_model_proxy_base_url: None,
                 route_file: None,
                 default_model_override: None,
@@ -2096,17 +1841,14 @@ impl ManagedEngineActivator {
                 Some(profile) => shell.fenced(profile, leaves),
                 None => shell,
             };
-            login_shell::ask(&self.layout, shell, || !start.cancel.is_cancelled());
+            login_shell::ask(&self.layout, shell, || !start.cancel.is_cancelled(), self.crew());
         }
-        let mut models = self.models_of(start.account_epoch)?;
-        // One that starts without a good credential is replaced once there is one.
-        models.platform.take_if(|platform| platform.credential.is_none());
-        let provider_keys = told_apart(&models);
+        let models = self.models_of(start.account_epoch)?;
         // Without a fence every tool writes where it always did.
         let tools = fence.as_ref().map(|_| tool_variables(&prepared.data_root, &prepared.home)).unwrap_or_default();
         let tools = tools.into_iter().chain(program_folders(&self.layout)).collect();
         let tools = PackageManagerEnvironment::new(tools).map_err(|_| refused())?;
-        let mut bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &models, &account)?;
+        let mut bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &account)?;
         let services = install.services();
         let services =
             services.and_then(|own| Services::of(own, &self.files, &prepared.data_root, &prepared.home, tools.clone()));
@@ -2131,15 +1873,11 @@ impl ManagedEngineActivator {
             Arc::clone(&self.reach),
         ));
         bootstrap.launchers = launches.launchers().cloned();
-        // Without those of the connectors it starts all the same: a chat needs none of them, and they
-        // follow as soon as they can be told.
-        let connectors = sources.connectors(start.account_epoch);
-        let whole = connectors.is_ok();
-        let table = sources.table(models, connectors.unwrap_or_default());
-        let (credentials, mut given) = table.ok_or_else(|| StartFailure::clean("engine-credentials-refused"))?;
-        if !whole {
-            (given.connectors, given.table) = (None, None);
-        }
+        // As late as can be: the engine is told of a change only once it is known.
+        let connectors = sources.connectors(start.account_epoch).ok();
+        let (credentials, given) = EngineCredentials::at_start(&sources.names, models, connectors)
+            .ok_or_else(|| StartFailure::clean("engine-credentials-refused"))?;
+        bootstrap.platform.model_proxy_base_url = given.endpoint().map(ToString::to_string);
         let mut known = KnownEngine {
             generation: start.generation,
             account_epoch: start.account_epoch,
@@ -2148,27 +1886,22 @@ impl ManagedEngineActivator {
             launches,
             documents,
             tool_policy: Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
+            tool_settings: Arc::clone(&self.desk.tool_settings),
             fence: Mutex::new(writes),
             sessions: Mutex::default(),
             work: Mutex::default(),
             egress: self.egress.get().and_then(|egress| egress.desk()),
             opened: Mutex::default(),
-            languages: Mutex::default(),
             openings: Mutex::default(),
             unattended: Mutex::default(),
-            endpoint: given.platform.clone(),
-            provider_keys,
-            handed: Mutex::new(Handed { loads: given.connectors, last: given, revision: 0, receipt: None }),
+            credentials: given,
             variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
-            recovering: AtomicBool::new(false),
-            loaded: AtomicU64::default(),
             told: Mutex::default(),
             endpoints: FileMark::of(self.layout.path(LayoutKey::CustomProviders)),
-            waits_for_another: AtomicBool::new(false),
-            failed_to_load: AtomicBool::new(false),
-            gone: AtomicBool::new(false),
+            gone: Mutex::default(),
+            moved: Condvar::new(),
             put_away: Mutex::default(),
         };
         let spec = ManagedEngineSpec {
@@ -2237,11 +1970,11 @@ impl ManagedEngineActivator {
             Ok(Ok(started)) => return Ok(started),
             Ok(Err(failure)) => {
                 // One nobody waits for any more was to end.
-                let reason = broken_by(&failure.cause).filter(|_| !start.cancel.is_cancelled());
+                let reason = failure.cause.breaks_off_loading().filter(|_| !start.cancel.is_cancelled());
                 if let Some(reason) = reason {
                     self.desk.start_broke(start.generation, reason);
                 }
-                failure_code(&failure.cause)
+                failure.cause.code()
             }
             Err(_) => "engine-start-broke",
         };
@@ -2381,7 +2114,7 @@ impl EngineLivePort for LiveConnection {
     }
 
     fn push_credentials(&self, limit: Duration) -> RevisionDelivery {
-        self.known.push(&self.credentials).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
+        self.known.credentials.push(&CredentialsOf { engine: &self.known, sources: &self.credentials }, limit)
     }
 
     fn package_file_opened(&self, open: PackageLanguageOpen) -> bool {
@@ -2525,9 +2258,16 @@ impl ManagedEngineActivator {
     fn clean_up_beside(&self, engine: &Arc<KnownEngine>) {
         if self.desk.answers.get().is_some_and(SidecarAnswers::has_a_contained_connector) {
             let engine = Arc::clone(engine);
-            thread::spawn(move || engine.launches.clean_up(&|place| engine.reaches(place)));
+            // Where nobody can now, it is done as soon as Docker is asked for something.
+            self.crew().begin(move || engine.launches.clean_up(&|place| engine.reaches(place)), |_| ());
         }
     }
+
+    /// That of the host, or one of its own where a start has none.
+    fn crew(&self) -> &Crew {
+        self.crew.get_or_init(host_crew)
+    }
+
     fn is_host_wiring_complete(&self) -> bool {
         self.egress.get().is_some()
             && self.desk.credentials.account.get().is_some()
@@ -2547,28 +2287,37 @@ impl ManagedEngineActivator {
     }
 
     fn start_configured_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
-        let changes = self.desk.changes.load(Ordering::SeqCst);
+        let changes = self.desk.changes.starts(start.generation);
+        self.start_with_packages(start, changes).inspect_err(|_| {
+            // One that does not start has nothing to take up.
+            self.desk.changes.ended(start.generation);
+            self.desk.tell_loaded();
+        })
+    }
+
+    /// Starts an engine that reads the packages as they are with `changes`, or later.
+    fn start_with_packages(&self, start: &EngineStart, changes: u64) -> Result<EngineRuntimePorts, StartFailure> {
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
         self.desk.tell_nothing_installed();
         // It starts beside what is still there of those before it, which is told so once more.
         self.desk.ending.tell_aside();
         if self.desk.ownership.end_left_behind(self.config.limits.drain) != EndState::Ended {
-            return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
+            return Err(StartFailure::clean(StartError::PredecessorRunning.code()));
         }
-        let Plan { mut spec, mut known, fence } = self.plan(start)?;
-        known.loaded = AtomicU64::new(changes);
+        let Plan { mut spec, known, fence } = self.plan(start)?;
         let listed = live_packages(&self.layout);
         let is_unlisted = listed.is_err();
         let packages = listed.unwrap_or_default();
-        self.hand_over_user_config(packages.skill_folders(), builtin)?;
+        self.hand_over_user_config(&self.layers(packages.skill_folders(), builtin)?)?;
         known.launches.ways_to(|| self.connector_addresses(), |_, ways| spec.connector_ways = ways);
         self.write_instructions(SessionCapabilities {
             web_search_killed: spec.bootstrap.web_search_kill_switch,
             cloud_ready: self.desk.cloud_ready(&known.asking()),
             computer_use: has_computer_use(&packages),
         })?;
-        self.pin_catalog(start.generation, &known.policy_account)?;
+        pin_catalog(&self.layout, start.generation, &known.policy_account, &PlatformWriteHardening)
+            .map_err(|_| StartFailure::clean("engine-catalog-unwritable"))?;
         let copied = self.chats.back_up_before_change(&self.config.install.migrations(), self.clock.now_utc());
         copied.map_err(|_| StartFailure::clean(CHATS_NOT_COPIED))?;
         rotate_engine_log(&engine_logs(&self.storage), self.clock.now_utc());
@@ -2576,16 +2325,16 @@ impl ManagedEngineActivator {
         self.models_of(start.account_epoch)?;
         // It asks its host while it starts already.
         let known = Arc::new(known);
+        self.desk.tool_settings.begins(start.purpose, start.generation);
         lock(&self.desk.engines).insert(start.generation, Arc::clone(&known));
         self.clean_up_beside(&known);
         let started = self.start_unless_cancelled(&spec, start);
         let StartedEngine { process, connection, events, http_ready_at, extension_ready_at, .. } = started
             .inspect_err(|_| {
                 let _ = self.desk.forget(&known, Instant::now());
-                self.desk.tell_loaded();
             })?;
         // From here on the host answers for its sessions, and its extension may ask about them.
-        known.running.set((process.clone(), connection.clone())).ok();
+        known.runs(process.clone(), connection.clone());
         if let Some(documents) = &known.documents {
             let process = process.clone();
             documents.speak_by(Box::new(move |notice| drop(process.notify(&HostNotice::Document(notice)))));
@@ -2600,10 +2349,10 @@ impl ManagedEngineActivator {
             egress.speak_to(start.generation, Arc::new(tell));
         }
         process.notify(&HostNotice::NetworkAttached).ok();
-        if lock(&known.handed).last.table.is_none() {
-            known.recover(&self.desk.credentials);
+        if known.credentials.started_without() {
+            self.desk.recover(&known);
         }
-        let changed = self.desk.changes.load(Ordering::SeqCst);
+        let changed = self.desk.changes.last();
         if changed > changes || is_unlisted {
             // While it started, so what it read may be older, or nothing was read of it.
             self.have_loaded(&known, changed, &self.hand_over_packages(self.desk.builtin_config()));
@@ -2687,10 +2436,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if stopped.is_some_and(|report| !report.is_released()) {
             return StopReport::Unconfirmed;
         }
+        let is_replaced = self.desk.changes.waits_for_another(known.generation);
         let left = self.desk.forget(&known, deadline);
         lock(&self.running).remove(&instance);
         // The one that takes its place says so once it runs.
-        if !known.waits_for_another.load(Ordering::SeqCst) {
+        if !is_replaced {
             self.desk.tell_loaded();
         }
         if left == EndState::Ended { StopReport::Released } else { StopReport::Outlived }
@@ -2698,6 +2448,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn left_over(&self) -> EndState {
         self.desk.ending.tell_all()
+    }
+
+    fn decisions_written(&self, until: Instant) -> EndState {
+        self.desk.tool_settings.have_ended(until)
     }
 
     /// Never asked of a managed engine; there is no connection to someone else's here.
@@ -2738,7 +2492,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
             let desk = Arc::downgrade(&self.desk);
             answers.watch_package_credentials(move || {
                 if let Some(desk) = desk.upgrade() {
-                    aside(desk, |desk| desk.connectors_moved()).ok();
+                    desk.hears(None, EngineWord::ConnectorsMoved);
                 }
             });
         }
@@ -2754,6 +2508,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.desk.credentials.account.set(account).ok();
     }
 
+    fn work_beside(&self, crew: Crew) {
+        self.reach.containers.work_beside(crew.clone());
+        self.crew.set(crew).ok();
+    }
+
     fn draw_pages_with(&self, drawer: Arc<dyn PagePort>) {
         self.page_drawer.set(drawer).ok();
     }
@@ -2762,7 +2521,8 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if lock(&self.desk.engines).is_empty() {
             return HandOver::NoneRuns;
         }
-        self.hand_over_packages(builtin).unwrap_or(HandOver::Failed)
+        let layers = live_packages(&self.layout).and_then(|packages| self.layers(packages.skill_folders(), builtin));
+        layers.and_then(|layers| self.hand_over_user_config(&layers)).unwrap_or(HandOver::Failed)
     }
 
     /// The engine reads the platform's credential for every call. The keys of the providers it reads
@@ -2778,10 +2538,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
                 let Ok(Some(models)) = sources.models(engine.account_epoch) else {
                     return true;
                 };
-                engine.is_of_another(&models, sources) || told_apart(&models) != engine.provider_keys
+                engine.is_of_another(&models, sources) || engine.credentials.has_other_keys(&models)
             }
             Aspect::Folders => self.keeps_a_folder(&engine),
-            Aspect::Packages => self.desk.missed_by(&engine).is_some() || engine.failed_to_load.load(Ordering::SeqCst),
+            Aspect::Packages => self.desk.changes.is_behind(engine.generation),
             Aspect::Files => {
                 self.user_config.is_written_since()
                     || engine.endpoints != FileMark::of(self.layout.path(LayoutKey::CustomProviders))
@@ -2798,22 +2558,23 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let Ok(models) = sources.models(engine.account_epoch) else {
             return;
         };
+        let (credentials, of) = (&engine.credentials, CredentialsOf { engine: &engine, sources });
         let Some(models) = models else {
             // It ends for that, and until then carries nothing of whoever is gone.
-            engine.keep_current(sources).ok();
+            credentials.keep_current(&of);
             return;
         };
-        if engine.has_expired(&models) || engine.is_of_another(&models, sources) || self.keeps_a_folder(&engine) {
+        if credentials.has_expired(&models) || engine.is_of_another(&models, sources) || self.keeps_a_folder(&engine) {
             return;
         }
         // The credentials of a connector are no reason for another engine: it gets them when they can be told.
-        if let Ok(false) | Err(NoTable) = engine.keep_current(sources) {
-            engine.recover(sources);
+        if credentials.keep_current(&of) {
+            self.desk.recover(&engine);
         }
     }
 
     fn load_packages(&self, builtin: Map<String, Value>, is_new: bool) -> Option<u64> {
-        let (change, engines) = self.desk.note_change(is_new);
+        let (change, engines) = (self.desk.changes.note(is_new), self.desk.running());
         if engines.is_empty() {
             return None;
         }
@@ -2823,8 +2584,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn waits_for_another(&self, instance: EngineInstanceId) -> bool {
-        let running = lock(&self.running);
-        running.get(&instance).is_some_and(|engine| engine.known.waits_for_another.load(Ordering::SeqCst))
+        self.known(instance).is_some_and(|engine| self.desk.changes.waits_for_another(engine.generation))
     }
 
     fn folder_taken_back(&self) {
@@ -2842,7 +2602,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
         let resources = self.config.install.entry.parent()?;
-        Some(Arc::new(PinnedRuntimes::of(&self.files, resources, &self.layout)))
+        Some(Arc::new(PinnedRuntimes::of(&self.files, resources, &self.layout, self.crew().clone())))
     }
 
     fn code_tools(&self) -> Option<Arc<dyn CodeTools>> {
@@ -2884,35 +2644,19 @@ impl EngineActivatorPort for ManagedEngineActivator {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
-    use std::io::Read;
-
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_engine::sidecar_wire::{
         LaunchIdentity, PermissionCache, PermissionOutcome, PluginRefusal, ReloadReport,
     };
-    use codepuppy_platform::{ManagedChild, ProcessSpec, StopOutcome};
+    use codepuppy_platform::StopOutcome;
 
     use super::super::terminals::tests::sh;
     use super::*;
 
-    /// What answers the engines of a data root of its own at `root`, before the host took over.
-    fn desk(root: &Path) -> EngineDesk {
-        EngineDesk {
-            ownership: codepuppy_platform::claim_root(root).unwrap().unwrap(),
-            watcher: Mutex::default(),
-            answers: OnceLock::new(),
-            credentials: Arc::new(CredentialSources {
-                secrets: PathBuf::new(),
-                account: OnceLock::new(),
-                connectors: OnceLock::new(),
-            }),
-            diagnostics: OnceLock::new(),
-            clock: Arc::new(SystemClock::new()),
-            engines: Mutex::default(),
-            ending: Arc::default(),
-            changes: AtomicU64::default(),
-            code_changes: Mutex::default(),
-        }
+    /// What answers the engines of a data root of its own at `root`, `most` at once, before the host took over.
+    fn desk(root: &Path, most: usize) -> Arc<EngineDesk> {
+        let ownership = codepuppy_platform::claim_root(root).unwrap().unwrap();
+        EngineDesk::new(&ownership, PathBuf::new(), Arc::new(SystemClock::new()), most)
     }
 
     /// An engine that starts.
@@ -2921,6 +2665,8 @@ pub(crate) mod tests {
         let files = Arc::new(PinnedFiles::new(PathBuf::new(), &resolve_data_layout(&layout).unwrap(), None));
         let computer = ComputerDriver::new(DriverPlan::of(PathBuf::new(), PathBuf::new(), None), || false, None);
         let reach = LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), PathBuf::new()));
+        let names = CredentialNames::below(PathBuf::new());
+        let credentials = EngineCredentials::at_start(&names, ModelAccess::default(), None).unwrap();
         KnownEngine {
             generation,
             account_epoch: AccountEpoch::new(0),
@@ -2929,53 +2675,44 @@ pub(crate) mod tests {
             launches: Arc::new(Launches::new(files, None, PathBuf::new(), None, computer, reach)),
             documents: None,
             tool_policy: PathBuf::new(),
+            tool_settings: Arc::default(),
             fence: Mutex::default(),
             sessions: Mutex::default(),
             work: Mutex::default(),
             egress: None,
             opened: Mutex::default(),
-            languages: Mutex::default(),
             openings: Mutex::default(),
             unattended: Mutex::default(),
-            endpoint: None,
-            provider_keys: Sha256Digest::from_bytes([0; 32]),
-            handed: Mutex::new(Handed {
-                last: Given { platform: None, connectors: None, table: None },
-                loads: None,
-                revision: 0,
-                receipt: None,
-            }),
+            credentials: credentials.1,
             variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
-            recovering: AtomicBool::new(false),
-            loaded: AtomicU64::default(),
             told: Mutex::default(),
             endpoints: FileMark::of(Path::new("")),
-            waits_for_another: AtomicBool::new(false),
-            failed_to_load: AtomicBool::new(false),
-            gone: AtomicBool::new(false),
+            gone: Mutex::default(),
+            moved: Condvar::new(),
             put_away: Mutex::default(),
         }
     }
 
     /// An engine that runs for the host of `answers`, whose extension says what the test does.
-    pub(crate) struct ReportingEngine(EngineDesk);
+    pub(crate) struct ReportingEngine(Arc<EngineDesk>);
 
     impl ReportingEngine {
         const GENERATION: EngineGeneration = EngineGeneration::new(1);
 
         pub(crate) fn new(root: &Path, answers: SidecarAnswers) -> Self {
             let root = prepare_engine_directory(root).unwrap();
-            let desk = desk(Path::new(root.as_str()));
+            let desk = desk(Path::new(root.as_str()), 8);
             desk.answers.set(answers).ok();
+            desk.changes.starts(Self::GENERATION);
             lock(&desk.engines).insert(Self::GENERATION, Arc::new(engine(Self::GENERATION)));
             Self(desk)
         }
 
         /// The packages changed; it is asked to load them again.
         pub(crate) fn is_asked(&self, is_new: bool) -> u64 {
-            self.0.note_change(is_new).0
+            self.0.changes.note(is_new)
         }
 
         pub(crate) fn reports(&self, change: u64, outcome: ReloadOutcome) {
@@ -3107,7 +2844,10 @@ pub(crate) mod tests {
     /// for the extension.
     #[test]
     fn a_list_of_packages_that_cannot_be_read_takes_no_skill_from_the_engine() {
-        let root = folder(&own_executable().unwrap().with_extension("unread-list"), "data");
+        let place = own_executable().unwrap().with_extension("unread-list");
+        // What an earlier run of this program left there would be the list the engine has already.
+        sh(r#"rm -rf "$1""#, &place);
+        let root = folder(&place, "data");
         let root_of = DataRoot::new(root.as_str()).unwrap();
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: root_of };
         let config = ManagedEngineConfig::bundled(&resolve_data_layout(&layout).unwrap());
@@ -3115,6 +2855,7 @@ pub(crate) mod tests {
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let activator = ManagedEngineActivator::new(&layout, &roots, config, &ownership).unwrap();
         let known = Arc::new(engine(EndingEngine::GENERATION));
+        activator.desk.changes.starts(known.generation);
         lock(&activator.desk.engines).insert(known.generation, Arc::clone(&known));
 
         let seed = include_str!("../../../../tests/samples/catalog-v2/preinstall-seed.json");
@@ -3140,17 +2881,18 @@ pub(crate) mod tests {
                 what => sh(&format!("cat > \"$1\" <<'EOF'\n{what}\nEOF"), &at),
             }
         };
-        let seen = || {
+        let reads = |what: &str| {
             use codepuppy_engine::projection::EngineConfigStore;
             let Ok(RawReadOutcome::Bytes(bytes)) = activator.user_config.read_last_good() else { panic!("written") };
-            String::from_utf8(bytes).unwrap().contains(&skills)
+            String::from_utf8(bytes).unwrap().contains(what)
         };
+        let seen = || reads(&skills);
         published(&list.to_string());
         let whole = (activator.hand_over_configuration(Map::new()), seen());
         published("");
         let unread = (activator.hand_over_configuration(Map::new()), seen());
         activator.load_packages(Map::new(), false);
-        let has_failed = known.failed_to_load.load(Ordering::SeqCst);
+        let has_failed = activator.desk.changes.is_behind(known.generation);
         let after = seen();
         published("no list");
         let damaged = (activator.hand_over_configuration(Map::new()), seen());
@@ -3158,111 +2900,16 @@ pub(crate) mod tests {
             (whole, unread, (has_failed, after), damaged),
             ((HandOver::Changed, true), (HandOver::Failed, true), (true, true), (HandOver::Changed, false))
         );
-    }
 
-    /// The kept lists of models are there and cannot be read for a moment. That is not that there are none: the engine
-    /// that starts then knows those the one before it had. Where there is no list there is nothing to know.
-    #[test]
-    fn a_list_of_models_that_cannot_be_read_is_the_one_the_engine_before_had() {
-        const PLATFORM: &str = include_str!(
-            "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
-        );
-        const DIRECT: &str = include_str!(
-            "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json"
-        );
-        let root = folder(&own_executable().unwrap().with_extension("unread-models"), "data");
-        let root_of = DataRoot::new(root.as_str()).unwrap();
-        let layout = DataRootLayout { channel: BuildChannel::Dev, root: root_of };
-        let config = ManagedEngineConfig::bundled(&resolve_data_layout(&layout).unwrap());
-        let ownership = codepuppy_platform::claim_root(Path::new(root.as_str())).unwrap().unwrap();
-        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-        let activator = ManagedEngineActivator::new(&layout, &roots, config, &ownership).unwrap();
-        let of = |producer: &str| serde_json::from_str::<Value>(producer).unwrap()["value"].take();
-        let (platform, mut direct) = (of(PLATFORM), of(DIRECT));
-        // It is newer than the one the application comes with.
-        direct["catalog_version"] = serde_json::json!(1_000_000);
-        let account = |id: &str| account_partition(Some(&codepuppy_contracts::entities::AccountId::new(id).unwrap()));
-        let (own, other) = (account("acct_a"), account("acct_b"));
-        let platform = serde_json::json!({ "account": own.key(), "catalog": platform });
-        let lists = [(LayoutKey::LiveModels, platform), (LayoutKey::ByokCatalog, direct)];
-        let kept = |put: &dyn Fn(&Value) -> String| {
-            for (key, list) in &lists {
-                let at = activator.layout.path(*key);
-                sh(&format!("rm -rf \"$1\" && mkdir -p \"$(dirname \"$1\")\"\n{}", put(list)), at);
-            }
-        };
-        // The models of the platform and the version of the list of the direct providers the engine `number` knows that
-        // starts for `account`.
-        let knows_for = |number: u64, account: &AccountPartition| {
-            activator.pin_catalog(EngineGeneration::new(number), account).unwrap();
-            let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(activator.layout.path(LayoutKey::AppliedCatalog)) else {
-                panic!("written")
-            };
-            let applied: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(applied["generation"], number);
-            let models = applied["platform"]["models"].as_array().map_or(0, Vec::len);
-            (models, applied["byok"]["catalog_version"].as_u64(), applied["byokSource"].as_str().map(str::to_owned))
-        };
-        let knows = |number: u64| knows_for(number, &own);
-        let unread = |_: &Value| String::from("mkdir \"$1\"");
-        kept(&|list| format!("cat > \"$1\" <<'EOF'\n{list}\nEOF"));
-        let whole = knows(1);
-        let without_the_platform = (0, whole.1, whole.2.clone());
-        assert_eq!(knows_for(1, &other), without_the_platform, "the list of the platform is of somebody else");
-        assert_eq!(knows_for(1, &AccountPartition::Anonymous), whole, "nobody is signed in");
-        knows(1);
-        kept(&unread);
-        let while_unread = [knows(2), knows(3)];
-        assert_eq!(knows_for(3, &other), without_the_platform);
-        knows_for(3, &own);
-        kept(&unread);
-        kept(&|_| String::new());
-        let gone = knows(4);
-        kept(&unread);
-        let nothing = (0, None, None);
-        assert_eq!((while_unread, gone, knows(5)), ([whole.clone(), whole.clone()], nothing.clone(), nothing));
-        assert!(whole.0 > 0 && whole.1 == Some(1_000_000) && whole.2.as_deref() == Some("remote"), "{whole:?}");
-    }
-
-    /// The engine reads by itself where a service of the user is, and asks for the key by that address: of the keys
-    /// a service has while it moves it takes the one of the address it read, and without that one none.
-    #[test]
-    fn the_engine_asks_for_the_key_of_the_address_it_has_read() {
-        let root = own_executable().unwrap().with_extension("key-names");
-        let service = |address: &str| ServiceAt {
-            provider: codepuppy_contracts::models::ProviderId::new("relay").unwrap(),
-            address: format!("https://{address}.example.com/v1"),
-        };
-        let asks = |read: &str, keyed: &[&str]| -> Option<String> {
-            let names: Vec<String> = keyed.iter().map(|address| service_credential(&service(address))).collect();
-            let input = serde_json::json!({
-                "root": root.to_str().unwrap(), "names": names, "document": { "v": 1, "providers": [
-                    { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": service(read).address, "models": ["m"] }
-                ] },
-            });
-            let imports = "import { mkdirSync, writeFileSync } from 'node:fs'\n\
-                import { basename, dirname } from 'node:path'\n\
-                import { buildCodePuppyModelConfig } from './host/main/codepuppy-models'\n\
-                import { customProviderTruthPath } from './host/main/custom-provider-truth'";
-            let main = "const path = customProviderTruthPath(root)\n\
-                mkdirSync(dirname(path), { recursive: true })\n\
-                writeFileSync(path, JSON.stringify(document) + '\\n')\n\
-                const credential = (file) => (names.includes(basename(file)) ? 'sk-some' : undefined)\n\
-                const { provider } = buildCodePuppyModelConfig(root, { credential })\n\
-                const key = provider.relay?.options.apiKey\n\
-                console.log(JSON.stringify(key ? basename(key.slice(0, -1)) : null))";
-            let script = format!("{imports}\nconst {{ root, names, document }} = {input}\n{main}");
-            let ext = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ext");
-            let bun = ProcessSpec::new("/bin/sh", ext).arg("-c").arg("exec \"${BUN:-bun}\" -e \"$1\"").arg("sh");
-            let bun = bun.arg(&script).inherit_env(&["PATH", "TMPDIR", "BUN"]);
-            let mut printed = String::new();
-            ManagedChild::spawn(&bun).unwrap().take_stdout().unwrap().read_to_string(&mut printed).unwrap();
-            serde_json::from_str(&printed).unwrap()
-        };
-        assert_eq!(asks("a", &["a", "b"]), Some(service_credential(&service("a"))), "it has not moved yet");
-        assert_eq!(asks("b", &["a", "b"]), Some(service_credential(&service("b"))));
-        assert_eq!(asks("a", &["b"]), None, "an engine that read the address before gets no key of the new one");
-        sh("rm -r \"$1\"", &root);
+        // Red where a change of the packages hands over the file of the user too, before the host knows whose the names of
+        // the connectors in it are.
+        published(&list.to_string());
+        let written = r#"{ "mcp": { "servers": { "written-since": { "url": "https://mcp.example.test" } } } }"#;
+        sh(&format!("cat > \"$1\" <<'EOF'\n{written}\nEOF"), activator.layout.path(LayoutKey::Config));
+        activator.load_packages(Map::new(), false);
+        assert_eq!((seen(), reads("written-since")), (true, false));
+        assert!(activator.user_config.is_written_since(), "the next message is answered by an engine that reads it");
+        assert_eq!((activator.hand_over_configuration(Map::new()), reads("written-since")), (HandOver::Changed, true));
     }
 
     /// AC-09: the engine hears of all the folders of one request in one revision, or of none.
@@ -3784,11 +3431,43 @@ pub(crate) mod tests {
         sh("rm -r \"$1\"", &root);
     }
 
+    /// The one place there is belongs to the first engine for as long as that runs. Red where what the second one left
+    /// waiting stays there, or a container nobody began with keeps its place: the data root could not be cleared, for that
+    /// waits for the leave of everything that is still to be answered and for everything that may still run.
+    #[test]
+    fn what_waits_for_a_place_ends_with_its_engine_and_gives_back_what_was_reserved() {
+        let root = folder(&own_executable().unwrap().with_extension("waits-in-line"), "data");
+        let desk = desk(Path::new(root.as_str()), 1);
+        let [first, second] = [1, 2].map(|generation| Arc::new(engine(EngineGeneration::new(generation))));
+        for known in [&first, &second] {
+            lock(&desk.engines).insert(known.generation, Arc::clone(known));
+            let message = SidecarInbound::CredentialsUnavailable;
+            desk.receive(SidecarCall { generation: known.generation, message, reply: None });
+        }
+        assert_eq!(desk.crew.at_work(), 1, "nobody comes for the second one, and nobody says no to it");
+        assert_eq!(desk.forget(&second, Instant::now()), EndState::Ended);
+        assert_eq!(Arc::strong_count(&second), 1, "nothing of it waits any more");
+
+        let start = serde_json::json!({ "image": "", "args": [], "environment": {} });
+        let (identity, start) = (EndingEngine::container(), serde_json::from_value(start).unwrap());
+        first.launches.awaits_container(&identity);
+        let asked = ConnectorLaunchRequest::ContainerStart { identity, start, asked: true };
+        assert!(first.launches.contains("/project", "notes"));
+        first.never_began(&SidecarInbound::ConnectorLaunch(asked));
+        assert!(!first.launches.contains("/project", "notes"));
+        assert_eq!(desk.forget(&first, Instant::now()), EndState::Ended);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while desk.crew.at_work() > 0 {
+            assert!(Instant::now() < deadline, "whoever was at it goes with the last engine");
+            thread::yield_now();
+        }
+    }
+
     /// A late word of an engine that was let go, or of one that never was, measures nothing.
     #[test]
     fn what_an_engine_measured_counts_only_while_the_host_knows_that_engine() {
         let root = folder(&own_executable().unwrap().with_extension("measured-steps"), "data");
-        let desk = desk(Path::new(root.as_str()));
+        let desk = desk(Path::new(root.as_str()), 0);
         let [known, other] = [1, 2].map(EngineGeneration::new);
         let runs = Arc::new(engine(known));
         lock(&desk.engines).insert(known, Arc::clone(&runs));
@@ -3817,7 +3496,7 @@ pub(crate) mod tests {
     #[test]
     fn what_an_engine_could_not_mask_is_kept_as_it_prints_that() {
         let root = folder(&own_executable().unwrap().with_extension("unmasked"), "data");
-        let desk = desk(Path::new(root.as_str()));
+        let desk = desk(Path::new(root.as_str()), 0);
         let kept = Arc::new(RuntimeDiagnostics::default());
         desk.diagnostics.set(Arc::clone(&kept)).ok().unwrap();
         let line = "[@codepuppy/ext] {\"event\":\"secret-mask.failed\",\"phase\":\"read\",\"errorCode\":\"EIO\",\
@@ -3829,39 +3508,5 @@ pub(crate) mod tests {
         let told = serde_json::to_value(kept.unmasked()).unwrap();
         assert_eq!((told.as_array().unwrap().len(), told[0]["errorCode"].as_str()), (1, Some("EIO")));
         assert!(told[0]["at"].as_u64().unwrap() > 1_700_000_000_000, "{told}");
-    }
-
-    /// While package credentials cannot be told, the table is refused rather than built without them.
-    #[test]
-    fn unavailable_connector_credentials_withhold_the_whole_table_until_available() {
-        struct Toggle(Mutex<Option<&'static str>>);
-        impl ConnectorCredentials for Toggle {
-            fn entries(&self, _: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
-                let value = lock(&self.0).ok_or(ConnectorCredentialsUnavailable)?;
-                let entry = CredentialRefEntry::new(
-                    "/connectors/notes",
-                    Redacted::new(value.to_owned()),
-                    CredentialUse::Inline,
-                )
-                .unwrap();
-                Ok(vec![entry])
-            }
-        }
-        let toggle = Arc::new(Toggle(Mutex::new(None)));
-        let sources = CredentialSources {
-            secrets: PathBuf::from("/secrets"),
-            account: OnceLock::new(),
-            connectors: OnceLock::new(),
-        };
-        let known = engine(EngineGeneration::new(1));
-        assert!(known.table(&sources).is_err(), "unwired sources must never produce a default table");
-        sources.account.set(Arc::new(AccountLink::default())).ok().unwrap();
-        assert!(known.table(&sources).is_err(), "unwired connectors must never produce an empty table");
-        sources.connectors.set(toggle.clone()).ok().unwrap();
-        assert!(known.table(&sources).is_err(), "partial table must not be returned while connectors cannot tell");
-        *lock(&toggle.0) = Some("ready");
-        let (table, given) = known.table(&sources).unwrap();
-        assert_eq!(table.len(), 1);
-        assert!(given.table.is_some());
     }
 }

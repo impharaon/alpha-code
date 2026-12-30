@@ -6,6 +6,7 @@
 //! A start, a test and a sign-in take their time, so what they were begun of is asked for again before anything comes
 //! of them ([`InUse::holds`]).
 
+use codepuppy_extensions::connection::AuthorizationRequest;
 use codepuppy_extensions::sign_in::SignInTo;
 
 use super::*;
@@ -158,7 +159,7 @@ impl ExtensionsHost {
                 let is_asked =
                     |one: &ConnectorDefinition| self.heard.wants_sign_in(&(key.clone(), one.entry_id.clone()));
                 let next = next_sign_in(&meant, &self.unmet(key), is_asked, is_anew)?;
-                (package.account(next), self.usable.contains(key))
+                (self.account_with(package, next)?, self.usable.contains(key))
             }
         };
         let request = request.ok_or(CustomizationError::NothingToAuthorize)?;
@@ -172,11 +173,25 @@ impl ExtensionsHost {
             SignInTo::Package(key, part) => {
                 let connector = part.as_ref().and_then(|part| self.connector_of(key, part));
                 let connector = connector.ok_or(DomainError::NotInstalled)?;
-                self.runtime_package(key).and_then(|package| package.account(&connector))
+                self.account_with(self.runtime_package(key).ok_or(DomainError::NotInstalled)?, &connector)?
             }
         };
         let request = request.ok_or(CustomizationError::NothingToAuthorize)?;
         Ok(self.accounts.sign_out(self.authorizer()?, request))
+    }
+
+    /// What is asked of the account with the `connector` of `package`. One that could not give up its name to the
+    /// user's own yet has none: whatever they did there an engine would do with theirs. They hear what is in the way.
+    fn account_with(
+        &self,
+        package: &RuntimePackage,
+        connector: &ConnectorDefinition,
+    ) -> Result<Option<AuthorizationRequest>, CustomizationError> {
+        let gives_way = package.entry_of(connector).is_some_and(|entry| self.gives_way(entry));
+        match self.behind.as_ref().filter(|_| gives_way) {
+            Some(why) => Err(why.clone()),
+            None => Ok(package.account(connector)),
+        }
     }
 
     fn connector_of(&self, key: &PackageKey, entry: &str) -> Option<ConnectorDefinition> {
@@ -188,19 +203,22 @@ impl ExtensionsHost {
     pub fn record_account(&mut self, done: AccountDone, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.observe(at);
         let now = self.now_in_use();
-        let Some(change) = self.accounts.book(done, &now, &self.committed.connections, at)? else { return Ok(()) };
+        let booked = if let ConnectorOf::Package { package, entry, .. } = done.of().clone() {
+            self.db(at)?;
+            let ledger = self.store.existing().map_err(CustomizationError::LedgerUnavailable)?;
+            let ledger = ledger.ok_or(CustomizationError::SnapshotUnpublished)?;
+            let (accounts, mut booked) = (&mut self.accounts, Ok(None));
+            ledger.change_connections_tx((&package, &entry), at, |connected, named| {
+                booked = accounts.book(done, &now, (connected, named), at);
+                booked.iter().flatten().flat_map(|change| change.records.clone()).collect()
+            })?;
+            booked
+        } else {
+            self.accounts.book(done, &now, (&Connections::default(), None), at)
+        };
+        let Some(change) = booked? else { return Ok(()) };
         self.written.account_changed(&change, self.present());
         let ConnectorOf::Package { package: key, entry, .. } = &change.of else { return Ok(()) };
-        // Its package may have gone meanwhile, and the ledger keeps the row without it.
-        let package = self.committed.packages.iter().any(|package| package.key == *key).then(|| key.clone());
-        for record in &change.records {
-            let row = ConnectionRecord {
-                connection_id: record.id().to_owned(),
-                package: package.clone(),
-                record_json: record.to_json(),
-            };
-            self.db(at)?.upsert_connection_tx(&row, at)?;
-        }
         // Whatever was observed of the connector was observed with the account before.
         self.forget_connectors(|own, part| own == key && part == entry);
         if let Some(connector) = self.connector_of(key, entry).filter(|connector| change.leaves(connector))

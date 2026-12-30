@@ -9,6 +9,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
@@ -106,6 +107,13 @@ pub(super) struct ExtensionsScope {
         Option<codepuppy_contracts::entities::AccountId>,
         Option<codepuppy_contracts::entities::AccountId>,
     )>,
+    /// The connectors that are on in the configuration as it was read last, while no lane took them for the extensions
+    /// host.
+    configuration_due: Option<BTreeMap<String, Sha256Digest>>,
+    /// The name of a connector is free that was to change hands, and the extensions host has yet to go on with it.
+    is_name_free: Arc<AtomicBool>,
+    /// The newer versions of what this app came with waited for the engines and may come now, while no lane took them.
+    updates_due: bool,
     /// How often a window pressed for something that is answered later.
     presses: u64,
     /// Where Claude Code and Codex setups and environment variables are read from.
@@ -454,9 +462,12 @@ impl ExtensionsScope {
             shown: BTreeSet::new(),
             leaves_open: false,
             power: None,
+            updates_due: false,
             fetching: 0,
             joined: Joined::default(),
             account_due: None,
+            configuration_due: None,
+            is_name_free: Arc::default(),
             presses: 0,
             foreign_env: ForeignSourceEnv::system(),
         }
@@ -1258,15 +1269,8 @@ impl HostCore {
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
             ExtensionsEffect::ReadCalls => self.follow_calls(),
             ExtensionsEffect::FollowConfiguration(written) => {
-                let clock = Arc::clone(&self.extensions.clock);
-                let follow = move |host: &mut ExtensionsHost| host.follow_configuration(written, clock.now_utc());
-                // A lane that is full is asked again when the document is read again.
-                self.submit(self.extensions.view_job(follow, |own, are_others| {
-                    if are_others {
-                        own.connectors_changed();
-                    }
-                    None
-                }))?;
+                self.extensions.configuration_due = Some(written);
+                self.flush_configuration_due();
             }
             ExtensionsEffect::AccountChanged { epoch, previous, current } => {
                 for window in self.windows.ids() {
@@ -1295,6 +1299,51 @@ impl HostCore {
                 self.extensions.account_due = None;
             }
         }
+    }
+
+    /// Has the extensions host go by the configuration as it was read last. A full lane is asked again with the next
+    /// turn.
+    fn flush_configuration_due(&mut self) {
+        let Some(written) = self.extensions.configuration_due.clone() else { return };
+        let clock = Arc::clone(&self.extensions.clock);
+        let follow = move |host: &mut ExtensionsHost| host.follow_configuration(written, clock.now_utc());
+        let follow = self.extensions.view_job(follow, |own, are_others| {
+            if are_others {
+                own.connectors_changed();
+            }
+            None
+        });
+        if self.submit(follow).is_ok() {
+            self.extensions.configuration_due = None;
+        }
+    }
+
+    /// Has the extensions host go on with the name of a connector as soon as it can change hands.
+    fn hand_on_free_name(&mut self) {
+        if self.extensions.is_name_free.swap(false, Ordering::SeqCst) && !self.catch_up() {
+            self.extensions.is_name_free.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Has the extensions host go on with what it could not do and nobody pressed for, behind everything that is
+    /// queued. Returns whether nothing is left to ask it for: a busy ledger or a full lane is asked again at the next look.
+    fn catch_up(&mut self) -> bool {
+        if self.kernel.lanes.host.pending() > 0 {
+            return false;
+        }
+        let Ok(is_behind) = self.extensions.host.try_lock().map(|host| host.is_behind()) else { return false };
+        if !is_behind {
+            return true;
+        }
+        let clock = Arc::clone(&self.extensions.clock);
+        let go_on = move |host: &mut ExtensionsHost| host.catch_up(clock.now_utc());
+        let go_on = self.extensions.view_job(go_on, |own, is_done| {
+            if is_done {
+                own.connectors_changed();
+            }
+            None
+        });
+        self.submit(go_on).is_ok()
     }
 
     fn tell_ended_notice(&mut self, window: WindowId) {
@@ -1475,9 +1524,10 @@ impl HostCore {
         let look = host.is_past(&self.extensions.view).then(|| host.look());
         let goes_on = host.own_updates_go_on();
         drop(host);
-        if goes_on {
-            // A lane that is full leaves that to the next catalog.
-            self.submit(self.extensions.update_own_job()).ok();
+        self.extensions.updates_due |= goes_on;
+        if self.extensions.updates_due {
+            // The host says so once: what the lane does not take is due at the next look.
+            self.extensions.updates_due = self.submit(self.extensions.update_own_job()).is_err();
         }
         let Some(look) = look else { return false };
         let before = self.extensions.view.engine;
@@ -1536,6 +1586,8 @@ impl HostCore {
     /// and reclaims idle ones once in a while, as their limit is minutes.
     pub(super) fn sweep_connectors(&mut self) -> bool {
         self.flush_account_due();
+        self.flush_configuration_due();
+        self.hand_on_free_name();
         let settled = self.go_by_engine() | self.settle_turned_connectors();
         self.show_open_folders();
         self.ask_about_projects();
@@ -1550,6 +1602,7 @@ impl HostCore {
         // An install that was lost on its way ends without a step that says so.
         self.answer_joined();
         self.drop_unseen_consents();
+        self.catch_up();
         self.extensions.tell_left_connectors();
         self.tell_opened_files();
         self.reclaim_idle_connectors() | settled
@@ -2291,6 +2344,13 @@ impl DesktopHost {
         // By the language of the start: a connector that runs is not told anew because another is picked.
         let mirrors = DownloadMirrors::of(language(core.kernel.locale));
         let services = CustomizationServices { mirrors, ..services };
+        if let Some(launcher) = &services.launcher {
+            let (is_free, waker) = (Arc::clone(&core.extensions.is_name_free), core.kernel.waker.clone());
+            launcher.when_free(Box::new(move || {
+                is_free.store(true, Ordering::SeqCst);
+                waker.wake();
+            }));
+        }
         let runtime = services.launcher.clone().map(|launcher| {
             let (clock, ids) = (Arc::clone(&core.kernel.clock), Arc::clone(&core.kernel.ids));
             ConnectorRuntime::new(launcher, clock, ids, Arc::clone(&core.kernel.diagnostics))
@@ -2409,6 +2469,7 @@ pub(super) mod tests {
 
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -2493,6 +2554,7 @@ pub(super) mod tests {
     };
     use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
+    use crate::composition::connectors::EngineConnectorLauncher;
     use crate::composition::managed_engine::tests::ReportingEngine;
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
@@ -2500,6 +2562,7 @@ pub(super) mod tests {
     mod code;
     mod found;
     mod freed;
+    mod giving_way;
     mod made;
     mod own_accounts;
     mod plugin_code;
@@ -2822,7 +2885,9 @@ pub(super) mod tests {
         /// How the next ones end instead, in order.
         ends: Mutex<VecDeque<AuthorizationFailure>>,
         /// How the next ways out end instead, in order.
-        outs: Mutex<VecDeque<Result<bool, SignInFailure>>>,
+        outs: Mutex<VecDeque<Result<bool, AuthorizationFailure>>>,
+        /// How the user is signed out next, for as long as that takes.
+        goes_out: Mutex<Option<WayOut>>,
         /// Whoever signs in had another account there, and the service does not confirm that it took that back.
         is_unconfirmed: std::sync::atomic::AtomicBool,
         /// What was wanted of them, in order.
@@ -2897,7 +2962,11 @@ pub(super) mod tests {
             Ok(SignedIn { account, is_confirmed: !self.is_unconfirmed.load(Ordering::SeqCst) })
         }
 
-        fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, SignInFailure> {
+        fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, AuthorizationFailure> {
+            let goes_out = self.goes_out.lock().unwrap().take();
+            if let Some(goes_out) = goes_out {
+                return goes_out(request);
+            }
             std::thread::sleep(ENDS_WITHIN);
             self.hears("signed out");
             self.outs.lock().unwrap().pop_front().unwrap_or(Ok(true))
@@ -2942,6 +3011,8 @@ pub(super) mod tests {
         is_unsaid: std::sync::atomic::AtomicBool,
         /// Those it is told to end go on running.
         keeps: std::sync::atomic::AtomicBool,
+        /// It can be told of none that turned, as while it opens its folders.
+        is_deaf: AtomicBool,
         /// The folders where the user has a connector of their own under every name.
         own: Mutex<Vec<CanonicalDirectory>>,
         /// The engine that runs and has loaded the packages.
@@ -2967,8 +3038,11 @@ pub(super) mod tests {
         attempts: AtomicUsize,
         /// It knows none of them by now.
         forgot: AtomicBool,
+        /// Who has the names, where an engine takes its time for what it is told of one. Any is free otherwise.
+        names: OnceLock<EngineConnectorLauncher>,
     }
 
+    type WayOut = Box<dyn FnOnce(&AuthorizationRequest) -> Result<bool, AuthorizationFailure> + Send>;
     type Meanwhile = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
     fn happens(meanwhile: &Meanwhile) {
@@ -3073,6 +3147,9 @@ pub(super) mod tests {
         }
 
         fn follow(&self, turned: &[ConnectorTurn], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
+            if self.is_deaf.load(Ordering::SeqCst) {
+                return turned.to_vec();
+            }
             self.told(on);
             self.turned.lock().unwrap().extend(turned.iter().map(|turn| (turn.name.clone(), turn.is_on)));
             let left = turned.iter().filter(|turn| !turn.is_on && self.keeps.load(Ordering::SeqCst));
@@ -3092,6 +3169,19 @@ pub(super) mod tests {
                 None => HandOver::NoneRuns,
                 Some(_) if self.is_configured_anew.swap(false, Ordering::SeqCst) => HandOver::Changed,
                 Some(_) => HandOver::Same,
+            }
+        }
+
+        fn leave_to_the_user(&self, written: BTreeMap<String, Sha256Digest>) -> BTreeMap<String, Sha256Digest> {
+            match self.names.get() {
+                Some(names) => names.leave_to_the_user(written),
+                None => written,
+            }
+        }
+
+        fn when_free(&self, go_on: Box<dyn Fn() + Send + Sync>) {
+            if let Some(names) = self.names.get() {
+                names.when_free(go_on);
             }
         }
 
@@ -4577,7 +4667,7 @@ pub(super) mod tests {
             (vec![ConnectionState::Ready], None, None, says(Message::CustomizationStatusEnabled))
         );
         // What could not be left stays, and the page says so.
-        let outs = [Err(SignInFailure::new(SignInFault::OutOfReach)), Ok(false), Ok(true)];
+        let outs = [Err(SignInFault::OutOfReach.into()), Ok(false), Ok(true)];
         desk.user.outs.lock().unwrap().extend(outs);
         let row = menu.strip_suffix(":account").unwrap();
         let about = |rt: &Runtime<WindowShell>| page(rt).component::<SettingRow>(row).unwrap().description.clone();
@@ -7152,6 +7242,36 @@ pub(super) mod tests {
         publish(5, [4, 1]);
         refresh(&mut rt);
         assert_eq!(sees(&rt), [None, waits]);
+    }
+
+    /// The last engine has ended, and the lane has no place for what waited for that. It comes at a later look: neither
+    /// another engine nor another catalog has to come first.
+    #[test]
+    fn a_newer_version_that_waited_for_the_engine_comes_once_its_lane_has_a_place() {
+        let desk = Desk::new("own-late");
+        let of = |mut offer: Offer, version: &str| {
+            offer.definition["version"] = json!(version);
+            offer
+        };
+        let mut rt = start_offering(&desk, &[of(Offer::connector(false), "1.0.0")]);
+        install_first(&mut rt);
+        let version = |rt: &Runtime<WindowShell>| {
+            let (key, host) = (Offer::connector(false).key(), host(rt));
+            let core = host.core.borrow();
+            core.extensions.view.package(&key.id, &key.scope).map(|row| row.package.facts.version.clone())
+        };
+        desk.launcher.is_replaced();
+        desk.web.publish(2, &[of(Offer::next(), "1.0.1")]);
+        refresh(&mut rt);
+        assert_eq!(version(&rt).as_deref(), Some("1.0.0"), "an engine keeps what it began with");
+        desk.launcher.generation.store(0, Ordering::SeqCst);
+        let app = host(&rt);
+        let held = app.core.borrow_mut().fill_lane(LaneName::Host);
+        app.core.borrow_mut().go_by_engine();
+        drop(held);
+        app.core.borrow_mut().empty_lane(LaneName::Host);
+        assert_eq!(version(&rt).as_deref(), Some("1.0.0"), "there was no place");
+        until(&mut rt, "it does not come any more", |rt| version(rt).as_deref() == Some("1.0.1"));
     }
 
     /// The ledger cannot be opened: a folder is in its place, until what this hands back is called.

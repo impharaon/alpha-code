@@ -174,7 +174,8 @@ pub struct ModelsService {
     /// The model an earlier run used last: history that orders the list and never decides.
     last_used: Option<ModelKey>,
     platform_refresh: ListRefresh,
-    platform_of: Option<AccountEpoch>,
+    /// Whom the platform is asked for its list for.
+    platform_of: AccountEpoch,
     platform_at: Option<UtcTimestamp>,
     /// Whom the platform sent its list in force for.
     offered_to: Option<String>,
@@ -212,7 +213,7 @@ impl ModelsService {
             custom: None,
             last_used: None,
             platform_refresh: ListRefresh::default(),
-            platform_of: None,
+            platform_of: account_epoch,
             platform_at: None,
             offered_to: None,
             keeps_anothers: false,
@@ -750,7 +751,7 @@ impl ModelsService {
                 }
             }
             Event::PlatformCatalogFetched { ticket, now, now_utc, result } => {
-                if self.platform_of != Some(ticket.epoch) || self.active_platform_fetch != Some(ticket) {
+                if self.platform_of != ticket.epoch || self.active_platform_fetch != Some(ticket) {
                     return Ok(out);
                 }
                 self.active_platform_fetch = None;
@@ -1084,7 +1085,7 @@ impl ModelsService {
     }
 
     fn turn_to_account(&mut self, epoch: AccountEpoch) {
-        if self.platform_of.replace(epoch) != Some(epoch) {
+        if std::mem::replace(&mut self.platform_of, epoch) != epoch {
             self.platform_refresh.end();
             self.active_platform_fetch = None;
             self.platform_catalog_rev += 1;
@@ -1182,7 +1183,7 @@ impl ModelsService {
         if epoch > self.snapshot.account_epoch {
             self.snapshot.account_epoch = epoch;
             self.account = None;
-            self.platform_of = Some(epoch);
+            self.platform_of = epoch;
             self.platform_refresh.end();
             self.active_platform_fetch = None;
             self.platform_catalog_rev += 1;

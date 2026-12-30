@@ -24,7 +24,7 @@ use codepuppy_contracts::models::{EngineModelRef, PreflightBlockReason, Reasonin
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{IdMintPort, MonotonicInstant};
 use codepuppy_contracts::session::{
-    CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot,
+    CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,19 +56,6 @@ pub const fn an_engine_may_help(reason: SendBlockReason) -> bool {
 /// Whether `submission` may invoke a slash command.
 pub fn may_call(submission: &PromptSubmissionSnapshot) -> bool {
     crate::slash_call(&submission.text).is_some()
-}
-
-/// The words `submission` carries (its text, or failing that its trailing text part).
-pub fn submission_words(submission: &PromptSubmissionSnapshot) -> &str {
-    if !submission.text.trim().is_empty() {
-        return &submission.text;
-    }
-    submission
-        .parts
-        .iter()
-        .rev()
-        .find_map(|p| if let PromptPartSnapshotV1::Text { text } = p { Some(text.as_str()) } else { None })
-        .unwrap_or_default()
 }
 
 /// Exponential backoff in milliseconds for `failures` consecutive step failures, capped at 30 s.
@@ -688,6 +675,12 @@ impl OutgoingRecord {
 
     pub const fn is_backing_off(&self) -> bool {
         self.retry_at_ms.is_some()
+    }
+
+    /// Whether it is a message, by what was in its draft at the press ([`Draft::says_something`]) and the comments that went
+    /// along with it.
+    pub fn says_something(&self) -> bool {
+        self.confirmed.says_something() || !self.comments.is_empty()
     }
 
     pub const fn is_model_decided(&self) -> bool {

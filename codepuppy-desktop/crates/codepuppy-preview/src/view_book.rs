@@ -171,11 +171,16 @@ impl<P, A> ViewBook<P, A> {
         self.views.get(&opening.view).is_some_and(|open| open.number == opening.number && open.is_there())
     }
 
-    /// `asked` is on its way for `opening`, and ends with it.
-    pub fn asks(&mut self, opening: &Opening, asked: A) {
-        if let Some(open) = self.at(opening) {
-            open.asked.push(asked);
-        }
+    /// Has `sends` send what is asked for `opening`, which ends with it. For one that ended nothing is sent, and none ends
+    /// in between: that takes the book, too. `None` as well where nobody took it.
+    pub fn asks(&mut self, opening: &Opening, sends: impl FnOnce() -> Option<A>) -> Option<A>
+    where
+        A: Clone,
+    {
+        let open = self.at(opening).filter(|open| open.is_there())?;
+        let asked = sends()?;
+        open.asked.push(asked.clone());
+        Some(asked)
     }
 
     /// Nothing is asked for `opening` any more. One at a time is: its page has a single credit.
@@ -313,7 +318,7 @@ mod tests {
         let (opens, ended) = book.shows(&on(&["a", "b"]));
         assert_eq!((opens.len(), ended), (2, Vec::new()));
         assert_eq!(book.shows(&on(&["a", "b"])), (Vec::new(), Vec::new()), "it is there");
-        book.asks(&opens[0], 7);
+        assert_eq!(book.asks(&opens[0], || Some(7)), Some(7));
         assert!(book.is_wanted(&opens[0]));
         let (none, ended) = book.shows(&on(&["b"]));
         assert_eq!((none, ended), (Vec::new(), vec![EndedView { view: view("a"), asked: vec![7] }]));
@@ -331,12 +336,41 @@ mod tests {
         let (next, _) = book.shows(&on(&["a"]));
         assert!(!book.came(&first[0], Err(ViewFailure::NoView)));
         book.is_called(&first[0], "old");
-        book.asks(&first[0], 1);
+        assert_eq!(book.asks(&first[0], || Some(1)), None);
         assert_eq!((stage(&book, "a"), book.view(&view("a")).unwrap().title()), (Some(ViewStage::Opening), None));
         assert!(book.came(&next[0], document("k")));
         assert_eq!((stage(&book, "a"), book.take_page(&view("a"))), (Some(ViewStage::Open), Some("page")));
         assert_eq!(book.take_page(&view("a")), None, "it is drawn once");
         assert_eq!(book.shows(&[]).1, [EndedView { view: view("a"), asked: Vec::new() }]);
+    }
+
+    /// A page is heard, and closed before what it asks for goes out: its window leaves it, its connection ends, or the user
+    /// has it opened anew. Red where the question goes first and the page is looked at after that: what one that is closed
+    /// says of itself would go with the next message of the user.
+    #[test]
+    fn what_a_page_asks_for_leaves_only_while_that_page_is_open() {
+        for ends in ["left", "disconnected", "opened anew"] {
+            let (mut book, _) = open(&["a"]);
+            let sent = std::cell::Cell::new(0);
+            let sends = |taken: Option<u8>| {
+                sent.set(sent.get() + 1);
+                taken
+            };
+            let heard = book.speaks(&view("a")).unwrap().opening;
+            assert_eq!(book.asks(&heard, || sends(None)), None, "{ends}: nobody took it");
+            if ends == "disconnected" {
+                assert_eq!(book.is_closed(ENGINE, "/work", None), [EndedView { view: view("a"), asked: Vec::new() }]);
+            } else {
+                book.shows(&[]);
+            }
+            let anew = if ends == "opened anew" { book.shows(&on(&["a"])).0 } else { Vec::new() };
+            assert_eq!((book.asks(&heard, || sends(Some(7))), sent.get()), (None, 1), "{ends}");
+            for opening in &anew {
+                assert_eq!(book.asks(opening, || sends(Some(8))), Some(8), "{ends}: this one is open");
+            }
+            let asked: Vec<_> = book.shows(&[]).1.into_iter().flat_map(|ended| ended.asked).collect();
+            assert_eq!((asked.len(), sent.get()), (anew.len(), 1 + anew.len()), "{ends}");
+        }
     }
 
     #[test]
@@ -360,7 +394,7 @@ mod tests {
 
         for runs in [None, Some(ENGINE.next())] {
             let (mut book, opens) = open(&["a"]);
-            book.asks(&opens[0], 3);
+            assert_eq!(book.asks(&opens[0], || Some(3)), Some(3));
             assert_eq!(book.engine_is(runs), [EndedView { view: view("a"), asked: vec![3] }]);
         }
         let mut book = Book::default();

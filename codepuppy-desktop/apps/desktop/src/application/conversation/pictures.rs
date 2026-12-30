@@ -60,7 +60,7 @@ impl HostCore {
             }
         }
         for which in self.own::<ConversationScope>().pictures.show(shown) {
-            let (asked, lost) = (which.clone(), which);
+            let (asked, lost, refused) = (which.clone(), which.clone(), which);
             let work = move || -> Settle<ConversationScope> {
                 let bytes = project_clip(Path::new(asked.folder.as_str()), &asked.path, MAX_SHELF_BYTES);
                 let read = OnShelf::of(&asked, bytes.ok().flatten().as_deref());
@@ -73,7 +73,9 @@ impl HostCore {
             let job = job.if_lost(move |own, _, _| {
                 own.pictures.take(&lost, OnShelf::Missing);
             });
-            self.submit(job).ok();
+            if self.submit(job).is_err() {
+                self.own::<ConversationScope>().pictures.take(&refused, OnShelf::Missing);
+            }
         }
     }
 }

@@ -978,7 +978,7 @@ export const authorize = (input: {
       // codepuppy(I-01): the credential a completed login replaces is revoked. A cancelled/failed login never reaches here.
       // Some servers return the same token on reauthorization.
       const latest = stored ? (yield* credentials.get(stored.id))?.value : undefined
-      let confirmed = true
+      let confirmed = true // codepuppy(alpha-work#366): see `tookBack`
       if (stored && latest?.type === "oauth") {
         confirmed = yield* revoke({ name: input.name, target: input.target, credential: {
           ...latest,
@@ -987,7 +987,7 @@ export const authorize = (input: {
         } })
         yield* credentials.remove(stored.id)
       }
-      input.tookBack?.(confirmed)
+      input.tookBack?.(confirmed) // codepuppy(alpha-work#366)
       return credential
     })
 

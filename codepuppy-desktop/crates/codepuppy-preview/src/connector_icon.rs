@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration};
+use codepuppy_contracts::ports::MonotonicInstant;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -13,6 +14,9 @@ use crate::office::CancellationToken;
 
 /// The most pixels one has across and down: it stands in a line of words.
 const SIDE: usize = 64;
+/// After how many nanoseconds an engine that did not say is asked once more: it knows nothing of a connector before it has
+/// opened the folder, which may be as late as with the next message.
+const ASKED_AGAIN_NS: u64 = 10_000_000_000;
 /// How the images that are shown begin.
 const TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 
@@ -52,8 +56,8 @@ impl ConnectorIcon {
     }
 }
 
-/// The icons of the tools of the connectors in every folder. Each engine is asked for them once, and what one said stays
-/// until another says something else.
+/// The icons of the tools of the connectors in every folder. Each engine is asked for them until it said what they are, and
+/// that stays until another says something else.
 #[derive(Default)]
 pub struct IconBook(BTreeMap<(CanonicalDirectory, String), Known>);
 
@@ -61,30 +65,64 @@ pub struct IconBook(BTreeMap<(CanonicalDirectory, String), Known>);
 #[derive(Default)]
 struct Known {
     asked: Option<EngineGeneration>,
+    /// When that one was asked and did not say.
+    unsaid: Option<MonotonicInstant>,
     of: BTreeMap<String, ConnectorIcon>,
 }
 
 impl IconBook {
     /// The icon of `tool` of `connector` in `folder` for a dark window or a light one, as far as it is known, and the
-    /// engine to ask for those of the connector now, of the one that `runs`.
+    /// engine to ask for those of the connector `now`, of the one that `runs`. It counts as asked from here on: whoever
+    /// cannot ask it says so ([`Self::nobody_asks`]).
     pub fn icon(
         &mut self,
         (folder, connector): (&CanonicalDirectory, &str),
         tool: &str,
         is_dark: bool,
-        runs: Option<EngineGeneration>,
+        (runs, now): (Option<EngineGeneration>, MonotonicInstant),
     ) -> (Option<Picture>, Option<EngineGeneration>) {
         let known = self.0.entry((folder.clone(), connector.to_owned())).or_default();
-        let asks = runs.filter(|_| known.asked != runs);
+        let is_late = |unsaid: MonotonicInstant| now.saturating_elapsed_since(unsaid) >= ASKED_AGAIN_NS;
+        let asks = runs.filter(|_| known.asked != runs || known.unsaid.is_some_and(is_late));
         if asks.is_some() {
-            known.asked = runs;
+            (known.asked, known.unsaid) = (runs, None);
         }
         (known.of.get(tool).map(|icon| icon.in_window(is_dark).clone()), asks)
     }
 
-    /// `connector` in `folder` has the icons `of` its tools. Returns whether that is news.
-    pub fn put(&mut self, folder: &CanonicalDirectory, connector: &str, of: BTreeMap<String, ConnectorIcon>) -> bool {
-        let known = self.0.get_mut(&(folder.clone(), connector.to_owned())).filter(|known| known.of != of);
+    /// What is known of the connector at `place`, for what `engine` says or does not say of it. `None` once another one was
+    /// asked: whatever comes of `engine` then counts no more.
+    fn asked_of(
+        &mut self,
+        (folder, connector): (&CanonicalDirectory, &str),
+        engine: EngineGeneration,
+    ) -> Option<&mut Known> {
+        self.0.get_mut(&(folder.clone(), connector.to_owned())).filter(|known| known.asked == Some(engine))
+    }
+
+    /// Nobody could go and ask `engine` for the icons of the connector at `place`: whoever looks at one next has it asked.
+    pub fn nobody_asks(&mut self, place: (&CanonicalDirectory, &str), engine: EngineGeneration) {
+        if let Some(known) = self.asked_of(place, engine) {
+            known.asked = None;
+        }
+    }
+
+    /// `engine` was asked for the icons of the connector at `place` and did not say, by `now`: that is no answer, and it is
+    /// asked once more after a while.
+    pub fn did_not_say(&mut self, place: (&CanonicalDirectory, &str), engine: EngineGeneration, now: MonotonicInstant) {
+        if let Some(known) = self.asked_of(place, engine) {
+            known.unsaid = Some(now);
+        }
+    }
+
+    /// `engine` says that the connector at `place` has the icons `of` its tools. Returns whether that is news.
+    pub fn put(
+        &mut self,
+        place: (&CanonicalDirectory, &str),
+        engine: EngineGeneration,
+        of: BTreeMap<String, ConnectorIcon>,
+    ) -> bool {
+        let known = self.asked_of(place, engine).filter(|known| known.of != of);
         known.map(|known| known.of = of).is_some()
     }
 }
@@ -149,20 +187,67 @@ mod tests {
     #[test]
     fn each_engine_is_asked_once_for_the_icons_of_a_connector_and_what_is_known_stays_meanwhile() {
         let folder = CanonicalDirectory::new("/work").unwrap();
-        let (first, place) = (EngineGeneration::new(1), (&folder, "standin"));
+        let (first, place, now) = (EngineGeneration::new(1), (&folder, "standin"), MonotonicInstant::from_nanos(7));
         let mut book = IconBook::default();
-        assert_eq!(book.icon(place, "chart", false, None), (None, None));
-        assert_eq!(book.icon(place, "chart", false, Some(first)), (None, Some(first)));
-        assert_eq!(book.icon(place, "chart", false, Some(first)), (None, None), "it is asked already");
+        assert_eq!(book.icon(place, "chart", false, (None, now)), (None, None));
+        assert_eq!(book.icon(place, "chart", false, (Some(first), now)), (None, Some(first)));
+        assert_eq!(book.icon(place, "chart", false, (Some(first), now)), (None, None), "it is asked already");
         let drawn = read(json!([{ "src": "data:image/png;base64,black" }])).unwrap();
         let icons = BTreeMap::from([(String::from("chart"), drawn.clone())]);
-        assert!(book.put(&folder, "standin", icons.clone()));
-        assert!(!book.put(&folder, "standin", icons), "nothing new");
+        assert!(book.put(place, first, icons.clone()));
+        assert!(!book.put(place, first, icons), "nothing new");
         let shown = Some(drawn.in_window(false).clone());
-        assert_eq!(book.icon(place, "chart", false, None), (shown.clone(), None));
-        assert_eq!(book.icon(place, "chart", false, Some(first.next())), (shown, Some(first.next())));
-        assert_eq!(book.icon(place, "note", false, None), (None, None));
-        assert!(!book.put(&folder, "other", BTreeMap::new()), "nobody looks at it");
+        assert_eq!(book.icon(place, "chart", false, (None, now)), (shown.clone(), None));
+        assert_eq!(book.icon(place, "chart", false, (Some(first.next()), now)), (shown, Some(first.next())));
+        assert_eq!(book.icon(place, "note", false, (None, now)), (None, None));
+        assert!(!book.put((&folder, "other"), first, BTreeMap::new()), "nobody looks at it");
+    }
+
+    /// The first engine is still at the icons it was given as the next one says what they are. Red where only what an engine
+    /// does not say is looked at for who says it: the old icons would stand over the new ones, and nobody asks again.
+    #[test]
+    fn the_icons_of_an_engine_that_is_gone_do_not_stand_over_those_of_the_next() {
+        let folder = CanonicalDirectory::new("/work").unwrap();
+        let (first, place, now) = (EngineGeneration::new(1), (&folder, "standin"), MonotonicInstant::from_nanos(7));
+        let mut book = IconBook::default();
+        let [old, new] = ["black", "white"]
+            .map(|name| BTreeMap::from([(String::from("chart"), read(json!([icon(name)])).unwrap())]));
+        for engine in [first, first.next()] {
+            assert_eq!(book.icon(place, "chart", false, (Some(engine), now)).1, Some(engine));
+        }
+        let shown = Some(new["chart"].in_window(false).clone());
+        assert!(book.put(place, first.next(), new));
+        assert!(!book.put(place, first, old));
+        assert_eq!(book.icon(place, "chart", false, (Some(first.next()), now)), (shown, None));
+    }
+
+    /// Red where an engine counts as asked although nobody went: it would never be asked for these icons again. The same
+    /// where it did not say, as it does not for a folder it has not opened yet.
+    #[test]
+    fn an_engine_nobody_could_ask_is_asked_with_the_next_look_and_one_that_did_not_say_after_a_while() {
+        let folder = CanonicalDirectory::new("/work").unwrap();
+        let (first, place, now) = (EngineGeneration::new(1), (&folder, "standin"), MonotonicInstant::from_nanos(7));
+        let mut book = IconBook::default();
+        let asks = |book: &mut IconBook, runs, now| book.icon(place, "chart", false, (Some(runs), now)).1;
+        for _ in 0..2 {
+            assert_eq!(asks(&mut book, first, now), Some(first));
+            book.nobody_asks(place, first);
+        }
+        assert_eq!([(); 2].map(|()| asks(&mut book, first, now)), [Some(first), None], "somebody goes this time");
+        book.did_not_say(place, first, now);
+        let after = |nanos| MonotonicInstant::from_nanos(now.nanos() + nanos);
+        let (late, soon) = (after(ASKED_AGAIN_NS), after(ASKED_AGAIN_NS - 1));
+        assert_eq!(asks(&mut book, first, soon), None, "not with every frame");
+        assert_eq!([(); 2].map(|()| asks(&mut book, first, late)), [Some(first), None]);
+
+        // Another engine runs while the first is asked: what comes of that is nothing to it.
+        let next = first.next();
+        assert_eq!(asks(&mut book, next, late), Some(next));
+        book.nobody_asks(place, first);
+        book.did_not_say(place, first, late);
+        assert_eq!(asks(&mut book, next, after(3 * ASKED_AGAIN_NS)), None);
+        book.nobody_asks((&folder, "other"), first);
+        assert_eq!(book.0.len(), 1, "nobody looked at the other one");
     }
 
     #[test]

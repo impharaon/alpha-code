@@ -819,7 +819,7 @@ for (const url of ["mailto:user@example.com", "javascript:alert(1)", "file:///tm
   }))
 }
 
-testEffect(LayerNode.compile(Credential.node)).live("replacement login then disconnect never reactivates a revoked credential row", () => Effect.gen(function* () {
+testEffect(LayerNode.compile(Credential.node)).live("replacement login then disconnect never reactivates a revoked credential row, and the host hears that the service took the replaced one back", () => Effect.gen(function* () {
   const credentials = yield* Credential.Service
   const revocations: string[] = []
   const http = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
@@ -846,6 +846,8 @@ testEffect(LayerNode.compile(Credential.node)).live("replacement login then disc
     redirect.searchParams.set("state", url.searchParams.get("state")!)
     yield* started.submit(redirect.href)
     const value = yield* started.callback
+    // Red without the line of mcp/index.ts that keeps what the login says of it (alpha-work#366): nothing else has said it yet.
+    expect(yield* Effect.promise(() => mcpRuntimes().at(-1)!.isTakenBack("remote"))).toBe(true)
     const fresh = yield* credentials.create({ integrationID: login.integrationID!, value })
     yield* mcp.disconnect("remote")
     expect(yield* credentials.list(fresh.integrationID)).toEqual([])

@@ -1,10 +1,10 @@
 //! What a chat says of an install the assistant asks for: what it is of, before the user allows it
 //! (`PermissionDialog.tsx` of the released application), and then what became of it (`cards/hub-install-card.tsx`).
 
-use codepuppy_contracts::entities::{InstallScope, ProjectId};
+use codepuppy_contracts::entities::ProjectId;
 use codepuppy_contracts::session::InstallCall;
 use codepuppy_extensions::assistant::{InstallPlan, PackageKind, Publisher, Reaches, RunsItself};
-use codepuppy_extensions::chat_install::{CardSays, ChatInstallFailure, InChat};
+use codepuppy_extensions::chat_install::{CardSays, ChatInstallFailure, InChat, card_is_of};
 use codepuppy_extensions::provenance::SourceKind;
 use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_ui::components::{Mark, Status};
@@ -113,14 +113,9 @@ enum Now<'a> {
 }
 
 impl<'a> Known<'a> {
-    /// That of `call` where it wanted it, which is not the one of another scope.
-    fn now(&self, call: &InstallCall, asked: Option<&'a InChat>) -> Now<'a> {
-        let scope = match self.project {
-            _ if !call.is_for_project => InstallScope::Global,
-            Some(project) => InstallScope::Project { project_id: project.clone() },
-            None => return Now::Unread,
-        };
-        match (self.ledger, asked.and_then(|asked| asked.package.as_ref()).or(call.package.as_ref())) {
+    fn now(&self, call: &InstallCall, asked: Option<&InChat>) -> Now<'a> {
+        let Some((scope, package)) = card_is_of(call, asked, self.project) else { return Now::Unread };
+        match (self.ledger, package) {
             (Reading::Loading, _) => Now::IsRead,
             (Reading::Failed, _) => Now::Unread,
             (Reading::Known, None) => Now::Unnamed,
@@ -270,7 +265,7 @@ pub(crate) fn card(call: &InstallCall, known: &Known<'_>, catalog: &I18nCatalog)
 mod tests {
     use std::sync::Arc;
 
-    use codepuppy_contracts::entities::PackageId;
+    use codepuppy_contracts::entities::{InstallScope, PackageId};
     use codepuppy_contracts::session::InstallStage;
     use codepuppy_extensions::facts::PackageFacts;
     use codepuppy_extensions::standing::{Standing, Works};

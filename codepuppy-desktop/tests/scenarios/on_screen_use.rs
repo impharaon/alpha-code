@@ -98,6 +98,8 @@ struct Desk {
     window: Window<WindowShell>,
     outside: Outside,
     process: u64,
+    /// Who had the keyboard when the window opened.
+    front: u64,
     home: PathBuf,
 }
 
@@ -121,7 +123,8 @@ fn uses_a_window(case: &'static str, home: &Path, uses: fn(&Desk)) {
             outside.asks_inside(move |what, with| inside.ask(what, with));
         }
         let process = screen.facts()["process"].as_u64().unwrap();
-        let desk = Desk { window: Window { shown: screen.opened(&[]), screen, handle }, outside, process, home };
+        let front = outside.in_front();
+        let desk = Desk { window: Window { shown: screen.opened(&[]), screen, handle }, outside, process, front, home };
         desk.until("the chat", |drawn| shown(drawn, COMPOSER).is_some());
         uses(&desk);
         assert_eq!(desk.window.screen.facts()["asked"], json!([]), "nothing asked for what would show a prompt");
@@ -185,7 +188,7 @@ impl Desk {
         if is_unseen() {
             self.window.focus(false);
         } else {
-            self.window.screen.ask("leave", json!({}));
+            assert_eq!(self.window.screen.ask("leave", json!({ "to": self.front })), json!(true), "it goes back");
             self.until("the window without the keyboard", |_| !self.has_the_keyboard());
         }
     }

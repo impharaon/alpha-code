@@ -108,6 +108,13 @@ pub(super) fn line_path(rows: &[ReviewRow<'_>], row: usize) -> String {
     diff_line_path(TURN_KEY, before.map_or(0, |at| at + 1), row)
 }
 
+impl WorkspaceScope {
+    /// The engine that was started to say what `session` changed runs, or does not.
+    pub(in crate::application) fn changes_engine_started(&mut self, session: &SessionId, runs: bool) {
+        self.reviews.engine_started(session, runs);
+    }
+}
+
 impl HostCore {
     /// What `window` shows of the last turn of its chat. A chat without a turn changed nothing.
     pub(super) fn turn_state(&self, window: WindowId, state: &WindowState) -> TurnState {
@@ -156,11 +163,6 @@ impl HostCore {
         });
     }
 
-    /// The engine that was started to say what `session` changed runs, or does not.
-    pub(in crate::application) fn changes_engine_started(&mut self, session: SessionId, runs: bool) {
-        self.workspace.reviews.engine_started(&session, runs);
-    }
-
     pub(super) fn act_on_review(&mut self, window: WindowId, action: TurnAction) -> Result<(), HostError> {
         let Some(session) = self.chat_of(window)?.session else { return Ok(()) };
         match action {
@@ -175,7 +177,7 @@ impl HostCore {
         let Some(review) = self.workspace.reviews.known(&session).cloned() else {
             return self.act_on_comments(window, &session, None, action);
         };
-        self.leave_other_comment(window, &session);
+        self.own::<ConversationScope>().leave_other_comment(window, &session);
         let mut own = self.own::<WorkspaceScope>();
         let view = own.window(window).ok_or(HostError::UnknownWindow)?.review.view_for(&session);
         let files = &review.files;

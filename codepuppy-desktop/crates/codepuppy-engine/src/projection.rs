@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::layout::{LayoutError, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::MutationFailure;
@@ -16,6 +16,7 @@ use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailu
 use codepuppy_storage::{FileMark, WriteHardening, read_raw, writable_path, write_durable};
 use serde_json::{Map, Value};
 
+use crate::client::wire::lock;
 use crate::jsonc::{JsoncError, KeyPath, key_lines, parse_jsonc, strip_jsonc};
 use crate::permission_rules::{PermissionRule, PermissionRules};
 
@@ -339,14 +340,8 @@ fn project_locked(store: &dyn EngineConfigStore, layers: Option<&ConfigLayers>) 
     let report = |outcome, diagnostics| ProjectionReport { outcome, diagnostics };
     let keep = |cause| {
         let kept = ProjectionOutcome::KeptLastGood { cause, last_good: last_good_state(store) };
-        let Some(layers) = layers else { return kept };
-        // What the user wrote is in there and nowhere else, so nothing is written over it unread.
-        let user = match users_part(store) {
-            Ok(user) => user,
-            Err(failure) => return ProjectionOutcome::WriteFailed(MutationFailure::definite(failure)),
-        };
-        match put(store, user, Some(layers)) {
-            failed @ ProjectionOutcome::WriteFailed(_) => failed,
+        match layers.map(|layers| renew(store, layers)) {
+            Some(failed @ ProjectionOutcome::WriteFailed(_)) => failed,
             _ => kept,
         }
     };
@@ -366,6 +361,15 @@ fn project_locked(store: &dyn EngineConfigStore, layers: Option<&ConfigLayers>) 
         user.values_mut().for_each(|value| rebase_value(value, base));
     }
     report(put(store, user, layers), diagnostics)
+}
+
+/// Puts `layers` around the user's part of the last-good document, in the place of those it has. What the user wrote is in
+/// there and maybe nowhere else, so nothing is written over it unread.
+fn renew(store: &dyn EngineConfigStore, layers: &ConfigLayers) -> ProjectionOutcome {
+    match users_part(store) {
+        Ok(user) => put(store, user, Some(layers)),
+        Err(failure) => ProjectionOutcome::WriteFailed(MutationFailure::definite(failure)),
+    }
 }
 
 /// Makes the last-good document the one for `user`.
@@ -388,9 +392,11 @@ pub struct EngineConfigFiles {
     user_config: PathBuf,
     last_good: PathBuf,
     hardening: Arc<dyn WriteHardening>,
-    /// How the user config was marked as it was projected last, whatever came of that. Shared by every clone, and
-    /// held through one projection.
+    /// How the user config was marked as it was projected last, whatever came of that. Shared by every clone, as
+    /// [`Self::turn`] is.
     projected: Arc<Mutex<Option<FileMark>>>,
+    /// Held from before the last-good input is read until it is written.
+    turn: Arc<Mutex<()>>,
 }
 
 /// Why the engine config files could not be located.
@@ -410,6 +416,7 @@ impl EngineConfigFiles {
             last_good: layout.path(LayoutKey::EngineConfig).to_path_buf(),
             hardening,
             projected: Arc::default(),
+            turn: Arc::default(),
         })
     }
 
@@ -421,11 +428,15 @@ impl EngineConfigFiles {
     /// Whether the user config was written since it was projected last. Looks at the file without reading it, and
     /// waits for no projection: one that is being made has what is there now.
     pub fn is_written_since(&self) -> bool {
-        match self.projected.try_lock() {
-            Ok(projected) => *projected != Some(FileMark::of(&self.user_config)),
-            Err(TryLockError::Poisoned(projected)) => *projected.into_inner() != Some(FileMark::of(&self.user_config)),
-            Err(TryLockError::WouldBlock) => false,
-        }
+        *lock(&self.projected) != Some(FileMark::of(&self.user_config))
+    }
+
+    /// Puts `layers` in the last-good input in the place of those that are there, around what is the user's in it. What
+    /// they wrote since is not looked at, and stays [written since](Self::is_written_since): that is
+    /// [projected](project_user_engine_config) once it is settled whose the names in it are.
+    pub fn renew_layers(&self, layers: &ConfigLayers) -> ProjectionOutcome {
+        let _turn = lock(&self.turn);
+        renew(self, layers)
     }
 }
 
@@ -457,10 +468,9 @@ impl EngineConfigStore for EngineConfigFiles {
     }
 
     fn with_projection_lock(&self, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
-        // What it guards is written whole, so a poisoned one is taken over rather than refused.
-        let mut projected = self.projected.lock().unwrap_or_else(PoisonError::into_inner);
+        let _turn = lock(&self.turn);
         // Before it is read: what is written meanwhile is marked otherwise.
-        *projected = Some(FileMark::of(&self.user_config));
+        *lock(&self.projected) = Some(FileMark::of(&self.user_config));
         critical()
     }
 }

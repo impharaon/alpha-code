@@ -2486,3 +2486,23 @@ fn more_than_256_detached_groups_are_tracked_and_ended_groups_leave_the_record()
         !node_pid_alive(&node, leader) && live.iter().all(|&pid| !node_pid_alive(&node, pid))
     });
 }
+
+/// Red where a start that nobody let happen, or that its engine gave up for a reason it names, counts against a package that
+/// was loading: the package would be switched off for that.
+#[test]
+fn only_a_start_that_broke_counts_against_what_was_loading_and_each_failure_has_its_own_name() {
+    let broke = [StartError::Exited, StartError::TimedOut];
+    let reasons = broke.each_ref().map(StartError::breaks_off_loading);
+    assert_eq!(reasons, [Some(TripReason::SidecarUnexpectedExit), Some(TripReason::HandshakeTimeout)]);
+    let others = [
+        StartError::Retired,
+        StartError::Cancelled,
+        StartError::PredecessorRunning,
+        StartError::Launch(io::ErrorKind::NotFound),
+        StartError::OtherAddress,
+        StartError::NoEvents,
+    ];
+    assert!(others.iter().all(|cause| cause.breaks_off_loading().is_none()));
+    let named: std::collections::BTreeSet<_> = broke.iter().chain(&others).map(StartError::code).collect();
+    assert_eq!(named.len(), broke.len() + others.len(), "{named:?}");
+}

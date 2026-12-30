@@ -1,15 +1,11 @@
-//! Models binding: projects the models and session domains into the picker/composer page and
-//! checks its sends. A send runs only on the executable target the models domain resolved for the
-//! chat; what blocks it is the domain's reason. Only a send with a target
-//! reaches the session domain, which submits once and never resends on its own.
+//! Models binding: projects the models and session domains into the picker/composer page. What a press of send comes to
+//! is the domain's to say ([`codepuppy_models::SendPress`]).
 
 use std::collections::BTreeSet;
 
 use codepuppy_account::ServiceAt;
 use codepuppy_contracts::entities::IdError;
-use codepuppy_contracts::models::{
-    EngineModelFacts, EngineModelRef, ModelId, ModelKey, ProviderId, ReasoningVariantId, SendBlockReason,
-};
+use codepuppy_contracts::models::{EngineModelFacts, ModelId, ProviderId};
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_models::Snapshot as ModelsSnapshot;
@@ -86,31 +82,6 @@ pub fn props(
         recovery: recovery(models),
         // The picker searches with the window's query; the shell adds it while it is open.
         picker: None,
-    }
-}
-
-/// Whether a draft can go out now, decided before anything is queued.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SendCheck {
-    /// The draft is empty; nothing happens.
-    Nothing,
-    /// Stopped before the session domain; the draft and the selection are untouched.
-    Blocked(SendBlockReason),
-    /// It goes out on exactly this model and reasoning variant. Without a model it names none, and the
-    /// engine goes on with the one the session has.
-    Ready { model: Option<EngineModelRef>, variant: Option<ReasoningVariantId> },
-}
-
-/// Checks a send of `draft` from a chat whose model resolved to `models`. Without the models
-/// domain's executable target it never reaches the session domain. The reasoning variant is the one
-/// resolved for exactly this target: a variant the target does not list was already dropped there.
-pub fn check_send(models: &ModelsSnapshot, draft: &str) -> SendCheck {
-    if draft.trim().is_empty() {
-        return SendCheck::Nothing;
-    }
-    match models.send_target() {
-        Ok(model) => SendCheck::Ready { model: model.map(ModelKey::engine_ref), variant: models.variant.clone() },
-        Err(reason) => SendCheck::Blocked(reason),
     }
 }
 
@@ -553,11 +524,11 @@ mod tests {
 
     #[test]
     fn only_a_block_the_account_page_can_lift_offers_the_way_there() {
-        use SendBlockReason::{NoModel, Preflight, Selected};
         use codepuppy_contracts::models::PreflightBlockReason::{
             ByokNotRegistered, NotReady, NothingUsable, PlatformNeedsLogin,
         };
         use codepuppy_contracts::models::SelectedInvalidReason::{NeedsCredit, NeedsLogin, ProviderGone};
+        use codepuppy_contracts::models::SendBlockReason::{NoModel, Preflight, Selected};
         let mut models = ModelsSnapshot::initial(codepuppy_contracts::entities::AccountEpoch::new(1));
         for (block, offered) in [
             (None, None),

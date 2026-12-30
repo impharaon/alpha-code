@@ -244,7 +244,12 @@ export function collectG6Violations(
     if (standIn) return { at: standIn.at, message: "stands on " + short(standIn.type) + ", which only refuses" }
     const engine = adapters.includes(ENGINE) ? reached.find(refusingStarter) : undefined
     if (engine) return { at: engine.at, message: "starts its engine through " + short(engine.type) + ", which only refuses" }
-    const serves = (one: Built) => (implementing(one.type, trait).length > 0 || held.has(one.type)) && adapters.includes(crateOf(one.type) ?? "")
+    // What a port of the application holds of the engine's crate is what it goes by, not the engine: that comes through
+    // the activator, which is judged below.
+    const serves = (one: Built) => {
+      const crate = crateOf(one.type) ?? ""
+      return adapters.includes(crate) && (implementing(one.type, trait).length > 0 || (crate !== ENGINE && held.has(one.type)))
+    }
     if (reached.some(serves)) return undefined
     const lazy = adapters.includes(ENGINE) && !!activator && reached.some(one => crateOf(one.type) === app.name && implementing(one.type, trait).length > 0)
     const activators = lazy ? reached.filter(one => implementing(one.type, activator).length > 0) : []

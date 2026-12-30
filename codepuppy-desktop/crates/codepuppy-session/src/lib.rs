@@ -662,6 +662,25 @@ impl Snapshot {
         })
     }
 
+    /// What goes on in the chat `key`. What a message of it calls is at work before the engine says anything of a turn; what
+    /// was written since goes out after it. That a turn was cut off is said nowhere in a chat that was taken back: that says
+    /// itself how it goes on.
+    pub fn execution(&self, key: &DraftKey) -> ExecutionStatus {
+        let timeline = key.session.as_ref().and_then(|session| self.timeline(session));
+        let status = timeline.map_or(ExecutionStatus::Idle, |timeline| match timeline.status() {
+            ExecutionStatus::CutOff if timeline.checkpoint().is_some() => ExecutionStatus::Idle,
+            status => status.clone(),
+        });
+        if matches!(status, ExecutionStatus::Running { .. } | ExecutionStatus::Stopping) {
+            return status;
+        }
+        match self.session_of(key).and_then(|session| self.call_in(&session)) {
+            Some(call) if call.is_stopped => ExecutionStatus::Stopping,
+            Some(_) => ExecutionStatus::Running { turn_id: None },
+            None => status,
+        }
+    }
+
     /// Submissions that ended without a known outcome.
     pub fn unsettled(&self) -> impl Iterator<Item = &SubmissionRecord> {
         self.submissions.values().filter(|record| matches!(record.state, SubmissionState::Unconfirmed { .. }))

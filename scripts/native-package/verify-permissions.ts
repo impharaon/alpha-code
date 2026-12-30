@@ -3,24 +3,32 @@
 //
 //   bun scripts/native-package/verify-permissions.ts --bundle "<…/Code Puppy.app>" --evidence <folder> [--missing]
 //   bun scripts/native-package/verify-permissions.ts --check <permission-evidence.json> --bundle "<…/Code Puppy.app>"
+//   bun scripts/native-package/verify-permissions.ts --bundle "<…/Code Puppy.app>" --evidence <folder> --scene <name> [--scene <name>]
+//   bun scripts/native-package/verify-permissions.ts --replay <folder of a run by names> [--bundle "<…/Code Puppy.app>"]
 //   bun scripts/native-package/verify-permissions.ts --plan
 //
 // A scene writes what it counted for an item into the folder it is given (`CODEPUPPY_PERMISSION_FACTS`), as one JSON file; the file says the
 // run it is of. What should have happened stands in `permission-expectations.json` and in no scene. `--missing` lets a run go through while
 // items have no scene yet: their records say `unverified`. Without it, and with `--check`, every item needs its scene. `--plan` runs nothing.
 //
+// `--scene` plays only the scenes it names, whether an item names them or not, and leaves one record of them (`permission-scenes.ts`).
+// `--replay` judges such a run again by what is kept of it, and starts nothing. With `--bundle` it has to be a run of that application.
+//
 // Docker, the applications, the proxies and every server are played on this computer; nothing of the user is touched.
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { userInfo } from "node:os"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { permissionIssues } from "./evidence/runner"
 import { subjectOf } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import { ENGINE_DIRECTORY, RUNTIME_MANIFEST } from "./candidate"
-import { detachedFolder, madeFrom, openCandidate, sourceProblems, unpack } from "./detached"
+import { detachedFolder, madeFrom, type Opened, openCandidate, sourceProblems, unpack } from "./detached"
+import { isKept, keep, PROGRAM, replay, sceneSummary } from "./permission-scenes"
 import { EVIDENCE_FILE, EXPECTATIONS, itemsOf, keyOf, MATRIX, missing, type Observation, type Package, type Report, reportOf, reportProblems } from "./permissions"
 import { inAHomeOfItsOwn, player } from "./play"
 import { problems as wentWrong } from "./verify-candidate"
+import { testsOf } from "./verify-scenes"
 
 const sha256 = (bytes: string | Buffer) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
 
@@ -56,19 +64,68 @@ export function permissionSummary(report: Report) {
   return `diagnostic ${validity}, ${report.run.problems.length} runner problems, ${records.length} records, ${count("compatibility")}; ${count("correctness")}`
 }
 
+/** The scenes `names` of the program, each once. One it does not have is a mistake of whoever asks, and no scene that did not run. */
+export function scenesNamed(names: string[]) {
+  const there = testsOf(PROGRAM)
+  const unknown = names.filter((name) => !there.includes(name))
+  if (unknown.length > 0) throw new Error(`${PROGRAM} has no scene ${unknown.join(", ")}`)
+  return [...new Set(names)]
+}
+
+/** Plays the scenes of each program on the candidate, and gives what every program said and what the scenes counted. */
+async function playOn(opened: Opened, evidence: string, programs: Map<string, string[]>) {
+  const { channel, buildId } = opened.candidate
+  const folder = detachedFolder("native-permissions")
+  try {
+    const app = unpack(opened, join(folder, "Applications"))
+    const [facts, run] = [join(folder, "facts"), crypto.randomUUID()]
+    mkdirSync(facts)
+    // The computer of a scene that installs something has a user, who has a name (`tests/support/computer.rs`).
+    const { username } = userInfo()
+    const played = await inAHomeOfItsOwn(evidence, async (home) => {
+      const play = player(folder, app, { ...home, USER: username, LOGNAME: username, CODEPUPPY_PERMISSION_FACTS: facts, CODEPUPPY_PERMISSION_RUN: run })
+      const ended: Awaited<ReturnType<typeof play>>[] = []
+      for (const [program, tests] of programs) {
+        const built = await buildReleaseTest(program, channel, buildId)
+        // A scene that breaks off leaves its item without a result, and the others go on.
+        ended.push(await play(program, program, built, tests.length, "--ignored", "--test-threads=1", "--exact", ...tests))
+      }
+      return ended
+    })
+    const observations = readdirSync(facts).toSorted().map((file): Observation => JSON.parse(readFileSync(join(facts, file), "utf8")))
+    return { run, played, observations }
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+}
+
+/** The application at `bundle`, and all that tells it from another one. */
+function packageAt(bundle: string) {
+  const opened = openCandidate(bundle)
+  const { candidate, runtime } = opened
+  const engineManifestSha256 = sha256(readFileSync(join(bundle, ENGINE_DIRECTORY, RUNTIME_MANIFEST)))
+  const subject: Package = { ...subjectOf(candidate, runtime, madeFrom(candidate)), node: runtime.node, engineManifestSha256 }
+  return { opened, subject }
+}
+
 async function main() {
   const { values } = parseArgs({
     options: {
       bundle: { type: "string" }, evidence: { type: "string" }, check: { type: "string" },
+      scene: { type: "string", multiple: true }, replay: { type: "string" },
       missing: { type: "boolean", default: false }, plan: { type: "boolean", default: false },
     },
   })
   if (values.plan) return plan()
+  if (values.replay) {
+    const { file, record } = replay(resolve(values.replay), values.bundle ? packageAt(values.bundle).subject : undefined)
+    console.log(`${file}\n${sceneSummary(record)}`)
+    if (record.status !== "passed") process.exitCode = 1
+    return
+  }
+  const scenes = scenesNamed(values.scene ?? [])
   if (!values.bundle) throw new Error("--bundle names the application the records are of")
-  const opened = openCandidate(values.bundle)
-  const { candidate, runtime } = opened
-  const engineManifestSha256 = sha256(readFileSync(join(values.bundle, ENGINE_DIRECTORY, RUNTIME_MANIFEST)))
-  const subject: Package = { ...subjectOf(candidate, runtime, madeFrom(candidate)), node: runtime.node, engineManifestSha256 }
+  const { opened, subject } = packageAt(values.bundle)
   const without = values.missing ? [] : missing().map((item) => `${keyOf(item)} has no scene`)
 
   if (values.check) {
@@ -80,36 +137,31 @@ async function main() {
     return
   }
   if (!values.evidence) throw new Error("--evidence names the folder the records go to")
-  const foreign = [...sourceProblems(candidate), ...without]
+  const evidence = resolve(values.evidence)
+  const foreign = [...sourceProblems(opened.candidate), ...(scenes.length > 0 ? [] : without)]
   if (foreign.length > 0) throw new Error(foreign.join("\n"))
 
-  const folder = detachedFolder("native-permissions")
-  try {
-    const app = unpack(opened, join(folder, "Applications"))
-    const [facts, run] = [join(folder, "facts"), crypto.randomUUID()]
-    mkdirSync(facts)
-    const digests: string[] = []
-    await inAHomeOfItsOwn(values.evidence, async (home) => {
-      const play = player(folder, app, { ...home, CODEPUPPY_PERMISSION_FACTS: facts, CODEPUPPY_PERMISSION_RUN: run })
-      for (const [program, tests] of scenesByProgram()) {
-        const built = await buildReleaseTest(program, candidate.channel, candidate.buildId)
-        digests.push(sha256(readFileSync(built)))
-        // A scene that breaks off leaves its item without a result, and the others go on.
-        await play(program, program, built, tests.length, "--ignored", "--test-threads=1", "--exact", ...tests)
-      }
-    })
-    const observations = readdirSync(facts).toSorted().map((file): Observation => JSON.parse(readFileSync(join(facts, file), "utf8")))
-    const report = reportOf(subject, { id: run, testProgramSha256: sha256(digests.join("\n")), problems: [...wentWrong] }, observations)
-    mkdirSync(resolve(values.evidence), { recursive: true })
-    writeFileSync(join(resolve(values.evidence), EVIDENCE_FILE), `${JSON.stringify(report, null, 2)}\n`, {flag:"wx"})
-    const problems = reportProblems(report, subject)
-    if (problems.length > 0) throw new Error(`the records do not hold:\n${problems.join("\n")}`)
-    console.log(permissionSummary(report))
-    const failed = report.records.filter(({ compatibility, correctness }) => [compatibility, correctness].includes("fail"))
-    if (failed.length > 0) throw new Error(`not as expected:\n${failed.map(({ caseId, fromTier, toTier, difference }) => `${caseId}/${fromTier}-${toTier}: ${difference}`).join("\n")}`)
-  } finally {
-    rmSync(folder, { recursive: true, force: true })
+  if (scenes.length > 0) {
+    // Said before a run of minutes that could not be written down.
+    if (isKept(evidence)) throw new Error(`${evidence} already keeps a run`)
+    const { run, played, observations } = await playOn(opened, evidence, new Map([[PROGRAM, scenes]]))
+    const { out: stdout, err: stderr, facts } = played[0]!
+    const { testProgramSha256, exit } = facts
+    const record = keep(evidence, { candidate: subject, run: { id: run, testProgramSha256, exit, problems: [...wentWrong] }, scenes, observations }, { stdout, stderr })
+    console.log(sceneSummary(record))
+    if (record.status !== "passed") throw new Error(`these scenes did not pass: ${record.status}`)
+    return
   }
+
+  const { run, played, observations } = await playOn(opened, evidence, scenesByProgram())
+  const testProgramSha256 = sha256(played.map(({ facts }) => facts.testProgramSha256).join("\n"))
+  const report = reportOf(subject, { id: run, testProgramSha256, problems: [...wentWrong] }, observations)
+  writeFileSync(join(evidence, EVIDENCE_FILE), `${JSON.stringify(report, null, 2)}\n`, {flag:"wx"})
+  const problems = reportProblems(report, subject)
+  if (problems.length > 0) throw new Error(`the records do not hold:\n${problems.join("\n")}`)
+  console.log(permissionSummary(report))
+  const failed = report.records.filter(({ compatibility, correctness }) => [compatibility, correctness].includes("fail"))
+  if (failed.length > 0) throw new Error(`not as expected:\n${failed.map(({ caseId, fromTier, toTier, difference }) => `${caseId}/${fromTier}-${toTier}: ${difference}`).join("\n")}`)
 }
 
 if (import.meta.main) await main()

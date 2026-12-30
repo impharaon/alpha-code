@@ -7,6 +7,11 @@
 //!
 //! The adapter that knows how to start and speak to an engine plugs in through
 //! [`EngineActivatorPort`] (it owns the whole instance).
+//!
+//! What stays here is wiring: the seam an engine plugs into, the registry of the host with who holds an engine and who
+//! waits for it, and every engine port answered over whichever engine runs. When an engine makes room for another is
+//! decided in [`codepuppy_engine::life`] ([`Generations`] only joins that with the registry), how long a turn keeps it in
+//! [`codepuppy_engine::turns`], and what is heard of a run nobody attends in [`codepuppy_engine::unattended`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,10 +37,7 @@ use codepuppy_contracts::primitives::{
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
-use codepuppy_contracts::session::{
-    ElicitationOwner, ElicitationPrompt, ElicitationRequestId, ElicitationResolution, PromptAdmission,
-    PromptSubmissionSnapshot,
-};
+use codepuppy_contracts::session::{ElicitationOwner, PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_engine::configuration::HandOver;
@@ -43,6 +45,8 @@ pub use codepuppy_engine::life::Aspect;
 use codepuppy_engine::life::{Delay, End, Fact, Life, Need, Next};
 use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
+use codepuppy_engine::turns::{RunningTurns, begins_on_the_next};
+use codepuppy_engine::unattended::UnattendedRuns;
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError, Lineage,
     LiveModelsFileAdapter, RegistersFor, SessionLine, ToolRulesError, ToolRulesOf, TurnLeft, UnattendedDelivery,
@@ -51,7 +55,6 @@ use codepuppy_extensions::host_code::CodeTools;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::start::Starts;
-use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_permissions::rules::AccountPartition;
@@ -63,7 +66,7 @@ use codepuppy_preview::PagePort;
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, HeldBack,
-    Helper, Looked, NewsOfChat, PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome,
+    Looked, NewsOfChat, PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome,
     SentCommand, SlashCall, send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
@@ -78,16 +81,13 @@ use super::projects::UserProjects;
 use crate::application::SidecarAnswers;
 use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
-    AcquireError, AcquireRequest, Acquisition, FenceChange, IdleBlocker, Leased, ResourceDriver, ResourceKey,
+    AcquireError, AcquireRequest, Acquisition, Crew, FenceChange, IdleBlocker, Leased, ResourceDriver, ResourceKey,
     ResourceKind, ResourceRegistry, RuntimeDiagnostics, StartContext, StartFailure, StopReport, TaskExecutor,
     ThreadExecutor, WaiterId, WaiterPoll,
 };
 
 /// How long one request waits for the engine to become ready.
 pub const ENGINE_START_WAIT_MS: u32 = 60_000;
-/// How long a turn waits at most for what holds an engine that takes work and runs no turn. A read is over by then. A task
-/// of a connector or the slides may go on for minutes, and the turn begins beside them.
-const HOLD_WAIT: Duration = Duration::from_secs(3);
 /// What an automation run asks for the engine as.
 const AUTOMATION_RUN: &str = "automation.run";
 /// A message of the user needs the engine.
@@ -352,6 +352,11 @@ pub trait EngineActivatorPort: Send + Sync {
     fn left_over(&self) -> EndState {
         EndState::Ended
     }
+    /// Waits until `until` for what the user decided in one of its engines and is being written since, also in one that
+    /// ended before. Says whether that is over.
+    fn decisions_written(&self, _until: Instant) -> EndState {
+        EndState::Ended
+    }
     /// Closes the connection to an engine someone else runs. It must not stop it.
     fn disconnect_engine(&self, instance: EngineInstanceId);
     /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can.
@@ -377,6 +382,9 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Hands over the account its engines call models as, once, before the first start. An activator
     /// that does not configure its engines has no use for it.
     fn call_models_as(&self, _account: Arc<AccountLink>) {}
+    /// Hands over who does what a start of an engine does not wait for, once, before the first. The host ends it. An
+    /// activator that has nothing of that kind has no use for it.
+    fn work_beside(&self, _crew: Crew) {}
     /// Hands over what draws the pages of HTML its engines ask for, once. An activator whose engines ask for none has no
     /// use for it.
     fn draw_pages_with(&self, _drawer: Arc<dyn PagePort>) {}
@@ -657,7 +665,7 @@ impl Generations {
 
     /// The engine of `generation` is gone by `fact`. If nobody wanted that, whoever used it hears of it.
     fn lose(&self, generation: EngineGeneration, fact: Fact) {
-        if self.note(fact).is_some_and(ended_by_itself) {
+        if self.note(fact).is_some_and(End::is_by_itself) {
             self.latest().take_if(|(held, _)| *held == generation);
             *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(generation);
         }
@@ -786,19 +794,13 @@ impl Generations {
         let gone = self.instances().remove(&generation)?;
         self.latest().take_if(|(held, _)| *held == generation);
         if let Some(answers) = self.answers.get() {
-            match gone.end {
-                Some(End::Broke) => answers.engine_broke(generation, TripReason::SidecarUnexpectedExit),
-                Some(End::Silent) => answers.engine_broke(generation, TripReason::HeartbeatStall),
-                Some(End::Planned | End::NotStarted) | None => answers.engine_let_go(generation),
+            match gone.end.and_then(End::breaks_off) {
+                Some(reason) => answers.engine_broke(generation, reason),
+                None => answers.engine_let_go(generation),
             }
         }
         gone.end
     }
-}
-
-/// Whether nobody wanted the end of an engine that ran.
-const fn ended_by_itself(end: End) -> bool {
-    matches!(end, End::Broke | End::Silent)
 }
 
 impl EngineLossWatcher for Generations {
@@ -901,8 +903,8 @@ pub struct StartingEngine {
 #[derive(Debug)]
 enum WaitsFor {
     /// The end of what an engine still does that is behind: one that is up to date is asked for once it is idle. One that
-    /// calls models the way the account did before takes no other prompt until then. Any other is waited for no longer
-    /// than [`HOLD_WAIT`] from `since`.
+    /// calls models the way the account did before takes no other prompt until then. Any other is waited for from `since`
+    /// on for as long as [`RunningTurns::is_waited_for`] says.
     EarlierWork {
         owner: LeaseOwner,
         demand: EngineDemand,
@@ -947,10 +949,6 @@ pub enum EnginePoll {
     Failed(AcquireError),
 }
 
-/// How often the engine is told at most that a question of a run nobody attends is taken back, while it
-/// does not say whether it heard that and still names the question.
-const TAKE_BACK_ATTEMPTS: usize = 2;
-
 /// The engine ports of the domains, over an engine that starts when one of them is first needed.
 /// The blocking calls belong on a background lane.
 pub struct LazyEngine {
@@ -962,12 +960,8 @@ pub struct LazyEngine {
     owner: ServerOwner,
     account_epoch: AtomicU64,
     generations: Arc<Generations>,
-    turns: Mutex<BTreeMap<SessionId, RunningTurn>>,
-    /// The sessions of the automation runs nobody attends now, each with the project it works in; `None`
-    /// for the engine's own folder.
-    unattended: Mutex<BTreeMap<SessionId, Option<CanonicalDirectory>>>,
-    /// The questions of those runs that were taken back, or are being.
-    taken_back: Mutex<BTreeSet<UnattendedQuestion>>,
+    turns: Mutex<RunningTurns<HeldEngine>>,
+    unattended: UnattendedRuns,
     /// The engine that starts although nobody pressed for it, until it runs ([`Self::bring_back`]).
     brought_back: Mutex<Option<StartingEngine>>,
     /// Whose keys, and which data root, tell the models without an engine.
@@ -977,22 +971,6 @@ pub struct LazyEngine {
 }
 
 type PrepareFolder = dyn Fn(&CanonicalDirectory) + Send + Sync;
-
-/// A question of a run nobody attends: the engine that asks, the session it asks for and its id.
-type UnattendedQuestion = (EngineGeneration, SessionId, ElicitationRequestId);
-
-/// The engine a turn keeps: one that runs, until an event of the same generation ends it, or one
-/// that a prompt may have started, until it is known that the engine never took that prompt.
-struct RunningTurn {
-    generation: EngineGeneration,
-    held: HeldEngine,
-    /// The engine is known to run it.
-    runs: bool,
-    /// The user sent a prompt for it from here.
-    prompted: bool,
-    /// The prompts sent for it that the engine is not known to have taken.
-    unconfirmed: BTreeSet<MessageId>,
-}
 
 impl std::fmt::Debug for LazyEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1122,9 +1100,8 @@ impl LazyEngine {
             owner,
             account_epoch: AtomicU64::new(site.account_epoch.get()),
             generations,
-            turns: Mutex::new(BTreeMap::new()),
-            unattended: Mutex::new(BTreeMap::new()),
-            taken_back: Mutex::new(BTreeSet::new()),
+            turns: Mutex::default(),
+            unattended: UnattendedRuns::default(),
             brought_back: Mutex::default(),
             at_rest: None,
             folders: OnceLock::new(),
@@ -1220,35 +1197,30 @@ impl LazyEngine {
         self.activator.left_over()
     }
 
+    /// [`EngineActivatorPort::decisions_written`].
+    pub(crate) fn decisions_written(&self, until: Instant) -> EndState {
+        self.activator.decisions_written(until)
+    }
+
     pub const fn registry(&self) -> &HostResources {
         &self.registry
     }
 
-    fn turns(&self) -> MutexGuard<'_, BTreeMap<SessionId, RunningTurn>> {
+    fn turns(&self) -> MutexGuard<'_, RunningTurns<HeldEngine>> {
         self.turns.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn unattended(&self) -> MutexGuard<'_, BTreeMap<SessionId, Option<CanonicalDirectory>>> {
-        self.unattended.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn taken_back(&self) -> MutexGuard<'_, BTreeSet<UnattendedQuestion>> {
-        self.taken_back.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Nobody attends `sessions`, each with the project it works in, from now on, and somebody every other
     /// one. The engine is told of them by [`Self::publish_unattended`]; this is what the windows go by,
     /// whether or not an engine runs.
     pub fn attend_all_but(&self, sessions: BTreeMap<SessionId, Option<CanonicalDirectory>>) {
-        *self.unattended() = sessions;
+        self.unattended.are(sessions);
     }
 
     /// Where the runs nobody attends work on the engine of `generation`. One without a project works in the
     /// engine's own folder.
     pub(crate) fn unattended_folders(&self, generation: EngineGeneration) -> BTreeSet<CanonicalDirectory> {
-        let projects: Vec<_> = self.unattended().values().cloned().collect();
-        let own = || self.live_of(generation)?.connection()?.default_directory().cloned();
-        projects.into_iter().filter_map(|project| project.or_else(own)).collect()
+        self.unattended.folders(|| self.live_of(generation)?.connection()?.default_directory().cloned())
     }
 
     /// The key every request for `purpose` under the current account shares. The engine generation
@@ -1340,7 +1312,7 @@ impl LazyEngine {
     fn settle_losses(&self) {
         let lost: Vec<(EngineGeneration, ResourceKey, LeaseGeneration)> = {
             let instances = self.generations.instances();
-            let lost = instances.iter().filter(|(_, instance)| instance.end.is_some_and(ended_by_itself));
+            let lost = instances.iter().filter(|(_, instance)| instance.end.is_some_and(End::is_by_itself));
             lost.map(|(engine, instance)| (*engine, instance.key.clone(), instance.generation)).collect()
         };
         for (engine, key, generation) in lost {
@@ -1353,14 +1325,8 @@ impl LazyEngine {
 
     /// The engine of `generation` ended, and every turn on it.
     fn turns_ended_with(&self, generation: EngineGeneration) {
-        let ended: BTreeMap<SessionId, RunningTurn> = {
-            let mut turns = self.turns();
-            let (ended, kept) =
-                std::mem::take(&mut *turns).into_iter().partition(|(_, turn)| turn.generation == generation);
-            *turns = kept;
-            ended
-        };
-        ended.into_values().for_each(|turn| self.give_back(turn.held));
+        let ended = self.turns().engine_ended(generation);
+        ended.into_iter().for_each(|held| self.give_back(held));
     }
 
     /// What the account calls models with may have changed: every running engine is brought up to date
@@ -1547,11 +1513,10 @@ impl LazyEngine {
         self.registry.view(key).is_some_and(runs)
     }
 
-    /// Whether the turn that begins with `demand` waits for what holds an engine that takes work: it would run without
-    /// what the user changed before they sent it. It waits for no other turn, which may take long.
+    /// Whether what begins with `demand` waits for what holds an engine that takes work, as somebody does `since` then.
     fn waits_for_holder(&self, demand: EngineDemand, since: MonotonicInstant) -> bool {
         let waited = Duration::from_nanos(self.generations.clock.monotonic().saturating_elapsed_since(since));
-        demand.need() == Need::Turn && waited < HOLD_WAIT && self.turns().is_empty()
+        self.turns().is_waited_for(demand.need(), waited)
     }
 
     fn acquire(
@@ -1873,24 +1838,18 @@ impl LazyEngine {
             && !self.keeps_out_of_the_fence_of(engine.generation)
     }
 
-    /// Has the turn `request` asks for begin, on the next engine where the one that runs takes nothing new by now. The next
-    /// one is asked for no later than one start may take. What waits for its turn meanwhile holds none, so this ends;
-    /// it is never called on the UI thread. A message that is kept here moves to the next engine by itself, and waits
-    /// for nothing.
+    /// Has the turn `request` asks for begin, on the next engine where the one that runs takes nothing new by now
+    /// ([`begins_on_the_next`]), which is asked for no later than one start may take. What waits for its turn meanwhile
+    /// holds none, so this ends; it is never called on the UI thread. A message that is kept here moves to the next engine
+    /// by itself, and waits for nothing.
     fn begin_by(&self, subject: &'static str, request: &EngineControl) -> Option<Result<(), ControlFailure>> {
         let folder = request.goes_on_in()?;
         let is_kept = matches!(request, EngineControl::SendNow(now) if now.is_kept);
         let moves = || is_kept && self.running_generation().is_some_and(|runs| self.keeps_out_of_the_fence_of(runs));
-        let until = Instant::now() + Duration::from_millis(u64::from(ENGINE_START_WAIT_MS));
-        while Instant::now() < until && !moves() {
-            let held = self.request_blocking(LeaseOwner::Application, EngineDemand::user(subject)).ok()?;
-            let begun = self.begin_turn(held, folder, |engine| engine.control.control(request)).ok()?;
-            if begun.is_some() {
-                return begun;
-            }
-            thread::sleep(WORK_POLL);
-        }
-        None
+        begins_on_the_next(Duration::from_millis(u64::from(ENGINE_START_WAIT_MS)), moves, || {
+            let held = self.request_blocking(LeaseOwner::Application, EngineDemand::user(subject))?;
+            self.begin_turn(held, folder, |engine| engine.control.control(request))
+        })
     }
 
     /// Sends `submission` once on the engine `held` holds, by what is known of the command it goes out as
@@ -1911,13 +1870,8 @@ impl LazyEngine {
                 self.hold_turn(session, engine.generation, Some(message));
             }
             let receipt = send_prepared(engine.prompts.as_ref(), submission, looked);
-            let known = match (&receipt.admission, receipt.probed) {
-                (PromptAdmission::Admitted, _) => ReconcileOutcome::Accepted,
-                _ if receipt.definitely_refused() => ReconcileOutcome::Absent,
-                (_, looked_up) => looked_up.unwrap_or(ReconcileOutcome::StillUnknown),
-            };
             if let Some(session) = &submission.session_id {
-                self.prompt_found(session, message, known);
+                self.prompt_found(session, message, receipt.found());
             }
             receipt
         });
@@ -1975,63 +1929,21 @@ impl LazyEngine {
         said.filter_map(|said| self.for_the_windows(said)).collect()
     }
 
-    /// What the windows hear of `said`. A run nobody attends is looked up, never followed, and what it
-    /// asks for is its engine's to decide (EP-10): nothing of its session gets here, except that a question
-    /// of it is due to be taken back, which [`Self::elicitations`] does. A session nobody here sent a
-    /// prompt to may work for such a run, which only the engine can tell. It is read first then, and what
-    /// it asks for comes with that ([`Self::read_session`], [`Self::elicitations`]).
+    /// What the windows hear of `said`. What may be of a run nobody attends is read first
+    /// ([`Self::read_session`], [`Self::elicitations`]).
     fn for_the_windows(&self, said: EngineLiveNotification) -> Option<EngineLiveNotification> {
-        let unattended = self.unattended();
-        let session = match &said {
-            EngineLiveNotification::SessionEvent { session, .. }
-            | EngineLiveNotification::HistoryRequired { session }
-            | EngineLiveNotification::HelperStarted(Helper { works_for: session, .. })
-            | EngineLiveNotification::ApprovalSettled { session, .. } => session,
-            EngineLiveNotification::ApprovalAsked(asked) => &asked.session,
-            EngineLiveNotification::ElicitationAsked(EngineElicitation {
-                prompt: ElicitationPrompt { owner: ElicitationOwner::Session(session), .. },
-                ..
-            })
-            | EngineLiveNotification::ElicitationSettled { owner: ElicitationOwner::Session(session), .. } => session,
-            _ => return Some(said),
-        };
-        if unattended.contains_key(session) {
-            // A run works in a folder this host named, so the engine's word for it is never one it cannot read.
-            return match said {
-                EngineLiveNotification::ElicitationAsked(EngineElicitation { directory: Ok(directory), .. }) => {
-                    Some(EngineLiveNotification::ElicitationsRequired { directory })
-                }
-                _ => None,
-            };
-        }
-        let certain = unattended.is_empty() || self.turns().get(session).is_some_and(|turn| turn.prompted);
-        Some(match said {
-            EngineLiveNotification::ApprovalAsked(asked) if !certain => {
-                EngineLiveNotification::HistoryRequired { session: asked.session }
-            }
-            EngineLiveNotification::ElicitationAsked(EngineElicitation { directory: Ok(directory), .. })
-                if !certain =>
-            {
-                EngineLiveNotification::ElicitationsRequired { directory }
-            }
-            said => said,
-        })
+        self.unattended.for_the_windows(said, |session| self.turns().is_prompted(session))
     }
 
     /// Whether `session`, which works in `directory`, is a run nobody attends or works for one, as the
-    /// engine has it. While it does not say, nobody knows whose what the session asks is.
+    /// engine has it.
     fn is_unattended(
         &self,
         live: &dyn EngineLivePort,
         session: &SessionId,
         directory: Option<&CanonicalDirectory>,
     ) -> Result<bool, EngineReadError> {
-        // Not held while the engine is asked.
-        let unattended = self.unattended().clone();
-        let is_one = |session: &SessionId| unattended.contains_key(session);
-        let asked = directory.filter(|_| !unattended.is_empty() && !is_one(session));
-        let works_for = asked.map(|directory| live.lineage(session, directory)).transpose()?.flatten();
-        Ok(is_one(session) || works_for.is_some_and(|all| all.iter().any(is_one)))
+        self.unattended.is_of_one(session, directory, |directory| live.lineage(session, directory))
     }
 
     /// The sessions the engine of `generation` runs now and those of `asked`, each with whom it works for; `None`
@@ -2043,12 +1955,7 @@ impl LazyEngine {
         generation: EngineGeneration,
     ) -> Option<Result<Vec<SessionLine>, EngineReadError>> {
         let lines = self.on_live_of(generation, "conversation.subagents", |live| live.session_lines(asked))?;
-        let unattended = self.unattended().clone();
-        let is_of_a_run = |line: &SessionLine| {
-            let works_for = line.line.iter().map(|helper| &helper.works_for);
-            std::iter::once(&line.session).chain(works_for).any(|session| unattended.contains_key(session))
-        };
-        Some(lines.map(|lines| lines.into_iter().filter(|line| !is_of_a_run(line)).collect()))
+        Some(lines.map(|lines| self.unattended.without_theirs(lines)))
     }
 
     /// Reads what the engine of `generation` holds of `session`; `None` once that engine is gone. What
@@ -2162,46 +2069,17 @@ impl LazyEngine {
                 if let ElicitationOwner::Session(session) = &asked.prompt.owner
                     && self.is_unattended(engine.live.as_ref(), session, Some(directory))?
                 {
-                    self.take_back(engine, directory, (generation, session.clone(), asked.prompt.id.clone()));
+                    self.unattended.take_back(
+                        (generation, session.clone(), asked.prompt.id.clone()),
+                        |reply| engine.control.settle_elicitation(reply),
+                        || engine.live.elicitations(directory),
+                    );
                 } else {
                     waiting.push(asked);
                 }
             }
             Ok(waiting)
         })
-    }
-
-    /// Takes `question`, which waits in `directory`, back on the engine that asks it, once however often it
-    /// is heard of. Where the engine may not have heard that, it is told again only while it still names the
-    /// question. One that is not known to be over then is due again with the next look at its folder.
-    fn take_back(&self, engine: &EngineRuntimePorts, directory: &CanonicalDirectory, question: UnattendedQuestion) {
-        {
-            let mut taken_back = self.taken_back();
-            // The questions of an engine are gone with it.
-            taken_back.retain(|(generation, ..)| *generation >= question.0);
-            if !taken_back.insert(question.clone()) {
-                return;
-            }
-        }
-        let (_, session, id) = &question;
-        let reply = ElicitationReply {
-            id: id.clone(),
-            owner: ElicitationOwner::Session(session.clone()),
-            resolution: ElicitationResolution::Cancelled { message: None },
-        };
-        for _ in 0..TAKE_BACK_ATTEMPTS {
-            match engine.control.settle_elicitation(&reply) {
-                // One that was refused would be again.
-                Ok(()) | Err(ControlFailure::Refused | ControlFailure::Busy) => return,
-                Err(ControlFailure::EngineOffline) => break,
-                Err(ControlFailure::Unconfirmed) => {}
-            }
-            let Ok(waiting) = engine.live.elicitations(directory) else { break };
-            if !waiting.iter().any(|asked| asked.prompt.id == *id) {
-                return;
-            }
-        }
-        self.taken_back().remove(&question);
     }
 
     /// Tells the engine of `generation` that the windows have `folders` open. It is not held for that: a
@@ -2332,42 +2210,21 @@ impl LazyEngine {
     fn hold_turn(&self, session: &SessionId, generation: EngineGeneration, sent: Option<&MessageId>) -> bool {
         // Held while the lease is taken, so an account change ends this turn like every other one.
         let mut turns = self.turns();
-        if let Some(turn) = turns.get_mut(session).filter(|turn| turn.generation >= generation) {
-            if turn.generation == generation {
-                turn.runs |= sent.is_none();
-                turn.prompted |= sent.is_some();
-                turn.unconfirmed.extend(sent.cloned());
-            }
-            return false;
-        }
         let owner = LeaseOwner::Session { id: session.clone() };
-        let Some(held) = self.join(generation, owner, EngineDemand::user("running-turn")) else { return false };
-        let (runs, prompted, unconfirmed) = (sent.is_none(), sent.is_some(), sent.cloned().into_iter().collect());
-        let turn = RunningTurn { generation, held, runs, prompted, unconfirmed };
-        if let Some(earlier) = turns.insert(session.clone(), turn) {
-            self.give_back(earlier.held);
+        let hold = || self.join(generation, owner, EngineDemand::user("running-turn"));
+        let (is_new, earlier) = turns.keep(session, generation, sent, hold);
+        if let Some(earlier) = earlier {
+            self.give_back(earlier);
         }
-        true
+        is_new
     }
 
     /// What is known now of the prompt `message` of `session`. A turn the engine took no prompt of
     /// does not run and keeps nothing; while that is not known, its engine stays.
     fn prompt_found(&self, session: &SessionId, message: &MessageId, outcome: ReconcileOutcome) {
-        let ended = {
-            let mut turns = self.turns();
-            // The turn may have ended before the answer to its prompt came.
-            let Some(turn) = turns.get_mut(session).filter(|turn| turn.unconfirmed.contains(message)) else { return };
-            match outcome {
-                ReconcileOutcome::StillUnknown => return,
-                ReconcileOutcome::Accepted => turn.runs = true,
-                ReconcileOutcome::Absent => {}
-            }
-            turn.unconfirmed.remove(message);
-            let over = !turn.runs && turn.unconfirmed.is_empty();
-            over.then(|| turns.remove(session)).flatten()
-        };
-        if let Some(ended) = ended {
-            self.give_back(ended.held);
+        let ended = self.turns().prompt_found(session, message, outcome);
+        if let Some(held) = ended {
+            self.give_back(held);
         }
     }
 
@@ -2380,27 +2237,23 @@ impl LazyEngine {
     /// The turn of `session` on the engine of `generation` ended; the engine is reclaimed once
     /// nothing else holds it. A turn on another engine goes on.
     pub fn turn_ended_in(&self, session: &SessionId, generation: EngineGeneration) {
-        let ended = {
-            let mut turns = self.turns();
-            let current = turns.get(session).is_some_and(|turn| turn.generation == generation);
-            current.then(|| turns.remove(session)).flatten()
-        };
-        if let Some(ended) = ended {
-            self.give_back(ended.held);
+        let ended = self.turns().ended_in(session, generation);
+        if let Some(held) = ended {
+            self.give_back(held);
         }
     }
 
     /// The work of `session` is over, whichever engine it ran on.
     pub fn work_settled(&self, session: &SessionId) {
-        let ended = self.turns().remove(session);
-        if let Some(ended) = ended {
-            self.give_back(ended.held);
+        let ended = self.turns().settled(session);
+        if let Some(held) = ended {
+            self.give_back(held);
         }
     }
 
     /// Sessions whose turn holds an engine now.
     pub fn running_turns(&self) -> Vec<SessionId> {
-        self.turns().keys().cloned().collect()
+        self.turns().sessions().cloned().collect()
     }
 
     /// The account changed: engines of the earlier one stop and requests made under it end.
@@ -2414,7 +2267,7 @@ impl LazyEngine {
         // It may go on for some seconds, but not with the credentials of whoever is gone.
         self.refresh_models();
         self.registry.invalidate(&FenceChange::Account(epoch));
-        self.turns().clear();
+        self.turns().forget_all();
     }
 
     /// An engine adapter reported `generation`; later starts get later ones.
@@ -2580,17 +2433,13 @@ impl EngineControlPort for LazyEngine {
         if self.account().is_err() { answer.and(Err(ControlFailure::Unconfirmed)) } else { answer }
     }
 
-    /// A question is of the engine that asked it, so none is started to hear the answer. Once the one of
-    /// this application has ended nobody waits for it any more: there is nothing left to take back, while
-    /// an answer goes nowhere, which the user has to know. Any other engine may only be out of reach.
+    /// A question is of the engine that asked it, so none is started to hear the answer. Only of one of this application it
+    /// is known that it has ended ([`ElicitationReply::unheard`]).
     fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
         let demand = EngineDemand::user("conversation.question");
         let answer = self.at_running(demand, |engine| engine.control.settle_elicitation(reply));
-        answer.unwrap_or_else(|| {
-            let taken_back = matches!(reply.resolution, ElicitationResolution::Cancelled { .. });
-            let ended = self.owner == ServerOwner::Managed && self.running_generation().is_none();
-            if taken_back && ended { Ok(()) } else { Err(ControlFailure::EngineOffline) }
-        })
+        answer
+            .unwrap_or_else(|| reply.unheard(self.owner == ServerOwner::Managed && self.running_generation().is_none()))
     }
 }
 
@@ -3078,6 +2927,14 @@ pub(crate) mod tests {
         };
         let activator = Arc::<StandInActivator>::clone(activator);
         (LazyEngine::run_by(executor, activator, site, clock.clone(), ids, diagnostics), clock)
+    }
+
+    /// The engines of `data_root`, one of which runs. Its connectors cannot be asked for anything.
+    pub(in super::super) fn one_runs(data_root: &str) -> Arc<LazyEngine> {
+        let engine = engines(&Arc::default(), data_root);
+        let held = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
+        engine.give_back(held);
+        Arc::new(engine)
     }
 
     /// An engine runs once it can be held. Before that nobody takes it for one: what is asked of it goes nowhere, and

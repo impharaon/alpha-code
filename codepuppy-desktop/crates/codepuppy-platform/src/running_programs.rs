@@ -69,7 +69,10 @@ mod macos {
     const LONGEST_CHAIN: usize = 256;
 
     /// `struct proc_bsdinfo`.
+    const MARKS: usize = 0;
     const PARENT: usize = 16;
+    /// `PROC_FLAG_EXEC`.
+    const HAS_BEGUN: u32 = 0x4000;
     /// `struct rusage_info_v4`.
     const BORN_AT: usize = 80;
     /// `struct proc_fdinfo`: eight bytes for each.
@@ -179,6 +182,13 @@ mod macos {
         Ok(running.collect())
     }
 
+    /// Whether `id` is a program, and not one this process is only about to start: that has a copy of all that is open
+    /// here until it begins, and loses it then. `None` when it ended meanwhile.
+    fn has_begun(id: i32) -> Option<bool> {
+        let process = libproc::record(id, Record::Process)?;
+        Some(u32_at(&process, PARENT)? != std::process::id() || u32_at(&process, MARKS)? & HAS_BEGUN != 0)
+    }
+
     pub(super) fn is_open_to_write(file: ObjectIdentity) -> bool {
         let is_it = |open: &[u8]| {
             // The volume is a signed number of four bytes there.
@@ -194,7 +204,9 @@ mod macos {
                 open.and_then(|open| is_it(&open)) == Some(true)
             })
         };
-        libproc::processes().is_ok_and(|all| all.into_iter().any(|id| id > 0 && has_it(id)))
+        // It may have begun after it was looked at, and what it had until then is no more: it is looked at again.
+        let writes = |id: i32| has_it(id) && has_begun(id) == Some(true) && has_it(id);
+        libproc::processes().is_ok_and(|all| all.into_iter().any(|id| id > 0 && writes(id)))
     }
 
     /// Notes in `program` where the process `id` listens. `false` when the system does not say.

@@ -1875,6 +1875,7 @@
         "codepuppy-desktop/crates/codepuppy-extensions/src/written.rs",
         "codepuppy-desktop/crates/codepuppy-engine/src/connection/connectors.rs",
         "codepuppy-desktop/crates/codepuppy-engine/src/connector_runtime.rs",
+        "codepuppy-desktop/crates/codepuppy-engine/src/connector_runtime/work.rs",
         "codepuppy-desktop/crates/codepuppy-preview/src/connector_icon.rs",
         "codepuppy-desktop/apps/desktop/src/composition/connectors.rs",
         "codepuppy-desktop/apps/desktop/src/composition/connector_apps.rs",
@@ -4989,6 +4990,7 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-extensions/src/skill_consent.rs",
         "codepuppy-desktop/crates/codepuppy-engine/src/connector_runtime.rs",
+        "codepuppy-desktop/crates/codepuppy-engine/src/connector_runtime/work.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs"
       ],
       "requiredSymbols": ["skill_consent", "allow_skill", "SkillConsents", "ConnectorTask"],

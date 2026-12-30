@@ -35,6 +35,9 @@ use codepuppy_platform::proxy::proxy_address;
 use codepuppy_platform::running_programs::this_process;
 use serde::Serialize;
 
+use super::host_crew;
+use crate::runtime::Crew;
+
 /// A Docker that runs answers at once.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 /// Docker Desktop starts a whole system first.
@@ -190,7 +193,15 @@ pub(super) struct Containers {
     held: Mutex<Vec<(LaunchIdentity, Arc<Held>)>>,
     /// One of them is gone.
     fewer: Condvar,
+    /// Hands on the lines of each while it runs. It ends as its container does, which is waited for ([`Self::wait_gone`]).
+    pub(super) crew: Crew,
+    /// Does what no start waits for, once the composition handed it over.
+    host: OnceLock<Crew>,
 }
+
+/// Each start that is held brings the place of whoever hands on its lines and takes it along, so there are never more than
+/// that. How many a user has is up to them and their Docker: no number here refuses one.
+const ONE_FOR_EACH: usize = usize::MAX;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -209,7 +220,15 @@ impl Containers {
             left: Arc::default(),
             held: Mutex::default(),
             fewer: Condvar::new(),
+            crew: Crew::new("codepuppy-container", ONE_FOR_EACH),
+            host: OnceLock::new(),
         })
+    }
+
+    /// Hands over who looks for what earlier processes left behind, once, before anybody asks for Docker: the crew of the
+    /// host, whose end ends that, waits for it and tells when it did not come back.
+    pub fn work_beside(&self, crew: Crew) {
+        self.host.set(crew).ok();
     }
 
     /// `identity` is about to ask for its container. From here on it can be given back. It may ask again once it
@@ -302,11 +321,21 @@ impl Containers {
         };
         let started = ContainerStarted { key: format!("container:{}", asked.image) };
         let channel = pipe.channel();
-        let (of, held) = (Arc::clone(self), Arc::clone(held));
-        thread::spawn(move || {
-            hand_on(&docker, &held, running, &*pipe);
+        let made = (Arc::clone(self), docker.clone(), run.clone(), Arc::clone(held), Arc::clone(&pipe));
+        let (of, runs) = (Arc::clone(self), Arc::clone(held));
+        let hands_on = move || {
+            hand_on(&docker, &runs, running, &*pipe);
+            of.take_away(docker, run, runs);
+        };
+        // What was made goes also where nobody hands its lines on, or not to their end.
+        let goes = move |_| {
+            let (of, docker, run, held, pipe) = made;
+            pipe.close();
             of.take_away(docker, run, held);
-        });
+        };
+        if !self.crew.begin(hands_on, goes) {
+            return Err(NotMade::unknown("nobody can hand on what it says now"));
+        }
         Ok((started, channel))
     }
 
@@ -400,7 +429,7 @@ impl Containers {
     fn take_away(self: &Arc<Self>, docker: DockerEngine, run: ContainerRun, held: Arc<Held>) {
         let of = Arc::clone(self);
         let ends = self.left.add(move || {
-            let (runs_no_more, state) = docker.take_away(&run.whats_left(), |made| made);
+            let (runs_no_more, state) = docker.take_away(&run.whats_left(), |made| made, &|| true);
             if runs_no_more {
                 of.is_gone(&held);
             }
@@ -410,18 +439,23 @@ impl Containers {
     }
 
     /// Takes away what could not be before, and what processes left behind that are gone, which is looked for
-    /// once in the life of this one.
+    /// once in the life of this one. What is still there of that as the host ends, the next one looks for.
     fn sweep(self: &Arc<Self>, docker: &DockerEngine) {
         self.left.tell_aside();
         if self.is_swept.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (of, docker) = (Arc::clone(self), docker.clone());
-        thread::spawn(move || {
+        let (of, unswept, docker) = (Arc::clone(self), Arc::clone(self), docker.clone());
+        let host = self.host.get_or_init(host_crew);
+        let ends = host.clone();
+        let looks = move || {
             let of_the_gone = |made| left_behind(made, &owner_presence);
-            let (_, state) = docker.take_away(&ContainerOwner::whats_left_of_all(), of_the_gone);
+            let goes_on = || !ends.is_closed();
+            let (_, state) = docker.take_away(&ContainerOwner::whats_left_of_all(), of_the_gone, &goes_on);
             of.is_swept.store(state == EndState::Ended, Ordering::SeqCst);
-        });
+        };
+        // Where nobody looks for it now, that is done the next time Docker answers.
+        host.begin(looks, move |_| unswept.is_swept.store(false, Ordering::SeqCst));
     }
 }
 

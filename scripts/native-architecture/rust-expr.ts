@@ -260,7 +260,8 @@ export class RustReader {
         continue
       }
       if (this.word("static") || (this.word("const") && !this.is("{", 1) && !this.word("fn", 1))) {
-        while (!this.is(";")) this.idx = this.is("{") ? this.closeOf(this.idx) + 1 : this.idx + 1
+        // `[(&str, u8); 6]` has a `;` of its own.
+        while (!this.is(";")) this.idx = ["{", "[", "("].some(open => this.is(open)) ? this.closeOf(this.idx) + 1 : this.idx + 1
         continue
       }
       const word = this.word("const") ? this.peek(1)?.value : this.peek()?.value

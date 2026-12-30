@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -371,7 +371,11 @@ struct Engine {
     looks: AtomicU64,
     /// How it is with every application of this computer.
     app: Mutex<Option<AppState>>,
+    /// What happens as soon as it is asked for what begins like this, before it does any of that.
+    meanwhile: Mutex<Option<Meanwhile>>,
 }
+
+type Meanwhile = (&'static str, Box<dyn FnOnce() + Send>);
 
 impl Engine {
     fn start(said: Said) -> Arc<Engine> {
@@ -386,6 +390,7 @@ impl Engine {
             stale: AtomicU64::new(0),
             looks: AtomicU64::new(0),
             app: Mutex::default(),
+            meanwhile: Mutex::default(),
         });
         let served = Arc::downgrade(&engine);
         thread::spawn(move || {
@@ -410,6 +415,10 @@ impl Engine {
                 let Some(engine) = served.upgrade() else { return };
                 let line = line.trim_end().trim_end_matches(" HTTP/1.1").to_owned();
                 let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let happens = engine.meanwhile.lock().unwrap().take_if(|(asked, _)| line.starts_with(*asked));
+                if let Some((_, happens)) = happens {
+                    happens();
+                }
                 let (answer, refuses, drop_response) = {
                     let mut said = engine.said.lock().unwrap();
                     let answer = said.answer(&line, &body);
@@ -439,6 +448,11 @@ impl Engine {
 
     fn done(&self) -> Vec<String> {
         std::mem::take(&mut self.said.lock().unwrap().done)
+    }
+
+    /// `happens` as soon as it is asked for what begins with `asked`.
+    fn meanwhile(&self, asked: &'static str, happens: impl FnOnce() + Send + 'static) {
+        *self.meanwhile.lock().unwrap() = Some((asked, Box::new(happens)));
     }
 
     /// Whether the connector `name` is connected somewhere.
@@ -585,6 +599,17 @@ fn request() -> AuthorizationRequest {
     }
 }
 
+/// The user's own connectors by these `names`, each as `text` says it.
+fn written(names: &[&str], text: &str) -> BTreeMap<String, Sha256Digest> {
+    names.iter().map(|name| ((*name).to_owned(), Sha256Digest::hash_bytes(text.as_bytes()))).collect()
+}
+
+/// What is asked of the account with the user's own connector `name`, which is written as `text` says.
+fn own(name: &str, text: &str) -> AuthorizationRequest {
+    let of = ConnectorOf::Written { name: name.into(), written: Sha256Digest::hash_bytes(text.as_bytes()) };
+    AuthorizationRequest { of, name: name.into(), project: None, connector: name.into() }
+}
+
 /// The sign-in of `request` that nobody watches.
 fn authorize(desk: &Desk, request: &AuthorizationRequest) -> Result<SignedIn, AuthorizationFailure> {
     desk.connectors.authorize_in_turn(desk.connectors.take_turn(), request, &SignInCourse::default())
@@ -705,7 +730,7 @@ fn a_sign_in_that_came_to_nothing_says_why() {
         let failure = authorize(&desk, &request()).unwrap_err();
         let told = match &failure {
             AuthorizationFailure::Failed(failure) => Some((failure.fault, failure.diagnosis())),
-            AuthorizationFailure::Cancelled => None,
+            AuthorizationFailure::Cancelled | AuthorizationFailure::Gone => None,
         };
         assert_eq!(told, end.map(|(fault, passed_on)| (fault, passed_on.to_owned())), "{state} {why}");
     }
@@ -744,7 +769,7 @@ fn a_sign_out_ends_the_sign_in_in_the_engine_and_leaves_the_connector_as_it_was(
     let engine = Engine::start(Said { keeps: true, ..said() });
     let desk = desk("stays-in", &engine);
     let failure = desk.connectors.sign_out(&request()).unwrap_err();
-    assert_eq!(failure.fault, SignInFault::OutOfReach);
+    assert!(matches!(failure, AuthorizationFailure::Failed(failure) if failure.fault == SignInFault::OutOfReach));
     assert!(engine.said.lock().unwrap().signed_in);
 }
 
@@ -752,16 +777,13 @@ fn a_sign_out_ends_the_sign_in_in_the_engine_and_leaves_the_connector_as_it_was(
 /// so is the way out: nobody tells the engine of another one. Whether it keeps a sign-in it says with how the connector is.
 #[test]
 fn the_user_signs_in_to_a_connector_of_their_own_and_out_of_it_as_the_engine_has_it() {
-    let own = |name: &str| {
-        let written = Sha256Digest::hash_bytes(b"as it is written");
-        let of = ConnectorOf::Written { name: name.into(), written };
-        AuthorizationRequest { of, name: name.into(), project: None, connector: name.into() }
-    };
+    let own = |name| own(name, "as it is written");
     let sign_in = vec!["pending", "complete"];
     let engine = Engine::start(Said { state: "needs_auth", connects_to: "needs_auth", sign_in, ..Said::default() });
     let desk = desk("own-account", &engine);
     let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
     let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    launcher.leave_to_the_user(written(&["notes", "another"], "as it is written"));
     let says = || launcher.listed(&[], &[String::from("notes")]).map(|listed| listed.written);
     assert_eq!(says(), Some(vec![(Works::NeedsSignIn, Some(false))]));
     assert_eq!(authorize(&desk, &own("notes")).unwrap().account.service_id, "notes");
@@ -1044,11 +1066,11 @@ fn a_connector_that_ends_under_a_name_the_user_has_taken_ends_nothing_of_theirs(
     for local in [true, false] {
         let said = Said { connects_to: "connected", local, signed_in: true, ..Said::default() };
         *engine.said.lock().unwrap() = said;
-        launcher.leave_to_the_user(BTreeSet::new());
+        launcher.leave_to_the_user(BTreeMap::new());
         launcher.opened(std::slice::from_ref(&work), std::slice::from_ref(&launch));
         assert_eq!((engine.done(), engine.said.lock().unwrap().state), (vec![ADD.to_owned()], "connected"));
 
-        launcher.leave_to_the_user(BTreeSet::from([name.clone()]));
+        launcher.leave_to_the_user(written(&[&name], "theirs"));
         assert_eq!(theirs(), Works::Unseen, "what is there was told of the package's");
         assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
         assert_eq!((engine.done(), &*engine.said.lock().unwrap().address), (vec![ADD.to_owned()], NOWHERE));
@@ -1058,6 +1080,148 @@ fn a_connector_that_ends_under_a_name_the_user_has_taken_ends_nothing_of_theirs(
         assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
         assert_eq!(engine.done(), Vec::<String>::new(), "it ends once");
     }
+}
+
+/// What was begun or asked of a package's connector before the user took its name is over with that: whoever used it
+/// does not switch theirs off, and a sign-in or a way out that had to wait for its turn does nothing to theirs.
+#[test]
+fn what_was_asked_of_a_package_under_a_name_the_user_has_taken_since_does_nothing_to_theirs() {
+    let engine = Engine::start(Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() });
+    let desk = desk("name-taken-since", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (launch, context) = launch_of(&desk);
+    let taken = written(&["notes"], "theirs");
+    let used = launcher.launch(&launch, &context).unwrap();
+    assert_eq!(engine.done(), [CONNECT]);
+    launcher.leave_to_the_user(taken.clone());
+    assert_eq!(used.stop(STOP_WITHIN_MS), StopReport::Released);
+    assert_eq!((engine.done(), engine.runs_one("notes")), (Vec::new(), true));
+
+    let work = CanonicalDirectory::new("/work").unwrap();
+    for is_off in [false, true] {
+        *engine.said.lock().unwrap() = Said { connects_to: "connected", signed_in: true, ..Said::default() };
+        launcher.leave_to_the_user(BTreeMap::new());
+        launcher.opened(std::slice::from_ref(&work), std::slice::from_ref(&launch));
+        if is_off {
+            assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
+        }
+        assert_eq!(engine.done().len(), 1 + usize::from(is_off));
+        launcher.leave_to_the_user(taken.clone());
+        // The engine has read what the user wrote.
+        engine.said.lock().unwrap().state = "connected";
+        assert_eq!(authorize(&desk, &request()), Err(AuthorizationFailure::Gone));
+        assert_eq!(desk.connectors.sign_out(&request()), Err(AuthorizationFailure::Gone));
+        assert_eq!((engine.done(), engine.said.lock().unwrap().signed_in), (Vec::new(), true), "{is_off}");
+        assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
+        engine.done();
+    }
+}
+
+/// The name goes to one of the user's, or theirs is written otherwise, while the engine still says how the connector is
+/// that has it. An engine does what it is told to whatever has the name then: whoever only looked before that signs the
+/// user out of the other one, or in to it. So nobody is asked anything, and the press is told that its connector is gone.
+#[test]
+fn who_has_the_name_by_then_is_asked_nothing_that_was_meant_for_the_one_before() {
+    type Ask<'a> = &'a dyn Fn(&Desk, &AuthorizationRequest) -> Option<AuthorizationFailure>;
+    let work = CanonicalDirectory::new("/work").unwrap();
+    let anew = SignInCourse::new(SignIn::anew(), || {});
+    let asks: [Ask; 3] = [
+        &|desk, request| desk.connectors.sign_out(request).err(),
+        &|desk, request| authorize(desk, request).err(),
+        &|desk, request| desk.connectors.authorize_in_turn(desk.connectors.take_turn(), request, &anew).err(),
+    ];
+    // One that was off is on for the sign-in alone: what the engine was told for that goes again.
+    let ones = [("theirs", &[][..]), ("on", &[]), ("off", &[ADD, ADD])];
+    for ask in asks {
+        for (one, told) in ones {
+            let engine = Engine::start(Said { connects_to: "connected", signed_in: true, ..Said::default() });
+            engine.said.lock().unwrap().sign_in = vec!["complete"];
+            let desk = desk("name-lost", &engine);
+            let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+            let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+            let request = if one == "theirs" {
+                launcher.leave_to_the_user(written(&["notes"], "one"));
+                engine.said.lock().unwrap().state = "connected";
+                own("notes", "one")
+            } else {
+                let launch = launch_of(&desk).0;
+                launcher.opened(std::slice::from_ref(&work), std::slice::from_ref(&launch));
+                if one == "off" {
+                    assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
+                }
+                request()
+            };
+            engine.done();
+            let connectors = Arc::clone(&desk.connectors);
+            let taken = written(&["notes"], "another");
+            engine.meanwhile("GET /api/mcp", move || _ = EngineConnectorLauncher(connectors).leave_to_the_user(taken));
+            assert_eq!(ask(&desk, &request), Some(AuthorizationFailure::Gone), "{one}");
+            assert_eq!(engine.done(), told, "{one}");
+            assert!(engine.said.lock().unwrap().signed_in, "{one}: they are still in");
+            assert!(engine.pages.lock().unwrap().is_empty(), "{one}: nobody is shown a page for that");
+        }
+    }
+}
+
+/// The same of what goes on without the user: the one of theirs is not tested, replaced or switched off in the place of a
+/// package's that had the name as somebody looked.
+#[test]
+fn what_a_package_runs_leaves_the_one_alone_that_has_its_name_by_then() {
+    let work = CanonicalDirectory::new("/work").unwrap();
+    for (state, is_tested, directory) in [
+        ("disabled", true, None),
+        ("disabled", true, Some(&work)),
+        ("", true, Some(&work)),
+        ("disabled", false, None),
+        ("", false, None),
+    ] {
+        let engine = Engine::start(Said { state, connects_to: "connected", local: true, ..Said::default() });
+        let desk = desk("name-lost-on-the-way", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+        let (launch, context) = launch_of(&desk);
+        let launch = ConnectorLaunch { directory: directory.cloned(), ..launch };
+        let connectors = Arc::clone(&desk.connectors);
+        let taken = written(&["notes"], "theirs");
+        engine.meanwhile("GET /api/mcp", move || _ = EngineConnectorLauncher(connectors).leave_to_the_user(taken));
+        if is_tested {
+            let failure = launcher.launch(&launch, &context).err().unwrap();
+            assert_eq!(failure.code.as_str(), CONNECTOR_OUT_OF_REACH, "it says nothing about the package's");
+        } else {
+            launcher.opened(std::slice::from_ref(&work), std::slice::from_ref(&launch));
+        }
+        let told = (engine.done(), engine.said.lock().unwrap().state);
+        assert_eq!(told, (Vec::new(), state), "{is_tested} {directory:?}");
+    }
+}
+
+/// The user writes one of the name while the engine signs them out of the package's. Whoever gives the name away waits for
+/// nothing: it stays with the package's until the engine has answered, and they hear of that. Everything else they wrote is
+/// theirs at once, and what is still to be told goes to the one it is meant for.
+#[test]
+fn a_name_changes_hands_once_the_engine_has_done_what_it_was_told_of_the_one_before() {
+    const FREE: &str = "the name is free";
+    let said = Said { state: "connected", signed_in: true, connects_to: "needs_auth", ..Said::default() };
+    let engine = Engine::start(said);
+    let desk = desk("name-in-turn", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let hears = Arc::clone(&engine);
+    launcher.when_free(Box::new(move || hears.said.lock().unwrap().done.push(FREE.to_owned())));
+    let all = written(&["notes", "search"], "theirs");
+    let (gives, given) = std::sync::mpsc::channel();
+    let (connectors, wrote) = (Arc::clone(&desk.connectors), all.clone());
+    engine.meanwhile(LEAVES[0], move || {
+        // The engine answers only once that has come back.
+        gives.send(EngineConnectorLauncher(connectors).leave_to_the_user(wrote)).unwrap();
+    });
+    assert_eq!(desk.connectors.sign_out(&request()), Ok(false));
+    assert_eq!(given.recv().unwrap(), written(&["search"], "theirs"));
+    assert_eq!(engine.done(), [LEAVES[0], LEAVES[1], FREE]);
+
+    // Nobody begins anything under it any more, and the next who asks for it has it.
+    assert_eq!(desk.connectors.sign_out(&request()), Err(AuthorizationFailure::Gone));
+    assert_eq!(launcher.leave_to_the_user(all.clone()), all);
+    assert_eq!(engine.done(), Vec::<String>::new());
 }
 
 /// A package that waits for another sign-in is out of use until then, and so is its connector.
@@ -1712,7 +1876,7 @@ fn a_package_is_neither_tested_nor_signed_in_to_through_a_connector_of_the_users
     let request = AuthorizationRequest { project: Some(site), ..request() };
     let fault = match authorize(&desk, &request) {
         Err(AuthorizationFailure::Failed(failure)) => Some(failure.fault),
-        Ok(_) | Err(AuthorizationFailure::Cancelled) => None,
+        Ok(_) | Err(AuthorizationFailure::Cancelled | AuthorizationFailure::Gone) => None,
     };
     let said = engine.said.lock().unwrap();
     let stands = said.runs.as_ref().unwrap().config("/work/site", "notes").cloned();

@@ -67,8 +67,6 @@ use crate::bindings::automation as automation_binding;
 use crate::bindings::conversation as conversation_binding;
 use crate::bindings::customization as customization_binding;
 use crate::bindings::models as models_binding;
-#[cfg(test)]
-use crate::bindings::models::SendCheck;
 use crate::bindings::settings::{self as settings_binding, DesktopSettings, WindowSettings};
 use crate::bindings::sidebar::{self as sidebar_binding, Sidebar, SidebarTarget};
 use crate::bindings::status as status_binding;
@@ -86,7 +84,7 @@ use crate::composition::{
 };
 use crate::navigation::{self, Surface};
 use crate::runtime::{
-    DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError, Waker, WriteGate,
+    Crew, DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError, Waker, WriteGate,
 };
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, Opening, Presented, PresentedPage, WindowManager, WindowState, WindowSummary};
@@ -405,6 +403,7 @@ impl DesktopHost {
             account_link,
             runtimes,
             diagnostics,
+            crew,
             start: order,
         } = parts;
         let registration: Arc<dyn RegistrationSource> = Arc::from(registration);
@@ -507,7 +506,7 @@ impl DesktopHost {
         };
         let mut core = HostCore {
             windows: WindowManager::new(Arc::clone(&diagnostics)),
-            kernel: Kernel::start(diagnostics, writes, clock, ids, locale, timeline),
+            kernel: Kernel::start(diagnostics, crew, writes, (clock, ids), locale, timeline),
             start: StagedStart::new(order, sign_in),
             links: DeepLinkQueue::default(),
             settings,

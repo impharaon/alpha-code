@@ -12,7 +12,7 @@ use std::fmt;
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, CanonicalDirectory, InstallScope, PackageId, ProjectId, SessionId,
 };
-use codepuppy_contracts::session::InstallStage;
+use codepuppy_contracts::session::{InstallCall, InstallStage};
 
 use crate::assistant::InstallPlan;
 use crate::governance::InstallSubject;
@@ -248,6 +248,21 @@ pub struct InChat {
     pub became: Became,
     /// What it is of, where the catalog had it.
     pub package: Option<PackageId>,
+}
+
+/// The extension the card of `call` is about in a chat of `project`: where it belongs, and which one it is where this run
+/// knows that (`asked`) or the call says it. One in another scope is another one. `None` for one of a project nobody knows.
+pub fn card_is_of<'a>(
+    call: &'a InstallCall,
+    asked: Option<&'a InChat>,
+    project: Option<&ProjectId>,
+) -> Option<(InstallScope, Option<&'a PackageId>)> {
+    let scope = match project {
+        _ if !call.is_for_project => InstallScope::Global,
+        Some(project) => InstallScope::Project { project_id: project.clone() },
+        None => return None,
+    };
+    Some((scope, asked.and_then(|asked| asked.package.as_ref()).or(call.package.as_ref())))
 }
 
 impl Became {

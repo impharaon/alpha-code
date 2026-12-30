@@ -23,6 +23,9 @@ pub struct ConnectorInUse {
     pub package: PackageKey,
     /// Its id in the definition of the package.
     pub entry: String,
+    /// What the engine calls it. `None` until it has another name than the one the user has given to one of theirs
+    /// ([`crate::giving_way`]): nothing is started or signed in to under that.
+    pub name: Option<String>,
     /// Stands for everything it is started from, the files of the version that is installed among it.
     pub setup: Sha256Digest,
     /// What it signs in with.
@@ -35,7 +38,7 @@ pub struct ConnectorInUse {
 
 impl ConnectorInUse {
     const fn may_start(&self) -> bool {
-        self.is_allowed && !self.waits
+        self.is_allowed && !self.waits && self.name.is_some()
     }
 }
 
@@ -61,6 +64,8 @@ pub enum BegunStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AskedSignIn {
     pub of: ConnectorOf,
+    /// What the engine called the connector then, by which it keeps what the user signs in with.
+    pub name: String,
     pub turn: u64,
     pub was_allowed: bool,
 }
@@ -118,14 +123,16 @@ impl InUse {
         })
     }
 
-    /// Whether the sign-in the user was `asked` for is of use: for as long as its connector is at the service it was asked
-    /// for and allowed what it was then, however that is set up otherwise and whatever else it waits for. Where one the
-    /// user wrote goes nobody knows but the engine, so that has to be written as it was.
+    /// Whether the sign-in the user was `asked` for is of use: for as long as its connector is at the service it was
+    /// asked for, goes by the name it had and is allowed what it was then, however that is set up otherwise and
+    /// whatever else it waits for. Where one the user wrote goes nobody knows but the engine, so that has to be written
+    /// as it was.
     fn wants(&self, asked: &AskedSignIn) -> bool {
         match &asked.of {
-            ConnectorOf::Package { package, entry, login } => self
-                .connector(package, entry)
-                .is_some_and(|on| on.login.as_ref() == Some(login) && (on.is_allowed || !asked.was_allowed)),
+            ConnectorOf::Package { package, entry, login } => self.connector(package, entry).is_some_and(|on| {
+                let is_that_one = on.login.as_ref() == Some(login) && on.name.as_ref() == Some(&asked.name);
+                is_that_one && (on.is_allowed || !asked.was_allowed)
+            }),
             ConnectorOf::Written { name, written } => self.written.get(name) == Some(written),
         }
     }
@@ -167,6 +174,7 @@ mod tests {
         ConnectorInUse {
             package: of_project("a"),
             entry: "mcp:notes".to_owned(),
+            name: Some("notes".to_owned()),
             setup: digest("1"),
             login: Some(login("notes")),
             is_allowed: true,
@@ -179,8 +187,9 @@ mod tests {
     }
 
     fn asked_of(on: &ConnectorInUse, turn: u64, was_allowed: bool) -> AskedSignIn {
-        let ConnectorInUse { package, entry, login, .. } = on.clone();
-        AskedSignIn { of: ConnectorOf::Package { package, entry, login: login.unwrap() }, turn, was_allowed }
+        let ConnectorInUse { package, entry, name, login, .. } = on.clone();
+        let of = ConnectorOf::Package { package, entry, login: login.unwrap() };
+        AskedSignIn { of, name: name.unwrap(), turn, was_allowed }
     }
 
     fn begun(step: BegunStep) -> Begun {
@@ -222,6 +231,14 @@ mod tests {
                 [true, true, false],
             ),
             ("it signs in nowhere", ConnectorInUse { login: None, ..notes() }, 4, [true, true, false]),
+            // The engine keeps the sign-in under the name, where whoever goes by it now has it.
+            (
+                "it goes by another name",
+                ConnectorInUse { name: Some("notes-1".to_owned()), ..notes() },
+                4,
+                [true, true, false],
+            ),
+            ("it has yet to give up its name", ConnectorInUse { name: None, ..notes() }, 4, [false; 3]),
         ] {
             assert_eq!(now(on, engine), holds, "{what}: a start, a word and a sign-in");
         }
@@ -298,7 +315,7 @@ mod tests {
     #[test]
     fn a_sign_in_to_what_the_user_wrote_is_of_use_while_that_is_on_as_it_is_written() {
         let of = ConnectorOf::Written { name: "docs".to_owned(), written: digest("one") };
-        let asked = AskedSignIn { of, turn: 1, was_allowed: true };
+        let asked = AskedSignIn { of, name: "docs".to_owned(), turn: 1, was_allowed: true };
         let now = |written: &[(&str, &str)]| {
             let written = written.iter().map(|(name, text)| ((*name).to_owned(), digest(text))).collect();
             InUse { connectors: vec![ConnectorInUse { entry: "docs".to_owned(), ..notes() }], written, engine: None }

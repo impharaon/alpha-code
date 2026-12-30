@@ -88,13 +88,13 @@ impl Own<'_, ModelsScope> {
         }
     }
 
-    pub(super) fn leave_providers(&mut self, window: WindowId) {
+    pub(in crate::application) fn leave_providers(&mut self, window: WindowId) {
         if let Some(part) = self.window(window) {
             part.providers.leave();
         }
     }
 
-    pub(super) fn search_platform(&mut self, window: WindowId, text: String) {
+    pub(in crate::application) fn search_platform(&mut self, window: WindowId, text: String) {
         if let Some(part) = self.window(window) {
             part.providers.query = text;
             self.redraw(window);
@@ -156,10 +156,6 @@ impl HostCore {
         self.apply_models_event(ModelsEvent::FollowLists { epoch, now });
     }
 
-    pub(in crate::application) fn without_catalog(&self) -> Option<ListFailure> {
-        self.models.service.without_catalog()
-    }
-
     pub(super) fn fetch_provider_list(&mut self, ticket: ProviderFetchTicket) {
         let Some(feed) = self.models.catalog_feed.clone() else { return };
         let fetch = models_job(LaneName::Models, move || -> Settle<ModelsScope> {
@@ -189,14 +185,6 @@ impl HostCore {
         }
         self.look_at_endpoints();
         self.windows.redraw(window);
-    }
-
-    pub(in crate::application) fn providers_left(&mut self, window: WindowId) {
-        self.own::<ModelsScope>().leave_providers(window);
-    }
-
-    pub(in crate::application) fn search_platform(&mut self, window: WindowId, text: String) {
-        self.own::<ModelsScope>().search_platform(window, text);
     }
 
     fn test_stored(&mut self, window: WindowId, provider: ProviderId) -> Result<(), HostError> {

@@ -9,6 +9,7 @@
 //   host-core-method: `g5-methods.ts`.
 import { basename } from "node:path"
 import {
+  coversFile,
   enforcedScopesOf,
   evaluateHintAnswer,
   type HostMethod,
@@ -18,6 +19,7 @@ import {
   REVIEWED_HINTS,
   type ReviewedHint,
 } from "./g5-methods"
+import type { LayerOptions } from "./g5-layers"
 import { isTestOnlyFile, implHeader, parseItems, type RustItem, lineOf } from "./rust-items"
 import { lexRust, type RustToken, stripCfgTestTokens } from "./rules"
 
@@ -27,6 +29,7 @@ export type HostCheckOptions = {
   reviewed?: readonly ReviewedHint[]
   /** Methods present in enforced `LOOKED_THROUGH` files at a prior revision/tree (`methodName -> relFile`). */
   priorEnforced?: Map<string, string>
+  layers?: LayerOptions
 }
 type Report = (rule: HostRule, crate: string, location: string, message: string) => void
 type Source = { file: string; tokens: RustToken[]; items: Placed[] }
@@ -202,7 +205,7 @@ export function collectHostViolations(
   for (const one of cases) {
     if (!one.module) flag("use-case-state", list.one, list.body![0], "the state " + one.state + " of a use case has no module of its own")
   }
-  const keepers = new Map(cases.flatMap(one => [[one.state, { one, isState: true }] as const, ...(one.window ? [[one.window, { one, isState: false }] as const] : [])]))
+  const keepers = new Map<string, { one: HostUseCase; isState: boolean }>(cases.flatMap(one => [[one.state, { one, isState: true }] as const, ...(one.window ? [[one.window, { one, isState: false }] as const] : [])]))
   for (const { name, index } of fieldsOf(kept.one.tokens, kept.item)) {
     if (KERNEL_FIELDS.includes(name) || cases.some(one => one.field === name)) continue
     flag("use-case-state", kept.one, index, core + " keeps " + name + " for everybody; state belongs to the use case that writes it")
@@ -222,10 +225,9 @@ export function collectHostViolations(
   const reviewed = options.reviewed ?? REVIEWED_HINTS
   const priorEnforced = options.priorEnforced
   const fullScopes = enforcedScopesOf(appFiles, cases, lookedThrough)
-  const isEnforcedRel = (rel: string) =>
-    lookedThrough.includes(rel) || lookedThrough.some(f => f.endsWith(".rs") && !f.includes("/") && rel.startsWith(f.slice(0, -3) + "/"))
+  const isEnforcedRel = (rel: string) => coversFile(lookedThrough, rel)
   const currentEnforcedNames = new Set(
-    methods.filter(m => !m.trait && m.file.startsWith(within + "/") && lookedThrough.includes(m.file.slice(within.length + 1)) && m.item.name)
+    methods.filter(m => !m.trait && m.file.startsWith(within + "/") && isEnforcedRel(m.file.slice(within.length + 1)) && m.item.name)
       .map(m => m.item.name!),
   )
   // C: refuse macros that define `impl HostCore` or hide methods inside `impl HostCore { ... }`.
@@ -254,7 +256,7 @@ export function collectHostViolations(
     const rel = file.slice(within.length + 1)
     const one = sources.find(source => source.file === file)!
     const why = misplaced(touches)
-    const movedFrom = !lookedThrough.includes(rel) ? priorEnforced?.get(item.name) : undefined
+    const movedFrom = !isEnforcedRel(rel) ? priorEnforced?.get(item.name) : undefined
     if (movedFrom && !currentEnforcedNames.has(item.name)) {
       flag("host-core-method", one, item.head, `${item.name} moved from enforced ${movedFrom} into unlisted ${rel}; it may not vanish`)
       continue

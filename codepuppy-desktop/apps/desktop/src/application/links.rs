@@ -9,7 +9,7 @@ impl HostCore {
         let folder = match route {
             DeepLinkRoute::OpenChat { directory: Some(raw), .. } if self.windows.contains_key(&window) => {
                 let directory = CanonicalDirectory::new(raw.as_str()).ok();
-                directory.and_then(|directory| self.attach(&directory, window, by_user).ok())
+                directory.and_then(|directory| self.workspace.attach(&directory, window, by_user).ok())
             }
             _ => None,
         };

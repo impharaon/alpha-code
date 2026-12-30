@@ -83,16 +83,20 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
     host.conversation_action(window, ConversationAction::ToggleChats).unwrap();
     let mut core = host.core.borrow_mut();
-    core.type_in_form(window, CustomProviderField::ApiKey, String::from("sk-typed"));
-    core.type_in_workspace(window, String::from("/project"));
+    core.own::<ModelsScope>().type_in_form(window, CustomProviderField::ApiKey, String::from("sk-typed"));
+    core.own::<WorkspaceScope>().type_in_workspace(window, String::from("/project"));
     core.own::<ConversationScope>().type_attachment(window, String::from("/project/a.png"));
     core.own::<ConversationScope>().type_chat_search(window, String::from("定价"));
     core.own::<ExtensionsScope>().type_import(window, String::from("/project/plugin.zip"));
     let (typed, secrets) = (String::from("TOKEN=typed"), feature_customization::OwnConnectorField::Secrets);
     core.own::<ExtensionsScope>().type_own_connector(window, secrets, typed);
     let id = codepuppy_contracts::entities::AutomationId::new("daily").unwrap();
-    core.select_automation(window, Some(id));
-    core.type_automation(window, feature_automation::TextInput::Sentence, String::from("summarise"));
+    core.own::<AutomationScope>().select_automation(window, Some(id));
+    core.own::<AutomationScope>().type_automation(
+        window,
+        feature_automation::TextInput::Sentence,
+        String::from("summarise"),
+    );
     let summary = core.windows.get(&window).unwrap().summary;
 
     let state = core.windows.get_mut(&window).unwrap();

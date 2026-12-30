@@ -88,7 +88,8 @@ impl HostCore {
         if let Some(timeline) = props.session.as_ref().and_then(|session| snapshot.timeline(session)) {
             let hour = |at| conversation_binding::hour(at, self.shell.offset_at(at), &catalog);
             let folder = state.chat.as_ref().map(|chat| &chat.directory);
-            let files = |opened: &_, made: &[_]| self.files_of_turn(timeline.session_id(), opened, (folder, made));
+            let files =
+                |opened: &_, made: &[_]| self.workspace.files_of_turn(timeline.session_id(), opened, (folder, made));
             props.turns = conversation_binding::turns(&props, snapshot, timeline, models, hour, files);
             conversation_binding::say_when_plans_return(&mut props, |at| self.shell.offset_at(at), &catalog);
         }
@@ -117,7 +118,7 @@ impl HostCore {
             };
             conversation_binding::models_list(facts, state.parts.models().picker_query(), &catalog)
         });
-        props.models = conversation_binding::models_view(models, self.without_catalog(), list);
+        props.models = conversation_binding::models_view(models, self.models.without_catalog(), list);
         if let Some(key) = self.draft_key(window) {
             props.plan = self.conversation.plan(&key, &catalog);
         }
@@ -130,7 +131,7 @@ impl HostCore {
             props.history = if is_due { HistoryView::Reading } else { HistoryView::Unread };
         }
         if let Some(folder) = props.folder.clone().filter(|_| props.has_files_of_tasks()) {
-            let path_of = |run: &str, id: Option<&str>, name: &str| self.saved_file(&folder, run, id, name);
+            let path_of = |run: &str, id: Option<&str>, name: &str| self.workspace.saved_file(&folder, run, id, name);
             conversation_binding::find_task_files(&mut props, &folder, path_of);
         }
         self.show_files(&mut props, state, models);

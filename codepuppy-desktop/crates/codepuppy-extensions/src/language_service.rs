@@ -32,7 +32,8 @@ pub struct LanguageReport {
 }
 
 impl LanguageReport {
-    fn is_about(&self, other: &Self) -> bool {
+    /// Whether it is said of the same service as `other`.
+    pub fn is_about(&self, other: &Self) -> bool {
         (&self.package, &self.digest, &self.entry) == (&other.package, &other.digest, &other.entry)
     }
 }

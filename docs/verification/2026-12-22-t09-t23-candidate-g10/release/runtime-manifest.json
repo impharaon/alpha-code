@@ -3,7 +3,7 @@
   "version": "0.4.0",
   "buildId": "native267",
   "sdkMode": "ts",
-  "sourceCommit": "d50925792018cf75a2d7de13389661e208b31524",
+  "sourceCommit": "4df7951319bcd4bd55e2bf8feaad3379e752d899",
   "node": "24.24.0",
   "engine": "2.6.7",
   "files": [
@@ -260,7 +260,7 @@
     {
       "path": "codepuppy-fence/codepuppy_fence.node",
       "bytes": 175232,
-      "sha256": "ce1efe8338ba4af39161a966c97304f4233765e0b21d5630fe146e44a7a619fc"
+      "sha256": "eef5e4aa15ddfa7d89da3eeb0e92cd144e6f8b37c18cb3014f9f100a60f2b8d8"
     },
     {
       "path": "connector-launchers/licenses/node/LICENSE",
@@ -12067,8 +12067,8 @@
     },
     {
       "path": "engine.mjs",
-      "bytes": 19627114,
-      "sha256": "e1f96b52a4de9ec5472467e6907867d423291de1c43177ad2f0c47b349ed8a09"
+      "bytes": 19627159,
+      "sha256": "f4bd2012f9c515efddce4116c4c60adc585f70fe766fbaaaa4d35c5fa8b258c4"
     },
     {
       "path": "execution-file-worker.js",

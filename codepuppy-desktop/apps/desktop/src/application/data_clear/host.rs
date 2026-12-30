@@ -215,7 +215,7 @@ impl HostCore {
             let windows = self.windows.values_mut().map(WindowState::reset_for_data_clear);
             Some(Left { chats, windows: ids.into_iter().zip(windows).collect() })
         };
-        self.release_terminals();
+        self.own::<WorkspaceScope>().release_terminals();
         self.kernel.redraw();
     }
 
@@ -232,7 +232,7 @@ impl HostCore {
         self.data_clear.is_ledger_closed = extensions.is_unreadable();
         drop(extensions);
         let Some(Left { chats, windows }) = self.data_clear.left.take() else { return };
-        self.workspaces_returned();
+        self.workspace.folders_returned();
         self.workspace.unsaved_is_uncertain();
         self.arrangement_returned();
         self.language_returned();
@@ -281,7 +281,7 @@ impl HostCore {
 
     fn show_cleared(&mut self, domains: ClearedDomains) {
         let ClearedDomains { engine, custom, approvals, extensions, automation } = domains;
-        self.release_terminals();
+        self.own::<WorkspaceScope>().release_terminals();
         self.workspace.forget_last_folder();
         self.conversation.chats_erased();
         self.models_cleared(engine, custom);

@@ -4,7 +4,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::thread;
 
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
@@ -14,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::PlatformWriteHardening;
 use super::local::clear_gate_for_root;
+use crate::runtime::Crew;
 
 /// What a shell said last.
 #[derive(Serialize, Deserialize)]
@@ -52,23 +52,26 @@ pub(crate) fn clear_cached() {
 /// this process waits for the shell, unless it is known what that said last: then it is asked beside the caller,
 /// for the next engine. One that says nothing in time is not asked again before the next start of the
 /// application. `is_waited_for` tells whether the caller still wants to know. Not from a frame.
-pub(super) fn ask(layout: &ResolvedDataLayout, shell: LoginShell, is_waited_for: impl Fn() -> bool) {
+pub(super) fn ask(layout: &ResolvedDataLayout, shell: LoginShell, is_waited_for: impl Fn() -> bool, crew: &Crew) {
     let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = layout.path(LayoutKey::ShellEnv);
     if asked.as_deref() != Some(layout.root())
-        && ask_with(layout.root(), layout.path(LayoutKey::ShellEnv), shell, is_waited_for, ShellExports::count)
+        && ask_with(layout.root(), at, shell, is_waited_for, ShellExports::count, crew)
     {
         *asked = Some(layout.root().to_path_buf());
     }
 }
 
 /// [`ask`] with what `shell` said last in the file `at` under `root`; `count` is told what it exports. `false`
-/// when the caller gave up or a data clear cancelled it before it was known.
+/// when the caller gave up or a data clear cancelled it before it was known, or nobody of `crew` asks it now: then the
+/// next start asks.
 fn ask_with(
     root: &Path,
     at: &Path,
     shell: LoginShell,
     is_waited_for: impl Fn() -> bool,
     count: impl Fn(ShellExports) + Send + 'static,
+    crew: &Crew,
 ) -> bool {
     let Some(writer) = clear_gate_for_root(root).enter(ClearWriterKind::Shell) else {
         return false;
@@ -78,9 +81,9 @@ fn ask_with(
             return false;
         }
         count(kept);
-        let at = at.to_path_buf();
+        let (at, asks) = (at.to_path_buf(), crew.clone());
         let again = move || {
-            if let Some(exports) = shell.ask(|| writer.is_current()) {
+            if let Some(exports) = shell.ask(|| writer.is_current() && !asks.is_closed()) {
                 writer.run_if_current(|| {
                     Kept::keep(&shell, &exports, &at);
                     count(exports);
@@ -88,8 +91,7 @@ fn ask_with(
             }
             drop(writer);
         };
-        thread::Builder::new().name("login-shell".into()).spawn(again).ok();
-        return true;
+        return crew.begin(again, |_| ());
     }
     if let Some(exports) = shell.ask(|| is_waited_for() && writer.is_current()) {
         return writer
@@ -106,6 +108,7 @@ fn ask_with(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::Arc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use codepuppy_platform::{HostTarget, host_target};
@@ -127,6 +130,7 @@ END"#;
         home: PathBuf,
         shell: LoginShell,
         counted: Arc<Mutex<Vec<Value>>>,
+        crew: Crew,
     }
 
     impl User {
@@ -138,7 +142,7 @@ END"#;
             assert!(home.to_str().unwrap().contains("/cp-login-shell."));
             sh(SHELL, &home);
             let shell = LoginShell::at(home.join("shell"), &home, Vec::new()).unwrap();
-            Self { home, shell, counted: Arc::default() }
+            Self { home, shell, counted: Arc::default(), crew: Crew::new("test-login-shell", 4) }
         }
 
         fn at(&self) -> PathBuf {
@@ -152,7 +156,7 @@ END"#;
                 let exports: Value = serde_json::to_value(exports).unwrap();
                 counted.lock().unwrap().push(exports["A"].clone());
             };
-            ask_with(&self.home, &self.at(), self.shell.clone(), || is_waited_for, count)
+            ask_with(&self.home, &self.at(), self.shell.clone(), || is_waited_for, count, &self.crew)
         }
 
         fn counted(&self) -> Vec<Value> {
@@ -197,6 +201,25 @@ END"#;
         assert_eq!(sh("cat \"$1/asked\"", &user.home), "x\n".repeat(3));
     }
 
+    /// Red where the shell counts as asked although nobody asks it: what the user changed since would be unknown for as long as
+    /// the application runs.
+    #[test]
+    fn a_shell_nobody_can_ask_beside_a_start_is_asked_by_the_next_one() {
+        if host_target() == HostTarget::Windows {
+            return;
+        }
+        let mut user = User::new();
+        sh("printf 1 >\"$1/says\"", &user.home);
+        assert!(user.ask(true));
+        sh("printf 2 >\"$1/new\" && mv \"$1/new\" \"$1/says\"", &user.home);
+        let asks = std::mem::replace(&mut user.crew, Crew::new("test-nobody", 0));
+        assert!(!user.ask(true), "it is still to be asked");
+        assert_eq!(user.counted(), [json!("1"), json!("1")], "this start goes by what it said last");
+        user.crew = asks;
+        assert!(user.ask(true));
+        user.until("what it says now", |user| user.counted().last() == Some(&json!("2")));
+    }
+
     #[test]
     fn a_shell_that_says_nothing_leaves_nothing_behind_and_another_one_is_asked_itself() {
         if host_target() == HostTarget::Windows {
@@ -208,7 +231,8 @@ END"#;
         sh("printf 1 >\"$1/says\"", &user.home);
         assert!(user.ask(true));
         let another = LoginShell::at("/no/such/shell".into(), &user.home, Vec::new()).unwrap();
-        assert!(ask_with(&user.home, &user.at(), another, || true, |_| panic!("the other shell said that")));
+        let not_that = |_| panic!("the other shell said that");
+        assert!(ask_with(&user.home, &user.at(), another, || true, not_that, &user.crew));
         assert!(Kept::of(&user.shell, &user.at()).is_some());
     }
 
@@ -264,7 +288,7 @@ END"#;
         let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
         let host = crate::desktop_host(&composed, None).unwrap();
         sh("printf fresh >\"$1/says\"", &user.home);
-        super::ask(&resolved, user.shell.clone(), || true);
+        super::ask(&resolved, user.shell.clone(), || true, &user.crew);
         assert_eq!(
             codepuppy_platform::user_variable("CP_TEST_STALE_PROXY").and_then(|v| v.into_string().ok()).as_deref(),
             Some("http://stale.proxy:8080")

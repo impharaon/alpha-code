@@ -26,6 +26,8 @@ mod office_page;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/screen.rs"]
+mod screen;
 #[path = "../support/supervised.rs"]
 mod supervised;
 #[path = "../support/desktop.rs"]
@@ -100,6 +102,9 @@ fn main() {
     let (mut chosen, home) =
         supervised::begin_as(&[QUITS, STAYS, FAILS, CLEARS, DRAWS, PREVIEW, DOCUMENT, WALLET], as_an_application);
     supervised::behind_the_others(&home);
+    if !is_screen_locked() {
+        supervised::driver::with_the_driver(&home);
+    }
     match std::env::var(ALONE).as_deref() {
         Ok(QUITS) => return signs_out_and_quits(&home),
         Ok(STAYS) => return signs_out_and_stays(&home),
@@ -701,6 +706,13 @@ fn the_wallet(
 
     is_closed_to_commands(world, home, ownership);
 
+    if !is_unseen() && !is_screen_locked() {
+        // The system draws no page that is covered, and here others are in front.
+        let screen = screen::Screen::reach();
+        let is_wallet = |shown: &screen::Shown| (shown.size.0 - f64::from(WALLET_SIZE.0)).abs() < 1.0;
+        let wallet = screen.windows().into_iter().find(is_wallet).unwrap();
+        screen.ask("raise", serde_json::json!({ "window": wallet.number }));
+    }
     let before = last().drawn;
     seen = seen && shows("it is drawn", || last().visible && last().drawn > before + 5);
     window.go(Surface::Conversation);

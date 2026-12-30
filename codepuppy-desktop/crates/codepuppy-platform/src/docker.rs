@@ -193,22 +193,36 @@ impl DockerEngine {
         self.ask(call, &|| Instant::now() < until)
     }
 
-    /// Takes away what `chosen` picks of what the answers to `asked` list. The first says whether nothing of that runs any
-    /// more: it is gone, or Docker is. The second is [`EndState::Ended`] once nothing of it is there and nothing more
-    /// comes, which [may take a while](Self::LATE_WITHIN) after a request that Docker did not answer.
-    pub fn take_away(&self, asked: &[DockerCall; 2], chosen: impl FnOnce(Vec<Made>) -> Vec<Made>) -> (bool, EndState) {
+    /// Takes away what `chosen` picks of what the answers to `asked` list, for as long as `goes_on` says so. The first says
+    /// whether nothing of that runs any more: it is gone, or Docker is. The second is [`EndState::Ended`] once nothing of
+    /// it is there and nothing more comes, which [may take a while](Self::LATE_WITHIN) after a request that Docker did not
+    /// answer.
+    pub fn take_away(
+        &self,
+        asked: &[DockerCall; 2],
+        chosen: impl FnOnce(Vec<Made>) -> Vec<Made>,
+        goes_on: &dyn Fn() -> bool,
+    ) -> (bool, EndState) {
         // As it was before anybody looked.
         let owes_since = *self.owes_since.lock().unwrap_or_else(PoisonError::into_inner);
         let more_may_come = owes_since.is_some_and(|since| since.elapsed() < Self::LATE_WITHIN);
-        if !self.has_taken_away(asked, chosen) {
+        if !self.has_taken_away(asked, chosen, goes_on) {
             return (self.state() == EndState::Ended, EndState::StillThere);
         }
         (true, if more_may_come { EndState::Unknown } else { EndState::Ended })
     }
 
     /// `false` when Docker did not say or do it all in time.
-    fn has_taken_away(&self, asked: &[DockerCall; 2], chosen: impl FnOnce(Vec<Made>) -> Vec<Made>) -> bool {
-        let ask = |call: &DockerCall| self.ask_within(call, TAKES_AWAY_WITHIN).ok();
+    fn has_taken_away(
+        &self,
+        asked: &[DockerCall; 2],
+        chosen: impl FnOnce(Vec<Made>) -> Vec<Made>,
+        goes_on: &dyn Fn() -> bool,
+    ) -> bool {
+        let ask = |call: &DockerCall| {
+            let until = Instant::now() + TAKES_AWAY_WITHIN;
+            goes_on().then(|| self.ask(call, &|| goes_on() && Instant::now() < until).ok()).flatten()
+        };
         let [Some(containers), Some(networks)] = asked.each_ref().map(ask) else { return false };
         let Some(made) = made(&containers.body, &networks.body) else { return false };
         let is_gone = |call: DockerCall| ask(&call).is_some_and(|said| matches!(said.status, 200 | 204 | 404));

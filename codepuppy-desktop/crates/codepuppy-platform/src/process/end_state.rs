@@ -72,11 +72,13 @@ impl LetGo {
             return;
         }
         let (kept, until) = (Arc::clone(self), Instant::now() + within);
-        thread::spawn(move || {
+        let tells = move || {
             while kept.tell(&ends) != EndState::Ended && Instant::now() < until {
                 thread::sleep(TOLD_EVERY);
             }
-        });
+        };
+        // Without a thread it is told with everything else from the start.
+        thread::Builder::new().name(String::from("codepuppy-let-go")).spawn(tells).ok();
     }
 
     /// Tells everything that is kept, also what was told before.
@@ -91,7 +93,11 @@ impl LetGo {
     pub fn tell_aside(self: &Arc<Self>) {
         if !self.is_empty() && !self.is_awaited.swap(true, Ordering::SeqCst) {
             let kept = Arc::clone(self);
-            thread::spawn(move || kept.tell_all());
+            let tells = thread::Builder::new().name(String::from("codepuppy-let-go"));
+            if tells.spawn(move || kept.tell_all()).is_err() {
+                // Nobody is at it, so whoever comes next may have it done.
+                self.is_awaited.store(false, Ordering::SeqCst);
+            }
         }
     }
 

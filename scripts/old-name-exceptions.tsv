@@ -794,7 +794,7 @@ scripts/assert-seed-assets.sh	alpha-web	1	external-anchor	GitHub 仓库名 alpha
 scripts/codepuppy-check.sh	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 scripts/disable-upstream-workflows.sh	impharaon/alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 scripts/known-fails-compare.py	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-scripts/north-star-guard.sh	alpha-work	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+scripts/north-star-guard.sh	alpha-work	3	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/core/src/tool/plugin/codepuppy-whole-change.ts	alpha-work	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 scripts/module-size-ratchet.tsv	alpha-web alpha-ask alpha-code	1	historical	#1568 已改掉的旧模型可见名 / 注册常量,这里是描述旧名的历史说明
 scripts/worktree-link-deps.sh	@alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -951,6 +951,7 @@ docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blo
 docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/NON_GOALS.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
 docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/ARCHITECTURE.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
 docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/GLOSSARY.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
+docs/architecture/codepuppy-authority-registry.json	alpha-work	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/runbooks/upstream-development.md	alpha-code	1	external-anchor	GitHub 仓库属主或跨仓决定的限定名
 scripts/native-package/verify-candidate.ts	code-puppy	1	user-content	用户默认工作目录 ~/code-puppy;候选核对只认它的名字,用来说明第一次启动在家目录里建了什么。
 scripts/native-package/verify-coexistence.ts	ALPHA_ENV:	1	external-anchor	旧端自己的构建入口(packages/ui-mac/scripts/main-build-contract.ts)只认这个变量名,并存验证按它的原名传入。

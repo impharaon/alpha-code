@@ -145,4 +145,10 @@ impl RunActivity {
             _ => (standing == Standing::Failed).then(|| Trouble::Failed(self.refusal())),
         }
     }
+
+    /// Why its files are not all here though it is over, as long as they are to be had.
+    pub fn owes(&self) -> Option<Trouble> {
+        let trouble = self.trouble(self.standing());
+        trouble.filter(|trouble| matches!(trouble, Trouble::Disk(_) | Trouble::NotFetched | Trouble::FetchAgain))
+    }
 }

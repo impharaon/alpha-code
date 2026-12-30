@@ -8,26 +8,32 @@ import { extractHostCore, type HostUseCase } from "./g5-host"
 import type { DesignScopeRow, PlanTablesSnapshot } from "./plan-tables"
 import { lexRust, readWorkspaceSources, type RustToken, stripCfgTestTokens } from "./rules"
 import { type Expr, readArguments, readBody } from "./rust-expr"
-import { implHeader, lineOf, parseItems, type RustItem } from "./rust-items"
+import { implHeader, isTestOnlyFile, lineOf, parseItems, type RustItem } from "./rust-items"
 import { below } from "./rust-walk"
 
 export const DEFAULT_HINT_BASE = "29fbb46e5b"
 export const LOOKED_THROUGH = [
-  "account/menu.rs", "account/overview.rs", "account/renewal.rs", "account/wallet.rs", "activity.rs",
+  "account.rs", "account/menu.rs", "account/overview.rs", "account/renewal.rs", "account/wallet.rs", "activity.rs",
   "approval_desk.rs", "approvals.rs", "automation/changes.rs", "automation/in_cloud.rs", "automation/login.rs",
-  "automation/model.rs", "automation_host.rs", "automation_wakes.rs", "background.rs", "cloud.rs",
-  "cloud/runs.rs", "cloud/tasks.rs", "conversation.rs", "conversation/looks.rs", "conversation/page.rs",
-  "conversation/pictures.rs", "conversation/sending.rs", "customization.rs", "customization/project_trust.rs",
-  "customization/sign_in.rs", "customization/sources.rs", "customization/starts.rs", "data_clear/host.rs",
-  "engine_events.rs", "extensions_host.rs", "extensions_host/chat_installs.rs", "extensions_host/connectors.rs",
-  "extensions_host/foreign_plugins.rs", "extensions_host/hub.rs", "extensions_host/plugin_code.rs",
-  "extensions_host/preinstalled.rs", "extensions_host/project_plugins.rs", "extensions_host/project_trust.rs",
-  "frame.rs", "input.rs", "kernel.rs", "links.rs", "memory_worker.rs", "mod.rs", "problems.rs", "receipts.rs",
-  "runtimes.rs", "settings.rs", "settings/editors.rs", "settings/language.rs", "settings/rows.rs",
-  "settings/shortcuts.rs", "settings/sounds.rs", "settings_writer.rs", "sidecar_answers.rs", "startup.rs",
-  "system/sleep.rs", "tool_rules.rs", "window.rs", "workspace/answers.rs", "workspace/connector_apps.rs",
-  "workspace/terminals.rs", "workspace/user_files.rs",
+  "automation/model.rs", "automation/page.rs", "automation/run_sheet.rs", "automation_host.rs", "automation_wakes.rs",
+  "background.rs", "cloud.rs", "cloud/runs.rs", "cloud/tasks.rs", "conversation.rs", "conversation/comments.rs",
+  "conversation/looks.rs", "conversation/page.rs", "conversation/pictures.rs", "conversation/sending.rs", "customization.rs",
+  "customization/project_trust.rs", "customization/sign_in.rs", "customization/sources.rs", "customization/starts.rs",
+  "data_clear/host.rs", "engine_events.rs", "extensions_host.rs", "extensions_host/chat_installs.rs",
+  "extensions_host/connectors.rs", "extensions_host/foreign_plugins.rs", "extensions_host/hub.rs",
+  "extensions_host/plugin_code.rs", "extensions_host/preinstalled.rs", "extensions_host/project_plugins.rs",
+  "extensions_host/project_trust.rs", "frame.rs", "input.rs", "kernel.rs", "links.rs", "memory_worker.rs", "mod.rs",
+  "models.rs", "models/providers.rs", "pages.rs", "problems.rs", "receipts.rs", "runtimes.rs", "settings.rs",
+  "settings/editors.rs", "settings/language.rs", "settings/rows.rs", "settings/shortcuts.rs", "settings/sounds.rs",
+  "settings_writer.rs", "sidecar_answers.rs", "startup.rs", "system/broken.rs", "system/sleep.rs", "tool_rules.rs",
+  "use_cases.rs", "window.rs", "workspace.rs", "workspace/answers.rs", "workspace/chat_reads.rs", "workspace/comments.rs",
+  "workspace/connector_apps.rs", "workspace/pictures.rs", "workspace/produced.rs", "workspace/review.rs",
+  "workspace/terminals.rs", "workspace/unsaved.rs", "workspace/user_files.rs",
 ]
+/** Whether the hints of `rel` fail the gate: it is listed, or lies in the folder of a use case whose own module is. */
+export function coversFile(lookedThrough: readonly string[], rel: string): boolean {
+  return lookedThrough.includes(rel) || lookedThrough.some(file => !file.includes("/") && rel.startsWith(file.slice(0, -3) + "/"))
+}
 export const HINT_ANSWERS = [
   "violation", "coordination of several domains", "window", "pure helper", "not clear",
 ] as const
@@ -57,6 +63,27 @@ export const REVIEWED_HINTS: readonly ReviewedHint[] = [
   { file: "mod.rs", method: "chat_project", touchDigest: "878b3b82938ba23d", answer: "coordination of several domains", reason: "Joins the chat a window is in with the project codepuppy-workspace has open for its folder." },
   { file: "conversation/composer.rs", method: "chat_folder", touchDigest: "07befc3c1503681a", answer: "window", reason: "Read-only query on self.windows for the folder of the chat a window is in." },
   { file: "conversation/inspect.rs", method: "chat_shown", touchDigest: "07befc3c1503681a", answer: "window", reason: "Read-only query on self.windows for the chat a window is in once it has begun, with its folder." },
+  { file: "pages.rs", method: "pressed_by", touchDigest: "ebaec88365e27030", answer: "window", reason: "Whose the page was that the window drew, and before it drew one whoever is signed in; AccountScope::signed_in says who that is." },
+  { file: "pages.rs", method: "unsent", touchDigest: "e0e6f1b37715abe6", answer: "coordination of several domains", reason: "Joins what became of the last send of the chat (ConversationScope::unsent) with whether the models of the window still stop it (stopped_send) and which key is missing." },
+  { file: "workspace/comments.rs", method: "act_on_comments", touchDigest: "6833412290ea7d47", answer: "coordination of several domains", reason: "The line comes from the changes of the workspace (TurnReview::commented), what is written about it is of the conversation, and the keyboard goes back in the window." },
+  { file: "workspace/comments.rs", method: "back_to_line", touchDigest: "2267ca21e0c70f9b", answer: "coordination of several domains", reason: "Finds the row a comment of the conversation stands under among those the window shows of the changes (line_row), and has the window go there." },
+  { file: "workspace/comments.rs", method: "line_notes", touchDigest: "b6b6235116ec730c", answer: "coordination of several domains", reason: "Puts the comments of the conversation under the lines of the changes they are about; that a line is still there TurnReview says (still_has)." },
+  { file: "workspace/review.rs", method: "rows_in", touchDigest: "ebdfd18e5105f983", answer: "coordination of several domains", reason: "The rows of the changes as the window has them open, with the places of the comments of the conversation between them (line_notes)." },
+  { file: "workspace.rs", method: "written_outside", touchDigest: "878b3b82938ba23d", answer: "coordination of several domains", reason: "Joins the folder of the chat a window is in with the edit codepuppy-workspace has of a file there; whether somebody else wrote into it the edit says (outside)." },
+  { file: "models.rs", method: "chat_choice", touchDigest: "df2284fae26756f4", answer: "coordination of several domains", reason: "Brings what codepuppy-session keeps of the chat (the pick, the model of its next message) and the default of the settings to ChatChoice::for_chat of codepuppy-models, which decides." },
+  { file: "models.rs", method: "stopped_send", touchDigest: "86b759accfc5c380", answer: "coordination of several domains", reason: "Joins what became of the last send of the chat (ConversationScope::unsent) with whether the models of the window still stop it (send_block of codepuppy-models)." },
+  { file: "workspace.rs", method: "file_shown_in", touchDigest: "878b3b82938ba23d", answer: "window", reason: "Read-only query on self.windows for the chat a window is in; which file stands beside it WorkspaceScope::shown_file says." },
+  { file: "workspace.rs", method: "rail_page", touchDigest: "878b3b82938ba23d", answer: "window", reason: "Read-only: hands what the window is in, what it chose and whether its preview has something to RailState of feature-workspace, which says which page that is." },
+  { file: "workspace.rs", method: "file_as_pressed", touchDigest: "07befc3c1503681a", answer: "window", reason: "Read-only query on self.windows for the place the pressed file has in the frame that was drawn since; no use case is touched." },
+  { file: "workspace.rs", method: "chat_of", touchDigest: "07befc3c1503681a", answer: "window", reason: "Read-only query on self.windows for the chat a window is in, or that it is in none." },
+  { file: "workspace.rs", method: "is_looked_for", touchDigest: "89a89104bbe946ed", answer: "window", reason: "Joins the page of the rail a window is on (rail_page) with what was looked at in its workspace (facts)." },
+  { file: "workspace.rs", method: "look_at_changes", touchDigest: "232f1ae39132ab73", answer: "window", reason: "Gathers the changes that the windows in the workspace chose (views_of) for one look; the look itself is LookAt's." },
+  { file: "workspace.rs", method: "views_of", touchDigest: "07befc3c1503681a", answer: "window", reason: "Read-only query on self.windows for what those in one workspace show of it; no use case is touched." },
+  { file: "workspace.rs", method: "is_edited_beside", touchDigest: "fd78496f7d7c9857", answer: "coordination of several domains", reason: "Joins what the window shows beside its chat (rail_page, file_shown_in) with the edit the workspace has of that file; whether it is edited WorkspaceScope::is_edited says." },
+  { file: "automation/page.rs", method: "automation_text", touchDigest: "571a8a85a1347180", answer: "window", reason: "Read-only query for what a field holds while the window shows the automations; kept_automation_text has the text." },
+  { file: "automation/page.rs", method: "kept_automation_text", touchDigest: "81bd458ffa74dc45", answer: "window", reason: "Read-only query on self.windows for what a field of the page it keeps holds; AutomationWindow::text says what that is." },
+  { file: "automation/page.rs", method: "shown_automation", touchDigest: "81bd458ffa74dc45", answer: "window", reason: "Read-only query on self.windows for the automation its page shows; AutomationWindow::shown says which one that is." },
+  { file: "automation/page.rs", method: "pressed_automation", touchDigest: "7795f00d72dfdb0f", answer: "window", reason: "Which automation the page was drawn with that the window was pressed on; before it drew one shown_automation says it." },
   { file: "window.rs", method: "close_notice", touchDigest: "a7442b719ae27de0", answer: "coordination of several domains", reason: "Closes whichever of two notices the last frame drew: the window's own (job_error) or that of its chat (ConversationScope::unsent)." },
 ]
 
@@ -181,10 +208,9 @@ export function enforcedScopesOf(appFiles: readonly string[], cases: readonly Ho
 export function enforcedMethodIndex(files: Map<string, string>, app: { name: string; dir: string }, lookedThrough: readonly string[] = LOOKED_THROUGH): Map<string, string> {
   const within = app.dir + "/src/application/"
   const out = new Map<string, string>()
-  for (const rel of new Set(lookedThrough)) {
-    const file = within + rel
-    const raw = files.get(file)
-    if (!raw) continue
+  for (const [file, raw] of files) {
+    const rel = file.slice(within.length)
+    if (!file.startsWith(within) || isTestOnlyFile(file) || !coversFile(lookedThrough, rel)) continue
     const tokens = stripCfgTestTokens(lexRust(raw, file), file)
     const visit = (items: RustItem[], owner?: string, trait?: string) => {
       for (const item of items) {
@@ -222,7 +248,7 @@ function readGitBlobs(repoRoot: string, specs: string[]): Map<string, string> {
 
 const priorEnforcedCache = new Map<string, Map<string, string>>()
 
-/** Reads `LOOKED_THROUGH` methods at `since`, every commit in `since..HEAD` touching them, and `HEAD`. Fails loudly if git history cannot be read. */
+/** Reads the methods of the files `LOOKED_THROUGH` covers at `since`, at every commit in `since..HEAD` touching one, and at `HEAD`. Fails loudly if git history cannot be read. */
 export function readPriorEnforcedMethods(
   repoRoot: string,
   workspaceRel = "codepuppy-desktop",
@@ -238,15 +264,19 @@ export function readPriorEnforcedMethods(
   }
   const appDir = "apps/desktop/src/application"
   const prefix = `${workspaceRel}/${appDir}/`
-  const log = execFileSync("git", ["log", "--format=C %H", "--name-only", `${since}..HEAD`, "--", ...lookedThrough.map(r => prefix + r)], { cwd: repoRoot, encoding: "utf8", maxBuffer: 32 << 20 })
+  // A file covers those below it: `account.rs` all of `account/`.
+  const covered = lookedThrough.flatMap(rel => [prefix + rel, ...(rel.includes("/") ? [] : [prefix + rel.slice(0, -3) + "/"])])
+  const git = (...args: string[]) => execFileSync("git", [...args, "--", ...covered], { cwd: repoRoot, encoding: "utf8", maxBuffer: 32 << 20 })
+  const isProduction = (rel: string) => rel.endsWith(".rs") && !isTestOnlyFile(rel)
+  const log = git("log", "--format=C %H", "--name-only", `${since}..HEAD`)
   const entries: Array<{ rel: string; spec: string }> = []
   let sha = ""
   for (const line of log.split("\n")) {
     if (line.startsWith("C ")) { sha = line.slice(2).trim(); continue }
-    if (sha && line.startsWith(prefix)) entries.push({ rel: line.slice(prefix.length), spec: `${sha}:${line}` })
+    if (sha && line.startsWith(prefix) && isProduction(line)) entries.push({ rel: line.slice(prefix.length), spec: `${sha}:${line}` })
   }
-  for (const rel of lookedThrough) {
-    entries.push({ rel, spec: `${since}:${prefix}${rel}` }, { rel, spec: `HEAD:${prefix}${rel}` })
+  for (const ref of [since, "HEAD"]) {
+    for (const file of git("ls-tree", "-r", "--full-tree", "--name-only", ref).split("\n").filter(isProduction)) entries.push({ rel: file.slice(prefix.length), spec: `${ref}:${file}` })
   }
   const blobs = readGitBlobs(repoRoot, entries.map(e => e.spec))
   const out = new Map<string, string>()
@@ -319,7 +349,7 @@ export type HostMethodHint = {
 export type HostMethodsReport = {
   kind: "report"; revision: string; since: string; historyAvailable: boolean
   counts: {
-    totalFiles: number; enforcedFiles: number; filesWithHints: number; totalHostMethods: number; totalHints: number
+    totalFiles: number; listedFiles: number; enforcedFiles: number; filesWithHints: number; totalHostMethods: number; totalHints: number
     newHints: number; oldHints: number; enforcedViolations: number; movedFromEnforced: number
     byAnswer: Record<string, number>; voidAnswers: number; byUseCase: Record<string, number>
   }
@@ -417,7 +447,7 @@ export function analyzeHostMethods(files: Map<string, string>, app = { name: "co
     priorEnforced = options.repoRoot ? readPriorEnforcedMethods(options.repoRoot, workspaceRel, since, lookedThrough) : enforcedMethodIndex(priorFiles, app, lookedThrough)
   }
   const history = options.repoRoot ? readGitChangeCounts(options.repoRoot, since, workspaceRel) : { available: false, fileCommits: new Map<string, Set<string>>(), methodCommits: new Map<string, Set<string>>() }
-  const currentEnforcedNames = new Set(cur.methods.filter(m => !m.trait && m.item.name && m.file.startsWith(cur.within + "/") && lookedThrough.includes(m.file.slice(cur.within.length + 1))).map(m => m.item.name!))
+  const currentEnforcedNames = new Set(cur.methods.filter(m => !m.trait && m.item.name && m.file.startsWith(cur.within + "/") && coversFile(lookedThrough, m.file.slice(cur.within.length + 1))).map(m => m.item.name!))
 
   const hints: HostMethodHint[] = []
   const movedFromEnforced: HostMethodsReport["movedFromEnforced"] = []
@@ -427,7 +457,7 @@ export function analyzeHostMethods(files: Map<string, string>, app = { name: "co
     if (method.trait || !method.item.name || !method.file.startsWith(cur.within + "/")) continue
     const rel = method.file.slice(cur.within.length + 1)
     const line = lineOf(files.get(method.file) ?? "", method.tokens[method.item.head]?.offset)
-    const enforced = lookedThrough.includes(rel)
+    const enforced = coversFile(lookedThrough, rel)
     const movedFrom = !enforced ? priorEnforced.get(method.item.name) : undefined
     const isMoved = !!movedFrom && !currentEnforcedNames.has(method.item.name)
     if (isMoved) movedFromEnforced.push({ method: method.item.name, from: movedFrom!, to: rel, line })
@@ -457,15 +487,16 @@ export function analyzeHostMethods(files: Map<string, string>, app = { name: "co
     byUseCase[h.useCase] = (byUseCase[h.useCase] ?? 0) + 1
   }
   const scopes = options.designScopes ? compareHostScopes(cur.cases, options.designScopes) : undefined
+  const enforcedFiles = cur.appFiles.filter(file => coversFile(lookedThrough, file)).sort()
   return {
     kind: "report", revision: options.revision ?? "worktree", since, historyAvailable: !!prevHintKeys || history.available,
     counts: {
-      totalFiles: cur.appFiles.length, enforcedFiles: lookedThrough.length, filesWithHints: new Set(hints.map(h => h.file)).size,
+      totalFiles: cur.appFiles.length, listedFiles: lookedThrough.length, enforcedFiles: enforcedFiles.length, filesWithHints: new Set(hints.map(h => h.file)).size,
       totalHostMethods: cur.methods.filter(m => !m.trait && m.file.startsWith(cur.within + "/")).length,
       totalHints: hints.length, newHints: hints.filter(h => h.age === "new").length, oldHints: hints.filter(h => h.age === "old").length,
       enforcedViolations, movedFromEnforced: movedFromEnforced.length, byAnswer, voidAnswers: voidAnswers.length, byUseCase,
     },
-    enforcedFiles: lookedThrough, movedFromEnforced, voidAnswers, ...(scopes ? { scopes } : {}), hints,
+    enforcedFiles, movedFromEnforced, voidAnswers, ...(scopes ? { scopes } : {}), hints,
   }
 }
 

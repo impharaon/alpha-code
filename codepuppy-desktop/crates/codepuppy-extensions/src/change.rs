@@ -15,6 +15,13 @@ use crate::host_names::is_ours;
 use crate::key::PackageKey;
 use crate::standing::Works;
 
+mod connecting;
+mod enabling;
+
+pub(crate) use self::connecting::CONNECTS_WITHIN;
+pub use self::connecting::{StartSteps, start_and_wait};
+pub use self::enabling::{ConnectorSteps, WantedConnector};
+
 /// An installed package as far as an engine that runs has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {

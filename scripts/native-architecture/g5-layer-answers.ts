@@ -121,13 +121,6 @@ export const UNSETTLED: LayerList = {
   "bindings/tool_rules.rs": [
     "held: RulesHeld by inventory.managed, inventory.user",
   ],
-  "composition/connectors.rs": [
-    "add: FollowUp by action, engine+name+folder",
-    "add: FollowUp by after, engine+name+folder, next",
-    "wait_for_user: AuthorizationFailure by course, self, turn",
-    "authorize_in_turn: AuthorizationFailure by self, turn",
-    "connect: waits in a loop",
-  ],
   "composition/containers.rs": [
     "ready: waits in a loop",
   ],

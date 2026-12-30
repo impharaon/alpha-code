@@ -59,8 +59,10 @@ impl Trial {
 /// Why there is no program.
 #[derive(Debug)]
 enum NoOffice {
-    /// The engine it was for is gone.
+    /// The engine it was for is gone, or its files are given up.
     Closed,
+    /// Every folder that asked for it is gone.
+    Unneeded,
     Failed(ConnectorLaunchFailure),
 }
 
@@ -167,7 +169,7 @@ impl Documents {
         }
         now.waiting.insert(location.clone());
         self.moved.notify_all();
-        let is_again = matches!(now.office, DocumentRuntimeState::Failed { .. });
+        let is_again = now.said > 0;
         if now.is_brought {
             return now.office.clone();
         }
@@ -189,8 +191,15 @@ impl Documents {
     }
 
     fn bring_office(self: Arc<Self>) {
-        let ended = self.office();
-        self.now().is_brought = false;
+        let ended = loop {
+            let ended = self.office();
+            let mut now = self.now();
+            // A folder that asked since goes by that somebody brings it.
+            now.is_brought = matches!(ended, Err(NoOffice::Unneeded)) && now.needs_office();
+            if !now.is_brought {
+                break ended;
+            }
+        };
         match ended {
             Ok(version) => {
                 let executable = self.kit.place().join(PROGRAM).join(ENTRY).to_string_lossy().into_owned();
@@ -198,7 +207,7 @@ impl Documents {
                 self.go_on_with_checks();
             }
             Err(NoOffice::Failed(failure)) => self.publish(DocumentRuntimeState::Failed { failure }),
-            Err(NoOffice::Closed) => {}
+            Err(NoOffice::Closed | NoOffice::Unneeded) => {}
         }
         self.moved.notify_all();
     }
@@ -222,7 +231,12 @@ impl Documents {
         self.now().is_closed
     }
 
-    /// Has the program at its place, tried out by this engine, and returns its version.
+    fn needs_office(&self) -> bool {
+        self.now().needs_office()
+    }
+
+    /// Has the program at its place, tried out by this engine, and returns its version. What was fetched stays for
+    /// whoever asks next; it goes no further once nobody needs it.
     fn office(&self) -> Result<String, NoOffice> {
         let (pin, root) = (&self.kit.office, &self.kit.root);
         let programs = own_folder(root, PROGRAMS)?;
@@ -237,6 +251,9 @@ impl Documents {
             }
         };
         let (image, _) = self.kit.files.ensure(&pin.id, &|| !self.is_closed(), &mut received)?;
+        if !self.needs_office() {
+            return Err(NoOffice::Unneeded);
+        }
         self.publish(DocumentRuntimeState::preparing(DocumentRuntimeStage::Extract));
         own_folder(&programs, &pin.target)?;
         let place = self.kit.place();
@@ -244,15 +261,15 @@ impl Documents {
             self.publish(DocumentRuntimeState::preparing(DocumentRuntimeStage::Verify));
             match self.try_out(&place) {
                 Ok(()) => return Ok(pin.version.clone()),
-                Err(NoOffice::Closed) => return Err(NoOffice::Closed),
                 // It was damaged since: it is unpacked again.
                 Err(NoOffice::Failed(_)) => {}
+                Err(ended) => return Err(ended),
             }
         }
         own_files::remove_folder(&place).map_err(said)?;
         let staging = self.in_use.take(&programs, &format!("{STAGING}{}", fresh_name()?))?;
-        copy_from_image(&image, ON_THE_IMAGE, &staging.folder.join(PROGRAM), &mut || !self.is_closed())
-            .map_err(|fault| if self.is_closed() { NoOffice::Closed } else { fault.into() })?;
+        copy_from_image(&image, ON_THE_IMAGE, &staging.folder.join(PROGRAM), &mut || self.needs_office())
+            .map_err(|fault| if self.needs_office() { fault.into() } else { NoOffice::Unneeded })?;
         self.publish(DocumentRuntimeState::preparing(DocumentRuntimeStage::Verify));
         self.try_out(&staging.folder)?;
         put_json(&staging.folder, RECORD, &record_of(pin))?;
@@ -304,12 +321,13 @@ impl Documents {
         }
     }
 
-    /// Waits for a folder that is open and whose chats need the program: it is parked until then.
+    /// Waits for a folder that is open and whose chats need the program: it is parked until then, for as long as one of
+    /// them is still to open.
     fn who_waits(&self) -> Result<(DocumentPlace, String), NoOffice> {
         let mut now = self.now();
         loop {
-            if now.is_closed {
-                return Err(NoOffice::Closed);
+            if !now.needs_office() {
+                return Err(NoOffice::Unneeded);
             }
             let Now { waiting, open, .. } = &*now;
             let found = waiting.iter().find_map(|location| Some((location.clone(), open.get(location)?.clone())));

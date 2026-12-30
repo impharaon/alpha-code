@@ -553,6 +553,13 @@ impl Documents {
 }
 
 impl Now {
+    /// Whether the office program is still to be brought here, for a folder that asked for it and is not gone: one may
+    /// close while the request of its chat is answered.
+    fn needs_office(&self) -> bool {
+        let is_there = |location: &DocumentPlace| self.open.contains_key(location) || self.goes_on.contains(location);
+        !self.is_closed && self.waiting.iter().any(is_there)
+    }
+
     /// Nothing more is tried out or told in `location` under the name it had.
     fn let_go(&mut self, location: &DocumentPlace) {
         if let Some(mut projection) = self.projections.remove(location) {

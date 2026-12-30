@@ -29,13 +29,14 @@ mod macos {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::ops::Range;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
     use std::time::{Duration, Instant};
-    use std::{fs, thread};
+    use std::{fmt, fs, thread};
 
     use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId, OcclusionState, WindowId};
     use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
@@ -278,13 +279,66 @@ mod macos {
 
         /// How much of the row in the middle of the window is about `colour`.
         fn width_of(&self, colour: [u8; 3]) -> usize {
-            self.width_at(HEIGHT / 2, colour)
+            let row: Vec<_> = (0..WIDTH).map(|x| (x, HEIGHT / 2)).collect();
+            self.colours(&row).into_iter().flatten().filter(|seen| is_about(*seen, colour)).count()
         }
 
-        /// The same of the row that is `y` below the top of its content.
-        fn width_at(&self, y: usize, colour: [u8; 3]) -> usize {
-            let row: Vec<_> = (0..WIDTH).map(|x| (x, y)).collect();
-            self.colours(&row).into_iter().flatten().filter(|seen| is_about(*seen, colour)).count()
+        /// Where the window shows the bar of a player. `None` when there is no picture of its page.
+        fn player(&self) -> Option<Player> {
+            /// The bar of `media_page/page.css`, and what there is to press and to read on it.
+            const BAR: [u8; 3] = [24, 24, 27];
+            const ON_THE_BAR: [u8; 3] = [250, 250, 250];
+            let all: Vec<_> = (0..HEIGHT).flat_map(|y| (0..WIDTH).map(move |x| (x, y))).collect();
+            let mut player = Player::default();
+            for (y, row) in self.colours(&all)?.chunks(WIDTH).enumerate() {
+                let width_of = |colour| row.iter().filter(|seen| is_about(**seen, colour)).count();
+                if width_of(ON_THE_BAR) > 10 {
+                    player.bright.push(y);
+                } else if width_of(BAR) > 400 {
+                    player.bare.push(y);
+                }
+                // The bar has nothing on it that near to its end.
+                player.edge.push(row[WIDTH - 10]);
+            }
+            Some(player)
+        }
+    }
+
+    /// What the rows of the window tell of a player.
+    #[derive(Default)]
+    struct Player {
+        /// Those that are nothing but as dark as its bar.
+        bare: Vec<usize>,
+        /// Those with something bright in them.
+        bright: Vec<usize>,
+        /// The colour of each beside all that: the film, the bar and the page below it.
+        edge: Vec<[u8; 3]>,
+    }
+
+    impl Player {
+        /// The rows with something to press and to read on the bar: it is bare close above them and close below them. An empty
+        /// page has none: it is white or, where the system is dark, bare from its top to its end.
+        fn on_the_bar(&self) -> Vec<usize> {
+            const HALF_OF_IT: usize = 20;
+            let is_bare = |mut rows: Range<usize>| rows.any(|y| self.bare.contains(&y));
+            let is_on_it = |y: &usize| is_bare(y.saturating_sub(HALF_OF_IT)..*y) && is_bare(y + 1..y + 1 + HALF_OF_IT);
+            self.bright.iter().copied().filter(is_on_it).collect()
+        }
+    }
+
+    impl fmt::Debug for Player {
+        fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let [bare, bright] = [&self.bare, &self.bright].map(|rows| {
+                let together = rows.chunk_by(|one, next| one + 1 == *next);
+                together.map(|rows| rows[0]..=rows[rows.len() - 1]).collect::<Vec<_>>()
+            });
+            let mut end = 0;
+            let of_one_colour = self.edge.chunk_by(|one, next| one == next).map(|rows| {
+                end += rows.len();
+                (end - rows.len()..=end - 1, rows[0])
+            });
+            let edge: Vec<_> = of_one_colour.collect();
+            write!(to, "as dark as the bar in rows {bare:?}, something bright in rows {bright:?}, at the edge {edge:?}")
         }
     }
 
@@ -1254,9 +1308,6 @@ mod macos {
     }
 
     fn recordings(desk: &Desk) {
-        /// The player of `media_page/page.css`, and what there is to press and to read on it.
-        const BAR: [u8; 3] = [24, 24, 27];
-        const ON_THE_BAR: [u8; 3] = [250, 250, 250];
         let site = Site::start(|_| String::new());
         let host = Host::new(desk, "recordings", None);
         assert!(
@@ -1315,24 +1366,21 @@ mod macos {
             let view = host.open_page(PageFormat::Media(format), bytes);
             host.show(view);
             host.heard.is_loaded(view, 1);
-            let bar = match format {
-                MediaFormat::Svg => {
-                    until(|| desk.width_of(GREEN) > 100).expect("the drawing is there");
-                    None
-                }
-                MediaFormat::Wav => Some(0),
-                // Below its picture of 56 by 32, which is as wide as the window. That itself is not looked at: whether WebKit
-                // has the pixels of a film without a screen is not known.
-                MediaFormat::Mp4 => Some(WIDTH * 32 / 56),
-                _ => None,
-            };
-            if let Some(top) = bar {
-                // An empty page is white or, where the system is dark, as dark as the bar and nothing on it.
-                until(|| desk.width_at(top + 8, BAR) > 400 && desk.width_at(top + 20, ON_THE_BAR) > 10)
-                    .unwrap_or_else(|| panic!("{format:?} has no player to see"));
+            if format == MediaFormat::Svg {
+                until(|| desk.width_of(GREEN) > 100).expect("the drawing is there");
             }
             assert_eq!(host.heard.not_laid_out.lock().unwrap().len(), 0, "{format:?}");
             if matches!(format, MediaFormat::Mp4 | MediaFormat::Wav) {
+                // The bar of a recording is at the top. That of a film is below its picture, wherever that ends. The picture
+                // itself is not looked at: whether WebKit has the pixels of a film without a screen is not known.
+                let is_in_place = |y: &usize| (*y < 40) == (format == MediaFormat::Wav);
+                let mut seen = None;
+                until(|| {
+                    seen = desk.player();
+                    seen.as_ref().is_some_and(|player| player.on_the_bar().iter().any(is_in_place))
+                })
+                .unwrap_or_else(|| panic!("{format:?} has no player to see: {seen:?}"));
+                println!("the player of {format:?}: {:?}", seen.unwrap());
                 host.container.runs(PLAYS);
                 let title = || host.container.title();
                 until(|| title() == "it plays").unwrap_or_else(|| panic!("{format:?} is {:?}", title()));

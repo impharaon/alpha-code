@@ -12,7 +12,6 @@ export const ANSWERS: readonly LayerAnswer[] = [
   { file: "application/automation/in_cloud.rs", fn: "fetch_cloud_files", found: "drops what follow_cloud_schedules says", reason: "look_at_schedules_now stands before it, so the next poll of the automations takes the look." },
   { file: "application/background.rs", fn: "finish_awaited", found: "drops what finish_models says", reason: "What a lane refuses of the stored models stays due, and the next poll offers it again." },
   { file: "application/background.rs", fn: "start", found: "starts a thread", reason: "The clock that wakes the host's own thread. It holds nothing of the host, ScheduleTicker ends and joins it as it is dropped, and one that does not start is told to whoever opens the host." },
-  { file: "application/cloud.rs", fn: "archive_turns", found: "drops what submit_cloud says", reason: "The turns stay in `due`: the next one that ends takes them along." },
   { file: "application/cloud.rs", fn: "cloud_work", found: "drops what submit says", reason: "The lane drops the work with its Answer, whose end tells whoever asked that nothing was begun." },
   { file: "application/conversation.rs", fn: "look_at_named_file", found: "drops what submit says", reason: "Only says early what is found at the latest as the message goes out, when the file is looked at again." },
   { file: "application/conversation.rs", fn: "read_clips_again", found: "drops what attach_file says", reason: "The clip goes along without a transcript, as one nobody makes a transcript of." },

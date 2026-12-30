@@ -925,6 +925,8 @@ pub(super) struct CloudScope {
     follower: TaskFollower,
     /// The account was looked at, and no lane took what follows from that ([`HostCore::follow_account_cloud`]).
     is_account_due: bool,
+    /// Turns ended, and no lane took them for the archive yet ([`HostCore::offer_ended_turns`]).
+    is_archive_due: bool,
 }
 
 /// What the cloud does for others, and for its own receipts.
@@ -983,6 +985,7 @@ impl CloudScope {
             admissions: AdmissionCache::default(),
             follower: TaskFollower::default(),
             is_account_due: false,
+            is_archive_due: false,
         }
     }
 
@@ -1139,9 +1142,7 @@ impl HostCore {
     /// chat archive, off the frame. No failure of that shows in the conversation; a turn the archive
     /// did not take is offered again when the next one ends.
     pub(super) fn archive_turns(&mut self, session: &SessionId) {
-        let epoch = self.account.epoch();
-        let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch);
-        let Some(desk) = desk.ok().filter(|desk| desk.line.archive_account().is_some()) else { return };
+        let Some(desk) = self.archive_desk() else { return };
         let snapshot = self.conversation.snapshot();
         let Some(timeline) = snapshot.timeline(session) else { return };
         let completed_at = self.cloud.host.clock.now_utc();
@@ -1163,10 +1164,33 @@ impl HostCore {
         }
         drop(held);
         if ended {
-            let cloud = Arc::clone(&self.cloud.host);
-            // A lane that is full leaves the turns to the next one that ends.
-            self.submit_cloud::<CloudScope, _>(None, desk, move |desk| desk.archive_due(&cloud), |_, _, ()| None).ok();
+            self.offer_turns(desk);
         }
+    }
+
+    /// Offers the turns that ended again, which no lane took. They are of whoever is signed in: those of an account that
+    /// has gone went with it.
+    pub(super) fn offer_ended_turns(&mut self) {
+        if std::mem::take(&mut self.cloud.is_archive_due)
+            && let Some(desk) = self.archive_desk()
+        {
+            self.offer_turns(desk);
+        }
+    }
+
+    /// Has `desk` offer the turns that ended to the archive. What the lane does not take is due at the next look: no other
+    /// turn may ever end after the last one of a chat.
+    fn offer_turns(&mut self, desk: CloudDesk) {
+        let cloud = Arc::clone(&self.cloud.host);
+        let offer = move |desk: &CloudDesk| desk.archive_due(&cloud);
+        let offered = self.submit_cloud::<CloudScope, _>(None, desk, offer, |_, _, ()| None);
+        self.cloud.is_archive_due = offered.is_err();
+    }
+
+    /// The desk of whoever is signed in now, when the archive keeps their turns.
+    fn archive_desk(&self) -> Option<CloudDesk> {
+        let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), self.account.epoch());
+        desk.ok().filter(|desk| desk.line.archive_account().is_some())
     }
 
     /// Starts the transcript `key` of the file at `url`, off the frame. The cloud takes videos, from
@@ -3575,6 +3599,36 @@ pub(super) mod tests {
         let kept: Vec<_> = cloud.bodies(TURNS).iter().map(|body| turn_of(body)["messages"][0].clone()).collect();
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!((&kept[0]["text"], &kept[0]["model_id"]), (&"look".into(), &"fable".into()));
+    }
+
+    /// The lane has no place as the last turn of a chat ends. It goes to the archive at the next look, and once: no other
+    /// turn may ever end after it.
+    #[test]
+    fn the_last_turn_of_a_chat_is_archived_once_the_lane_has_a_place() {
+        let cloud = Cloud::start(|line| match line {
+            KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
+            _ => (200, b"{}".to_vec()),
+        });
+        let clock = clock();
+        let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
+        let (host, engine) = application("archived-late", connected);
+        let window = host.open_window(Surface::Conversation).window();
+        host.core.borrow_mut().follow_account_cloud().unwrap();
+        host.flush_background();
+        clock.advance_millis(1_000);
+        send(&host, window, "look").unwrap();
+        let prompt = engine.0.lock().unwrap()[0].clone();
+        // What it has done takes its places until somebody takes it back, which nobody does before the turn has ended.
+        drop(host.core.borrow_mut().fill_lane(LaneName::Cloud));
+        said(&host, &prompt, "msg_z1", 1, &[]);
+        assert_eq!(cloud.bodies(TURNS), Vec::<String>::new(), "there was no place");
+        for look in ["the first", "the second"] {
+            host.poll_background();
+            host.flush_background();
+            let kept: Vec<_> =
+                cloud.bodies(TURNS).iter().map(|body| turn_of(body)["messages"][0]["text"].clone()).collect();
+            assert_eq!(kept, ["look"], "{look} look");
+        }
     }
 
     #[test]

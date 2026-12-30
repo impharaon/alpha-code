@@ -165,6 +165,7 @@ impl DesktopHost {
             core.keep_guide_left();
             core.offer_models_again();
             core.follow_seen_account();
+            core.offer_ended_turns();
             core.open_taken_folders();
             core.follow_tool_rules();
             core.follow_calls();

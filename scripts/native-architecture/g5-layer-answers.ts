@@ -19,6 +19,7 @@ export const ANSWERS: readonly LayerAnswer[] = [
   { file: "application/conversation.rs", fn: "look_at_named_file", found: "drops what submit says", reason: "Only says early what is found at the latest as the message goes out, when the file is looked at again." },
   { file: "application/conversation.rs", fn: "read_clips_again", found: "drops what attach_file says", reason: "The clip goes along without a transcript, as one nobody makes a transcript of." },
   { file: "application/conversation/composer.rs", fn: "read_offers", found: "drops what submit says", reason: "The list keeps what it had and asks again when it opens next." },
+  { file: "application/conversation/files.rs", fn: "note_files", found: "drops what submit says", reason: "Only says early what is in the files: of one that nobody read, the send goes by what the system says of it." },
   { file: "application/conversation/looks.rs", fn: "open_picture", found: "drops what submit says", reason: "The picture is shown with the pixels of the small one." },
   { file: "application/conversation/unsent.rs", fn: "store_unsent", found: "drops what read_unsent says", reason: "The look stays due (Kept::is_to_look): the next poll offers it again." },
   { file: "application/customization.rs", fn: "catch_up", found: "drops what submit says", reason: "The host stays behind (is_behind): the next look offers it again." },
@@ -79,15 +80,6 @@ export const UNSETTLED: LayerList = {
   ],
   "application/cloud.rs": [
     "cloud_effect: drops what follow_account_cloud says",
-  ],
-  "application/conversation.rs": [
-    "chat_gone: drops what send_control says",
-  ],
-  "application/conversation/files.rs": [
-    "note_files: drops what submit says",
-  ],
-  "application/conversation/sending.rs": [
-    "look_for_lost: drops what submit says",
   ],
   "application/customization.rs": [
     "follow_plugin_code: drops what queue says",

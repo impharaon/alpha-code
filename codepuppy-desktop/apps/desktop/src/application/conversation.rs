@@ -73,6 +73,8 @@ pub(super) struct ConversationScope {
     unsent_by_session: BTreeMap<SessionId, Unsent>,
     /// The new chats that became sessions in this run, in that order.
     became: Vec<StartedChat>,
+    /// What chats that are gone still call is to be stopped like this, as long as the engine was not told.
+    stops: VecDeque<(SessionId, EngineControl)>,
 }
 
 /// Why a message went nowhere.
@@ -815,9 +817,25 @@ impl HostCore {
         }
         // Nobody can answer what a command of it waits for.
         if let Some(stop) = self.conversation.session.stop_call(&session) {
-            self.send_control(None, stop).ok();
+            self.conversation.stops.push_back((session.clone(), stop));
+            self.stop_calls_of_gone_chats();
         }
         self.unlist_chat(session, is_deleted);
+    }
+
+    /// Has the engine end what the chats that are gone still call. What finds no place is told at the next look: there
+    /// is no page any more to stop it on.
+    pub(super) fn stop_calls_of_gone_chats(&mut self) {
+        while let Some((session, stop)) = self.conversation.stops.pop_front() {
+            if self.conversation.snapshot().call_in(&session).is_none() {
+                continue;
+            }
+            let is_refused =
+                self.stop_ready().is_err() || matches!(self.send_control(None, stop.clone()), Err(HostError::Busy(_)));
+            if is_refused {
+                return self.conversation.stops.push_front((session, stop));
+            }
+        }
     }
 
     /// Takes the chat `session` off the list of the chats, and with it what was typed in one that is deleted.

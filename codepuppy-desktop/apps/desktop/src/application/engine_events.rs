@@ -1460,7 +1460,7 @@ mod tests {
     use codepuppy_session::tool_display::{
         CallFacts, ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding,
     };
-    use codepuppy_session::{ListedChat, ListedProject, QueuedProbe};
+    use codepuppy_session::{ListedChat, ListedProject, PromptReceipt, QueuedProbe, SentCommand};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
         ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, ChatStatus, Component,
@@ -1671,8 +1671,7 @@ mod tests {
 
     impl codepuppy_session::PromptReconcilePort for Handle {
         fn probe_admitted(&self, _: &SessionId, message: &MessageId) -> ReconcileOutcome {
-            let has_it = self.0.holds.lock().unwrap().contains(message);
-            if has_it { ReconcileOutcome::Accepted } else { ReconcileOutcome::StillUnknown }
+            self.0.says_of(message)
         }
 
         fn probe_queued(&self, _: &SessionId, message: &MessageId) -> QueuedProbe {
@@ -1688,6 +1687,10 @@ mod tests {
 
         fn in_queue(&self, _: &SessionId) -> Option<Vec<codepuppy_session::WaitsThere>> {
             Some(Vec::new())
+        }
+
+        fn probe_command(&self, sent: &PromptSubmissionSnapshot, _: &SentCommand) -> ReconcileOutcome {
+            self.0.says_of(&sent.message_id)
         }
     }
 
@@ -1735,6 +1738,12 @@ mod tests {
         fn breaks(&self) {
             let gone = self.generation.lock().unwrap().unwrap();
             self.losses.lock().unwrap().as_ref().unwrap().engine_lost(gone);
+        }
+
+        /// Whether it has `message`, when somebody asks.
+        fn says_of(&self, message: &MessageId) -> ReconcileOutcome {
+            let has_it = self.holds.lock().unwrap().contains(message);
+            if has_it { ReconcileOutcome::Accepted } else { ReconcileOutcome::StillUnknown }
         }
 
         fn is_told(&self) {
@@ -2008,6 +2017,62 @@ mod tests {
 
     fn session(id: &str) -> SessionId {
         SessionId::new(id).unwrap()
+    }
+
+    // ── what a lane has no place for ────────────────────────────────────────────────────────
+
+    /// A command of the chat in `window` is on its way.
+    fn calls(host: &DesktopHost, window: WindowId) -> MessageId {
+        host.conversation_action(window, ConversationAction::EditDraft(String::from("/deploy now"))).unwrap();
+        let (slot, folder) = (host.draft_key(window).unwrap(), host.chat(window).unwrap().directory);
+        host.core.borrow_mut().begin_send(&slot, folder)
+    }
+
+    /// Nobody heard what became of a command, and its lane is full as its chat has something new. That may be the last
+    /// there is, so the question is asked at the next look, and the command goes out no second time.
+    #[test]
+    fn a_command_without_an_answer_is_asked_about_once_its_lane_has_a_place_for_that() {
+        let (host, engine, window) = chat("lost-command");
+        let sent = calls(&host, window);
+        let command = SentCommand { name: String::from("deploy"), ..SentCommand::default() };
+        let unheard = PromptReceipt { command: Some(command), ..PromptReceipt::unanswered() };
+        host.core.borrow_mut().end_send(window, &sent, unheard);
+        engine.holds.lock().unwrap().insert(sent);
+        let is_unknown = || host.core.borrow().conversation.snapshot().unsettled().count() == 1;
+        let held = host.core.borrow_mut().fill_lane(LaneName::Prompt);
+        let message_id = MessageId::new("msg_run").unwrap();
+        let event = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
+        let generation = host.core.borrow().server.generation;
+        host.session_live_event(session("ses_1"), LiveEvent { generation, seq: EventSeq::new(2), event });
+        host.poll_background();
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Prompt);
+        assert!(is_unknown(), "nothing was asked, for there was no place");
+        host.poll_background();
+        host.core.borrow_mut().empty_lane(LaneName::Prompt);
+        assert!(!is_unknown(), "its engine was never asked what became of it");
+        assert!(engine.prompts.lock().unwrap().is_empty(), "it went out a second time");
+    }
+
+    /// The chat of a command goes while the engine is told of so much that no stop finds a place. Nobody can press for it
+    /// any more, so the engine is told once there is one, and once only: the command would keep its lane for good.
+    #[test]
+    fn the_command_of_a_chat_that_is_gone_is_stopped_once_a_stop_finds_a_place() {
+        let (host, engine, window) = chat("gone-command");
+        let message = calls(&host, window);
+        let told = || engine.controls.lock().unwrap().iter().map(|(_, control)| control.clone()).collect::<Vec<_>>();
+        let held = host.core.borrow_mut().fill_lane(LaneName::Control);
+        host.core.borrow_mut().chat_gone(session("ses_1"), true);
+        host.poll_background();
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Control);
+        assert_eq!(told(), [], "there was no place");
+        for look in ["the first", "the second"] {
+            host.poll_background();
+            host.core.borrow_mut().empty_lane(LaneName::Control);
+            let stop = EngineControl::StopCommand { session: session("ses_1"), message: message.clone() };
+            assert_eq!(told(), [stop], "{look} look");
+        }
     }
 
     // ── the history of a chat that is opened ────────────────────────────────────────────────

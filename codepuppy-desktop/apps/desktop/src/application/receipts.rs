@@ -513,6 +513,21 @@ impl HostCore {
         self.queue(hold.within(&[])).unwrap_or_else(|refused| unreachable!("{refused}"));
         release
     }
+
+    /// [Holds](Self::hold_lane) `lane` with no place left behind that, also none of those kept for a stop: it refuses
+    /// whatever comes.
+    pub(super) fn fill_lane(&mut self, lane: LaneName) -> std::sync::mpsc::Sender<()> {
+        let release = self.hold_lane(lane);
+        let waits = || Job::on(lane, nothing::<ConversationScope>).within(&[]).in_a_kept_place();
+        while self.queue(waits()).is_ok() {}
+        release
+    }
+
+    /// Waits until nothing is left in `lane`, which nobody [holds](Self::hold_lane) any more.
+    pub(super) fn empty_lane(&mut self, lane: LaneName) {
+        let ended = self.kernel.lane(lane).finish();
+        self.absorb_jobs(ended);
+    }
 }
 
 #[cfg(test)]

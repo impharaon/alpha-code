@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_engine::office_trial::{NotTried, TrialSteps, try_out};
 use codepuppy_engine::sidecar_wire::{
     ConnectorLaunchFailure, DocumentNotice, DocumentPlace, DocumentRuntimeStage, DocumentRuntimeState, OfficeTrial,
     OfficeTrialOutcome, OfficeTrialReceipt, OfficeTrialRef, PinnedFileFailure,
@@ -36,9 +37,6 @@ const ENTRY: &str = "Contents/MacOS/soffice";
 /// Says what a program was made from, once it was tried out.
 const RECORD: &str = "document-runtime.json";
 
-/// The engine ends a trial itself at that time.
-const TRIED_WITHIN: Duration = Duration::from_secs(178);
-const STOPPED_WITHIN: Duration = Duration::from_secs(2);
 /// How long the end of an engine waits until what was being unpacked for it is gone.
 pub(super) const PUT_AWAY_WITHIN: Duration = Duration::from_secs(10);
 
@@ -291,58 +289,23 @@ impl Documents {
         record_in(place).is_ok_and(|record| record == Some(record_of(&self.kit.office)))
     }
 
-    /// Has the engine try out the program in `runtime`, for a folder whose chats wait for it.
+    /// Has the engine [try out](try_out) the program in `runtime`, for a folder whose chats wait for it.
     fn try_out(&self, runtime: &Path) -> Result<(), NoOffice> {
-        loop {
-            let (location, registration_id) = self.who_waits()?;
-            let job = self.job()?;
-            let reference = OfficeTrialRef {
-                task_id: fresh_name()?,
-                sidecar_generation: self.generation.get(),
-                registration_id,
-                location,
-                pin_id: self.kit.office.id.clone(),
-                pin_sha256: self.kit.office.sha256,
-            };
-            let mut now = self.now();
-            if now.open.get(&reference.location) != Some(&reference.registration_id) {
-                continue;
-            }
-            now.trial = Some(Trial { reference: reference.clone(), is_given_up: false, outcome: None });
-            drop(now);
-            let (runtime_root, job_root) = (text(runtime)?, text(&job.folder)?);
-            self.tell(DocumentNotice::Verify(OfficeTrial { reference: reference.clone(), runtime_root, job_root }));
-            let (outcome, is_late) = self.outcome(TRIED_WITHIN, |trial| !trial.is_given_up);
-            if outcome.is_none() && !self.is_closed() {
-                self.tell(DocumentNotice::VerifyCancelled(reference));
-                // Nothing is taken from under a program that still ends.
-                self.outcome(STOPPED_WITHIN, |_| true);
-            }
-            self.now().trial = None;
-            match outcome {
-                Some(outcome) => return self.judge(outcome, runtime, &job).map_err(NoOffice::from),
-                None if self.is_closed() => return Err(NoOffice::Closed),
-                None if is_late => return Err(String::from("LibreOffice verification timeout (180000ms)").into()),
-                None => {}
-            }
-        }
+        let tried = try_out(&Trying { documents: self, runtime }).map_err(|why| match why {
+            NotTried::Closed => NoOffice::Closed,
+            NotTried::Late => String::from("LibreOffice verification timeout (180000ms)").into(),
+            NotTried::Ended(why) => why,
+        });
+        let (outcome, job) = tried?;
+        self.judge(outcome, runtime, &job).map_err(NoOffice::from)
     }
 
     /// Waits for a folder that is open and whose chats need the program: it is parked until then, for as long as one that
     /// asked is still to open.
     fn who_waits(&self) -> Result<(DocumentPlace, String), NoOffice> {
-        let mut now = self.now();
-        loop {
-            if !now.needs_office() {
-                return Err(NoOffice::Unneeded);
-            }
-            let Now { waiting, open, .. } = &*now;
-            let found = waiting.iter().find_map(|location| Some((location.clone(), open.get(location)?.clone())));
-            if let Some(found) = found {
-                return Ok(found);
-            }
-            now = self.moved.wait(now).unwrap_or_else(PoisonError::into_inner);
-        }
+        let is_parked = |now: &mut Now| now.needs_office() && now.who_tries().is_none();
+        let now = self.moved.wait_while(self.now(), is_parked).unwrap_or_else(PoisonError::into_inner);
+        now.who_tries().filter(|_| now.needs_office()).ok_or(NoOffice::Unneeded)
     }
 
     /// A folder for one trial, with the settings and the document it is done with.
@@ -357,17 +320,6 @@ impl Documents {
         });
         put_json(&job.folder, "verify.json", &what)?;
         Ok(job)
-    }
-
-    /// Waits for the end of the trial for as long as `goes_on`; with it comes whether `within` passed.
-    fn outcome(&self, within: Duration, goes_on: fn(&Trial) -> bool) -> (Option<OfficeTrialOutcome>, bool) {
-        let is_open = |now: &mut Now| {
-            let trial = now.trial.as_ref().filter(|trial| trial.outcome.is_none() && goes_on(trial));
-            !now.is_closed && trial.is_some()
-        };
-        let waited = self.moved.wait_timeout_while(self.now(), within, is_open);
-        let (mut now, waited) = waited.unwrap_or_else(PoisonError::into_inner);
-        (now.trial.as_mut().and_then(|trial| trial.outcome.take()), waited.timed_out())
     }
 
     /// Whether the document of a trial came out of the program that was to be tried.
@@ -394,5 +346,65 @@ impl Documents {
             trial.outcome = Some(receipt.outcome);
         }
         self.moved.notify_all();
+    }
+}
+
+/// The program in `runtime` while it is tried out.
+struct Trying<'a> {
+    documents: &'a Documents,
+    runtime: &'a Path,
+}
+
+impl TrialSteps for Trying<'_> {
+    type Job = Used;
+    type Ended = NoOffice;
+
+    fn prepare(&self) -> Result<(OfficeTrialRef, Used), NoOffice> {
+        let (location, registration_id) = self.documents.who_waits()?;
+        let job = self.documents.job()?;
+        let pin = &self.documents.kit.office;
+        let trial = OfficeTrialRef {
+            task_id: fresh_name()?,
+            sidecar_generation: self.documents.generation.get(),
+            registration_id,
+            location,
+            pin_id: pin.id.clone(),
+            pin_sha256: pin.sha256,
+        };
+        Ok((trial, job))
+    }
+
+    fn begin(&self, trial: &OfficeTrialRef, job: &Used) -> Result<bool, NoOffice> {
+        let mut now = self.documents.now();
+        if now.open.get(&trial.location) != Some(&trial.registration_id) {
+            return Ok(false);
+        }
+        now.trial = Some(Trial { reference: trial.clone(), is_given_up: false, outcome: None });
+        drop(now);
+        let (runtime_root, job_root) = (text(self.runtime)?, text(&job.folder)?);
+        self.documents.tell(DocumentNotice::Verify(OfficeTrial { reference: trial.clone(), runtime_root, job_root }));
+        Ok(true)
+    }
+
+    fn outcome(&self, within: Duration, called_off: bool) -> (Option<OfficeTrialOutcome>, bool) {
+        let is_open = |now: &mut Now| {
+            let goes_on = |trial: &Trial| trial.outcome.is_none() && (called_off || !trial.is_given_up);
+            !now.is_closed && now.trial.as_ref().is_some_and(goes_on)
+        };
+        let waited = self.documents.moved.wait_timeout_while(self.documents.now(), within, is_open);
+        let (mut now, waited) = waited.unwrap_or_else(PoisonError::into_inner);
+        (now.trial.as_mut().and_then(|trial| trial.outcome.take()), waited.timed_out())
+    }
+
+    fn call_off(&self, trial: OfficeTrialRef) {
+        self.documents.tell(DocumentNotice::VerifyCancelled(trial));
+    }
+
+    fn is_over(&self) {
+        self.documents.now().trial = None;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.documents.is_closed()
     }
 }

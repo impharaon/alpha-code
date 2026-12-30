@@ -1,8 +1,9 @@
 //! Engine adapter (writers `engine-config-projection`, `engine-subscription`). It reads
 //! raw engine facts and derives per-purpose engine inputs. What follows when something is wrong with
 //! an engine is decided here too, in [`life`] alone, and what an engine that runs still has to be given, in [`managed`]
-//! (its credentials, the packages that changed) and [`connector_runtime`], how long a turn keeps it, in [`turns`], and
-//! what is heard of a run nobody attends, in [`unattended`]; it decides no other product rule.
+//! (its credentials, the packages that changed) and [`connector_runtime`], how long a turn keeps it, in [`turns`], what
+//! is heard of a run nobody attends, in [`unattended`], and how it tries out an office program, in [`office_trial`], for
+//! the checks that wait for one ([`sidecar_wire::DeferredDocumentCheck`]); it decides no other product rule.
 #![forbid(unsafe_code)]
 
 mod attached;
@@ -17,6 +18,7 @@ pub mod life;
 pub mod managed;
 pub mod model_stream;
 pub mod multiplexer;
+pub mod office_trial;
 pub mod perception;
 pub mod permission_rules;
 pub mod ports;

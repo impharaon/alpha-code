@@ -70,6 +70,16 @@ export function withChartStyles(hostHtml: string, css: string): string {
 
 const installed = (name: string) => path.join(PACKAGE_ROOT, "node_modules", name)
 
+/**
+ * 两个渲染库的 worker 是**独立文件**(它们按 URL 起 worker,不是打包进主 chunk),搬过来;宿主页用 workerUrl 指到这里。pptx 的那份在副本上做
+ * L1 改写。表格的要搬打包好的那一份:`dist/spreadsheet/worker/` 下的同名文件还要去找旁边的 parser.js,单独搬来起不了。它用的库 app.js 里
+ * 也有(worker 起不来时由页面自己解析),所以清单里已经有它们。
+ */
+export const OFFICE_WORKERS: ReadonlyArray<readonly [from: string, to: string, patch?: (source: string) => string]> = [
+  ["@file-viewer/pptx/dist/worker/pptx.worker.js", "pptx.worker.js", patchPptxWorker],
+  ["@file-viewer/renderer-spreadsheet/dist/worker/sheet.worker.js", "sheet.worker.js"],
+]
+
 /** 能力包解析到的 billboard.js 样式表(与它在 app.js 里的脚本同一份安装)。 */
 async function chartStyles(): Promise<string> {
   const capability = await fs.realpath(installed("@file-viewer/capability-pptx-charts"))
@@ -106,13 +116,7 @@ export async function buildOfficePage(outDir: string, packed: PackedPackage[] = 
     withChartStyles(await Bun.file(path.join(PACKAGE_ROOT, "office-page/host.html")).text(), await chartStyles()),
   )
 
-  // 两个渲染库的 worker 是**独立文件**(它们按 URL 起 worker,不是打包进主 chunk),
-  // 搬过来;宿主页用 workerUrl 指到这里。pptx 的那份在副本上做 L1 改写。
-  const workers: Array<[string, string, ((source: string) => string) | undefined]> = [
-    ["@file-viewer/pptx/dist/worker/pptx.worker.js", "pptx.worker.js", patchPptxWorker],
-    ["@file-viewer/renderer-spreadsheet/dist/spreadsheet/worker/sheetjs/sheet.worker.js", "sheet.worker.js", undefined],
-  ]
-  for (const [from, to, patch] of workers) {
+  for (const [from, to, patch] of OFFICE_WORKERS) {
     const src = installed(from)
     if (!(await Bun.file(src).exists())) throw new Error(`office-page: worker 源文件不在:${from}(依赖结构变了?)`)
     if (patch) await Bun.write(path.join(outDir, to), patch(await Bun.file(src).text()))

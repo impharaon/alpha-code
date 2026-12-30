@@ -6,7 +6,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { assertPptxChartsPinned, patchPptxWorker, withChartStyles } from "../scripts/build-office-page"
+import { assertPptxChartsPinned, OFFICE_WORKERS, patchPptxWorker, withChartStyles } from "../scripts/build-office-page"
 
 const PACKAGE_ROOT = path.resolve(import.meta.dir, "..")
 const REAL_WORKER = path.join(PACKAGE_ROOT, "node_modules/@file-viewer/pptx/dist/worker/pptx.worker.js")
@@ -53,6 +53,15 @@ describe("pptx.worker.js 的 L1 构建期改写", () => {
   test("锚点零处或多处都让构建失败", () => {
     expect(() => patchPptxWorker("function bullet(e,t){return t}")).toThrow(/命中 0 处/)
     expect(() => patchPptxWorker(`${BULLET};${BULLET.replace("bullet", "other")}`)).toThrow(/命中 2 处/)
+  })
+})
+
+describe("随包带的 worker", () => {
+  test("每一份都是完整的:不再去找旁边没有随包的文件", () => {
+    const asks = (from: string) => new Bun.Transpiler({ loader: "js" }).scanImports(fs.readFileSync(path.join(PACKAGE_ROOT, "node_modules", from), "utf8")).map((found) => found.path)
+    for (const [from, to] of OFFICE_WORKERS) expect(asks(from), to).toEqual([])
+    // 同一个包里还有一份同名的,只搬它就起不了(判据能失败)。
+    expect(asks("@file-viewer/renderer-spreadsheet/dist/spreadsheet/worker/sheetjs/sheet.worker.js")).toEqual(["./parser.js"])
   })
 })
 

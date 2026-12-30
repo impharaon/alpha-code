@@ -133,6 +133,8 @@ async function renderXlsx(bytes: Uint8Array): Promise<Rendered> {
   // 渲染库建好空表就返回,工作簿此时还没解析;它的截图钩子等到第一屏单元格,解析失败时抛出原因。
   let firstCells: ((signal: AbortSignal) => void | Promise<void>) | undefined
   await renderFileViewerSpreadsheet(bytes.buffer as ArrayBuffer, root, "xlsx", {
+    // 1 MB 起的工作簿在 worker 里解析,地址同 pptx 一样要显式给;起不来时渲染库退回页面里解析,解析完之前页面不动。
+    options: { spreadsheet: { workerUrl: new URL("./sheet.worker.js", location.href).href } },
     registerThumbnailAdapter: (adapter) => {
       firstCells = (signal) =>
         adapter?.beforeCapture?.({ width: 0, height: 0, format: "png", quality: 1, fit: "contain", background: "", signal })

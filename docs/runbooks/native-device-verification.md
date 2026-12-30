@@ -249,7 +249,7 @@ rustup run 1.100.1 cargo check --locked --workspace --tests --keep-going --targe
 - 镜像先拉到本机，用例自己不拉。应用的中转容器也用下面这个，所以只要这一个：
   `docker pull docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2`
   要换别的镜像，名字得带 `@sha256:`，里面有 `sh`、`sed`、`nc`、`uname`，没有入口程序；上面这个也仍然要在本机。
-- Docker 里没有已经退出的 Code Puppy 留下的东西。应用一连上 Docker 就会清掉它们（`apps/desktop/src/composition/containers.rs` 的 `sweep`），用例不许动原有的东西，所以有就不开始。这两条命令看有没有，标签里点号前面是进程号：
+- Docker 里没有已经退出的 Code Puppy 留下的东西。应用每次启动，一连上 Docker 就会清掉它们（`apps/desktop/src/composition/containers.rs` 的 `sweep`），用例起的应用也一样；所以用例开始时查一次，启动应用前一刻再查一次，有就停下，而在这之后、应用连上 Docker 之前才退出的那个，留下的仍会被清掉。这两条命令看有没有，标签里点号前面是进程号：
   `docker ps -a --filter label=codepuppy.connector.owner --format '{{.ID}} {{.Label "codepuppy.connector.owner"}}'`
   `docker network ls --filter label=codepuppy.connector.owner`
 - 候选包的文件夹（`Code Puppy.app` 旁边有 `candidate.json` 和 `release/`）、同一份产品源码的检出、Rust 和 Bun 1.4.4。
@@ -267,7 +267,7 @@ CODEPUPPY_DOCKER_IMAGE="docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee
 
 1. 先做反例：同一段连接器程序放进一个通到宿主的容器，本机服务必须数到命中。数不到就停下，因为这时 0 次什么也说明不了。
 2. 应用里装一个本地连接器和一个容器连接器，各用一次；强行结束引擎，等新引擎起来，各再用一次。本地的每次试着写项目外；容器里的每次连 `localhost`、`127.0.0.1` 和 `host.docker.internal`，端口是这台电脑上一个只数次数的服务。
-3. 删掉本次做的容器和网络，中途失败也删。它们都带本次进程的标签，别的一概不动。
+3. 删掉本次做的容器和网络，中途失败也删。用例自己只删带本次进程标签的；应用启动时清掉什么，见上面「先备好」。
 
 **要看到**：命令输出 `passed, exit 0`；`permission-scenes.json` 的 `observations` 里，`container` 有且只有这四项：
 

@@ -3,13 +3,14 @@
 // is what a release does. `scripts/native-architecture/gates.test.ts` runs it.
 import { afterAll, expect, test } from "bun:test"
 import { generateKeyPairSync } from "node:crypto"
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { infoPlist } from "../native-package/build-candidate"
 import { bundleFiles } from "../native-package/bundle-files"
 import { ENGINE_FILES, RUNTIME_MANIFEST, SBOM_FILE, SERVICE_PROGRAMS, TICKET_FILE, WATCHER_MODULE, appBundle, bundleDigest, engineDirectory, executable, releaseFile } from "../native-package/candidate"
 import { repository } from "../native-package/engine-runtime"
+import { exchange } from "../native-package/place"
 import { TRUST_FILE, releaseProblems, testTrust } from "../native-package/release"
 import { APPLE_TEAM_ID, DEFAULT_RELEASE_REPO, sha256Hex } from "../native-package/release-manifest"
 import { SENT_AT_MOST, notarize, type Submission } from "./notarize"
@@ -34,6 +35,8 @@ const fresh = (name: string) => {
 
 const [IDENTITY, NAME, VERSION] = [`Developer ID Application: A Company (${APPLE_TEAM_ID})`, appBundle("prod"), "0.4.0"]
 const COMMIT = TOOLS.run("git", "-C", repository, "rev-parse", "HEAD").out.trim()
+/** Another commit, which holds the same (`git` in `world`). */
+const FORMER = "0123456789".repeat(4)
 const MARK = "\n#signed "
 const OK: Said = { exitCode: 0, out: "", err: "" }
 const refusal = (err: string): Said => ({ exitCode: 1, out: "", err })
@@ -61,7 +64,7 @@ function signedPart(path: string) {
 /** How this world differs from one in which all goes well. */
 interface Differs {
   /** Changes what is signed. */
-  mark?: (name: string, mark: Mark) => Partial<Mark>
+  mark?: ((name: string, mark: Mark) => Partial<Mark>) | undefined
   /** What Apple says of the submission `id` when it is asked for the `time`-th time. */
   apple?: (id: string, time: number) => Said | string
   /** Changes what somebody finds in an opened image. */
@@ -70,6 +73,8 @@ interface Differs {
   there?: { isDraft: boolean; holds?: string[] }
   /** Changes what is read back. */
   back?: (name: string, bytes: Buffer) => Buffer
+  /** Happens right before a program is asked, and may keep it from answering. */
+  before?: ((command: string, args: string[]) => Said | undefined) | undefined
 }
 
 /** The programs a release asks, and what they were asked. */
@@ -79,7 +84,7 @@ function world(differs: Differs = {}) {
   const times = new Map<string, number>()
   const tickets = new Set<string>()
   let clock = Date.parse("2026-12-30T12:00:00Z")
-  let release: { isDraft: boolean; files: Map<string, Buffer> } | undefined = differs.there && { isDraft: differs.there.isDraft, files: new Map((differs.there.holds ?? []).map((name) => [name, Buffer.from(name)])) }
+  let release: { isDraft: boolean; commit: string; files: Map<string, Buffer> } | undefined = differs.there && { isDraft: differs.there.isDraft, commit: COMMIT, files: new Map((differs.there.holds ?? []).map((name) => [name, Buffer.from(name)])) }
 
   function signing(path: string, identity: string, flags: string[], entitlements: string, timestamp: boolean, identifier: string) {
     const { file, body, seal } = signedPart(path)
@@ -129,20 +134,26 @@ function world(differs: Differs = {}) {
     return OK
   }
   function gh([, what, , ...rest]: string[]): Said {
-    if (what === "create") release = { isDraft: rest.includes("--draft"), files: new Map() }
+    const target = rest[rest.indexOf("--target") + 1]!
+    if (what === "create") release = { isDraft: rest.includes("--draft"), commit: target, files: new Map() }
     if (!release) return refusal("release not found")
-    if (what === "view") return { ...OK, out: JSON.stringify({ isDraft: release.isDraft }) }
+    if (what === "edit") release.commit = target
+    if (what === "delete") release = undefined
+    if (!release) return OK
+    // What it was made with, whatever is put into it later.
+    if (what === "view") return { ...OK, out: JSON.stringify({ isDraft: release.isDraft, targetCommitish: release.commit }) }
     if (what === "upload") for (const path of rest.slice(0, rest.indexOf("--repo"))) release.files.set(basename(path), readFileSync(path))
     if (what === "download") for (const [name, bytes] of release.files) writeFileSync(join(rest.at(-1)!, name), differs.back?.(name, bytes) ?? bytes)
     return OK
   }
+  const git = (args: string[]) => TOOLS.run("git", ...args.map((arg) => arg.replace(FORMER, COMMIT)))
   const spctl = (args: string[]): Said => (hasTicket(args.at(-1)!) ? { ...OK, err: `${args.at(-1)}: accepted\nsource=Notarized Developer ID` } : refusal(`${args.at(-1)}: rejected`))
 
-  const played: Record<string, (args: string[]) => Said> = { codesign, xcrun, hdiutil, gh, spctl }
+  const played: Record<string, (args: string[]) => Said> = { codesign, xcrun, hdiutil, gh, git, spctl }
   const tools: Tools = {
     run(command, ...args) {
       asked.push([command, ...args])
-      return played[command]?.(args) ?? TOOLS.run(command, ...args)
+      return differs.before?.(command, args) ?? played[command]?.(args) ?? TOOLS.run(command, ...args)
     },
     now: () => clock,
     sleep: async (milliseconds) => void (clock += milliseconds),
@@ -154,7 +165,7 @@ type World = ReturnType<typeof world>
 
 const PROGRAMS = [ENGINE_FILES.node, ENGINE_FILES.fence, ENGINE_FILES.packages, WATCHER_MODULE, ...Object.values(SERVICE_PROGRAMS)]
 /** A built candidate: what a step reads of one, and no more. */
-function built(entry = "the entry") {
+function built(entry = "the entry", { commit = COMMIT, origin = "release" } = {}) {
   const candidate = fresh("candidate")
   const app = join(candidate, NAME)
   const put = (path: string, content: string | Buffer) => {
@@ -173,16 +184,27 @@ function built(entry = "the entry") {
   for (const file of ["server.js", "speech-worker.js"]) put(inEngine(`video-mcp/${file}`), file)
   put(inEngine(ENGINE_FILES.office), JSON.stringify({ formats: { video: {}, "codepuppy-computer-use": { codeSha256: {} } } }))
   const repaired = [{ path: WATCHER_MODULE, from: "@parcel/watcher@2.5.1", patch: "a patch", sha256: "of the built one" }]
-  const facts = { version: VERSION, buildId: "native267", sdkMode: "ts", node: "24.24.0", engine: "2.6.7", sourceCommit: COMMIT }
-  writeFileSync(join(candidate, "candidate.json"), JSON.stringify({ ...facts, platform: "macOS-arm64", channel: "prod", origin: "release", modified: [], bundleSha256: digestOf(app) }))
+  const facts = { version: VERSION, buildId: "native267", sdkMode: "ts", node: "24.24.0", engine: "2.6.7", sourceCommit: commit }
+  writeFileSync(join(candidate, "candidate.json"), JSON.stringify({ ...facts, platform: "macOS-arm64", channel: "prod", origin, modified: [], bundleSha256: digestOf(app) }))
+  mkdirSync(join(candidate, "release"))
+  writeFileSync(join(candidate, "release", releaseFile("dmg")), "the image of the built one")
   return { candidate, app, runtime: { ...facts, schemaVersion: 2, files: [], repaired } }
 }
 type Built = ReturnType<typeof built>
 
-/** Signs `candidate` in the folder `release`. Whether it is one is what `openCandidate` decides, which has cases of its own (`detached.cases.ts`). */
-const signed = ({ candidate, runtime }: Built, release: string, { tools }: World, identity = IDENTITY, noted: object = {}) =>
+/**
+ * Signs `candidate` in the folder `release`. Whether it is one is what `openCandidate` decides, which has cases of its own
+ * (`detached.cases.ts`). Of that the one is played that keeps two candidates apart: the application is the one `candidate.json` beside it
+ * speaks of. `opened` happens right after.
+ */
+const signed = ({ candidate, runtime }: Built, release: string, { tools }: World, identity = IDENTITY, noted: object = {}, opened = () => {}) =>
   sign({ candidate, release, identity }, tools, {
-    open: () => ({ candidate: { ...JSON.parse(readFileSync(join(candidate, "candidate.json"), "utf8")), ...noted }, runtime: runtime as never, manifest: { publishedAt: "2026-12-01T09:00:00.000Z" } }),
+    open(bundle) {
+      const said = JSON.parse(readFileSync(join(dirname(bundle), "candidate.json"), "utf8"))
+      if (digestOf(bundle) !== said.bundleSha256) throw new Error("the bundle is not the one that was built")
+      opened()
+      return { candidate: { ...said, ...noted }, runtime: runtime as never, manifest: { publishedAt: "2026-12-01T09:00:00.000Z" } }
+    },
     services: async () => {},
   })
 
@@ -279,6 +301,9 @@ onMac("the release steps begin only over the very package the step before made",
   await expect(notarize({ release, key: nobody }, one.tools)).rejects.toThrow("a file of it changed")
   expect(one.of("xcrun").filter(([tool]) => tool === "notarytool")).toEqual([])
 
+  // It would not be replaced either, so it is put aside.
+  renameSync(join(release, "signed"), join(release, "changed"))
+
   // Another candidate signed in the same folder: what was notarized before is not of it. That somebody looked into the folder changes nothing.
   await signed(built(), release, one)
   writeFileSync(join(release, "signed", ".DS_Store"), "of the Finder")
@@ -289,6 +314,124 @@ onMac("the release steps begin only over the very package the step before made",
   expect(await pack({ release, key: () => KEY }, one.tools, TRUST)).toMatchObject({ result: "done" })
   appendFileSync(join(release, "packed", "latest-mac.yml"), "\n")
   await expect(verify({ release }, one.tools, TRUST)).rejects.toThrow("a file of it changed")
+}, LIMIT)
+
+onMac("the release steps refuse a candidate in the folder of the release, and a release in that of the candidate, before anything is written", async () => {
+  const [candidate, release, one] = [built(), fresh("release"), world()]
+  await signed(candidate, release, one)
+  // What was signed is a candidate too, and is given to be signed in the same folder. Somebody left a note beside it.
+  const again = { ...candidate, candidate: join(release, "signed") }
+  writeFileSync(join(again.candidate, "notes.txt"), "of somebody")
+  const way = join(fresh("ways"), "release")
+  symlinkSync(release, way)
+  const all = (folder: string) => [digestOf(folder), ...readdirSync(folder)]
+  const before = [all(release), all(candidate.candidate)]
+  for (const identity of [IDENTITY, AD_HOC])
+    for (const [from, to] of [[again.candidate, release], [again.candidate, way], [join(way, "signed"), release], [release, release]] as const)
+      await expect(signed({ ...again, candidate: from }, to, one, identity), `${from} in ${to}`).rejects.toThrow("the folder of the release, in which a step replaces what it made before. Nothing was written")
+  for (const to of [join(candidate.candidate, "0.4.0"), join(candidate.app, "Contents/made/here")])
+    await expect(signed(candidate, to, one), to).rejects.toThrow("which is the candidate. Nothing was written")
+  expect([all(release), all(candidate.candidate)]).toEqual(before)
+  // One beside the other is as good as anywhere else, also when its name begins like that of the other.
+  expect(await signed(candidate, `${candidate.candidate}-release`, one)).toMatchObject({ result: "done" })
+}, LIMIT)
+
+onMac("the release steps replace only what they put there themselves: what else lies there is named and stays, and a step that failed is simply done again", async () => {
+  const [release, differs, candidate] = [fresh("release"), {} as Differs, built()]
+  const one = world(differs)
+  const [place, elsewhere] = [join(release, "signed"), fresh("elsewhere")]
+  const entry = () => read(join(place, NAME), ENGINE_FILES.entry)
+  const holds = (step: string, folder: string, what: string) => `${join(release, folder)} holds what ${step} did not put there, or not as it is now: ${what}. Nothing was replaced`
+  const refused = async (what: string) => {
+    const before = [digestOf(release), ...readdirSync(release)]
+    await expect(signed(built("another entry"), release, one), what).rejects.toThrow(holds("sign", "signed", what))
+    expect([digestOf(release), ...readdirSync(release)], what).toEqual(before)
+  }
+  // A folder that only has the name.
+  mkdirSync(place)
+  writeFileSync(join(place, "notes.txt"), "of somebody")
+  await expect(signed(candidate, release, one)).rejects.toThrow(holds("sign", "signed", "notes.txt"))
+  expect(readdirSync(place)).toEqual(["notes.txt"])
+  renameSync(place, join(elsewhere, "signed"))
+  await signed(candidate, release, one)
+
+  // What somebody puts there afterwards, wherever it is, or changes.
+  for (const what of ["notes.txt", "release/log", `${NAME}/Contents/cache.pyc`]) {
+    writeFileSync(join(place, what), "of somebody")
+    await refused(what)
+    renameSync(join(place, what), join(elsewhere, basename(what)))
+  }
+  symlinkSync(elsewhere, join(place, "way"))
+  await expect(signed(candidate, release, one)).rejects.toThrow(holds("sign", "signed", `way: is a link, and leads to no file of the application: ${elsewhere}`))
+  rmSync(join(place, "way"))
+  const kept = readFileSync(join(place, "candidate.json"))
+  appendFileSync(join(place, "candidate.json"), "\n")
+  await refused("candidate.json")
+  writeFileSync(join(place, "candidate.json"), kept)
+  // Nothing of all that was a run, so what was signed is as good as before.
+  await notarize({ release, key: APPLE }, one.tools)
+
+  // A step that fails leaves what was there, and is done again without anything being put away.
+  differs.mark = (name) => (name === "rg" ? { flags: [] } : {})
+  await expect(signed(built("another entry"), release, one)).rejects.toThrow("it has no hardened runtime")
+  expect([recordOf(release, "sign").result, entry()]).toEqual(["failed", "the entry"])
+  differs.mark = undefined
+  await signed(built("another entry"), release, one)
+  expect([recordOf(release, "sign").result, entry()]).toEqual(["done", "another entry"])
+  // So is one that was broken off after it had put its folder there, and before it had written its record.
+  rmSync(join(release, "sign.json"))
+  await signed(candidate, release, one)
+  expect(entry()).toBe("the entry")
+
+  // While a step is at work something may come as well. It takes its own away again then, and the former stays with what came.
+  differs.before = (command) => void (command === "hdiutil" && writeFileSync(join(place, "late.txt"), "of somebody"))
+  await expect(signed(built("another entry"), release, one)).rejects.toThrow(holds("sign", "signed", "late.txt"))
+  expect([recordOf(release, "sign").result, recordOf(release, "sign").output, entry(), existsSync(join(place, "late.txt"))]).toEqual(["failed", "", "the entry", true])
+  expect(readdirSync(release).filter((name) => /^\.(sign|candidate)-/.test(name))).toEqual([])
+  differs.before = undefined
+  rmSync(join(place, "late.txt"))
+  await signed(candidate, release, one)
+
+  // It is the same for every step, and for the record of each.
+  await notarize({ release, key: APPLE }, one.tools)
+  await pack({ release, key: () => KEY }, one.tools, TRUST)
+  appendFileSync(join(release, "packed", "latest-mac.yml"), "# by hand")
+  await expect(pack({ release, key: () => KEY }, one.tools, TRUST)).rejects.toThrow(holds("pack", "packed", "latest-mac.yml"))
+  renameSync(join(release, "packed"), join(elsewhere, "packed"))
+  await pack({ release, key: () => KEY }, one.tools, TRUST)
+  writeFileSync(join(release, "verify.json"), "what I looked at")
+  await expect(verify({ release }, one.tools, TRUST)).rejects.toThrow(`${join(release, "verify.json")} is no record of verify`)
+  expect(readFileSync(join(release, "verify.json"), "utf8")).toBe("what I looked at")
+}, LIMIT)
+
+onMac("the release steps sign the very candidate they looked at, whatever a build puts in its place meanwhile", async () => {
+  /** What becomes of the release candidate when `exchanges` puts a local build of the same commit in its place, as a build does it. */
+  const meanwhile = async (when: (exchanges: () => void) => { differs?: Differs; opened?: () => void }) => {
+    const [given, local, release] = [built(), built("the entry of the local build", { origin: "local" }), fresh("release")]
+    const digest = digestOf(given.app)
+    let isDone = false
+    const { differs, opened } = when(() => {
+      if (!isDone) exchange(local.candidate, given.candidate)
+      isDone = true
+    })
+    const one = world(differs)
+    const ended = await signed(given, release, one, IDENTITY, {}, opened).then(({ input }) => (input === digest ? "signed" : `signed ${input}`), (error: Error) => error.message)
+    expect(read(given.app, ENGINE_FILES.entry)).toBe("the entry of the local build")
+    return { ended, release, asked: one.of("codesign").length }
+  }
+  const taking = (part: string) => (exchanges: () => void) => ({ differs: { before: (command: string, args: string[]) => void (command === "cp" && args.some((arg) => arg.endsWith(`/${part}`)) && exchanges()) } })
+  // Right after it was looked at: what is signed is the release, and all that is said of it is of that one.
+  const well = await meanwhile((opened) => ({ opened }))
+  expect(well.ended).toBe("signed")
+  const app = join(well.release, "signed", NAME)
+  expect(read(app, ENGINE_FILES.entry)).toBe("the entry")
+  expect(JSON.parse(readFileSync(join(well.release, "signed/candidate.json"), "utf8"))).toMatchObject({ origin: "release", bundleSha256: digestOf(app) })
+  // Before, or while it is copied: that is another candidate, or none.
+  for (const [part, reason] of [["candidate.json", "the application does not call itself a release (candidate.json, origin: local)"], [NAME, "the bundle is not the one that was built"]] as const) {
+    const { ended, release, asked } = await meanwhile(taking(part))
+    expect(ended, part).toContain(reason)
+    expect([readdirSync(release), asked], part).toEqual([[], 0])
+  }
 }, LIMIT)
 
 onMac("the release steps send again what Apple drops or leaves lying, twice at most, and not what it refuses", async () => {
@@ -406,4 +549,36 @@ onMac("the release steps upload nothing without the word, and with it fill a dra
   expect(spoiled.ended).toContain("codepuppy-mac-arm64.zip came back as")
   expect(recordOf(spoiled.release, "publish").result).toBe("failed")
   for (const { one } of [silent, well, left, seen, spoiled]) expect(one.of("gh").flat().filter((word) => /draft=|--latest|edit/.test(word))).toEqual([])
+}, LIMIT)
+
+onMac("the release steps put nothing into a draft of another commit: they say which one it is of and how it is removed, and remove nothing", async () => {
+  const differs: Differs = {}
+  const one = world(differs)
+  const checked = async (commit: string) => {
+    const release = fresh("release")
+    await packed(release, one, built(`of ${commit}`, { commit }))
+    await verify({ release }, one.tools, TRUST)
+    return release
+  }
+  const [former, now] = [await checked(FORMER), await checked(COMMIT)]
+  // The upload is broken off once the draft is there. Then the same version is built from another commit, and uploaded.
+  differs.before = (command, args) => (command === "gh" && args[1] === "upload" ? refusal("the connection was lost") : undefined)
+  await expect(publish({ release: former, go: true }, one.tools)).rejects.toThrow("the connection was lost")
+  differs.before = undefined
+  const asked = one.of("gh").length
+  const said = await publish({ release: now, go: true }, one.tools).then(() => "done", (error: Error) => error.message)
+  expect(said).toContain(`there is a draft v0.4.0 already, of ${FORMER}, and this package is of ${COMMIT}. Nothing was uploaded`)
+  const removes = `gh release delete v0.4.0 --repo ${DEFAULT_RELEASE_REPO}`
+  expect(said.split("\n").at(-1)?.trim()).toBe(removes)
+  expect(one.of("gh").slice(asked).map(([, what]) => what)).toEqual(["view"])
+  expect(recordOf(now, "publish")).toMatchObject({ result: "failed" })
+
+  // It is there as it was, for the package it is of. Once somebody removed it, the other one is uploaded.
+  expect(await publish({ release: former, go: true }, one.tools)).toMatchObject({ result: "done", facts: { targetCommitish: FORMER } })
+  const [command, ...args] = removes.split(" ") as [string, ...string[]]
+  one.tools.run(command, ...args)
+  expect(await publish({ release: now, go: true }, one.tools)).toMatchObject({ result: "done", facts: { targetCommitish: COMMIT } })
+  // A draft that is led to another commit while it is filled is not of this package either.
+  differs.before = (name, given) => void (name === "gh" && given[1] === "download" && one.tools.run("gh", "release", "edit", "v0.4.0", "--target", FORMER))
+  await expect(publish({ release: now, go: true }, one.tools)).rejects.toThrow(`v0.4.0 is of ${FORMER}, and the package of ${COMMIT}`)
 }, LIMIT)

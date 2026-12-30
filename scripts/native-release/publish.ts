@@ -40,6 +40,12 @@ export function plan(release: string, given: ReleaseRecord) {
   }
 }
 
+/** What GitHub says of a release. `targetCommitish` is what it was made with, the commit its tag will name (`create` in `plan`). */
+interface Seen {
+  isDraft: boolean
+  targetCommitish: string
+}
+
 export async function publish({ release, go }: { release: string; go: boolean }, tools: Tools = TOOLS) {
   const given = latest(before(release, "publish"))
   const { tag, repo, files, missing, create, afterwards } = plan(release, given)
@@ -50,23 +56,29 @@ export async function publish({ release, go }: { release: string; go: boolean },
   if (missing.length > 0) throw new Error(`nothing was uploaded:\n${missing.join("\n")}`)
 
   const record = await carryOut(release, "publish", given, given.output, tools, async (into, facts) => {
-    // What an upload that was broken off left is a draft too. It is filled again; a release somebody can see is not touched.
-    const seen = tools.run("gh", "release", "view", tag, "--repo", repo, "--json", "isDraft,assets")
+    // What an upload that was broken off left is a draft too. One of this commit is filled again. One of another commit keeps its notes and
+    // the commit its tag will name, whatever is put into it, so it is left alone, and so is a release somebody can see.
+    const look = ["release", "view", tag, "--repo", repo, "--json", "isDraft,targetCommitish"]
+    const seen = tools.run("gh", ...look)
     if (seen.exitCode !== 0 && !/release not found/i.test(seen.err)) return [`GitHub does not say whether there is a ${tag}: ${seen.err.trim()}`]
-    if (seen.exitCode === 0 && !JSON.parse(seen.out).isDraft) return [`${tag} is public already`]
-    if (seen.exitCode !== 0) ask(tools, `making the draft ${tag}`, "gh", ...create)
+    const there = seen.exitCode === 0 ? (JSON.parse(seen.out) as Seen) : undefined
+    if (there && !there.isDraft) return [`${tag} is public already`]
+    if (there && there.targetCommitish !== given.commit) return [`there is a draft ${tag} already, of ${there.targetCommitish}, and this package is of ${given.commit}. Nothing was uploaded. Whoever knows that nobody needs that draft removes it with
+  gh release delete ${tag} --repo ${repo}`]
+    if (!there) ask(tools, `making the draft ${tag}`, "gh", ...create)
     ask(tools, `uploading to ${tag}`, "gh", "release", "upload", tag, ...files.map((file) => file.path), "--repo", repo, "--clobber")
 
     const back = join(into, "back")
     mkdirSync(back)
     ask(tools, `reading ${tag} back`, "gh", "release", "download", tag, "--repo", repo, "--dir", back)
     const found = Object.fromEntries(readdirSync(back).map((name) => [name, sha256Hex(readFileSync(join(back, name)))]))
-    const { isDraft } = JSON.parse(ask(tools, `looking at ${tag}`, "gh", "release", "view", tag, "--repo", repo, "--json", "isDraft")) as { isDraft: boolean }
-    Object.assign(facts, { tag, repo, isDraft, found, afterwards })
+    const { isDraft, targetCommitish } = JSON.parse(ask(tools, `looking at ${tag}`, "gh", ...look)) as Seen
+    Object.assign(facts, { tag, repo, isDraft, targetCommitish, found, afterwards })
     return [
       ...files.filter((file) => found[file.name] !== file.sha256).map((file) => `${file.name} came back as ${found[file.name] ?? "nothing"}, and is ${file.sha256}`),
       ...Object.keys(found).filter((name) => !files.some((file) => file.name === name)).map((name) => `the draft holds ${name}, which is no file of this release`),
       ...(isDraft ? [] : [`${tag} is no draft`]),
+      ...(targetCommitish === given.commit ? [] : [`${tag} is of ${targetCommitish}, and the package of ${given.commit}`]),
     ]
   })
   tools.say(`${tag} is a draft. Making it public is a decision of its own:`)

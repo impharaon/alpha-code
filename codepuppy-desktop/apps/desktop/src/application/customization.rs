@@ -645,10 +645,10 @@ impl ExtensionsScope {
         self.rounds.changed(self.clock.monotonic());
     }
 
-    /// The lane for what a plugin needs of the outside besides its files: theirs, or `beside` while those of
-    /// some package are on their way, which can take minutes.
+    /// The lane for what a plugin needs of the outside besides its files, for which no package waits: its own, or `beside`
+    /// while the files of some package are on their way, which can take minutes.
     const fn outside_lane(&self, beside: LaneName) -> LaneName {
-        if self.fetching == 0 { LaneName::ExtensionIo } else { beside }
+        if self.fetching == 0 { LaneName::ExtensionCall } else { beside }
     }
 
     /// Whether `item` is a plugin of a project that goes on only once the user agrees to its code.
@@ -7218,6 +7218,30 @@ pub(super) mod tests {
         assert_eq!(notice(&rt), None, "ended-request notice must be shown once only");
     }
 
+    /// The user has the catalog read again, whose address takes long to answer, and installs one that it listed before:
+    /// that comes meanwhile. Red before: it waited until the catalog had answered or was given up.
+    #[test]
+    fn an_install_waits_for_nothing_else_the_page_asks_for_outside() {
+        let desk = Desk::new("beside-a-slow-catalog");
+        let offer = Offer::connector(false);
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        settle(&mut rt);
+        let published = format!("{ORIGIN}/catalog/v2/channels/stable.json");
+        let read = desk.web.times(&published);
+        desk.web.stall(Some(published.clone()));
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::RefreshCatalog).unwrap();
+        until(&mut rt, "the catalog is not read again", |_| desk.web.times(&published) > read);
+
+        let install = first_offer(&rt);
+        press_only(&mut rt, &install);
+        until(&mut rt, "it waits for the catalog", |rt| state(rt, &offer.key()).is_some());
+        let loads = host(&rt).runtime_diagnostics().lane_loads();
+        assert_eq!(loads["extension-call"].running, 1, "the catalog has not answered yet");
+        desk.web.stall(None);
+        settle(&mut rt);
+        assert_eq!((error(&rt), generation(&desk, &offer.key())), (None, Some(1)));
+    }
+
     #[test]
     fn a_slow_download_holds_up_no_decision_and_nothing_else_of_the_page() {
         let desk = Desk::new("slow-download");
@@ -7255,7 +7279,7 @@ pub(super) mod tests {
         desk.web.stall(Some(published.clone()));
         host(&rt).customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
         until(&mut rt, "the catalog is not read again", |_| desk.web.times(&published) > read);
-        assert_eq!(host(&rt).runtime_diagnostics().lane_loads()["extension-io"].running, 1);
+        assert_eq!(host(&rt).runtime_diagnostics().lane_loads()["extension-call"].running, 1);
         desk.web.stall(None);
         settle(&mut rt);
     }
@@ -11221,9 +11245,9 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
 
         // Delete the source, start a rescan, close & reopen Import before the earlier scan returns.
         codepuppy_platform::own_files::remove_folder(&fx.home.join(".claude/agents")).unwrap();
-        let release_1 = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionIo);
+        let release_1 = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionCall);
         host(&rt).customization_action(rt.state.window(), CustomizationAction::RefreshForeign).unwrap();
-        let release_2 = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionIo);
+        let release_2 = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionCall);
         host(&rt).customization_action(rt.state.window(), CustomizationAction::CloseDialog).unwrap();
         host(&rt).customization_action(rt.state.window(), CustomizationAction::Open(PageDialog::Import)).unwrap();
 

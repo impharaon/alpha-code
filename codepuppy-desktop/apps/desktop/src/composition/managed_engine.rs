@@ -2509,6 +2509,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn work_beside(&self, crew: Crew) {
+        self.reach.containers.work_beside(crew.clone());
         self.crew.set(crew).ok();
     }
 

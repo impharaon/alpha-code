@@ -42,11 +42,14 @@ use crate::sidecar_wire::{
 };
 use crate::sse::EngineEventStream;
 
+mod changes;
 mod credentials;
 mod environment;
 mod link;
 mod tool_policy;
+mod untaken;
 
+pub use self::changes::{LoadedPackages, PackageChanges};
 pub use self::credentials::{Confirmation, CredentialNames, CredentialPipe, EngineCredentials, NoTable};
 pub use self::environment::{OutsideVariables, outside_variables};
 pub(crate) use self::link::PipeTo;
@@ -56,6 +59,7 @@ pub use self::link::{
 };
 use self::link::{Link, Pipes, Startup};
 pub use self::tool_policy::write_tool_policy;
+pub use self::untaken::Untaken;
 
 /// The bridge an engine process runs first. It travels on the command line, so there is no copy on
 /// disk that could be changed.

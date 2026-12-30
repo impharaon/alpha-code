@@ -16,7 +16,7 @@ use codepuppy_platform::system::sound_player::SOUNDS;
 use codepuppy_settings::storage::{StorageFound, StorageKind, StorageReview, StorageStep};
 use codepuppy_settings::{
     CapabilityDocument, CapabilityDraft, CapabilityEditError, DocumentState, DomainError as SettingsError, NoEffect,
-    SettingsService, ShownTo, Snapshot as SettingsSnapshot,
+    SettingsService, ShownTo, Snapshot as SettingsSnapshot, TextStanding,
 };
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{I18nCatalog, Locale, Message, ShortcutReport, ThemeChoice};
@@ -129,12 +129,11 @@ pub fn capability_view(
         }
     };
     let text = draft.map_or(stored.text.as_str(), CapabilityDraft::text).to_owned();
-    let status = if saving {
-        CapabilityDocumentStatus::Saving
-    } else if text == stored.text {
-        CapabilityDocumentStatus::Stored
-    } else {
-        CapabilityDocumentStatus::Edited
+    let standing = stored.standing_of(draft, saving);
+    let status = match standing {
+        TextStanding::Stored => CapabilityDocumentStatus::Stored,
+        TextStanding::Edited => CapabilityDocumentStatus::Edited,
+        TextStanding::Saving => CapabilityDocumentStatus::Saving,
     };
     let counts = match in_effect {
         InEffect::Now => None,
@@ -143,15 +142,14 @@ pub fn capability_view(
         InEffect::NextStart => Some(Message::SettingsCapabilityCountsNextStart),
     };
     // Of a text that is not stored, or has no effect at all, that says nothing.
-    let counts = counts.filter(|_| status == CapabilityDocumentStatus::Stored && stored.is_usable);
+    let counts = counts.filter(|_| standing == TextStanding::Stored && stored.is_usable);
     // It is the text of this page that mends it.
     let problem = if stored.is_usable { None } else { problem(Message::SettingsCapabilityBroken) };
     // Taken back to what is stored, the text meets nothing.
-    let clashes = draft
-        .map_or(&[][..], CapabilityDraft::clashes)
-        .iter()
-        .filter(|_| status == CapabilityDocumentStatus::Edited)
-        .map(|place| ClashView { place: place.name.clone(), stored: place.stored.clone(), typed: place.typed.clone() });
+    let clashes =
+        draft.map_or(&[][..], CapabilityDraft::clashes).iter().filter(|_| standing == TextStanding::Edited).map(
+            |place| ClashView { place: place.name.clone(), stored: place.stored.clone(), typed: place.typed.clone() },
+        );
     CapabilityDocumentView { status, text, counts, problem, clashes: clashes.collect() }
 }
 

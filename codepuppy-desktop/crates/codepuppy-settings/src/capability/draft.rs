@@ -1,7 +1,7 @@
 //! What a window typed over the capability document and has not stored: which text it is an edit of, and what is
 //! left of it once a save of it ended.
 
-use super::{CapabilityEditError, ClashingPlace};
+use super::{CapabilityDocument, CapabilityEditError, ClashingPlace};
 
 /// A text typed over the capability document.
 #[derive(Clone, PartialEq, Eq)]
@@ -10,6 +10,29 @@ pub struct CapabilityDraft {
     base: String,
     text: String,
     clashes: Vec<ClashingPlace>,
+}
+
+/// How the text a window shows of the capability document stands to the stored one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextStanding {
+    /// It is what is stored.
+    Stored,
+    /// It says something else.
+    Edited,
+    /// It is on its way to the disk.
+    Saving,
+}
+
+impl CapabilityDocument {
+    /// How a text stands to this document that was typed over it as `draft`, and that is on its way to the disk where it
+    /// `is_saving`. Taken back to what is stored it is no edit any more.
+    pub fn standing_of(&self, draft: Option<&CapabilityDraft>, is_saving: bool) -> TextStanding {
+        match draft {
+            _ if is_saving => TextStanding::Saving,
+            Some(draft) if draft.text != self.text => TextStanding::Edited,
+            _ => TextStanding::Stored,
+        }
+    }
 }
 
 impl std::fmt::Debug for CapabilityDraft {
@@ -70,7 +93,9 @@ impl CapabilityDraft {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::super::CapabilityClash;
+    use codepuppy_contracts::primitives::RevisionToken;
+
+    use super::super::{CapabilityClash, Written};
     use super::*;
 
     fn clash() -> CapabilityEditError {
@@ -95,6 +120,23 @@ mod tests {
 
     fn left(base: &str, text: &str, places: usize) -> Option<(String, String, usize)> {
         Some((base.to_owned(), text.to_owned(), places))
+    }
+
+    #[test]
+    fn a_text_is_an_edit_while_it_says_something_else_than_what_is_stored() {
+        let stored = CapabilityDocument {
+            revision: RevisionToken::of_bytes(b"{ model: c }"),
+            text: String::from("{ model: c }"),
+            is_usable: true,
+            written: Written::default(),
+        };
+        let typed = |text: &str| CapabilityDraft::over(stored.text.clone(), text.to_owned());
+        assert_eq!(stored.standing_of(None, false), TextStanding::Stored);
+        assert_eq!(stored.standing_of(Some(&typed("{ model: b }")), false), TextStanding::Edited);
+        assert_eq!(stored.standing_of(Some(&typed("{ model: c }")), false), TextStanding::Stored, "it was taken back");
+        for text in ["{ model: b }", "{ model: c }"] {
+            assert_eq!(stored.standing_of(Some(&typed(text)), true), TextStanding::Saving);
+        }
     }
 
     #[test]

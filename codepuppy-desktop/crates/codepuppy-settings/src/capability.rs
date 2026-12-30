@@ -31,7 +31,7 @@ mod draft;
 mod merge;
 mod written;
 
-pub use draft::CapabilityDraft;
+pub use draft::{CapabilityDraft, TextStanding};
 pub use merge::ClashingPlace;
 use merge::Merged;
 pub use written::{

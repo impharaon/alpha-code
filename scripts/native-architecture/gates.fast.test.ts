@@ -22,6 +22,7 @@ import { checkG8, collectG8Violations, G8_GATE } from "./g8"
 // Whatever starts a process or needs a folder or the history runs in gates.test.ts.
 import "./wire.cases"
 import { HOST_SOURCES } from "./g5-host.cases"
+import "./g5-layers.cases"
 import "./g8.cases"
 import "./g9.cases"
 import "./g10.cases"
@@ -1352,6 +1353,21 @@ const g5Mutations: Array<{ name: string; expected: string | RegExp; apply: (tree
     expected: /G5 apps\/desktop\/src\/bindings\/account\.rs:\d+: the binding makes the verdict PreflightBlockReason::NotReady itself/,
     apply: tree => appendSource("apps/desktop/src/bindings/account.rs", "pub fn blocked() -> crate::application::Why {\n    crate::application::Why::NotReady\n}")(
       appendSource("apps/desktop/src/application/mod.rs", "pub type Why = codepuppy_contracts::models::PreflightBlockReason;")(tree)),
+  },
+  {
+    name: "work in the background without a supervisor",
+    expected: /G5 apps\/desktop\/src\/application\/conversation\.rs:\d+: looks_alone starts a thread of its own; `runtime\/` starts, bounds, cancels and joins/,
+    apply: appendSource("apps/desktop/src/application/conversation.rs", "fn looks_alone(work: impl FnOnce() + Send + 'static) {\n    std::thread::spawn(work);\n}"),
+  },
+  {
+    name: "a refusal the composition decides",
+    expected: /G5 apps\/desktop\/src\/composition\/mod\.rs:\d+: writes makes SettingsWriteError \(WriteFailed\) out of is_ours; whoever has the facts gives the answer/,
+    apply: appendSource("apps/desktop/src/composition/mod.rs", "pub fn writes(is_ours: bool) -> Result<(), codepuppy_contracts::settings::SettingsWriteError> {\n    if !is_ours {\n        return Err(codepuppy_contracts::settings::SettingsWriteError::WriteFailed);\n    }\n    Ok(())\n}"),
+  },
+  {
+    name: "a state a binding makes out of two facts",
+    expected: /G5 apps\/desktop\/src\/bindings\/account\.rs:\d+: stands makes PreflightBlockReason \(ByokNotRegistered, NotReady\) out of is_known, is_own; whoever has the facts/,
+    apply: appendSource("apps/desktop/src/bindings/account.rs", "use codepuppy_contracts::models::PreflightBlockReason;\npub fn stands(is_own: bool, is_known: bool) -> PreflightBlockReason {\n    if is_own && !is_known { PreflightBlockReason::ByokNotRegistered } else { PreflightBlockReason::NotReady }\n}"),
   },
 ]
 

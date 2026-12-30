@@ -9,6 +9,7 @@
 //   host-core-method: `g5-methods.ts`.
 import { basename } from "node:path"
 import {
+  coversFile,
   enforcedScopesOf,
   evaluateHintAnswer,
   type HostMethod,
@@ -18,6 +19,7 @@ import {
   REVIEWED_HINTS,
   type ReviewedHint,
 } from "./g5-methods"
+import type { LayerOptions } from "./g5-layers"
 import { isTestOnlyFile, implHeader, parseItems, type RustItem, lineOf } from "./rust-items"
 import { lexRust, type RustToken, stripCfgTestTokens } from "./rules"
 
@@ -27,6 +29,7 @@ export type HostCheckOptions = {
   reviewed?: readonly ReviewedHint[]
   /** Methods present in enforced `LOOKED_THROUGH` files at a prior revision/tree (`methodName -> relFile`). */
   priorEnforced?: Map<string, string>
+  layers?: LayerOptions
 }
 type Report = (rule: HostRule, crate: string, location: string, message: string) => void
 type Source = { file: string; tokens: RustToken[]; items: Placed[] }
@@ -222,8 +225,7 @@ export function collectHostViolations(
   const reviewed = options.reviewed ?? REVIEWED_HINTS
   const priorEnforced = options.priorEnforced
   const fullScopes = enforcedScopesOf(appFiles, cases, lookedThrough)
-  const isEnforcedRel = (rel: string) =>
-    lookedThrough.includes(rel) || lookedThrough.some(f => f.endsWith(".rs") && !f.includes("/") && rel.startsWith(f.slice(0, -3) + "/"))
+  const isEnforcedRel = (rel: string) => coversFile(lookedThrough, rel)
   const currentEnforcedNames = new Set(
     methods.filter(m => !m.trait && m.file.startsWith(within + "/") && lookedThrough.includes(m.file.slice(within.length + 1)) && m.item.name)
       .map(m => m.item.name!),

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// The third step of a release: packs the notarized application and writes the documents the clients out there read.
+// The third step of a release: takes the archive and the image of the notarized application and writes the documents the clients out there read.
 //
 //   CODEPUPPY_RELEASE_MANIFEST_KEY=<path> bun scripts/native-release/pack.ts --release <the folder `sign` was given>
 //
@@ -21,9 +21,9 @@ export async function pack({ release, key }: { release: string; key: () => strin
   const privateKey = given.dryRun ? undefined : readFileSync(key(), "utf8")
   return carryOut(release, "pack", given, given.output, tools, async (into, facts) => {
     const from = join(release, FOLDERS.notarize)
-    copyFileSync(join(from, releaseFile("dmg")), join(into, releaseFile("dmg")))
+    for (const extension of ["dmg", "zip"] as const) copyFileSync(join(from, "release", releaseFile(extension)), join(into, releaseFile(extension)))
     const publishedAt = String(records[0].facts.publishedAt)
-    const manifest = await describe({ app: join(from, appBundle(given.channel)), into, of: given, publishedAt, privateKey, trust }, tools)
+    const manifest = describe({ app: join(from, appBundle(given.channel)), into, of: given, publishedAt, privateKey, trust }, tools)
     Object.assign(facts, { keyId: manifest.keyId, bundleSha256: given.facts.bundleSha256, files: readdirSync(into).sort() })
     return []
   })

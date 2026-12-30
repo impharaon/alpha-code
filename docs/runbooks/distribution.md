@@ -344,22 +344,32 @@ Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/offi
 
 ### 6.1 签名、公证、打包、核对、上传：一步一条命令
 
-脚本在 `scripts/native-release/`，2026-12-30 写成。五步都没有用真证书和真钥匙跑过，也没有问过苹果和 GitHub。用真证书、真钥匙和 `--go` 之前，要有负责人的同意（§6.4）。演练不用。
+脚本在 `scripts/native-release/`，2026-12-30 写成。当天用 p22f 演练过一次，五步走通，约 95 秒（工具是 `78e9b2d805`，记录在本机 `~/.cache/cp-native-u30/evidence/final-p22c/release-dry-run/`）；之后第 2、3 步改过，还没有再演练。没有用真证书和真钥匙跑过，也没有问过苹果和 GitHub。用真证书、真钥匙和 `--go` 之前，要有负责人的同意（§6.4）。演练不用。
 
-先构建候选包（`scripts/native-package/build-candidate.ts`，只能在 Apple 芯片的 Mac 上跑）。发布用的要带 `CODEPUPPY_SIGN=1` 构建，否则应用里复制出来的版本信息写「本机构建」（:151、:158），签名改不了这一点。`candidate.json` 不记这一项，p22f 当时带没带没有查到，先在应用里复制一次版本信息看。
+先构建候选包并验收，只能在 Apple 芯片的 Mac 上跑。发布用的必须带 `CODEPUPPY_SIGN=1`：带了，应用里复制出来的版本信息写「正式发布」，`candidate.json` 的 `origin` 是 `release`；没带就是「本机构建」和 `local`。签名改不了这句话，所以 `sign` 不用真证书签 `local` 的包，也不签没有这一项的包。p22f 就没有带。
 
 ```sh
-R=~/codepuppy-release/0.4.0   # 五步共用一个文件夹，放在仓库外面
+C=~/codepuppy-release/candidate   # 候选包，放在仓库外面
+R=~/codepuppy-release/0.4.0       # 五步共用一个文件夹，放在仓库外面
+
+# 0 构建，接着把验收跑一遍
+CODEPUPPY_SIGN=1 bun scripts/native-package/prove-candidates.ts --build native267 --out "$C" --released <0.3.10 的 codepuppy-mac-arm64.zip>
 
 # 1 签名。先复制一份候选包，原来的不动
 CODEPUPPY_SIGN_IDENTITY="Developer ID Application: <名字> (RQX6X6A635)" \
-  bun scripts/native-release/sign.ts --candidate <候选包的 native267 文件夹> --release "$R"
+  bun scripts/native-release/sign.ts --candidate "$C/native267" --release "$R"
 
-# 2 公证、装订，同时做 DMG。三个变量和旧端同名，source ~/.codepuppy-signing/signing.env 就有
+# 签的就是验收过的那一个：两条各打印一行，指纹要相同
+grep -oE '"input": "[0-9a-f]{64}"' "$R/sign.json"
+grep -rhoE '"bundleSha256": "[0-9a-f]{64}"' "$C"/runs/*/evidence | sort -u
+
+# 到这里先重新验收签过名的包，命令在下面，过了再往下
+
+# 2 公证、装订，同时做 DMG 和 ZIP。三个变量和旧端同名，source ~/.codepuppy-signing/signing.env 就有
 APPLE_API_KEY=<.p8 文件> APPLE_API_KEY_ID=<编号> APPLE_API_ISSUER=<编号> \
   bun scripts/native-release/notarize.ts --release "$R"
 
-# 3 打包：ZIP、latest-mac.yml、发布清单和它的签名
+# 3 打包：latest-mac.yml、发布清单和它的签名
 CODEPUPPY_RELEASE_MANIFEST_KEY=<钥匙文件> bun scripts/native-release/pack.ts --release "$R"
 
 # 4 像用户那样取出来核对
@@ -372,16 +382,55 @@ bun scripts/native-release/publish.ts --release "$R" --go
 
 | 步骤 | 做什么 | 留下什么 | 什么时候停 |
 |---|---|---|---|
-| `sign` | 从里到外给每个程序签名（§6.2），重写三份摘要清单、`runtime-manifest.json` 和 SBOM，最后签应用，再逐个核对 | `signed/`，仍是一个候选包 | 候选包被改过，构建时有未提交的改动，或有程序签得不对（列出名字） |
-| `notarize` | 应用送苹果并装订；做 DMG（应用和「应用程序」快捷方式），签名，送苹果并装订 | `notarized/`；记录里有每次提交的编号和结果 | 苹果拒绝，附它的日志。60 分钟没有结果，或苹果说没有这次提交，就重交，最多两次 |
-| `pack` | 压 ZIP，写更新源、SBOM、清单和签名 | `packed/`，就是要上传的六个文件 | 钥匙不是客户端信任的，或应用没有公证、装订 |
+| `sign` | 从里到外给每个程序签名（§6.2），重写三份摘要清单、`runtime-manifest.json` 和 SBOM，最后签应用，再逐个核对 | `signed/`，仍是一个候选包 | 候选包被改过；有程序签得不对（列出名字）；要用真证书签，而包是带着未提交的改动构建的，或者自称本机构建 |
+| `notarize` | 应用送苹果并装订；做 DMG（应用和「应用程序」快捷方式），签名，送苹果并装订；压 ZIP | `notarized/`，也是一个候选包；记录里有每次提交的编号和结果 | 苹果拒绝，附它的日志。60 分钟没有结果，或苹果说没有这次提交，就重交，最多两次 |
+| `pack` | 原样取来 ZIP 和 DMG，写更新源、SBOM、清单和签名 | `packed/`，就是要上传的六个文件 | 钥匙不是客户端信任的，或应用没有公证、装订 |
 | `verify` | 先核对清单签名和每个文件，再解开 ZIP、只读打开 DMG，逐个文件比对应用，核对版本、构建号、提交、签名和公证票 | 只有记录 | 有一处不同 |
 | `publish --go` | 建草稿，上传，全部下载回来比对摘要，打印公开用的命令和发布后的核对命令。它自己不会公开 | 只有记录 | 是演练包，同名发布已经公开，或读回来的文件不同 |
 
 - 每步在 `$R` 里写一份 `<步骤>.json`：输入和输出的摘要、提交、证书名、结果、时间。前一步没有记录、失败了、是另一个包的，或文件被改过，下一步都不开始。每一步都能重做，重做后它后面的几步也要重做。
-- 签名改变每个程序和应用指纹，硬化运行时还会限制程序能做的事。所以第 1 步之后先用 `scripts/native-package/verify-*.ts` 重新验收 `signed/`，再送苹果。`--evidence` 要指到 `signed/` 外面，否则下一步会当成包被改过。
-- 演练：第 1 步用 `CODEPUPPY_SIGN_IDENTITY=-`，后面四步照旧，什么钥匙都不用。它做临时签名，不问苹果，清单用只活一次的钥匙，`--go` 会被拒绝。演练出来的应用不要启动：没有团队签名时，硬化运行时会拒绝它自己的库（推断，没有试）。
-- 装订后的应用还不能用 `verify-*.ts` 验。装订多出一个文件 `Contents/CodeResources`，`scripts/native-package/candidate.ts:142` 的 `PLACES` 没有它的位置，会当成多余的文件拒绝。改这一行会让现有候选包的证据失效，所以没有改。
+- 演练：第 1 步用 `CODEPUPPY_SIGN_IDENTITY=-`，后面四步照旧，什么钥匙都不用，自称本机构建的包也行。它做临时签名，不问苹果，清单用只活一次的钥匙，`--go` 会被拒绝。演练出来的应用不要启动：没有团队签名时，硬化运行时会拒绝它自己的库（推断，没有试）。
+
+**第 1 步以后：重新验收签过名的包。** 签名改变每个程序和应用指纹，硬化运行时还会限制程序能做的事，所以送苹果之前要重跑。在构建它的那个提交上跑。证据放在 `signed/` 外面，否则下一步会当成包被改过；重跑换一个空文件夹。
+
+```sh
+S="$R/signed/Code Puppy.app"; V="$R/evidence/signed"
+
+# 主程序和引擎启动，各自加载的库
+bun scripts/native-package/verify-candidate.ts --bundle "$S" --evidence "$V"
+# Python 做文档、uv 和 npm 启动的连接器、视频、电脑操作驱动
+bun scripts/native-package/verify-services.ts --bundle "$S" --evidence "$V"
+# 一个人从头用到尾，包括命令、终端和包管理器
+bun scripts/native-package/verify-t22-t25.ts --bundle "$S" --evidence "$V"
+# 对话里的搜索（rg），授权前后各开一个终端
+bun scripts/native-package/verify-permissions.ts --bundle "$S" --evidence "$V/scenes" \
+  --scene only_the_tools_of_the_chat_itself_leave_the_fence --scene a_folder_is_opened_for_what_starts_after_it_and_for_one_project
+# 亮屏：先准备；再跑约 10 分钟，这段时间没有人碰电脑
+bun scripts/native-package/verify-on-screen.ts --bundle "$S" --evidence "$V" --prepare
+bun scripts/native-package/verify-on-screen.ts --bundle "$S" --evidence "$V" --wait 30
+
+# 没有用例的两样，直接问程序，要打印 ab 和 7。-B 让 Python 不往包里写文件
+E="$S/Contents/Resources/runtimes/engine"
+echo ab | "$E/ripgrep/rg" -P '(?<=a)b'
+"$E/office-runtime/bin/python3" -I -B -c 'import ctypes; print(ctypes.CFUNCTYPE(ctypes.c_int)(lambda: 7)())'
+
+# 验的就是签过名的这一个：两条各打印一行，指纹要相同
+grep -oE '"bundleSha256": "[0-9a-f]{64}"' "$R/signed/candidate.json"
+grep -rhoE --include='*.json' '"bundleSha256": "[0-9a-f]{64}"' "$V" | sort -u
+```
+
+**第 2 步以后：再开一次装订过的包。** 程序没有变，只多一张票 `Contents/CodeResources`，所以跑一条就够：
+
+```sh
+bun scripts/native-package/verify-candidate.ts --bundle "$R/notarized/Code Puppy.app" --evidence "$R/evidence/notarized"
+```
+
+票只能在这一个位置，开头要是 `s8ch`，清单也要说装订过，否则不打开（`scripts/native-package/candidate.ts:142,181`、`detached.ts:101`）。本机 12 个别家的装订过的应用都是这样开头，自己的包还没有装订过。
+
+`notarized/release/` 里的 ZIP 和 DMG 就是要上传的那两个。上面的命令看不到两件事，上传前拿这个 DMG 在另一台 Mac 上手工做：
+
+- 签过名的主程序开着窗口能不能用。亮屏那一组先把自己的拷贝改成临时签名（`codepuppy-desktop/tests/scenarios/on_screen_packaged.rs:215`），`verify-candidate.ts` 启动它时不开窗口。照[真机手册](native-device-verification.md#12-逐条检查) M1、M2 做。
+- 电脑操作真的点一下。`verify-services.ts` 只到「系统还没有授权」为止。在「系统设置 → 隐私与安全性」允许辅助功能和屏幕录制，让对话点一下「文本编辑」，再按停止。
 
 ### 6.2 包里每个程序现在的签名
 
@@ -396,7 +445,7 @@ bun scripts/native-release/publish.ts --release "$R" --go
 | `ripgrep/rg`、`assets/ripgrep/rg`、`connector-launchers/uv/{uv,uvx}`、`assets/opencode-pty/opencode-pty`、`assets/@lydell/…/spawn-helper`、`office-runtime/bin/python3.11`、`video-mcp/helpers/vision` | 没有 | 没有 | 没有 |
 | 59 个动态库和模块：office-runtime 49、assets 5、video-mcp 4、codepuppy-fence 1 | — | — | 没有 |
 
-- 公证要求每个程序都有硬化运行时（旧端的打包配置也这样写，`packages/ui-mac/electron-builder.config.ts:152`）。加上以后，Python、终端助手和 `uv` 还能不能加载自己的库，没有试过。0.3.10 给随包程序 allow-jit 和 allow-unsigned-executable-memory（`packages/ui-mac/resources/entitlements.plist:10-12`），这里没有给，因为没有看到谁需要。先试 `rg -P` 和 Python 的 ctypes 回调；真的需要，再只给那一个程序加。
+- 公证要求每个程序都有硬化运行时（旧端的打包配置也这样写，`packages/ui-mac/electron-builder.config.ts:152`）。加上以后，Python、终端助手和 `uv` 还能不能加载自己的库，没有试过。0.3.10 给随包程序 allow-jit 和 allow-unsigned-executable-memory（`packages/ui-mac/resources/entitlements.plist:10-12`），这里没有给，因为没有看到谁需要。先试 `rg -P` 和 Python 的 ctypes 回调（命令在 §6.1）；真的需要，再只给那一个程序加。
 - 应用有了团队签名，包管理器助手必须是同一个团队，否则围栏外的包管理器命令会被拒绝（`crates/codepuppy-platform/src/package_managers/claims.rs:282-287,438`）。`sign` 用同一个证书签它并核对。这是从代码读出的，没有实测。
 - 顺序是从里到外：内层程序和库 → 重写摘要清单 → 应用 → 应用公证、装订 → DMG 签名、公证、装订 → ZIP → 发布清单。
 

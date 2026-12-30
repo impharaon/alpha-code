@@ -5,7 +5,6 @@
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
-import { signPackageManagerHelper } from "../../packages/ext/scripts/build-package-manager-helper.ts"
 import { bundleFiles } from "../native-package/bundle-files"
 import { bundleDigest, type Channel } from "../native-package/candidate"
 import { repository } from "../native-package/engine-runtime"
@@ -55,8 +54,6 @@ export interface Said {
 /** Everything a step asks that is not of this repository. */
 export interface Tools {
   run(command: string, ...args: string[]): Said
-  /** The host answers this one program by the signature its own builder gives it, and by no other. */
-  signHelper(program: string, identity: string): void
   now(): number
   sleep(milliseconds: number): Promise<void>
   say(line: string): void
@@ -67,7 +64,6 @@ export const TOOLS: Tools = {
     const { status, stdout, stderr, error } = spawnSync(command, args, { cwd: "/", encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 })
     return { exitCode: status ?? 1, out: stdout ?? "", err: error ? error.message : stderr }
   },
-  signHelper: signPackageManagerHelper,
   now: Date.now,
   sleep: Bun.sleep,
   say: console.log,

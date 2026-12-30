@@ -11,7 +11,7 @@ import { homeVariables } from "../test-isolation/home"
 import { machineFolders, ownFolders, runtimeManifest } from "./build-candidate"
 import { bundleFiles } from "./bundle-files"
 import { manifestProblems, type BuildId, type SdkMode } from "./builds"
-import { BILL_NAME, NOTICE_FILE, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, noticeProblems, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
+import { BILL_NAME, NOTICE_FILE, RUNTIME_MANIFEST, SBOM_FILE, TICKET_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, noticeProblems, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
 import { changedInputs, inputsAt } from "./inputs"
 import { MANIFEST_FILE, TRUST_FILE, publishedTrust, releaseProblems } from "./release"
@@ -25,6 +25,8 @@ const PRODUCT = ["codepuppy-desktop", ":(exclude)codepuppy-desktop/tests", "pack
 export interface Candidate {
   platform: string
   channel: Channel
+  /** What the application calls itself: `release`, or `local` when nobody meant to sign it. */
+  origin: "release" | "local"
   version: string
   /** The build that was asked for, and how it asks models. */
   buildId: BuildId
@@ -95,6 +97,8 @@ export function openCandidate(path: string) {
     ...checkSbom(readFileSync(join(published, SBOM_FILE), "utf8"), { name: BILL_NAME, version, channel: manifest.channel, timestamp: manifest.publishedAt, ...locks, runtime }),
     ...(Bun.deepEquals(runtime, runtimeManifest(engineDirectory(bundle), runtime, source)) ? [] : ["the runtime manifest does not name the files that are there"]),
     ...(bundleDigest(files) === candidate.bundleSha256 ? [] : ["the bundle is not the one that was built"]),
+    // It is put in after the application was signed, so no seal is of it. The release says whether macOS took it for one.
+    ...((archive?.signing.stapled === true) === files.some((file) => file.path === TICKET_FILE) ? [] : ["the release and the application do not agree on the ticket of Apple"]),
     ...identityProblems(manifest.channel, bundle, said.plist),
     ...noticeProblems(readFileSync(join(bundle, "Contents/Resources", NOTICE_FILE), "utf8")),
     ...versionProblems(version, said),

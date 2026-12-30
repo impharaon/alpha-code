@@ -7,16 +7,18 @@
 // The image is made here and not by `pack`: it has to hold the application with its ticket, and Apple has to see it as well. Apple drops a
 // submission without a word now and then: it is in progress for hours, and then nobody knows it. So an unknown one, and one without an
 // answer for an hour, is sent again, the same file, twice at most. What was sent and what became of it stands in the record either way.
-// A dry run makes the image and asks nothing of Apple.
+// A dry run makes the image and asks nothing of Apple. `<folder>/notarized` is a candidate again, as `signed` is one: what is tried there is
+// the application with its ticket, in the very archive and image that are published.
 import { createHash } from "node:crypto"
 import { readFileSync, rmSync } from "node:fs"
 import { basename, join } from "node:path"
 import { parseArgs } from "node:util"
 import { archiveApplication } from "../native-package/build-candidate"
 import { appBundle } from "../native-package/candidate"
-import { makeImage } from "./offered"
+import type { Candidate } from "../native-package/detached"
+import { asCandidate, makeImage } from "./offered"
 import { macSigning } from "./signatures"
-import { AD_HOC, FOLDERS, TOOLS, ask, before, carryOut, digestOf, latest, named, releaseFolder, type Said, type Tools } from "./steps"
+import { AD_HOC, FOLDERS, TOOLS, ask, before, carryOut, latest, named, releaseFolder, type Said, type Tools } from "./steps"
 
 const MINUTE = 60_000
 /** How long one submission is waited for, how often it is asked for, and how often one file is sent in all. */
@@ -110,14 +112,17 @@ export async function notarize({ release, key }: { release: string; key: () => r
       rmSync(archive)
       await staple(app, tools)
     }
-    const image = makeImage(app, into, tools)
+    const image = makeImage(app, join(into, "release"), tools)
     ask(tools, `signing ${basename(image)}`, "codesign", "--force", "--sign", given.identity, given.identity === AD_HOC ? "--timestamp=none" : "--timestamp", image)
     if (!given.dryRun) {
       await accepted(image, account, sent, tools)
       await staple(image, tools)
     }
-    facts.bundleSha256 = digestOf(app)
-    return given.dryRun ? [] : ticketProblems(app, image, tools)
+    const problems = given.dryRun ? [] : ticketProblems(app, image, tools)
+    if (problems.length > 0) return problems
+    const was = JSON.parse(readFileSync(join(release, FOLDERS.sign, "candidate.json"), "utf8")) as Candidate
+    facts.bundleSha256 = (await asCandidate({ app, was, of: given, publishedAt: String(given.facts.publishedAt) }, tools)).bundleSha256
+    return []
   })
 }
 

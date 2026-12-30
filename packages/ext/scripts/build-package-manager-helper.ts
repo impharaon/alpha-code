@@ -18,9 +18,13 @@ export function buildPackageManagerHelper(out: string) {
   return out
 }
 
-export function signPackageManagerHelper(binary: string, identity: string, keychain?: string) {
-  const sign = spawnSync("codesign", ["--force", "--sign", identity, ...(keychain ? ["--keychain", keychain] : []), "--identifier", "app.codepuppy.package-manager", "--options", "runtime,restrict,kill", binary], { encoding: "utf8" })
+const codesign = (args: string[]): { status: number | null; stderr: string } => spawnSync("codesign", args, { encoding: "utf8" })
+
+/** What somebody signs is notarized, and Apple takes nothing without its timestamp. An ad-hoc signature (`-`) is nobody's and asks nobody for one. */
+export function signPackageManagerHelper(binary: string, identity: string, keychain?: string, run = codesign) {
+  const timestamp = identity === "-" ? [] : ["--timestamp"]
+  const sign = run(["--force", "--sign", identity, ...timestamp, ...(keychain ? ["--keychain", keychain] : []), "--identifier", "app.codepuppy.package-manager", "--options", "runtime,restrict,kill", binary])
   if (sign.status !== 0) throw new Error(`package-manager helper signing failed: ${sign.stderr}`)
-  const check = spawnSync("codesign", ["--verify", "--strict", "--all-architectures", binary], { encoding: "utf8" })
+  const check = run(["--verify", "--strict", "--all-architectures", binary])
   if (check.status !== 0) throw new Error(`package-manager helper signature check failed: ${check.stderr}`)
 }

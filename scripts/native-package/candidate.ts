@@ -138,10 +138,14 @@ export const processorProblems = (files: Iterable<BundleFile>) =>
     return built.includes("arm64") ? [] : [`${path}: is for ${built.join(" and ")}, and not for arm64`]
   })
 
+/** Where `stapler` puts the ticket of a notarized application, after that was signed. What is sealed is listed under the same name in `_CodeSignature`. */
+export const TICKET_FILE = "Contents/CodeResources"
+
 /** Everything a candidate may contain. A file outside of these places is refused, whatever it is. */
 const PLACES: readonly RegExp[] = [
   /^Contents\/(Info\.plist|PkgInfo)$/,
   /^Contents\/_CodeSignature\/CodeResources$/,
+  new RegExp(`^${TICKET_FILE}$`),
   PROGRAM,
   new RegExp(`^Contents/Resources/(sbom\\.cdx\\.json|${NOTICE_FILE.replace(".", "\\.")}|[\\w-]+\\.icns)$`),
   new RegExp(`^${ENGINE_DIRECTORY}/(${[...Object.values(ENGINE_FILES), RUNTIME_MANIFEST].join("|").replaceAll(".", "\\.")})$`),
@@ -173,6 +177,8 @@ const FORBIDDEN_CONTENTS: readonly { text: RegExp; why: string; only?: RegExp; u
   // Taking the variable out of an environment is how the engine makes sure that nothing inherits it.
   { text: /ELECTRON_RUN_AS_NODE["'\]]?\s*(=(?!=)|:\s*["'1])|<key>ELECTRON_RUN_AS_NODE/, why: "Electron run as Node" },
   { text: /(from|import|require\()\s*\(?["']electron(\/\w+)?["']/, why: "an import of Electron", only: /\.[cm]?js$/ },
+  // Every ticket of Apple begins with this word.
+  { text: /^(?!s8ch)/, why: "is no ticket of Apple", only: new RegExp(`^${TICKET_FILE}$`) },
 ]
 const ANY_HOME = /\/Users\/(?!Shared\b)[A-Za-z0-9._-]+\/|\/home\/runner\/|\/var\/folders\/\w\w\/\w{20,}\/|[A-Z]:\\Users\\[\w.-]+\\/
 

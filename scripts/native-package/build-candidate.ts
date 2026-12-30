@@ -147,15 +147,16 @@ function cargoEnvironment(target: string) {
   }
 }
 
-/** Whether this is the run that signs a release, by the marks the released client goes by. Every other build says it is a local one. */
-const signsRelease = (channel: Channel) => channel !== "dev" && (process.env.GITHUB_ACTIONS === "true" || process.env.CODEPUPPY_SIGN === "1")
+/** What the desktop calls itself: a release when it is built to be signed as one, by the marks the released client goes by, and a local build otherwise. */
+export const originOf = (channel: Channel, env: NodeJS.ProcessEnv = process.env) =>
+  channel !== "dev" && (env.GITHUB_ACTIONS === "true" || env.CODEPUPPY_SIGN === "1") ? "release" : "local"
 
 /** What the desktop says of its own build (`bindings/build_identity.rs`): the facts the released client is stamped with. */
 const buildFacts = (channel: Channel) => ({
   CODEPUPPY_NATIVE_CHANNEL: channel,
   CODEPUPPY_NATIVE_COMMIT: git("rev-parse", "--short=7", "HEAD"),
   CODEPUPPY_NATIVE_DATE: new Date().toISOString().slice(0, 10),
-  CODEPUPPY_NATIVE_ORIGIN: signsRelease(channel) ? "release" : "local",
+  CODEPUPPY_NATIVE_ORIGIN: originOf(channel),
 })
 
 /** Runs `cargo <command>` as the desktop of `channel` is released and returns what it printed. */
@@ -315,6 +316,8 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
       schemaVersion: 1,
       platform: "macOS-arm64",
       channel,
+      /** What the application says of itself, which nothing else of the package shows. `scripts/native-release/sign.ts` makes a release of a `release` only. */
+      origin: originOf(channel),
       version,
       buildId,
       sdkMode: runtime.sdkMode,

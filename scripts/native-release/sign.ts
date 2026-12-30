@@ -8,22 +8,20 @@
 // throwaway key, so what tries a candidate (`scripts/native-package/verify-*.ts`) tries the signed one as well. It has to: a signature
 // makes other files of the programs, and the hardened runtime keeps things from them they could do before.
 import { createHash } from "node:crypto"
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { finalizeLauncherSignatures } from "../../packages/ext/host/shared/connector-launchers-manifest.ts"
 import { finalizeCuaSignatures } from "../../packages/ext/scripts/cua-runtime-artifacts.ts"
 import { finalizeVideoSignatures } from "../../packages/ext/scripts/video-runtime-artifacts.ts"
 import { runtimeManifest } from "../native-package/build-candidate"
-import { bundleFiles } from "../native-package/bundle-files"
-import { BILL_NAME, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, executable } from "../native-package/candidate"
+import { BILL_NAME, RUNTIME_MANIFEST, SBOM_FILE, appBundle, engineDirectory } from "../native-package/candidate"
 import { openCandidate, type Candidate, type Opened } from "../native-package/detached"
 import { repository } from "../native-package/engine-runtime"
-import { publishedTrust } from "../native-package/release"
 import { billedLocks, buildSbom } from "../native-package/sbom"
 import { checkServices } from "../native-package/services"
-import { describe, makeImage } from "./offered"
-import { macSigning, signAll, signatureProblems } from "./signatures"
+import { asCandidate, makeImage } from "./offered"
+import { signAll, signatureProblems } from "./signatures"
 import { AD_HOC, TOOLS, ask, carryOut, named, releaseFolder, type Package, type Tools } from "./steps"
 
 /** How a candidate is opened and its services are checked: all that is asked of either stands in `scripts/native-package`. */
@@ -41,6 +39,9 @@ export async function sign(input: { candidate: string; release: string; identity
   const { candidate, runtime, manifest } = checks.open(given)
   const of: Package = { version: candidate.version, buildId: candidate.buildId, channel, commit: candidate.sourceCommit, identity, dryRun: identity === AD_HOC }
   if (!of.dryRun && candidate.modified.length > 0) throw new Error(`the candidate was built with changes in no commit: ${candidate.modified.join(", ")}`)
+  // It would tell its users that it is a local build, and a signature does not change what it says.
+  if (!of.dryRun && candidate.origin !== "release") throw new Error(`the application does not call itself a release (candidate.json, origin: ${candidate.origin}). One for prod or beta does when it is built with CODEPUPPY_SIGN=1:
+  CODEPUPPY_SIGN=1 bun scripts/native-package/build-candidate.ts --channel prod --out <folder outside the repository>`)
   return carryOut(release, "sign", of, candidate.bundleSha256, tools, async (into, facts) => {
     const app = join(into, appBundle(channel))
     const engine = engineDirectory(app)
@@ -63,22 +64,8 @@ export async function sign(input: { candidate: string; release: string; identity
     if (problems.length > 0) return problems
     ask(tools, "checking the application as a whole", "codesign", "--verify", "--deep", "--strict", app)
 
-    const files = bundleFiles(app)
-    const beside = join(into, "release")
-    mkdirSync(beside)
-    makeImage(app, beside, tools)
-    const described = await describe({ app, into: beside, of, publishedAt, trust: publishedTrust() }, tools)
-    const signed = {
-      ...candidate,
-      desktopBytes: statSync(executable(app)).size,
-      bundleBytes: files.reduce((sum, file) => sum + file.bytes.length, 0),
-      files: files.length,
-      bundleSha256: bundleDigest(files),
-      sbom: { components: described.sbom.componentCount, sha256: described.sbom.sha256 },
-      manifest: { keyId: described.keyId, testKey: true },
-      macSigning: macSigning(app, tools),
-    }
-    writeFileSync(join(into, "candidate.json"), `${JSON.stringify(signed, null, 2)}\n`)
+    makeImage(app, join(into, "release"), tools)
+    const signed = await asCandidate({ app, was: candidate, of, publishedAt }, tools)
     Object.assign(facts, { bundleSha256: signed.bundleSha256, publishedAt, macSigning: signed.macSigning })
     return []
   })

@@ -1,6 +1,7 @@
 // How the programs of a released application are signed, what each of them may do, and why a signed one is not as it should be.
 import { readFileSync } from "node:fs"
 import { basename, join } from "node:path"
+import { signPackageManagerHelper } from "../../packages/ext/scripts/build-package-manager-helper.ts"
 import { bundleFiles, programsOf } from "../native-package/bundle-files"
 import { APP_IDS, ENGINE_DIRECTORY, ENGINE_FILES, SERVICE_PROGRAMS, type Channel } from "../native-package/candidate"
 import { repository } from "../native-package/engine-runtime"
@@ -41,7 +42,13 @@ function programsIn(app: string, channel: Channel): Program[] {
 }
 
 function signOne({ name, path, entitlements, identifier }: Program, identity: string, tools: Tools) {
-  if (name === ENGINE_FILES.packages) return tools.signHelper(path, identity)
+  // The host answers this one by the signature its own builder gives it, and by no other.
+  if (name === ENGINE_FILES.packages) {
+    return signPackageManagerHelper(path, identity, undefined, (args) => {
+      const { exitCode, err } = tools.run("codesign", ...args)
+      return { status: exitCode, stderr: err }
+    })
+  }
   ask(tools, `signing ${name}`, "codesign", "--force", "--sign", identity, "--options", "runtime", identity === AD_HOC ? "--timestamp=none" : "--timestamp",
     ...(identifier ? ["--identifier", identifier] : []), ...(entitlements ? ["--entitlements", entitlements] : []), path)
 }

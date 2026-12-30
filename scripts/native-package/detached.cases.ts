@@ -7,10 +7,10 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { buildFenceAddon } from "../../packages/ext/scripts/build-fence-addon"
-import { changedFiles, infoPlist, machineFolders, runtimeManifest, spellings } from "./build-candidate"
+import { changedFiles, infoPlist, machineFolders, originOf, runtimeManifest, spellings } from "./build-candidate"
 import { bundleFiles, filesBelow } from "./bundle-files"
 import { BUILDS, ENGINE_VERSION, type BuildId, type SdkMode } from "./builds"
-import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, NOTICE_FILE, PROGRAM_NOTICES, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, SERVICES, SERVICE_PROGRAMS, appBundle, bundleDigest, engineDirectory, executable, identityProblems, processors, releaseFile, tellingProblems } from "./candidate"
+import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, NOTICE_FILE, PROGRAM_NOTICES, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, SERVICES, SERVICE_PROGRAMS, TICKET_FILE, appBundle, bundleDigest, engineDirectory, executable, identityProblems, processors, releaseFile, tellingProblems, type Channel } from "./candidate"
 import { detachedEnvironment, detachedFolder, developerFolders, openCandidate, unpack as unpackOpened } from "./detached"
 import { repository } from "./engine-runtime"
 import { NODE_VERSION } from "./node-runtime"
@@ -69,6 +69,9 @@ interface Other {
   /** Changes the application before the manifest of its engine is made, and right before it is signed. After that no digest of it is made. */
   made?: (bundle: string) => void
   last?: (bundle: string) => void
+  /** What is put into the application once it was signed, where `stapler` puts the ticket, and whether the release says that it has one. */
+  ticket?: string
+  stapled?: boolean
   /** Changes the folder that is archived, which holds a copy of the application. */
   archived?: (folder: string) => void
   /** What `candidate.json` says beside the rest, whatever is true. */
@@ -111,6 +114,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   other.last?.(bundle)
   // As a candidate is: anybody can sign like this, so it stops nobody.
   execFileSync("codesign", ["--force", "--sign", "-", bundle], { stdio: "ignore" })
+  if (other.ticket) write(join(bundle, TICKET_FILE), other.ticket)
 
   const release = join(out, "release")
   mkdirSync(release)
@@ -124,7 +128,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   const image = archive.replace(/zip$/, "dmg")
   write(image, "an image nobody opens")
   const privateKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string
-  const macSigning = { signed: false, identity: null, teamId: null, notarized: false, stapled: false }
+  const macSigning = { signed: false, identity: null, teamId: null, notarized: false, stapled: other.stapled ?? false }
   writeRelease({ out: release, channel: CHANNEL, version: other.release ?? VERSION, publishedAt: timestamp, artifacts: [artifact(image, "darwin", "arm64", "installer"), artifact(archive, "darwin", "arm64", "updater-archive")], sbom, macSigning, privateKey })
   write(join(release, TRUST_FILE), JSON.stringify(testTrust(privateKey, timestamp)))
   write(join(out, "candidate.json"), JSON.stringify({ platform: "macOS-arm64", channel: CHANNEL, version: other.written ?? VERSION, buildId: other.asked ?? buildId, sdkMode: BUILDS[other.asked ?? buildId], sourceCommit, modified: [], node: runtime.node, engine: runtime.engine, bundleSha256: bundleDigest((other.last ? filesBelow : bundleFiles)(bundle)), ...other.noted }))
@@ -229,6 +233,9 @@ onMac("a candidate that does not run here or is not all there is refused by name
     ["no assets", { made: (bundle) => rmSync(engineFile("assets")(bundle), { recursive: true }) }, [`${inEngine("assets")}: missing`]],
     ["a notice that is silent about the program", { made: (bundle) => edit(join(bundle, "Contents/Resources", NOTICE_FILE), (text) => text.replace(PROGRAM_NOTICES, "")) }, ["Contents/Resources/NOTICE.txt: names no crate of the program"]],
     ["no icon", { made: (bundle) => rmSync(join(bundle, "Contents/Resources/icon.icns")) }, ["Contents/Resources/icon.icns: missing"]],
+    ["a ticket the release does not know", { ticket: "s8ch, and the rest" }, ["the release and the application do not agree on the ticket of Apple"]],
+    ["a ticket that is not there", { stapled: true }, ["the release and the application do not agree on the ticket of Apple"]],
+    ["another file in the place of the ticket", { ticket: "a note", stapled: true }, [`${TICKET_FILE}: is no ticket of Apple`]],
     ["a file of nobody", { made: (bundle) => write(join(bundle, "Contents/Resources/notes.txt"), "") }, ["Contents/Resources/notes.txt: has no place in a candidate"]],
     ["a folder of this machine", { made: (bundle) => write(engineFile(ENGINE_FILES.engine)(bundle), `// ${folder}/packages/opencode`) }, [`${inEngine(ENGINE_FILES.engine)}: names a folder of a build machine, ${dirname(folder)}`]],
     ["a note that names a file of here", { noted: { modified: [`${folder}/notes.txt`] } }, [`candidate.json: names a folder of a build machine, ${dirname(folder)}`]],
@@ -238,6 +245,8 @@ onMac("a candidate that does not run here or is not all there is refused by name
     const bundle = candidate(name, "native267", other)
     expect(reasons(bundle), name).toEqual(expected)
   }
+  // A notarized one has its ticket.
+  expect(reasons(candidate("a ticket of Apple", "native267", { ticket: "s8ch, and the rest", stapled: true }))).toEqual([])
   // One for both processors runs here.
   expect(reasons(candidate("a Node for both", "native267", { made: (bundle) => cpSync(program("x86_64", "arm64"), node(bundle)) }))).toEqual([])
   expect(existsSync(mark), "a program of a candidate ran").toBe(false)
@@ -361,6 +370,12 @@ test("what is said of uncommitted changes names no file that is in no commit", (
   expect(changedFiles("")).toEqual([])
   expect(changedFiles(" M scripts/a.ts\nM  scripts/b.ts\nR  old.ts -> /new secret.ts\n D gone.ts\n")).toEqual(["scripts/a.ts", "scripts/b.ts", "old.ts", "gone.ts"])
   expect(changedFiles(" M scripts/a.ts\n?? customer list.txt\nA  notes.md\n")).toEqual(["scripts/a.ts", "(2 files in no commit)"])
+})
+
+test("an application calls itself a release only when it was built to be signed as one, and one for developers never does", () => {
+  const said = (channel: Channel) => [{ CODEPUPPY_SIGN: "1" }, { GITHUB_ACTIONS: "true" }, {}, { CODEPUPPY_SIGN: "0" }, { GITHUB_ACTIONS: "false" }].map((env) => originOf(channel, env))
+  for (const channel of ["prod", "beta"] as const) expect(said(channel), channel).toEqual(["release", "release", "local", "local", "local"])
+  expect(said("dev")).toEqual(["local", "local", "local", "local", "local"])
 })
 
 test("a package of every channel has the names of the released one, and of no other", () => {

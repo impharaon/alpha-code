@@ -230,7 +230,7 @@ function checkLayout(files: Map<string, string>, report: Report) {
 
 function checkScripts(scripts: Map<string, string>, report: Report) {
   const uses = {
-    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "processorProblems(", "tellingProblems(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "= desktopNotices()", "...noticeProblems(", "await holding(out,", "exchange(made, out)"],
+    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "processorProblems(", "tellingProblems(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "= desktopNotices()", "...noticeProblems(", "await holding(out,", "exchange(made, out)", "NATIVE_ORIGIN: originOf(", " origin: originOf("],
     "engine-runtime.ts": ["placeNode(", "askNode(", "await placeServices(", "signPrograms(", "await checkServices("],
     "engine-drive.ts": ["= runningProblems(", "= turnProblems("],
     "verify-candidate.ts": ["openCandidate(", "unpack(opened,", "...links.problems", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "await checkServices(", "lsof", `"otool"`, "ownedChildrenAfterExit", "smokeProblems(", "strayEngine("],

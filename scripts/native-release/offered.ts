@@ -1,10 +1,12 @@
 // What of an application is offered: its archive for the updater, its image for people, and the documents that speak of both.
 import { generateKeyPairSync } from "node:crypto"
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
-import { basename, join } from "node:path"
+import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
 import { archiveApplication } from "../native-package/build-candidate"
-import { SBOM_FILE, releaseFile } from "../native-package/candidate"
-import { TRUST_FILE, artifact, releaseProblems, testTrust, writeRelease } from "../native-package/release"
+import { bundleFiles } from "../native-package/bundle-files"
+import { SBOM_FILE, bundleDigest, executable, releaseFile } from "../native-package/candidate"
+import type { Candidate } from "../native-package/detached"
+import { TRUST_FILE, artifact, publishedTrust, releaseProblems, testTrust, writeRelease } from "../native-package/release"
 import type { ReleaseTrustDoc } from "../native-package/release-manifest"
 import { macSigning } from "./signatures"
 import { ask, type Package, type Tools } from "./steps"
@@ -24,13 +26,12 @@ export function makeImage(app: string, into: string, tools: Tools) {
 const throwaway = () => generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string
 
 /**
- * Puts the archive of `app` beside its image, which lies in `into`, and writes the feed, the bill and the manifest of both. The manifest is
- * signed with `privateKey` and has to be one that `trust` takes. Without a key it is signed with a throwaway one, as that of a candidate is.
+ * Writes the feed, the bill and the manifest of the archive and the image of `app`, which lie in `into`. The manifest is signed with
+ * `privateKey` and has to be one that `trust` takes. Without a key it is signed with a throwaway one, as that of a candidate is.
  */
-export async function describe(input: { app: string; into: string; of: Package; publishedAt: string; privateKey?: string; trust: ReleaseTrustDoc }, tools: Tools) {
+export function describe(input: { app: string; into: string; of: Package; publishedAt: string; privateKey?: string; trust: ReleaseTrustDoc }, tools: Tools) {
   const { app, into, of, publishedAt } = input
   const [archive, image] = [join(into, releaseFile("zip")), join(into, releaseFile("dmg"))]
-  await archiveApplication(app, archive)
   const privateKey = input.privateKey ?? throwaway()
   const trust = input.privateKey ? input.trust : testTrust(privateKey, publishedAt)
   if (!input.privateKey) writeFileSync(join(into, TRUST_FILE), `${JSON.stringify(trust, null, 2)}\n`)
@@ -43,4 +44,28 @@ export async function describe(input: { app: string; into: string; of: Package; 
   const problems = releaseProblems(into, trust)
   if (problems.length > 0) throw new Error(`what was written is no release:\n${problems.join("\n")}`)
   return manifest
+}
+
+/**
+ * Makes a candidate of `app`, whose image lies in the folder `release` beside it: the archive and the documents of both, under a throwaway
+ * key, and what `candidate.json` said of the one it `was`, with what it is now. So all that tries a candidate
+ * (`scripts/native-package/verify-*.ts`) tries this one.
+ */
+export async function asCandidate({ app, was, of, publishedAt }: { app: string; was: Candidate; of: Package; publishedAt: string }, tools: Tools) {
+  const beside = join(dirname(app), "release")
+  await archiveApplication(app, join(beside, releaseFile("zip")))
+  const { sbom, keyId } = describe({ app, into: beside, of, publishedAt, trust: publishedTrust() }, tools)
+  const files = bundleFiles(app)
+  const candidate = {
+    ...was,
+    desktopBytes: statSync(executable(app)).size,
+    bundleBytes: files.reduce((sum, file) => sum + file.bytes.length, 0),
+    files: files.length,
+    bundleSha256: bundleDigest(files),
+    sbom: { components: sbom.componentCount, sha256: sbom.sha256 },
+    manifest: { keyId, testKey: true },
+    macSigning: macSigning(app, tools),
+  }
+  writeFileSync(join(dirname(app), "candidate.json"), `${JSON.stringify(candidate, null, 2)}\n`)
+  return candidate
 }

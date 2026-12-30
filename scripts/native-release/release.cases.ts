@@ -8,9 +8,9 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { infoPlist } from "../native-package/build-candidate"
 import { bundleFiles } from "../native-package/bundle-files"
-import { ENGINE_FILES, RUNTIME_MANIFEST, SBOM_FILE, SERVICE_PROGRAMS, WATCHER_MODULE, appBundle, bundleDigest, engineDirectory, executable } from "../native-package/candidate"
+import { ENGINE_FILES, RUNTIME_MANIFEST, SBOM_FILE, SERVICE_PROGRAMS, TICKET_FILE, WATCHER_MODULE, appBundle, bundleDigest, engineDirectory, executable, releaseFile } from "../native-package/candidate"
 import { repository } from "../native-package/engine-runtime"
-import { testTrust } from "../native-package/release"
+import { TRUST_FILE, releaseProblems, testTrust } from "../native-package/release"
 import { APPLE_TEAM_ID, DEFAULT_RELEASE_REPO, sha256Hex } from "../native-package/release-manifest"
 import { SENT_AT_MOST, notarize, type Submission } from "./notarize"
 import { pack } from "./pack"
@@ -34,7 +34,7 @@ const fresh = (name: string) => {
 
 const [IDENTITY, NAME, VERSION] = [`Developer ID Application: A Company (${APPLE_TEAM_ID})`, appBundle("prod"), "0.4.0"]
 const COMMIT = TOOLS.run("git", "-C", repository, "rev-parse", "HEAD").out.trim()
-const [MARK, TICKET] = ["\n#signed ", "Contents/CodeResources"]
+const MARK = "\n#signed "
 const OK: Said = { exitCode: 0, out: "", err: "" }
 const refusal = (err: string): Said => ({ exitCode: 1, out: "", err })
 
@@ -54,7 +54,7 @@ function signedPart(path: string) {
   const text = readFileSync(file, "latin1")
   const at = text.lastIndexOf(MARK)
   const body = at < 0 ? text : text.slice(0, at)
-  const around = path === file ? [] : bundleFiles(path).filter((entry) => join(path, entry.path) !== file && entry.path !== TICKET)
+  const around = path === file ? [] : bundleFiles(path).filter((entry) => join(path, entry.path) !== file && entry.path !== TICKET_FILE)
   return { file, body, seal: sha256Hex(body + bundleDigest(around)), mark: at < 0 ? undefined : (JSON.parse(Buffer.from(text.slice(at + MARK.length), "base64").toString("utf8")) as Mark) }
 }
 
@@ -102,11 +102,11 @@ function world(differs: Differs = {}) {
     const who = mark.team === "not set" ? "Signature=adhoc" : `Authority=${IDENTITY}\n${mark.timestamp ? "Timestamp" : "Signed Time"}=30 Dec 2026 at 12:00:00`
     return { exitCode: 0, out: args.includes("--entitlements") ? mark.entitlements : "", err: `Identifier=${mark.identifier}\nCodeDirectory v=20500 size=1 flags=0x10000(${mark.flags.join(",")}) hashes=1+1 location=embedded\n${who}\nTeamIdentifier=${mark.team}\n` }
   }
-  const hasTicket = (path: string) => (path.endsWith(".app") ? existsSync(join(path, TICKET)) : tickets.has(sha256Hex(readFileSync(path))))
+  const hasTicket = (path: string) => (path.endsWith(".app") ? existsSync(join(path, TICKET_FILE)) : tickets.has(sha256Hex(readFileSync(path))))
   function xcrun([tool, what, ...rest]: string[]): Said {
     if (tool === "stapler" && what === "validate") return hasTicket(rest[0]!) ? OK : refusal("does not have a ticket stapled to it")
     if (tool === "stapler") {
-      if (rest[0]!.endsWith(".app")) writeFileSync(join(rest[0]!, TICKET), "a ticket")
+      if (rest[0]!.endsWith(".app")) writeFileSync(join(rest[0]!, TICKET_FILE), "a ticket")
       else tickets.add(sha256Hex(readFileSync(rest[0]!)))
       return OK
     }
@@ -144,7 +144,6 @@ function world(differs: Differs = {}) {
       asked.push([command, ...args])
       return played[command]?.(args) ?? TOOLS.run(command, ...args)
     },
-    signHelper: (program, identity) => signing(program, identity, ["runtime", "restrict", "kill"], "", identity !== AD_HOC, "app.codepuppy.package-manager"),
     now: () => clock,
     sleep: async (milliseconds) => void (clock += milliseconds),
     say: (line) => said.push(line),
@@ -175,7 +174,7 @@ function built(entry = "the entry") {
   put(inEngine(ENGINE_FILES.office), JSON.stringify({ formats: { video: {}, "codepuppy-computer-use": { codeSha256: {} } } }))
   const repaired = [{ path: WATCHER_MODULE, from: "@parcel/watcher@2.5.1", patch: "a patch", sha256: "of the built one" }]
   const facts = { version: VERSION, buildId: "native267", sdkMode: "ts", node: "24.24.0", engine: "2.6.7", sourceCommit: COMMIT }
-  writeFileSync(join(candidate, "candidate.json"), JSON.stringify({ ...facts, platform: "macOS-arm64", channel: "prod", modified: [], bundleSha256: digestOf(app) }))
+  writeFileSync(join(candidate, "candidate.json"), JSON.stringify({ ...facts, platform: "macOS-arm64", channel: "prod", origin: "release", modified: [], bundleSha256: digestOf(app) }))
   return { candidate, app, runtime: { ...facts, schemaVersion: 2, files: [], repaired } }
 }
 type Built = ReturnType<typeof built>
@@ -191,6 +190,8 @@ const APPLE = () => ["--key", "a file"]
 const nobody = () => {
   throw new Error("a key was asked for")
 }
+/** How the builder of the helper signs it, but for the time. */
+const HELPER = ["--identifier", "app.codepuppy.package-manager", "--options", "runtime,restrict,kill"]
 const privateKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string
 const [KEY, TRUST] = [join(folder, "key.pem"), testTrust(privateKey, "2026-01-01T00:00:00.000Z")]
 writeFileSync(KEY, privateKey)
@@ -220,15 +221,15 @@ onMac("the release steps sign a copy of the candidate from the inside out, and w
   expect(formats["codepuppy-computer-use"].codeSha256[SERVICE_PROGRAMS.computerDriver]).toBe(now(SERVICE_PROGRAMS.computerDriver))
   expect(formats.video.codeSha256[SERVICE_PROGRAMS.vision]).toBe(now(SERVICE_PROGRAMS.vision))
   expect(readFileSync(join(app, "Contents/Resources", SBOM_FILE), "utf8")).toContain(now(ENGINE_FILES.node))
-  expect(JSON.parse(readFileSync(join(release, "signed/candidate.json"), "utf8"))).toMatchObject({ bundleSha256: digestOf(app), sourceCommit: COMMIT, manifest: { testKey: true } })
+  expect(JSON.parse(readFileSync(join(release, "signed/candidate.json"), "utf8"))).toMatchObject({ bundleSha256: digestOf(app), origin: "release", sourceCommit: COMMIT, manifest: { testKey: true } })
 
   const made = one.of("codesign").filter((args) => args.includes("--sign"))
   expect(made.at(-1)?.at(-1)?.endsWith(NAME)).toBe(true)
   expect(made.filter((args) => args.at(-1)?.endsWith(NAME))).toHaveLength(1)
-  // The helper is signed as its builder signs it, and by the same certificate.
-  expect(made.some((args) => args.at(-1)?.endsWith(ENGINE_FILES.packages))).toBe(false)
+  // The helper is signed as its builder signs it, by the same certificate, and Apple says when.
+  expect(made.filter((args) => args.at(-1)?.endsWith(ENGINE_FILES.packages)).map((args) => args.slice(0, -1))).toEqual([["--force", "--sign", IDENTITY, "--timestamp", ...HELPER]])
   const mark = (file: string) => signedPart(join(engineDirectory(app), file)).mark
-  expect(mark(ENGINE_FILES.packages)).toMatchObject({ team: APPLE_TEAM_ID, flags: ["runtime", "restrict", "kill"], entitlements: "" })
+  expect(mark(ENGINE_FILES.packages)).toMatchObject({ team: APPLE_TEAM_ID, flags: ["runtime", "restrict", "kill"], entitlements: "", timestamp: true })
   expect(mark(ENGINE_FILES.node)?.entitlements).toContain("allow-jit")
   expect(mark(SERVICE_PROGRAMS.office)).toMatchObject({ flags: ["runtime"], entitlements: "", timestamp: true })
 }, LIMIT)
@@ -257,14 +258,16 @@ onMac("the release steps name each program that is not signed as one of a releas
   }
 }, LIMIT)
 
-onMac("the release steps sign nothing that is no candidate, and one with changes in no commit only for a dry run", async () => {
+onMac("the release steps sign nothing that is no candidate, and one with changes in no commit or that calls itself no release only for a dry run", async () => {
   const [candidate, release, one] = [built(), fresh("release"), world()]
   const refused = { open: () => { throw new Error("the bundle is not the one that was built") }, services: async () => {} }
   await expect(sign({ candidate: candidate.candidate, release, identity: IDENTITY }, one.tools, refused)).rejects.toThrow("the bundle is not the one that was built")
   await expect(signed(candidate, release, one, IDENTITY, { modified: ["codepuppy-desktop/Cargo.toml"] })).rejects.toThrow("changes in no commit: codepuppy-desktop/Cargo.toml")
+  // The second is a candidate from before this was written down, as the one of 30 December. Its users would read 「本机构建」 all the same.
+  for (const origin of ["local", undefined]) await expect(signed(candidate, release, one, IDENTITY, { origin }), origin).rejects.toThrow("CODEPUPPY_SIGN=1 bun scripts/native-package/build-candidate.ts")
   expect(readdirSync(release)).toEqual([])
   expect(one.of("codesign")).toEqual([])
-  expect(await signed(candidate, release, one, AD_HOC, { modified: ["codepuppy-desktop/Cargo.toml"] })).toMatchObject({ result: "done", dryRun: true })
+  for (const noted of [{ modified: ["codepuppy-desktop/Cargo.toml"] }, { origin: "local" }, { origin: undefined }]) expect(await signed(candidate, release, one, AD_HOC, noted)).toMatchObject({ result: "done", dryRun: true })
 }, LIMIT)
 
 onMac("the release steps begin only over the very package the step before made", async () => {
@@ -330,6 +333,8 @@ onMac("the release steps go all the way in a dry run, which asks nothing of Appl
   expect(one.said.join("\n")).toContain("missing: it is a dry run")
   await expect(publish({ release, go: true }, one.tools)).rejects.toThrow("it is a dry run")
   expect(one.of("xcrun").filter(([tool]) => tool === "notarytool")).toEqual([])
+  expect(one.of("codesign").filter((args) => args.includes("--timestamp"))).toEqual([])
+  expect(one.of("codesign").filter((args) => args.includes("--sign") && args.at(-1)?.endsWith(ENGINE_FILES.packages)).map((args) => args.slice(0, -1))).toEqual([["--force", "--sign", AD_HOC, ...HELPER]])
   expect(one.of("gh")).toEqual([])
 }, LIMIT)
 
@@ -340,8 +345,14 @@ onMac("the release steps pack with a key the clients trust, and what a user take
   // The published trust knows no key of this file.
   await expect(pack({ release, key: () => KEY }, one.tools)).rejects.toThrow("unknown signing key")
   await pack({ release, key: () => KEY }, one.tools, TRUST)
+  // What is notarized is a candidate with its ticket, and what is published are the very files of that one.
+  const [notarized, app] = [join(release, "notarized"), join(release, "notarized", NAME)]
+  expect(JSON.parse(readFileSync(join(notarized, "candidate.json"), "utf8"))).toMatchObject({ bundleSha256: digestOf(app), origin: "release", sourceCommit: COMMIT, manifest: { testKey: true }, macSigning: { notarized: true, stapled: true } })
+  expect(releaseProblems(join(notarized, "release"), JSON.parse(readFileSync(join(notarized, "release", TRUST_FILE), "utf8")))).toEqual([])
+  const contents = (folder: string) => (["dmg", "zip"] as const).map((extension) => sha256Hex(readFileSync(join(folder, releaseFile(extension)))))
+  expect(contents(join(release, "packed"))).toEqual(contents(join(notarized, "release")))
   const record = await verify({ release }, one.tools, TRUST)
-  expect(record).toMatchObject({ result: "done", facts: { version: VERSION, commit: COMMIT, buildId: "native267", bundleSha256: digestOf(join(release, "notarized", NAME)) } })
+  expect(record).toMatchObject({ result: "done", facts: { version: VERSION, commit: COMMIT, buildId: "native267", bundleSha256: digestOf(app) } })
   expect(record.facts.artifacts).toMatchObject([{ filename: "codepuppy-mac-arm64.dmg", signing: { teamId: APPLE_TEAM_ID, notarized: true, stapled: true } }, { filename: "codepuppy-mac-arm64.zip" }])
   await expect(verify({ release }, one.tools)).rejects.toThrow("unknown signing key")
   expect(one.of("hdiutil").filter(([what]) => what === "attach"), "an image nobody vouches for was opened").toHaveLength(1)
@@ -349,7 +360,7 @@ onMac("the release steps pack with a key the clients trust, and what a user take
   const taken: [reason: string, opened: (folder: string) => void][] = [
     ["the image: it is not, file by file, the application that was notarized", (image) => appendFileSync(join(engineDirectory(join(image, NAME)), ENGINE_FILES.entry), "one more line")],
     [`the image: ${NAME}: its signature does not hold`, (image) => appendFileSync(join(engineDirectory(join(image, NAME)), ENGINE_FILES.entry), "one more line")],
-    [`${NAME}: it carries no ticket`, (image) => rmSync(join(image, NAME, TICKET))],
+    [`${NAME}: it carries no ticket`, (image) => rmSync(join(image, NAME, TICKET_FILE))],
     [`the image holds Applications, ${NAME}, More.app, and has to hold Applications, ${NAME}`, (image) => mkdirSync(join(image, "More.app"))],
     ["the image: it was built from another commit", (image) => {
       const file = join(engineDirectory(join(image, NAME)), RUNTIME_MANIFEST)

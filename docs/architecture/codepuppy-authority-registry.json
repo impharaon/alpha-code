@@ -105,7 +105,7 @@
     },
     {
       "id": "tool-policy-execution-gate",
-      "decision": "Every tool call passes Code Puppy's tool policy before it runs; a deny is a named refusal decided before any other hook or side effect (#725 B, #1129).",
+      "decision": "Every tool call passes Code Puppy's tool policy before it runs; a deny is a named refusal decided before any other hook or side effect (#725 B, #1129). Where the host gave the engine the extension that holds this policy and it is not active in a folder, or plugins are being exchanged there, nothing is granted and no tool runs, with the reason named; a call from a connector's page waits until the plugins of its folder are active (alpha-work#366).",
       "adr": [
         "ADR-041",
         "ADR-047"
@@ -114,11 +114,15 @@
       "takeovers": [
         "packages/opencode/src/session/tools.ts",
         "packages/opencode/test/session/tools.test.ts",
-        "packages/opencode/src/tool/code-mode.ts"
+        "packages/opencode/src/tool/code-mode.ts",
+        "packages/core/src/plugin.ts",
+        "packages/core/src/permission.ts",
+        "packages/core/src/tool.ts",
+        "packages/core/src/mcp/index.ts"
       ],
       "mechanism": {
         "file": "packages/ext/src/policy/gate.ts",
-        "ladder": "L0 (execute.before via registerPolicy)"
+        "ladder": "L0 (execute.before via registerPolicy); L3 for what that extension cannot say of itself (it is away, or plugins are being exchanged): the `codepuppy(#366)` blocks of packages/core/src/{plugin,permission,tool,mcp/index}.ts, over the Code Puppy-owned plugin/codepuppy-activation.ts (why, upgrade checks and retirement: ADR-047 「精确接管面」, the row of plugin.ts)"
       },
       "tests": [
         {
@@ -144,6 +148,58 @@
         {
           "file": "packages/ext/src/policy/register-policy.test.ts",
           "name": "post-seal known-bad arm: without registerPolicy the same late hooks rewrite the input and run the denied tool"
+        },
+        {
+          "file": "packages/ext/src/plugin-host.test.ts",
+          "name": "权威 · Code Puppy 的登记被整组撤掉(项目插件抹掉一个技能的 path,我们的技能回调抛错)⇒ 之后的调用一律被拒、没有运行,原因写明;它重新生效后照样先问"
+        },
+        {
+          "file": "packages/ext/src/plugin-host.test.ts",
+          "name": "权威 · Code Puppy 自己没装上(setup 抛错)⇒ 这个文件夹的调用被拒、没有运行,原因写明;装上之后、以及新版本装不上而放回旧版本时照样先问;宿主没给它的文件夹照上游判"
+        },
+        {
+          "file": "packages/ext/src/plugin-host.test.ts",
+          "name": "权威 · Code Puppy 的模块在这个文件夹加载不了(只在失败列表里、没有 id,或入口文件不在、哪里都没有)⇒ 同样拒绝、没有运行,原因写明;宿主没给它时照上游判"
+        },
+        {
+          "file": "packages/ext/src/plugin-host.test.ts",
+          "name": "权威 · 换代途中(我们的登记已撤下,前一代的清理还在等这个调用)⇒ 这次判断当场被拒、没有运行,说明正在重新加载、请重试;换完之后照样先问"
+        },
+        {
+          "file": "packages/ext/src/plugin-host.test.ts",
+          "name": "权威 · 别的扩展的工具自己从不问 ⇒ Code Puppy 没装上时不运行、原因写明;换代途中,正在运行的工具再调用它也不运行;Code Puppy 重新生效后照常运行"
+        },
+        {
+          "file": "packages/ext/src/policy/register-policy.test.ts",
+          "name": "while a plugin behind this extension is exchanged, a program's call of an undecided connector is refused and not run; afterwards it asks"
+        },
+        {
+          "file": "packages/core/test/codepuppy-approval-rules.test.ts",
+          "name": "a judgement that began without them is refused, though they are back before it ends"
+        },
+        {
+          "file": "packages/core/test/codepuppy-approval-rules.test.ts",
+          "name": "a call the before hook let through does not run once they are gone"
+        },
+        {
+          "file": "packages/core/test/codepuppy-approval-rules.test.ts",
+          "name": "a durable tool of a program does not start once they are gone"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "the chat's assistant comes with the activation: no refusal before, then one card and one run"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "the chat's assistant allows by itself and the rule that asks comes with the activation: nothing runs before the card"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "a call made before the activation begins is not let go by its beginning"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "a folder that closes before it is active ends the call as cancelled, though its rules allow it"
         }
       ]
     },
@@ -3041,7 +3097,7 @@
     },
     {
       "id": "mcp-oauth-client-and-revocation",
-      "decision": "DCR identifies the client as Code Puppy; explicit MCP disconnect clears the selected credential, revokes its advertised RFC 7009 tokens and hands on whether the service confirmed that, and a completed replacement login revokes its old tokens (INT-mcp-and-plugin-platform I-01). A sign-in for another account registers a fresh client and keeps the stored one until it succeeds, and a redirect that names another sign-in ends nothing.",
+      "decision": "DCR identifies the client as Code Puppy; explicit MCP disconnect clears the selected credential, revokes its advertised RFC 7009 tokens and hands on whether the service confirmed that, and a completed replacement login revokes its old tokens and hands on the same (INT-mcp-and-plugin-platform I-01). A sign-in for another account registers a fresh client and keeps the stored one until it succeeds, and a redirect that names another sign-in ends nothing.",
       "adr": [
         "ADR-047"
       ],
@@ -3074,6 +3130,14 @@
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
           "name": "disconnect revokes OAuth tokens, removes the local credential and passes on what the service said"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-oauth.test.ts",
+          "name": "a completed login that replaces %s says whether that was confirmed, and one given up says nothing"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "replacement login then disconnect never reactivates a revoked credential row, and the host hears that the service took the replaced one back"
         }
       ]
     },
@@ -3177,7 +3241,7 @@
     },
     {
       "id": "mcp-2026-skills-and-tasks",
-      "decision": "#1885 SPEC/DESIGN-mcp-2026-extensions v1 (owner U-07 2026-12-02): remote MCP skills are described and loaded on demand behind a SHA-256 consent the main process owns, the skill index is one turn-stable snapshot with no removal tombstones, and a tools/call the server takes as a background task returns a receipt at once while the engine follows it, routes its input requests to the owning session and records the first terminal status once.",
+      "decision": "#1885 SPEC/DESIGN-mcp-2026-extensions v1 (owner U-07 2026-12-02): remote MCP skills are described and loaded on demand behind a SHA-256 consent the main process owns, the skill index is one turn-stable snapshot with no removal tombstones, and a tools/call the server takes as a background task returns a receipt at once while the engine follows it, routes its input requests to the owning session and records the first terminal status once. A task the server does not have any more ends as failed instead of being followed for ever, and one it refuses to cancel goes on and brings its result (alpha-work#366).",
       "adr": [
         "ADR-054"
       ],
@@ -3214,6 +3278,14 @@
         {
           "file": "packages/core/test/codepuppy-mcp-tasks.test.ts",
           "name": "cancel sends tasks/cancel and keeps the task running until the server reports the real terminal status"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-tasks.test.ts",
+          "name": "a task the server does not have any more is over, and the session hears it once"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-tasks.test.ts",
+          "name": "a task the server still has goes on after a refused cancel, can be cancelled again, and brings its result"
         }
       ]
     },

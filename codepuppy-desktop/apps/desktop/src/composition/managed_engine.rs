@@ -1725,7 +1725,7 @@ impl ManagedEngineActivator {
     /// Hands an engine that starts what it is to read, with `layers` around the user's own configuration. While it is not
     /// settled whose the names in that are by now, it has what the others have of it, and is handed the rest with them.
     fn hand_over_at_start(&self, is_settled: bool, layers: &ConfigLayers) -> Result<HandOver, StartFailure> {
-        if is_settled { self.hand_over_user_config(layers) } else { handed(&self.user_config.renew_layers(layers)) }
+        if is_settled { self.hand_over_user_config(layers) } else { handed(&self.user_config.renew_for_start(layers)) }
     }
 
     /// Has `engine` load its configuration again for `change`, once that was `handed` over. When it was not, the
@@ -2934,12 +2934,19 @@ pub(crate) mod tests {
         assert!(activator.user_config.is_written_since(), "the next message is answered by an engine that reads it");
         assert_eq!((activator.hand_over_configuration(Map::new()), reads("written-since")), (HandOver::Changed, true));
 
-        // Red where an engine that starts reads that file though a name in it has yet to change hands.
-        let written = written.replace("written-since", "written-later");
+        // Red where an engine that starts reads that file though a name in it has yet to change hands, or counts as behind
+        // for that: the next message would have yet another one start.
+        let written = written.replace("written-since", "written-much-later");
         sh(&format!("cat > \"$1\" <<'EOF'\n{written}\nEOF"), activator.layout.path(LayoutKey::Config));
         let layers = activator.layers(BTreeSet::new(), Map::new()).unwrap();
-        let starts = |is_settled| (activator.hand_over_at_start(is_settled, &layers).is_ok(), reads("written-later"));
-        assert_eq!([starts(false), starts(true)], [(true, false), (true, true)]);
+        assert!(activator.user_config.is_written_since());
+        assert!(activator.hand_over_at_start(false, &layers).is_ok());
+        assert_eq!((reads("written-much-later"), activator.user_config.is_written_since()), (false, false));
+        assert_eq!(
+            (activator.hand_over_configuration(Map::new()), reads("written-much-later")),
+            (HandOver::Changed, true)
+        );
+        assert!(activator.hand_over_at_start(true, &layers).is_ok() && reads("written-much-later"));
     }
 
     /// AC-09: the engine hears of all the folders of one request in one revision, or of none.

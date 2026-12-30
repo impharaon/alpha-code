@@ -191,6 +191,8 @@ pub(super) struct AutomationScope {
     changes: Changes,
     /// Open cloud wishes currently executing on a direct user press, excluded from concurrent background looks.
     in_flight_wishes: InFlightCloudWishSet,
+    /// How far the cloud said jobs are which is still to be recorded: no lane took it.
+    heard: Vec<JobStatus>,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
 }
@@ -278,6 +280,7 @@ impl AutomationScope {
             ending: Vec::new(),
             changes: Changes::default(),
             in_flight_wishes: InFlightCloudWishSet::default(),
+            heard: Vec::new(),
             ids,
             clock,
         }
@@ -532,6 +535,7 @@ impl HostCore {
     pub(super) fn automations_cleared(&mut self, view: AutomationView) {
         self.automation.view = view;
         self.automation.reports.clear();
+        self.automation.heard.clear();
     }
 
     /// Runs an automation change on the UI thread after the worker finished, and publishes it.
@@ -673,14 +677,18 @@ impl HostCore {
     fn poll_automations(&mut self, woke: bool) -> bool {
         self.keep_automations_current();
         self.sync_automation_context();
-        self.may_begin().is_ok()
-            && (self.poll_schedule(woke)
-                | self.follow_awaited_jobs()
-                | self.follow_cloud_schedules()
-                | self.follow_start_at_login()
-                | self.follow_questions()
-                | self.tell_when_to_wake()
-                | self.tell_of_ended_runs())
+        if self.may_begin().is_err() {
+            return false;
+        }
+        // Before the schedule, which gives up on a job that ended when nobody says how.
+        self.record_heard_jobs();
+        (self.automation.heard.is_empty() && self.poll_schedule(woke))
+            | self.follow_awaited_jobs()
+            | self.follow_cloud_schedules()
+            | self.follow_start_at_login()
+            | self.follow_questions()
+            | self.tell_when_to_wake()
+            | self.tell_of_ended_runs()
     }
 
     /// Tells the user of the runs that ended, as far as their tasks want that. Returns whether it handed
@@ -847,14 +855,24 @@ impl HostCore {
 
     /// Records how far the cloud said these jobs are, for the runs that started them.
     fn cloud_jobs_heard(&mut self, heard: Vec<JobStatus>) {
+        self.automation.heard.extend(heard);
+        self.record_heard_jobs();
+    }
+
+    /// What the lane does not take is recorded at the next look: the cloud names a job that ended only once.
+    fn record_heard_jobs(&mut self) {
+        let heard = std::mem::take(&mut self.automation.heard);
         if heard.is_empty() {
             return;
         }
+        let unheard = heard.clone();
         // What could not be written stays part of the state and is written with the next change.
         let job = AutomationJob::unasked(move |host, ids, clock| {
             heard.iter().try_for_each(|status| host.record_cloud_progress(&linked(status), ids, clock))
         });
-        self.automation_job(job).ok();
+        if self.automation_job(job).is_err() {
+            self.automation.heard = unheard;
+        }
     }
 
     /// The page of the automations in the window of `state` under `settings`.
@@ -2668,6 +2686,20 @@ mod tests {
             }
         }
         assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
+    /// The system starts the process for its schedule, and the lane has no place to read that. It is read all the same:
+    /// what is due now is all the process is there for.
+    #[test]
+    fn a_schedule_is_resumed_though_its_lane_has_no_place_to_read_it() {
+        let world = World::new("resumed-full").with_hourly();
+        let host = world.start();
+        // What it has done takes its places until somebody takes it back, which only the resume does here.
+        drop(host.core.borrow_mut().fill_lane(LaneName::Automation));
+        let plan = BackgroundPlan { id: String::from("schedule"), revision: 1 };
+        assert_eq!(host.resume_background_schedule(&plan), BackgroundResume::Resumed);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
     }
 
     #[test]
@@ -5523,6 +5555,37 @@ mod tests {
         world.pass(CLOUD_EVERY);
         rest(&host);
         assert_eq!(world.cloud.asked(), asked, "nobody waits for a job any more");
+    }
+
+    /// The cloud says once that a job ended, and the lane has no place for that just then. The run hears of it at the next
+    /// look, and is not over with a job that runs for good.
+    #[test]
+    fn the_end_of_a_cloud_job_reaches_its_run_once_the_lane_has_a_place() {
+        let world = World::new("cloud-heard-late").with_hourly();
+        let host = world.start_for_schedule();
+        somebody_is_in(&host);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        rest(&host);
+        world.cloud.accepts(job("job_9"));
+        let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
+        host.cloud_dispatch(&call).unwrap();
+        let queued = LinkedCloudJob { job: job("job_9"), state: CloudJobState::Queued, steps: None };
+        host.automation_cloud_job(&only_run(&host).staged.session_id, queued).unwrap();
+        rest(&host);
+        let stands = || only_run(&host).cloud_jobs[0].state;
+
+        world.cloud.moves(job("job_9"), "completed");
+        world.pass(CLOUD_EVERY);
+        let held = host.core.borrow_mut().fill_lane(LaneName::Automation);
+        host.poll_automation_schedule();
+        host.core.borrow_mut().empty_lane(LaneName::Cloud);
+        assert!(!host.core.borrow().automation.heard.is_empty(), "the cloud said it, and the lane had no place");
+        drop(held);
+        host.core.borrow_mut().empty_lane(LaneName::Automation);
+        assert_eq!(stands(), CloudJobState::Queued);
+        rest(&host);
+        assert_eq!(stands(), CloudJobState::Completed);
     }
 
     /// All that still runs of it is in the cloud, and costs the user. What a chat has there goes on.

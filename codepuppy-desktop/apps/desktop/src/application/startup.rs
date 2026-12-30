@@ -486,6 +486,10 @@ impl DesktopHost {
         core.restore_schedule().ok();
         let ended = core.kernel.lanes.automation.finish();
         core.absorb_jobs(ended);
+        if std::mem::take(&mut core.start.schedule_due) {
+            // The lane did not take it, and it may be all this process is there for.
+            core.open_automations_here();
+        }
         let scheduled = core.has_schedule();
         if scheduled {
             core.finish_jobs();

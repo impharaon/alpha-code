@@ -47,6 +47,7 @@ export const ANSWERS: readonly LayerAnswer[] = [
   { file: "application/startup.rs", fn: "restore_after_frame", found: "drops what restore_layout says", reason: "A part that a lane refuses stays due, and the next poll offers it again." },
   { file: "application/startup.rs", fn: "restore_after_frame", found: "drops what restore_models says", reason: "A part that a lane refuses stays due, and the next poll offers it again." },
   { file: "application/startup.rs", fn: "restore_after_frame", found: "drops what restore_schedule says", reason: "A part that a lane refuses stays due, and the next poll offers it again." },
+  { file: "application/startup.rs", fn: "resume_background_schedule", found: "drops what restore_schedule says", reason: "What stays due is read by the next lines on this thread." },
   { file: "application/workspace.rs", fn: "open_in_engine", found: "drops what submit says", reason: "The next message in the folder has the engine enter it in any case." },
   { file: "application/workspace.rs", fn: "restore_last_folder", found: "drops what submit says", reason: "The user chooses a folder, as they do without a last one." },
   { file: "application/workspace/unsaved.rs", fn: "store_unsaved", found: "drops what look_for_unsaved says", reason: "The look stays due (Kept::is_to_look): the next poll offers it again." },
@@ -75,9 +76,6 @@ export const ANSWERS: readonly LayerAnswer[] = [
 
 /** Not judged, or judged and not moved. The list only gets shorter: what is found besides fails. */
 export const UNSETTLED: LayerList = {
-  "application/automation.rs": [
-    "cloud_jobs_heard: drops what automation_job says",
-  ],
   "application/cloud.rs": [
     "cloud_effect: drops what follow_account_cloud says",
   ],
@@ -94,9 +92,6 @@ export const UNSETTLED: LayerList = {
     "register_own_models: drops what submit says",
     "look_at_endpoints: drops what submit says",
     "look_at_endpoints: drops what submit says (2)",
-  ],
-  "application/startup.rs": [
-    "resume_background_schedule: drops what restore_schedule says",
   ],
   "application/workspace.rs": [
     "takes_folder: drops what submit says",

@@ -68,6 +68,19 @@ pub fn behind_the_others(folder: &Path) {
     panic!("{}", again.env(UNSEEN, "1").env(GOES_BEHIND, this).exec());
 }
 
+/// For a program on the screen that has not the keyboard, so that its windows lie below those of whoever works here: the
+/// process begins once more with the driver in it, which `Screen::reach` speaks to and which lifts a window. To be called
+/// before anything else is done; `folder` gets the driver.
+#[cfg(target_os = "macos")]
+pub fn with_the_driver(folder: &Path) {
+    if is_unseen() || std::env::var_os(SOCKET).is_some() {
+        return;
+    }
+    make_driver(folder);
+    let mut again = Command::new(std::env::current_exe().unwrap());
+    panic!("{}", again.args(std::env::args_os().skip(1)).envs(driver_at(folder, "screen")).exec());
+}
+
 /// No program of a gate opens a window on another system yet.
 #[cfg(not(target_os = "macos"))]
 pub fn behind_the_others(_: &Path) {}

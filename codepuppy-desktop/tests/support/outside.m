@@ -286,7 +286,8 @@ static void post_key(NSDictionary *ask, CGKeyCode code, NSString *writes, CGEven
   for (int down = 1; down >= 0; down--) {
     CGEventRef event = CGEventCreateKeyboardEvent(NULL, code, down);
     CGEventSetFlags(event, flags);
-    if (length) CGEventKeyboardSetUnicodeString(event, length, units);
+    // The system takes the letter of a shortcut from its key. With one written into it no menu knows it, of any program.
+    if (length && !(flags & kCGEventFlagMaskCommand)) CGEventKeyboardSetUnicodeString(event, length, units);
     if (ask[@"window"]) CGEventSetIntegerValueField(event, WINDOW_OF_EVENT, [ask[@"window"] integerValue]);
     // Also what goes to one program alone counts as a touch of the computer.
     touches_it();

@@ -3,10 +3,20 @@
 //! engines read, the engine that runs and the page tell of one and the same, and what is left the next look does
 //! without the user.
 
+use std::sync::mpsc::channel;
+
+use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_engine::EngineReadError;
+use codepuppy_extensions::change::ConnectorRegistrations;
 use codepuppy_extensions::giving_way::Renamed;
 use codepuppy_extensions::start::Obstacle;
+use codepuppy_platform::{BrowserError, BrowserOpener, HttpUrl};
 
 use super::*;
+use crate::composition::connectors::EngineConnectors;
+use crate::composition::engine::{EngineSite, LazyEngine};
+use crate::runtime::RuntimeDiagnostics;
+use crate::runtime::resource_registry::DataRootKey;
 
 /// The user has an extension whose connector `name` works in the engine that runs.
 fn brings(desk: &Desk, rt: &mut Runtime<WindowShell>, name: &'static str) -> PackageKey {
@@ -285,6 +295,94 @@ fn a_connector_that_gives_way_asks_for_one_new_sign_in() {
         assert_eq!(state(&rt, &key), Some(PackageRuntimeState::Active));
         is_called_otherwise(&desk, &mut rt, &key, "supabase");
     }
+}
+
+/// The connectors of an engine as the application tells it of them, for `desk` to go by whose a name is. No engine runs.
+fn connectors_of(desk: &Desk) -> Arc<EngineConnectors> {
+    struct NoBrowser;
+    impl BrowserOpener for NoBrowser {
+        fn open(&self, _: &HttpUrl) -> Result<(), BrowserError> {
+            Err(BrowserError::Unavailable)
+        }
+    }
+    let data_root = DataRootKey::of_path(&desk.root);
+    let site = EngineSite { channel: BuildChannel::Dev, data_root, account_epoch: ACCOUNT, generation: GENERATION };
+    let (clock, ids) = (Arc::<ManualClock>::clone(&desk.clock), Arc::new(SequentialIdMint::default()));
+    let diagnostics = Arc::new(RuntimeDiagnostics::default());
+    let engine = LazyEngine::new(Arc::new(CountingIdleEngine::default()), site, clock, ids, diagnostics);
+    let connectors = Arc::new(EngineConnectors::new(Arc::new(engine), Arc::new(NoBrowser), None));
+    assert!(desk.launcher.names.set(EngineConnectorLauncher(Arc::clone(&connectors))).is_ok());
+    connectors
+}
+
+/// The service does not answer as the engine signs the user out of the extension's, and meanwhile they write one of its
+/// name. Nobody waits for that: another press is answered, and what they wrote beside it is on. Until it is over the page
+/// and the ledger say what is so, and the engine hears of nothing they wrote, which would end theirs with it. Then the name
+/// changes hands at once: the clock stands still, so nobody comes by to look.
+#[test]
+fn a_sign_out_that_hangs_holds_up_nobody_but_the_one_who_is_to_have_the_name() {
+    let desk = Desk::new("name-in-use");
+    let connectors = connectors_of(&desk);
+    let offer = Offer::connector(false);
+    desk.web.publish(1, std::slice::from_ref(&offer));
+    let (mut rt, key) = (desk.start(), offer.key());
+    install_connector(&mut rt);
+    press(&mut rt, "customization/detail:authorize");
+    settle(&mut rt);
+    let other = brings(&desk, &mut rt, "notes");
+    assert_eq!(accounts(&desk), [ConnectionState::Ready]);
+
+    let (begins, begun) = channel();
+    let (goes_on, hangs) = channel::<()>();
+    *desk.user.goes_out.lock().unwrap() = Some(Box::new(move |request| {
+        let is_still = |known: &ConnectorRegistrations| known.is_still(&request.name, &request.of);
+        let is_out = connectors.tell(&request.name, is_still, || {
+            begins.send(()).unwrap();
+            hangs.recv_timeout(PATIENCE).ok();
+            Ok::<_, EngineReadError>(true)
+        });
+        is_out.map_err(|_| AuthorizationFailure::Gone)
+    }));
+    let item = |key: &PackageKey| ItemRef { id: key.id.clone(), scope: InstallScope::Global };
+    let presses = |rt: &Runtime<WindowShell>, action| host(rt).customization_action(rt.state.window(), action).unwrap();
+    let part = {
+        let core = Rc::clone(&host(&rt).core);
+        let core = core.borrow();
+        core.extensions.view.package(&key.id, &key.scope).unwrap().connectors[0].entry_id.clone()
+    };
+    presses(&rt, CustomizationAction::SignOutConnector(AccountOf::Package { item: item(&key), part: Some(part) }));
+    until(&mut rt, "nobody signs the user out", |_| begun.try_recv().is_ok());
+
+    let stood = state(&rt, &key);
+    desk.launcher.is_configured_anew.store(true, Ordering::SeqCst);
+    wrote(&desk, &["supabase", "search"]);
+    rt.window_focus(false);
+    rt.window_focus(true);
+    until(&mut rt, "nobody reads what they wrote", |rt| {
+        let host = host(rt);
+        let core = host.core.borrow();
+        core.settings.written().entries().connectors.iter().any(|own| own.name == "search")
+    });
+    presses(&rt, CustomizationAction::ToggleEnabled { item: item(&other), enabled: false });
+    until(&mut rt, "another press waits for it", |rt| state(rt, &other) == Some(PackageRuntimeState::Disabled));
+    let theirs = |rt: &Runtime<WindowShell>| {
+        let host = host(rt);
+        let core = host.core.borrow();
+        let works = |name: &str| core.extensions.view.written.get(name).map(|state| state.in_folder(None).0);
+        ["supabase", "search"].map(works)
+    };
+    until(&mut rt, "what they wrote beside it waits as well", |rt| theirs(rt)[1].is_some());
+    assert_eq!((theirs(&rt), state(&rt, &key)), ([Some(Works::Loading); 2], stood));
+    assert_eq!(in_the_ledger(&desk, std::slice::from_ref(&key)), names(["supabase"]));
+    assert!(desk.launcher.is_configured_anew.load(Ordering::SeqCst), "the engine is told of it");
+
+    goes_on.send(()).unwrap();
+    until(&mut rt, "it keeps the name", |_| in_the_ledger(&desk, std::slice::from_ref(&key)) != names(["supabase"]));
+    settle(&mut rt);
+    let waits = Some(PackageRuntimeState::NeedsAuth(ConnectorWait::SignIn));
+    assert_eq!((error(&rt), state(&rt, &key)), (None, waits));
+    assert_eq!(accounts(&desk), [ConnectionState::Disconnected]);
+    assert!(!desk.launcher.is_configured_anew.load(Ordering::SeqCst), "the engine has what they wrote");
 }
 
 /// The user signs in to the connector `part` of `key`, past the page.

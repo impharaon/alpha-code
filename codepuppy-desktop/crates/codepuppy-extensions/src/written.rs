@@ -21,6 +21,8 @@ pub struct WrittenConnectors {
     seen: BTreeMap<String, WrittenWord>,
     /// The starts of those that are written otherwise by now, or were off since, as they were before.
     outdated: BTreeMap<String, BTreeSet<String>>,
+    /// All that are written by now, where one of their names has yet to change hands.
+    due: Option<BTreeMap<String, Sha256Digest>>,
 }
 
 /// What an engine says of one of them.
@@ -109,6 +111,27 @@ impl WrittenState {
 }
 
 impl WrittenConnectors {
+    /// Those that are on in what the user has `written` are on from now, as far as each of them is what goes by its name
+    /// already, which is so of `theirs` ([`ConnectorRegistrations::leave_to_the_user`]). The others are [due](Self::due).
+    /// Returns whether others are on than before.
+    ///
+    /// [`ConnectorRegistrations::leave_to_the_user`]: crate::change::ConnectorRegistrations::leave_to_the_user
+    pub fn now_written(
+        &mut self,
+        written: BTreeMap<String, Sha256Digest>,
+        theirs: BTreeMap<String, Sha256Digest>,
+        starts: &Starts,
+    ) -> bool {
+        self.due = (theirs != written).then_some(written);
+        self.now_on(theirs, starts)
+    }
+
+    /// All that are written by now, as long as a name among them has yet to change hands. Until then no engine is told of
+    /// any of it.
+    pub const fn due(&self) -> Option<&BTreeMap<String, Sha256Digest>> {
+        self.due.as_ref()
+    }
+
     /// `on` are those that are on from now. What was heard of one that went, or that is written otherwise by now, says
     /// nothing of it any more, nor do those of the `starts` of the engine that runs that were its own. Returns whether it
     /// is about others than before.
@@ -171,7 +194,8 @@ impl WrittenConnectors {
     }
 
     /// How each that is on is, with the engine `present` running, the `starts` it tells of and what the user did with their
-    /// `accounts`. One it says nothing of is as far as that engine has `read` the configuration as it is now.
+    /// `accounts`. One it says nothing of is as far as that engine has `read` the configuration as it is now, and one that has
+    /// yet to get its name is on its way.
     pub fn states(
         &self,
         present: Option<EngineGeneration>,
@@ -192,7 +216,13 @@ impl WrittenConnectors {
             let is_unconfirmed = accounts.is_unconfirmed(&of);
             (name.clone(), WrittenState { listed, starts, is_signed_in, is_unconfirmed })
         };
-        self.on.iter().map(state).collect()
+        let waits = self.due.iter().flatten().filter(|(name, _)| !self.on.contains_key(*name));
+        let waits = waits.map(|(name, _)| {
+            let is_on_its_way =
+                WrittenState { listed: Works::Loading, starts: Vec::new(), is_signed_in: false, is_unconfirmed: false };
+            (name.clone(), is_on_its_way)
+        });
+        self.on.iter().map(state).chain(waits).collect()
     }
 }
 
@@ -259,6 +289,31 @@ mod tests {
         assert!(!own.hear("search", seen("one", Works::Yes), engine));
         assert!(own.now_on(on(&[("docs", "two"), ("search", "one")]), &none));
         assert_eq!(own.works(engine, read), of(&[("docs", read), ("search", read)]), "it begins anew as well");
+    }
+
+    /// What goes by a name stays what it was until the name is free. Theirs that is to have it is on its way so long, and
+    /// what they wrote beside it is on at once.
+    #[test]
+    fn one_that_has_yet_to_get_its_name_is_on_its_way_and_holds_up_no_other() {
+        let engine = Some(EngineGeneration::new(1));
+        let (none, mut own) = (Starts::default(), WrittenConnectors::default());
+        let all = on(&[("docs", "one"), ("search", "one")]);
+        assert!(own.now_written(all.clone(), on(&[("search", "one")]), &none));
+        assert_eq!((own.due(), own.on()), (Some(&all), &on(&[("search", "one")])));
+        assert!(!own.has_name(LedgerEntryKind::Mcp, "docs"), "somebody else goes by it");
+        assert_eq!((own.account("docs"), own.account("search").is_some()), (None, true));
+        own.hear("search", said(engine, "one", Works::Yes), engine);
+        assert_eq!(own.works(engine, Works::Loading), of(&[("docs", Works::Loading), ("search", Works::Yes)]));
+
+        assert!(own.now_written(all.clone(), all.clone(), &none));
+        assert_eq!((own.due(), own.on()), (None, &all));
+        // It is written otherwise by now, and stays what it was as well.
+        own.hear("docs", said(engine, "one", Works::Yes), engine);
+        assert!(!own.now_written(on(&[("docs", "two"), ("search", "one")]), all.clone(), &none));
+        assert_eq!(own.works(engine, Works::Loading), of(&[("docs", Works::Yes), ("search", Works::Yes)]));
+        assert!(own.due().is_some());
+        assert!(!own.now_written(all.clone(), all, &none), "they took it back");
+        assert_eq!(own.due(), None);
     }
 
     /// A question that failed is no answer: what was said last holds, and the engine is asked again.

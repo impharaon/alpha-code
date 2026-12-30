@@ -9,7 +9,9 @@
 //!
 //! 1. The name is theirs at once ([`WrittenConnectors::has_name`]). What was started under it so far was the part's, an
 //!    engine leaves to them what is there under it, and the part is on its way until it has another name: nobody starts
-//!    it, signs in to it or says that it works.
+//!    it, signs in to it or says that it works. Only while an engine is being told something of the part it keeps the
+//!    name until that is over ([`ConnectorRegistrations::leave_to_the_user`]), as the engine would do it to theirs.
+//!    Nobody waits for that: what they wrote beside it is on, theirs is [due], and the engine hears of none of it.
 //! 2. The ledger takes the names of all parts that give way ([`give_way`]) in one change or not at all. In every change
 //!    that has a part go by another name, whoever brought that about, it takes what is void with that as well ([`void`]).
 //! 3. The pages and the engine go by what the ledger says then: the part is one that was just installed under its new
@@ -21,6 +23,8 @@
 //! looks next goes on from there, and to do it once more changes nothing.
 //!
 //! [`WrittenConnectors::has_name`]: crate::written::WrittenConnectors::has_name
+//! [`ConnectorRegistrations::leave_to_the_user`]: crate::change::ConnectorRegistrations::leave_to_the_user
+//! [due]: crate::written::WrittenConnectors::due
 
 use codepuppy_contracts::primitives::UtcTimestamp;
 

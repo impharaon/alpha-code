@@ -476,6 +476,10 @@ pub struct ConnectorRegistrations {
     held: BTreeMap<ConnectorPlace, HeldRegistration>,
     /// The connectors the user wrote themselves, by name, each with all that is written of it.
     theirs: BTreeMap<String, Sha256Digest>,
+    /// The names an engine is being told something of right now, each as often as it is.
+    told: BTreeMap<String, usize>,
+    /// Those among them that somebody else gets as soon as it has answered. Nobody begins to tell it more under these.
+    due: BTreeSet<String>,
 }
 
 impl ConnectorRegistrations {
@@ -748,21 +752,43 @@ impl ConnectorRegistrations {
         !listed.is_free() && !self.held.get(place).is_some_and(is_ours)
     }
 
-    /// The connectors that are `written`, by name, each with all that is written of it, are the user's own now, and no
-    /// others.
-    pub fn leave_to_the_user(&mut self, written: BTreeMap<String, Sha256Digest>) {
-        self.theirs = written;
+    /// The connectors that are `written`, by name, each with all that is written of it, are the user's own from now on, and
+    /// no others. A name an engine is being told something of stays with whoever has it until that [is
+    /// over](Self::answered), and holds up no other. Returns those that are the user's own now: where these are not the
+    /// ones that are `written`, that is to be done once more then.
+    pub fn leave_to_the_user(&mut self, written: BTreeMap<String, Sha256Digest>) -> BTreeMap<String, Sha256Digest> {
+        let mut theirs = written;
+        self.due = self.told.keys().filter(|name| self.theirs.get(*name) != theirs.get(*name)).cloned().collect();
+        for name in &self.due {
+            match self.theirs.get(name) {
+                Some(before) => theirs.insert(name.clone(), *before),
+                None => theirs.remove(name),
+            };
+        }
+        self.theirs.clone_from(&theirs);
+        theirs
     }
 
-    /// Whether it is these that are the user's own already.
-    pub fn has_left(&self, written: &BTreeMap<String, Sha256Digest>) -> bool {
-        self.theirs == *written
+    /// An engine is told something of whoever goes by `name`, and does that to whatever has the name when it gets there.
+    pub fn tells(&mut self, name: &str) {
+        *self.told.entry(name.to_owned()).or_default() += 1;
+    }
+
+    /// It has answered that, or never will. Returns whether somebody waits for the name who can have it now.
+    pub fn answered(&mut self, name: &str) -> bool {
+        let Some(times) = self.told.get_mut(name) else { return false };
+        *times -= 1;
+        let is_over = *times == 0;
+        if is_over {
+            self.told.remove(name);
+        }
+        is_over && self.due.contains(name)
     }
 
     /// Whether what was registered under `name` ends without a word to what an engine lists there: that is the user's, or
     /// will be once the engine has read what they wrote. What is called as ours stays ours.
     pub fn gives_way(&self, name: &str) -> bool {
-        self.theirs.contains_key(name) && !is_ours(LedgerEntryKind::Mcp, name)
+        (self.theirs.contains_key(name) || self.due.contains(name)) && !is_ours(LedgerEntryKind::Mcp, name)
     }
 
     /// Whether what goes by `name` still is the connector `of` that somebody meant by it. An engine is told of one by its
@@ -771,7 +797,7 @@ impl ConnectorRegistrations {
     pub fn is_still(&self, name: &str, of: &ConnectorOf) -> bool {
         match of {
             ConnectorOf::Package { .. } => !self.gives_way(name),
-            ConnectorOf::Written { written, .. } => self.theirs.get(name) == Some(written),
+            ConnectorOf::Written { written, .. } => self.theirs.get(name) == Some(written) && !self.due.contains(name),
         }
     }
 
@@ -965,8 +991,7 @@ mod tests {
         let is_still = |theirs: &[(&str, &str)], name: &str, of: &ConnectorOf| {
             let theirs: BTreeMap<_, _> = theirs.iter().map(|(name, text)| ((*name).to_owned(), digest(text))).collect();
             let mut regs = ConnectorRegistrations::default();
-            regs.leave_to_the_user(theirs.clone());
-            assert!(regs.has_left(&theirs));
+            assert_eq!(regs.leave_to_the_user(theirs.clone()), theirs);
             regs.is_still(name, of)
         };
         assert!(is_still(&[], "docs", &of_package) && is_still(&[("notes", "1")], "docs", &of_package));
@@ -976,6 +1001,45 @@ mod tests {
         for theirs in [&[][..], &[("docs", "2")], &[("notes", "1")]] {
             assert!(!is_still(theirs, "docs", &written("1")), "{theirs:?}");
         }
+    }
+
+    /// What an engine is told of a name it does to whatever has that by then. So the name stays with the one it was told
+    /// of until it has answered, whoever is to have it next, and nobody begins to tell it more meanwhile. No other name
+    /// waits for that.
+    #[test]
+    fn a_name_changes_hands_once_what_an_engine_was_told_of_it_is_over() {
+        let theirs = |written: &[(&str, &str)]| -> BTreeMap<String, Sha256Digest> {
+            written.iter().map(|(name, text)| ((*name).to_owned(), digest(text))).collect()
+        };
+        let own = |text| ConnectorOf::Written { name: String::from("docs"), written: digest(text) };
+        for (before, next, meanwhile) in [
+            (&[][..], &[("docs", "1"), ("notes", "1")][..], &[("notes", "1")][..]),
+            (&[("docs", "1")], &[("docs", "2"), ("notes", "1")], &[("docs", "1"), ("notes", "1")]),
+            (&[("docs", "1"), ("notes", "1")], &[], &[("docs", "1")]),
+        ] {
+            let mut regs = ConnectorRegistrations::default();
+            regs.leave_to_the_user(theirs(before));
+            // Two tell it something of that one, and somebody else of another.
+            ["docs", "docs", "search"].iter().for_each(|name| regs.tells(name));
+            let is_it = |regs: &ConnectorRegistrations| ["1", "2"].map(|text| regs.is_still("docs", &own(text)));
+            for _ in 0..2 {
+                assert_eq!(regs.leave_to_the_user(theirs(next)), theirs(meanwhile), "{next:?}");
+                assert_eq!((regs.gives_way("docs"), is_it(&regs)), (true, [false; 2]), "{next:?}");
+            }
+            assert_eq!(["search", "docs", "docs"].map(|name| regs.answered(name)), [false, false, true], "{next:?}");
+            assert!(regs.gives_way("docs"), "nobody comes in between");
+            assert_eq!(regs.leave_to_the_user(theirs(next)), theirs(next));
+            let is_theirs = |text| next.contains(&("docs", text));
+            assert_eq!(regs.gives_way("docs"), next.iter().any(|(name, _)| *name == "docs"));
+            assert_eq!(is_it(&regs), ["1", "2"].map(is_theirs), "{next:?}");
+        }
+
+        // The user takes it back before that is over: nothing is to change hands, and nobody waits.
+        let mut regs = ConnectorRegistrations::default();
+        regs.tells("docs");
+        assert_eq!(regs.leave_to_the_user(theirs(&[("docs", "1")])), theirs(&[]));
+        assert_eq!(regs.leave_to_the_user(theirs(&[])), theirs(&[]));
+        assert_eq!((regs.gives_way("docs"), regs.answered("docs")), (false, false));
     }
 
     #[test]

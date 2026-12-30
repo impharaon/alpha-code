@@ -611,9 +611,15 @@ pub trait ConnectorLauncher: Send + Sync {
     }
 
     /// The connectors that are `written`, by name, each with all that is written of it, are the user's own from now on:
-    /// what ends under one of these names ends nothing of theirs. No name changes hands while an engine is told something
-    /// of whoever has it, so where one does this waits until the engine has answered, and for nothing else.
-    fn leave_to_the_user(&self, _written: BTreeMap<String, Sha256Digest>) {}
+    /// what ends under one of these names ends nothing of theirs. A name an engine is being told something of stays with
+    /// whoever has it until the engine has answered. Returns those that are the user's own now. Waits for nothing: where
+    /// others are `written`, whoever hears of it [once that is over](Self::when_free) does this again.
+    fn leave_to_the_user(&self, written: BTreeMap<String, Sha256Digest>) -> BTreeMap<String, Sha256Digest> {
+        written
+    }
+
+    /// Has `go_on` called as soon as a name is free that could not change hands as it [was to](Self::leave_to_the_user).
+    fn when_free(&self, _go_on: Box<dyn Fn() + Send + Sync>) {}
 
     /// Whether what runs in `folder` under the name of `turn` is that connector, and not one of the user's own
     /// or of another package. Waits for nothing.
@@ -1346,8 +1352,12 @@ impl ExtensionsHost {
         }
     }
 
-    /// Has the engines that run load what is noted, now that it is published.
+    /// Has the engines that run load what is noted, now that it is published. They take up the user's own configuration with
+    /// it, so while a name in that has yet to change hands it stays noted.
     fn load_noted(&mut self) {
+        if self.written.due().is_some() {
+            return;
+        }
         let Some(Asks { packages, is_code }) = self.loads.to_ask() else { return };
         let builtin = self.builtin().engine_config();
         let launcher = self.services.launcher.as_ref();
@@ -1459,12 +1469,21 @@ impl ExtensionsHost {
     }
 
     /// Has the engines that run load the user's own configuration, where it says something else by now. The connectors
-    /// that are on in it are those of `written`. Returns whether these are others than before.
+    /// that are on in it are those of `written`. Where the name of one has yet to change hands, everybody here goes by all
+    /// the others at once, and the engines hear of nothing before [that is done](Self::catch_up): they would do to the one
+    /// what they are told of the other. Returns whether others are on than before.
     pub fn follow_configuration(&mut self, written: BTreeMap<String, Sha256Digest>, at: UtcTimestamp) -> bool {
         let (were_on, starts) = (self.turns_on(), self.starts());
-        let are_others = self.written.now_on(written, &starts);
+        let are_others = self.now_written(written, &starts);
         self.leave_to_the_user(&were_on, &starts);
         self.make_room(at);
+        if self.written.due().is_some() {
+            return are_others;
+        }
+        // What was noted while one was due. What could not be published yet is loaded once it is.
+        if self.store.owes() == Ok(false) {
+            self.load_noted();
+        }
         let Some(launcher) = self.services.launcher.clone() else { return are_others };
         let builtin = self.builtin().engine_config();
         if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
@@ -1474,10 +1493,16 @@ impl ExtensionsHost {
         are_others
     }
 
+    /// From when the user's own configuration counts as it is stored. While a name in it has yet to change hands no engine
+    /// was handed it.
+    const fn in_effect(&self) -> InEffect {
+        if self.written.due().is_some() { InEffect::OnceIdle } else { self.configuration.in_effect() }
+    }
+
     /// How far the engine that runs works by the user's own configuration as it is stored: nothing is to be said of that
     /// where it does.
     const fn reads_configuration(&self) -> Works {
-        match self.configuration.in_effect() {
+        match self.in_effect() {
             InEffect::Now => Works::Unseen,
             InEffect::OnceIdle => Works::Loading,
             InEffect::NextMessage | InEffect::NextStart => Works::NotLoaded,
@@ -1833,7 +1858,7 @@ impl ExtensionsHost {
             requested: requested.collect(),
             in_chats: self.chat_installs.in_chats(|account| self.installs.is_here(account)),
             skills: self.skills.asked(),
-            configuration: self.configuration.in_effect(),
+            configuration: self.in_effect(),
             written: self.written.states(self.present(), self.reads_configuration(), &starts, &self.accounts),
             starts: starts.news(),
             turned: self.turns.turned().to_vec(),
@@ -2080,7 +2105,8 @@ impl ExtensionsHost {
         let engines = move || launcher.as_ref()?.upgrade().map(|launcher| launcher.engines());
         self.store.go_by(move || engines().unwrap_or_default());
         self.services = services;
-        self.hand_over_names();
+        let (written, starts) = (self.written.on().clone(), self.starts());
+        self.now_written(written, &starts);
         self.runtime = runtime;
         self.note_turned();
     }
@@ -2462,15 +2488,18 @@ impl ExtensionsHost {
             let its: Vec<_> = starts.of(&turn.name).filter(is_its).map(|start| start.of.attempt.clone()).collect();
             self.written.outdate(&turn.name, its);
         }
-        self.hand_over_names();
         self.note_turned();
     }
 
-    /// Whoever tells the engines of connectors goes by which are the user's own now.
-    fn hand_over_names(&self) {
-        if let Some(launcher) = &self.services.launcher {
-            launcher.leave_to_the_user(self.written.on().clone());
-        }
+    /// The connectors that are on in the user's own configuration are those of `written`. Whoever tells the engines of
+    /// connectors goes by that from now on, and says whose name has yet to change hands. Returns whether others are on
+    /// than before.
+    fn now_written(&mut self, written: BTreeMap<String, Sha256Digest>, starts: &Starts) -> bool {
+        let theirs = match &self.services.launcher {
+            Some(launcher) => launcher.leave_to_the_user(written.clone()),
+            None => written.clone(),
+        };
+        self.written.now_written(written, theirs, starts)
     }
 
     /// Has every part of a package that goes by a name of theirs go by another, for everybody who knows it by that.
@@ -2515,19 +2544,25 @@ impl ExtensionsHost {
         names_beside(&Named { key, is_listed, parts: parts.collect() }, others, &theirs)
     }
 
-    /// Whether something is left to do that nobody pressed for, so that nobody does it again either. Without a ledger
-    /// that can be read there is nothing to go on with.
+    /// Whether something is left to do that nobody pressed for, so that nobody does it again either: a name has yet to
+    /// change hands, or somebody [to give way](Self::make_room), for which it takes a ledger that can be read.
     pub(super) const fn is_behind(&self) -> bool {
-        self.behind.is_some() && !self.is_unreadable()
+        self.written.due().is_some() || self.behind.is_some() && !self.is_unreadable()
     }
 
-    /// Goes on with that. Returns whether it is done now.
+    /// Goes on with that. Returns whether it is done now, or others of the user's own connectors are on.
     pub(super) fn catch_up(&mut self, at: UtcTimestamp) -> bool {
-        let was_behind = self.is_behind();
-        if was_behind {
-            self.make_room(at);
+        if !self.is_behind() {
+            return false;
         }
-        was_behind && self.behind.is_none()
+        let are_others = match self.written.due().cloned() {
+            Some(written) => self.follow_configuration(written, at),
+            None => {
+                self.make_room(at);
+                false
+            }
+        };
+        are_others || !self.is_behind()
     }
 
     /// Returns whether the package is installed now.

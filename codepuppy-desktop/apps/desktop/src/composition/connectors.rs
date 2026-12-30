@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -108,9 +108,8 @@ pub struct EngineConnectors {
     /// The connectors engines were told of here; [`ConnectorRegistrations`] owns the decision on
     /// whether one is already registered, connects, looks again, or stays unclear.
     registrations: Mutex<ConnectorRegistrations>,
-    /// The turn in which a name changes hands. Whoever [tells](Self::tell) an engine something of a connector has it as
-    /// well, from the look at whose the name is until the engine has answered.
-    names: RwLock<()>,
+    /// Who goes on as soon as a name is free that was to change hands.
+    when_free: OnceLock<Box<dyn Fn() + Send + Sync>>,
     reach: Mutex<Reach>,
     /// What lets connections through to where the connectors reach; `None` where nothing is asked about.
     egress: Option<Arc<EgressDesk>>,
@@ -301,7 +300,7 @@ impl EngineConnectors {
             turn: AtomicU64::new(0),
             switched_on: Mutex::default(),
             registrations: Mutex::default(),
-            names: RwLock::default(),
+            when_free: OnceLock::new(),
             reach: Mutex::default(),
             egress,
         }
@@ -425,17 +424,25 @@ impl EngineConnectors {
         self.registrations.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Has `tell` tell an engine something of a connector, which an engine does to whatever goes by its name then. So
-    /// whose that is, is looked at once more right before, and nobody else gets it until the engine has answered. `Refused`,
-    /// and nothing is told, where it `is_still` that one no more. `tell` waits for nothing but the engine.
-    fn tell<T, E: From<EngineReadError>>(
+    /// Has `tell` tell an engine something of the connector called `name`, which an engine does to whatever goes by that
+    /// then. So whose it is, is looked at once more right before, and nobody else gets it until the engine has answered:
+    /// whoever gives it away meanwhile waits for nothing and hears when it is free. `Refused`, and nothing is told, where it
+    /// `is_still` that one no more.
+    pub(crate) fn tell<T, E: From<EngineReadError>>(
         &self,
+        name: &str,
         is_still: impl FnOnce(&ConnectorRegistrations) -> bool,
         tell: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
-        let _turn = self.names.read().unwrap_or_else(PoisonError::into_inner);
-        let is_still = is_still(&self.registrations());
-        if is_still { tell() } else { Err(EngineReadError::Refused.into()) }
+        let _telling = {
+            let mut known = self.registrations();
+            if !is_still(&known) {
+                return Err(EngineReadError::Refused.into());
+            }
+            known.tells(name);
+            Telling { connectors: self, name }
+        };
+        tell()
     }
 
     /// The same of the connector of a package that goes by `name` for as long as the user has none of that name.
@@ -444,7 +451,7 @@ impl EngineConnectors {
         name: &str,
         tell: impl FnOnce() -> Result<T, EngineReadError>,
     ) -> Result<T, EngineReadError> {
-        self.tell(|known| !known.gives_way(name), tell)
+        self.tell(name, |known| !known.gives_way(name), tell)
     }
 
     /// Has `engine` connect the `connector` of a package, unless its name is the user's by now. An engine answers that once
@@ -1056,7 +1063,8 @@ impl ConnectorAuthorizerPort for EngineConnectors {
     fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, AuthorizationFailure> {
         let is_out = self.on_engine(|engine| {
             let (connector, was_off_at) = self.to_sign_in(engine, request)?;
-            let is_out = self.tell(|known| known.is_still(&request.name, &request.of), || engine.sign_out(&connector));
+            let is_still = |known: &ConnectorRegistrations| known.is_still(&request.name, &request.of);
+            let is_out = self.tell(&request.name, is_still, || engine.sign_out(&connector));
             if let Some(place) = was_off_at {
                 self.end(engine, &request.name, request.project.as_ref(), &place.folder).ok();
             }
@@ -1082,7 +1090,8 @@ impl ConnectorAuthorizerPort for EngineConnectors {
             let (connector, was_off_at) =
                 self.to_sign_in(engine, request).map_err(|error| self.unanswered(request, &error))?;
             let start = || engine.start_sign_in(&connector, course.now().is_anew());
-            let sign_in = self.tell(|known| known.is_still(&request.name, &request.of), start);
+            let is_still = |known: &ConnectorRegistrations| known.is_still(&request.name, &request.of);
+            let sign_in = self.tell(&request.name, is_still, start);
             let sign_in = sign_in.map_err(|refused| match refused {
                 SignInRefusal::Read(error) => self.unanswered(request, &error),
                 SignInRefusal::Said(words) => ended(&words),
@@ -1112,6 +1121,21 @@ impl ConnectorAuthorizerPort for EngineConnectors {
             expires_at: None,
         };
         Ok(SignedIn { account, is_confirmed })
+    }
+}
+
+/// An engine is told something of the connector called `name`, for as long as this is there.
+struct Telling<'a> {
+    connectors: &'a EngineConnectors,
+    name: &'a str,
+}
+
+impl Drop for Telling<'_> {
+    fn drop(&mut self) {
+        let is_free = self.connectors.registrations().answered(self.name);
+        if let Some(go_on) = self.connectors.when_free.get().filter(|_| is_free) {
+            go_on();
+        }
     }
 }
 
@@ -1239,12 +1263,13 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         self.0.engine.hand_over_configuration(builtin)
     }
 
-    fn leave_to_the_user(&self, written: BTreeMap<String, Sha256Digest>) {
-        if self.0.registrations().has_left(&written) {
-            return;
-        }
-        let _turn = self.0.names.write().unwrap_or_else(PoisonError::into_inner);
-        self.0.registrations().leave_to_the_user(written);
+    fn leave_to_the_user(&self, written: BTreeMap<String, Sha256Digest>) -> BTreeMap<String, Sha256Digest> {
+        self.0.registrations().leave_to_the_user(written)
+    }
+
+    fn when_free(&self, go_on: Box<dyn Fn() + Send + Sync>) {
+        // Whoever is there already goes on for all of them.
+        self.0.when_free.set(go_on).ok();
     }
 
     fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {

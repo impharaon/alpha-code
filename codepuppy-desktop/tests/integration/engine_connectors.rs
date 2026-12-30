@@ -1154,7 +1154,7 @@ fn who_has_the_name_by_then_is_asked_nothing_that_was_meant_for_the_one_before()
             engine.done();
             let connectors = Arc::clone(&desk.connectors);
             let taken = written(&["notes"], "another");
-            engine.meanwhile("GET /api/mcp", move || EngineConnectorLauncher(connectors).leave_to_the_user(taken));
+            engine.meanwhile("GET /api/mcp", move || _ = EngineConnectorLauncher(connectors).leave_to_the_user(taken));
             assert_eq!(ask(&desk, &request), Some(AuthorizationFailure::Gone), "{one}");
             assert_eq!(engine.done(), told, "{one}");
             assert!(engine.said.lock().unwrap().signed_in, "{one}: they are still in");
@@ -1183,7 +1183,7 @@ fn what_a_package_runs_leaves_the_one_alone_that_has_its_name_by_then() {
         let launch = ConnectorLaunch { directory: directory.cloned(), ..launch };
         let connectors = Arc::clone(&desk.connectors);
         let taken = written(&["notes"], "theirs");
-        engine.meanwhile("GET /api/mcp", move || EngineConnectorLauncher(connectors).leave_to_the_user(taken));
+        engine.meanwhile("GET /api/mcp", move || _ = EngineConnectorLauncher(connectors).leave_to_the_user(taken));
         if is_tested {
             let failure = launcher.launch(&launch, &context).err().unwrap();
             assert_eq!(failure.code.as_str(), CONNECTOR_OUT_OF_REACH, "it says nothing about the package's");
@@ -1195,31 +1195,33 @@ fn what_a_package_runs_leaves_the_one_alone_that_has_its_name_by_then() {
     }
 }
 
-/// The user writes one of the name while the engine signs them out of the package's. The engine hears of nothing they
-/// wrote before that is over, so whoever gives the name away waits for it: what is still to be told goes to the one it is
-/// meant for.
+/// The user writes one of the name while the engine signs them out of the package's. Whoever gives the name away waits for
+/// nothing: it stays with the package's until the engine has answered, and they hear of that. Everything else they wrote is
+/// theirs at once, and what is still to be told goes to the one it is meant for.
 #[test]
 fn a_name_changes_hands_once_the_engine_has_done_what_it_was_told_of_the_one_before() {
-    const TAKEN: &str = "the user has the name";
+    const FREE: &str = "the name is free";
     let said = Said { state: "connected", signed_in: true, connects_to: "needs_auth", ..Said::default() };
     let engine = Engine::start(said);
     let desk = desk("name-in-turn", &engine);
-    let (taking, takes) = std::sync::mpsc::channel();
-    let (connectors, of) = (Arc::clone(&desk.connectors), Arc::clone(&engine));
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let hears = Arc::clone(&engine);
+    launcher.when_free(Box::new(move || hears.said.lock().unwrap().done.push(FREE.to_owned())));
+    let all = written(&["notes", "search"], "theirs");
+    let (gives, given) = std::sync::mpsc::channel();
+    let (connectors, wrote) = (Arc::clone(&desk.connectors), all.clone());
     engine.meanwhile(LEAVES[0], move || {
-        let (says, hears) = std::sync::mpsc::channel();
-        let takes = thread::spawn(move || {
-            EngineConnectorLauncher(connectors).leave_to_the_user(written(&["notes"], "theirs"));
-            of.said.lock().unwrap().done.push(TAKEN.to_owned());
-            says.send(()).ok();
-        });
-        // Whoever waits for nobody has the name before the engine goes on.
-        hears.recv_timeout(Duration::from_millis(200)).ok();
-        taking.send(takes).unwrap();
+        // The engine answers only once that has come back.
+        gives.send(EngineConnectorLauncher(connectors).leave_to_the_user(wrote)).unwrap();
     });
     assert_eq!(desk.connectors.sign_out(&request()), Ok(false));
-    takes.recv().unwrap().join().unwrap();
-    assert_eq!(engine.done(), [LEAVES[0], LEAVES[1], TAKEN]);
+    assert_eq!(given.recv().unwrap(), written(&["search"], "theirs"));
+    assert_eq!(engine.done(), [LEAVES[0], LEAVES[1], FREE]);
+
+    // Nobody begins anything under it any more, and the next who asks for it has it.
+    assert_eq!(desk.connectors.sign_out(&request()), Err(AuthorizationFailure::Gone));
+    assert_eq!(launcher.leave_to_the_user(all.clone()), all);
+    assert_eq!(engine.done(), Vec::<String>::new());
 }
 
 /// A package that waits for another sign-in is out of use until then, and so is its connector.

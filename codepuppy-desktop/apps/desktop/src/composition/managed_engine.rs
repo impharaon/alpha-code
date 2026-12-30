@@ -42,8 +42,8 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::jsonc::parse_jsonc;
 use codepuppy_engine::managed::{
-    Confirmation, CredentialNames, CredentialPipe, EngineCredentials, EngineWord, Line, LoadedPackages, NoTable,
-    OutsideVariables, PackageChanges, RevisionDelivery, ToolSettings, Turn, outside_variables,
+    Confirmation, CredentialNames, CredentialPipe, EngineCredentials, EngineWord, Line, NoTable, OutsideVariables,
+    PackageChanges, RevisionDelivery, ToolSettings, Turn, outside_variables,
 };
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessState, CloudRunReady, ConnectorLaunchRequest,
@@ -439,8 +439,6 @@ struct KnownEngine {
     packages: Option<PackageCommands>,
     /// Itself, once it runs.
     running: OnceLock<(ManagedEngineProcess, EngineConnectionHandle)>,
-    /// The changes of the packages it works by, as [`EngineDesk::changes`] counts them.
-    loaded: LoadedPackages,
     /// The sign of life whose words about the packages the host took in last.
     told: Mutex<Option<EngineHeartbeat>>,
     /// The user's own endpoints as they were before it started, which is when it reads them.
@@ -926,6 +924,7 @@ impl EngineDesk {
         let known = Arc::clone(engine);
         let ending = self.ending.add(move || known.put_away(until));
         lock(&self.engines).remove(&engine.generation);
+        self.changes.ended(engine.generation);
         engine.gone.store(true, Ordering::SeqCst);
         engine.vouch();
         self.waits_no_more(engine);
@@ -943,14 +942,13 @@ impl EngineDesk {
 
     /// `engine` could not load its configuration again for `change`.
     fn not_loaded(&self, engine: &KnownEngine, change: u64) {
-        engine.loaded.could_not();
+        self.changes.could_not(engine.generation);
         self.hears(None, EngineWord::NotLoaded(change));
     }
 
     /// Tells the host which change of the packages every engine works by.
     fn tell_loaded(&self) {
-        let running = self.running();
-        if let Some(change) = self.changes.all_have(running.iter().map(|engine| &engine.loaded)) {
+        if let Some(change) = self.changes.all_have() {
             self.hears(None, EngineWord::Loaded(change));
         }
     }
@@ -1045,7 +1043,7 @@ impl SidecarHost for EngineDesk {
                 }
                 (SidecarInbound::Reloaded(report), Some(engine)) => match (report.request, report.outcome) {
                     (EngineReload::Packages { change }, ReloadOutcome::Reloaded) => {
-                        self.changes.taken_up(&engine.loaded, change);
+                        self.changes.taken_up(engine.generation, change);
                         self.tell_loaded();
                     }
                     (EngineReload::Packages { change }, ReloadOutcome::Failed) => self.not_loaded(&engine, change),
@@ -1875,7 +1873,6 @@ impl ManagedEngineActivator {
             variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
-            loaded: LoadedPackages::default(),
             told: Mutex::default(),
             endpoints: FileMark::of(self.layout.path(LayoutKey::CustomProviders)),
             gone: AtomicBool::new(false),
@@ -2264,7 +2261,16 @@ impl ManagedEngineActivator {
     }
 
     fn start_configured_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
-        let changes = self.desk.changes.last();
+        let changes = self.desk.changes.starts(start.generation);
+        self.start_with_packages(start, changes).inspect_err(|_| {
+            // One that does not start has nothing to take up.
+            self.desk.changes.ended(start.generation);
+            self.desk.tell_loaded();
+        })
+    }
+
+    /// Starts an engine that reads the packages as they are with `changes`, or later.
+    fn start_with_packages(&self, start: &EngineStart, changes: u64) -> Result<EngineRuntimePorts, StartFailure> {
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
         self.desk.tell_nothing_installed();
@@ -2273,8 +2279,7 @@ impl ManagedEngineActivator {
         if self.desk.ownership.end_left_behind(self.config.limits.drain) != EndState::Ended {
             return Err(StartFailure::clean(StartError::PredecessorRunning.code()));
         }
-        let Plan { mut spec, mut known, fence } = self.plan(start)?;
-        known.loaded = LoadedPackages::at_start(changes);
+        let Plan { mut spec, known, fence } = self.plan(start)?;
         let listed = live_packages(&self.layout);
         let is_unlisted = listed.is_err();
         let packages = listed.unwrap_or_default();
@@ -2301,7 +2306,6 @@ impl ManagedEngineActivator {
         let StartedEngine { process, connection, events, http_ready_at, extension_ready_at, .. } = started
             .inspect_err(|_| {
                 let _ = self.desk.forget(&known, Instant::now());
-                self.desk.tell_loaded();
             })?;
         // From here on the host answers for its sessions, and its extension may ask about them.
         known.running.set((process.clone(), connection.clone())).ok();
@@ -2406,10 +2410,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if stopped.is_some_and(|report| !report.is_released()) {
             return StopReport::Unconfirmed;
         }
+        let is_replaced = self.desk.changes.waits_for_another(known.generation);
         let left = self.desk.forget(&known, deadline);
         lock(&self.running).remove(&instance);
         // The one that takes its place says so once it runs.
-        if !known.loaded.waits_for_another() {
+        if !is_replaced {
             self.desk.tell_loaded();
         }
         if left == EndState::Ended { StopReport::Released } else { StopReport::Outlived }
@@ -2504,7 +2509,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
                 engine.is_of_another(&models, sources) || engine.credentials.has_other_keys(&models)
             }
             Aspect::Folders => self.keeps_a_folder(&engine),
-            Aspect::Packages => self.desk.changes.is_behind(&engine.loaded),
+            Aspect::Packages => self.desk.changes.is_behind(engine.generation),
             Aspect::Files => {
                 self.user_config.is_written_since()
                     || engine.endpoints != FileMark::of(self.layout.path(LayoutKey::CustomProviders))
@@ -2547,8 +2552,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn waits_for_another(&self, instance: EngineInstanceId) -> bool {
-        let running = lock(&self.running);
-        running.get(&instance).is_some_and(|engine| engine.known.loaded.waits_for_another())
+        self.known(instance).is_some_and(|engine| self.desk.changes.waits_for_another(engine.generation))
     }
 
     fn folder_taken_back(&self) {
@@ -2650,7 +2654,6 @@ pub(crate) mod tests {
             variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
-            loaded: LoadedPackages::default(),
             told: Mutex::default(),
             endpoints: FileMark::of(Path::new("")),
             gone: AtomicBool::new(false),
@@ -2668,6 +2671,7 @@ pub(crate) mod tests {
             let root = prepare_engine_directory(root).unwrap();
             let desk = desk(Path::new(root.as_str()), 8);
             desk.answers.set(answers).ok();
+            desk.changes.starts(Self::GENERATION);
             lock(&desk.engines).insert(Self::GENERATION, Arc::new(engine(Self::GENERATION)));
             Self(desk)
         }
@@ -2814,6 +2818,7 @@ pub(crate) mod tests {
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let activator = ManagedEngineActivator::new(&layout, &roots, config, &ownership).unwrap();
         let known = Arc::new(engine(EndingEngine::GENERATION));
+        activator.desk.changes.starts(known.generation);
         lock(&activator.desk.engines).insert(known.generation, Arc::clone(&known));
 
         let seed = include_str!("../../../../tests/samples/catalog-v2/preinstall-seed.json");
@@ -2849,7 +2854,7 @@ pub(crate) mod tests {
         published("");
         let unread = (activator.hand_over_configuration(Map::new()), seen());
         activator.load_packages(Map::new(), false);
-        let has_failed = activator.desk.changes.is_behind(&known.loaded);
+        let has_failed = activator.desk.changes.is_behind(known.generation);
         let after = seen();
         published("no list");
         let damaged = (activator.hand_over_configuration(Map::new()), seen());

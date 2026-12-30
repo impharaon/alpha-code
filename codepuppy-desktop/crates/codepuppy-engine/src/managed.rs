@@ -49,7 +49,7 @@ mod line;
 mod link;
 mod tool_policy;
 
-pub use self::changes::{LoadedPackages, PackageChanges};
+pub use self::changes::PackageChanges;
 pub use self::credentials::{Confirmation, CredentialNames, CredentialPipe, EngineCredentials, NoTable};
 pub use self::environment::{OutsideVariables, outside_variables};
 pub use self::line::{EngineWord, Line, Turn};

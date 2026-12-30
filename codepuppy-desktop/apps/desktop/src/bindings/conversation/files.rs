@@ -59,10 +59,22 @@ pub(super) fn on_their_way(said: &Draft, message: &MessageId) -> Vec<AttachmentC
     files.map(|(index, file)| AttachmentChipView { part: file_part(message, index), ..attached(file) }).collect()
 }
 
+/// `sent`, as the engine has it, at the address it was attached by.
+fn stored(sent: &AttachmentPart) -> AttachmentChipView {
+    let file = file(&sent.url, sent.filename.as_deref(), &sent.mime, |_| sent.reader.is_some());
+    AttachmentChipView { size: sent.size, ..file }
+}
+
+/// The files the engine has of `message`, which waits in its queue, by what they are once it arrived. Until then they
+/// are read where they were attached.
+pub(super) fn in_queue(files: &[AttachmentPart], message: &MessageId) -> Vec<AttachmentChipView> {
+    let files = files.iter().enumerate();
+    files.map(|(index, sent)| AttachmentChipView { part: file_part(message, index), ..stored(sent) }).collect()
+}
+
 /// `sent`, which is the part `part` of a message.
 pub(super) fn arrived(sent: &AttachmentPart, part: &PartId) -> AttachmentChipView {
-    let file = file(&sent.url, sent.filename.as_deref(), &sent.mime, |_| sent.reader.is_some());
-    AttachmentChipView { url: String::new(), part: Some(part.clone()), size: sent.size, ..file }
+    AttachmentChipView { url: String::new(), part: Some(part.clone()), ..stored(sent) }
 }
 
 /// The files the call `call` gave, as `tool` has them.

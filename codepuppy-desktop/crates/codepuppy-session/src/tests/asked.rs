@@ -194,6 +194,38 @@ fn a_question_pressed_under_another_sign_in_goes_out_with_the_next_press_only() 
     }
 }
 
+/// The user ends the application while the engine that is to get their question still starts. No engine was told of its
+/// chat, so no list has that in the next run: the question is in the new chat then, whole, beside what they were writing
+/// there, and goes out from there. Red before: it was kept in a chat nobody could open.
+#[test]
+fn a_question_no_engine_was_told_of_is_in_the_new_chat_of_the_next_run() {
+    for has in ["", "half a thought"] {
+        let ((mut sessions, slot), ids) = (new_chat(has), SequentialIdMint::default());
+        let question = presses(&sessions);
+        is_found(&mut sessions, &slot, question, &ids);
+        assert_eq!(sessions.snapshot().outgoing.len(), 1, "{has}: it waits for its engine");
+
+        let mut next = SessionService::new();
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+        next.apply(Command::UnsentRead { texts }).unwrap();
+        next.apply(Command::ChatShown { key: slot.clone() }).unwrap();
+        let written = next.snapshot().drafts.get(&slot).cloned().unwrap_or_default();
+        if !has.is_empty() {
+            let beside = next.snapshot().set_aside(&slot);
+            let [beside] = &beside[..] else { panic!("{has}: {beside:?}") };
+            assert_eq!((written.text.as_str(), beside.said.text.as_str()), (has, ASKS));
+            assert_eq!(beside.said.attachments, vec![file()]);
+            continue;
+        }
+        assert_eq!((written.text.as_str(), written.attachments), (ASKS, vec![file()]));
+        let choice = (Some(model("mine")), None, true);
+        next.prepare_outgoing_submission(&slot, choice, dir(), PromptDelivery::Queue, &ids, &[]).unwrap();
+        let sent: Vec<_> = next.snapshot().outgoing.values().collect();
+        let [sent] = &sent[..] else { panic!("{sent:?}") };
+        assert_eq!((sent.submission.text.as_str(), &sent.submission.session_id), (ASKS, &Some(session(CHAT))));
+    }
+}
+
 /// While the sign-in is the same it goes out for whoever pressed, on the model that was there then: another one that new
 /// chats go on by now may be paid by somebody else. Before anybody knows who is signed in it is of whoever that is.
 #[test]

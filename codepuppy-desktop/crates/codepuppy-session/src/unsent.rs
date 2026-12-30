@@ -1636,6 +1636,10 @@ impl SessionService {
                 // there would pass for its own.
                 rec.place = OutgoingPlace::Here { prior_engine: None };
             }
+            if rec.starts_chat && rec.place == (OutgoingPlace::Here { prior_engine: None }) {
+                // What the application asks for the user has a chat from the press on. No engine was told of that one.
+                rec.key.session = None;
+            }
             if rec.key.session.is_none() && rec.wish != OutgoingWish::Drop && !rec.is_in_draft() {
                 // No engine said that it has this chat, so no page shows it: until one says what became of the message
                 // it is a draft for the next new chat, and the user can send it. One that is there already gave its

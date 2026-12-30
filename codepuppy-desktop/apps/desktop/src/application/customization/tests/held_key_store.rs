@@ -4,6 +4,7 @@
 use std::sync::mpsc::channel;
 
 use codepuppy_extensions::standing::PackageTrouble;
+use codepuppy_session::SendWaits;
 use feature_customization::OptionValue;
 
 use super::*;
@@ -466,4 +467,63 @@ fn another_extension_is_installed_while_the_key_store_asks_about_a_key_in_a_plug
     let keys: Vec<_> = given(&desk).into_iter().flat_map(|(_, keys)| keys).collect();
     assert_eq!(keys, ["FAKE-memos"]);
     assert_no_plaintext_below(&desk.root, "FAKE-memos");
+}
+
+/// The user saves a key, adds a connector that has one or brings one over from another tool with an agent, and sends a
+/// message while the key store asks them about that. The message waits for their answer and says so, whatever they press
+/// since is done, and once all of it is there nothing keeps the message. Red where a message goes by what is on record as
+/// it is sent, or by the first of what they brought over.
+#[test]
+fn a_message_waits_for_the_key_that_was_given_before_it() {
+    for (given, comes) in [("saved", 0), ("typed", 1), ("brought-over", 2)] {
+        let (fx, desk) = (ForeignFixture::new(&format!("held-{given}")), Desk::new(&format!("held-before-{given}")));
+        let server =
+            json!({ "command": "npx", "args": ["-y", "@example/theirs"], "env": { "API_KEY": "FAKE-theirs" } });
+        let servers = json!({ "mcpServers": { "theirs": server } });
+        fx.put(&fx.home.join(".claude.json"), servers.to_string().as_bytes());
+        fx.put(&fx.home.join(".claude/agents/helper.md"), b"---\nname: helper\n---\nHelps.\n");
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        let [first, other] = ["alpha", "beta"].map(|name| with_a_key(&desk, &mut rt, name));
+        let window = rt.state.window();
+        match given {
+            "saved" => {
+                act_on(&rt, CustomizationAction::OpenOptions(item(&first)));
+                settle(&mut rt);
+                type_text(&mut rt, option_input(0), "FAKE-new");
+            }
+            "typed" => {
+                let host = host(&rt);
+                let mut core = host.core.borrow_mut();
+                let mut own = core.own::<ExtensionsScope>();
+                own.type_own_connector(window, OwnConnectorField::Name, String::from("notes"));
+                own.type_own_connector(window, OwnConnectorField::Command, String::from("npx -y @a/notes"));
+                own.type_own_connector(window, OwnConnectorField::Secrets, String::from("NOTES_TOKEN=FAKE-typed"));
+            }
+            _ => open_foreign_import(&mut rt),
+        }
+        desk.keys.hold_next();
+        act_on(
+            &rt,
+            match given {
+                "saved" => CustomizationAction::SaveOptions(item(&first)),
+                "typed" => CustomizationAction::AddConnector,
+                _ => CustomizationAction::ImportForeign,
+            },
+        );
+        host(&rt).conversation_action(window, ConversationAction::EditDraft(String::from("hello"))).unwrap();
+        let (slot, folder) = (host(&rt).draft_key(window).unwrap(), host(&rt).chat(window).unwrap().directory);
+        host(&rt).core.borrow_mut().begin_send(&slot, folder);
+        until(&mut rt, "nobody asks the key store", |_| desk.keys.is_held());
+        act_on(&rt, CustomizationAction::ToggleEnabled { item: item(&other), enabled: false });
+        until(&mut rt, "another press waits for the key store", |rt| {
+            state(rt, &other) == Some(PackageRuntimeState::Disabled)
+        });
+        let waits = |rt: &Runtime<WindowShell>| host(rt).core.borrow().waiting_send(window);
+        assert_eq!(waits(&rt), Some(SendWaits::Extensions), "{given}");
+
+        desk.keys.answer();
+        until(&mut rt, "it still waits", |rt| waits(rt) != Some(SendWaits::Extensions));
+        assert_eq!(desk.installed_count(), 2 + comes, "{given}");
+    }
 }

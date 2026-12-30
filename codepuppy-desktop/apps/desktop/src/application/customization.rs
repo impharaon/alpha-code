@@ -1157,108 +1157,102 @@ impl ExtensionsScope {
             })
     }
 
-    /// Takes over one chosen foreign entry. The files of a plugin are unpacked where those of every other package are;
-    /// then its keys are [sealed](Self::foreign_import_seal).
+    /// Takes over one chosen foreign entry of the import `by` asked for, at once as any other change of the ledger. Where it
+    /// has keys they are [sealed](Self::foreign_import_seal) first.
     fn foreign_import_step(
         &self,
-        by: (WindowId, AccountEpoch, LaneName),
+        by: (Press, LaneName),
         dialog: Opened,
         item: ForeignBatchItem,
         runner: ForeignBatchRunner,
     ) -> Job<Self> {
         let (host, clock) = (Arc::clone(&self.host), Arc::clone(&self.clock));
-        let (window, account, aside) = by;
-        let lane = if item.is_plugin() { LaneName::ExtensionIo } else { aside };
-        Self::foreign_job(window, lane, move || {
+        Self::foreign_job(by.0, LaneName::Host, move || {
             let sources = host.lock().unwrap_or_else(PoisonError::into_inner).sources();
             let item = item.read(&sources);
-            let ready = ForeignEntry::of(&item, &host, account, clock.now_utc());
-            Box::new(move |_, _, effects| {
-                effects.go_on(Self::foreign_import_seal(by, dialog, (item, ready), runner));
-                None
-            })
+            let ready = ForeignEntry::of(&item, &host, by.0.account, clock.now_utc());
+            if ready.as_ref().is_ok_and(|ready| !ready.is_plain()) {
+                return Box::new(move |_, _, effects| {
+                    effects.go_on(Self::foreign_import_seal(by, dialog, (item, ready), runner));
+                    None
+                });
+            }
+            let entry = (item, ready.and_then(ForeignEntry::seal));
+            Self::commit_foreign(&host, clock.as_ref(), by, dialog, entry, runner)
         })
     }
 
-    /// Seals the keys of a foreign entry that is `ready` apart from them on `aside`, where no other press and no other
-    /// package waits for them, as the key store of the system may ask the user. Then it is
-    /// [committed](Self::foreign_import_commit).
+    /// Seals the keys of a foreign entry that is `ready` apart from them on the lane beside, where no other press and no
+    /// other package waits for them, as the key store of the system may ask the user. Then it is
+    /// [committed](Self::commit_foreign).
     fn foreign_import_seal(
-        by: (WindowId, AccountEpoch, LaneName),
+        by: (Press, LaneName),
         dialog: Opened,
         (item, ready): (ForeignBatchItem, Result<ForeignEntry<SecretSealPlan>, ForeignFailure>),
         runner: ForeignBatchRunner,
     ) -> Job<Self> {
-        let (window, _, aside) = by;
-        let is_plain = ready.as_ref().map_or(true, ForeignEntry::is_plain);
-        Self::foreign_job(window, if is_plain { LaneName::Host } else { aside }, move || {
-            let ready = ready.and_then(ForeignEntry::seal);
+        let (press, aside) = by;
+        Self::foreign_job(press, aside, move || {
+            let entry = (item, ready.and_then(ForeignEntry::seal));
             Box::new(move |own, _, effects| {
-                effects.go_on(own.foreign_import_commit(by, dialog, (item, ready), runner));
+                let (host, clock) = (Arc::clone(&own.host), Arc::clone(&own.clock));
+                effects.go_on(Self::foreign_job(press, LaneName::Host, move || {
+                    Self::commit_foreign(&host, clock.as_ref(), by, dialog, entry, runner)
+                }));
                 None
             })
         })
     }
 
-    /// A step of the import `window` asked for. Where it is lost, the rest of what they chose is given up.
-    fn foreign_job(
-        window: WindowId,
-        lane: LaneName,
-        work: impl FnOnce() -> Settle<Self> + Send + 'static,
-    ) -> Job<Self> {
-        Job::on(lane, work).asked_in(window).within(&[Scope::Account]).if_lost(move |own, _, effects| {
-            if let Some(page) = own.window(window) {
-                page.foreign.abort_batch();
-            }
+    /// A step of the import that is `press`. Where it is lost, the rest of what they chose is given up.
+    fn foreign_job(press: Press, lane: LaneName, work: impl FnOnce() -> Settle<Self> + Send + 'static) -> Job<Self> {
+        Job::on(lane, work).asked_in(press.window).within(&[Scope::Account]).if_lost(move |own, _, effects| {
+            own.foreign_ends(press, effects);
             effects.look_again(ExtensionsEffect::LookAgain);
         })
     }
 
     /// Commits one chosen foreign entry per serial `Host` job, handing install decisions to
     /// `ExtensionsHost::install_from_outside` and advancing [`ForeignBatchRunner`].
-    fn foreign_import_commit(
-        &self,
-        (window, account, aside): (WindowId, AccountEpoch, LaneName),
+    fn commit_foreign(
+        host: &Mutex<ExtensionsHost>,
+        clock: &dyn ClockPort,
+        by: (Press, LaneName),
         dialog: Opened,
         (item, ready): (ForeignBatchItem, Result<ForeignEntry, ForeignFailure>),
         runner: ForeignBatchRunner,
-    ) -> Job<Self> {
-        let (host, clock) = (Arc::clone(&self.host), Arc::clone(&self.clock));
-        let work = move || {
-            let commit = |host: &mut ExtensionsHost| {
-                ready.and_then(|ready| host.install_from_outside(&item, ready, clock.now_utc()))
-            };
-            let (outcome, look) = act_and_look(&host, commit);
-            let identity = item.identity;
-            Box::new(move |own: &mut Own<'_, Self>, standing: Standing, effects: &mut Effects| {
-                own.changed(look, effects);
-                if !standing.is_current() {
-                    if let Some(page) = own.window(window) {
-                        page.foreign.abort_batch();
-                    }
-                    return None;
-                }
-                match runner.record_step(identity, outcome) {
-                    ForeignBatchProgress::Continue { next, runner } => {
-                        effects.go_on(own.foreign_import_step((window, account, aside), dialog, *next, runner));
-                    }
-                    ForeignBatchProgress::Finished(completion) => {
-                        let page = own.window(window)?;
-                        let settled = page.foreign.finish_batch(completion);
-                        if settled.close_dialog {
-                            page.close(dialog);
-                        }
-                        page.told.tell(customization_binding::foreign_outcome_notice(settled.outcome));
-                        if let Some(scan) = settled.rescan {
-                            let project = page.foreign.project().cloned();
-                            effects.go_on(own.foreign_scan_job(window, scan, project, true));
-                        }
-                    }
-                }
-                None
-            }) as Settle<Self>
+    ) -> Settle<Self> {
+        let commit = |host: &mut ExtensionsHost| {
+            ready.and_then(|ready| host.install_from_outside(&item, ready, clock.now_utc()))
         };
-        Self::foreign_job(window, LaneName::Host, work)
+        let (outcome, look) = act_and_look(host, commit);
+        let (identity, press) = (item.identity, by.0);
+        Box::new(move |own, standing, effects| {
+            own.changed(look, effects);
+            if !standing.is_current() {
+                own.foreign_ends(press, effects);
+                return None;
+            }
+            match runner.record_step(identity, outcome) {
+                ForeignBatchProgress::Continue { next, runner } => {
+                    effects.go_on(own.foreign_import_step(by, dialog, *next, runner));
+                }
+                ForeignBatchProgress::Finished(completion) => {
+                    press.ended(effects);
+                    let page = own.window(press.window)?;
+                    let settled = page.foreign.finish_batch(completion);
+                    if settled.close_dialog {
+                        page.close(dialog);
+                    }
+                    page.told.tell(customization_binding::foreign_outcome_notice(settled.outcome));
+                    if let Some(scan) = settled.rescan {
+                        let project = page.foreign.project().cloned();
+                        effects.go_on(own.foreign_scan_job(press.window, scan, project, true));
+                    }
+                }
+            }
+            None
+        })
     }
 }
 
@@ -1432,6 +1426,14 @@ impl Own<'_, ExtensionsScope> {
         self.answer(press, said);
         press.ended(effects);
         failure
+    }
+
+    /// The import that is `press` stops where it is: nothing comes of the rest.
+    fn foreign_ends(&mut self, press: Press, effects: &mut Effects) {
+        if let Some(page) = self.window(press.window) {
+            page.foreign.abort_batch();
+        }
+        press.ended(effects);
     }
 }
 
@@ -2121,18 +2123,19 @@ impl HostCore {
 
     /// Takes over all entries currently selected in `window`'s foreign import list.
     fn start_foreign_import(&mut self, window: WindowId) -> Result<(), HostError> {
+        let press = self.press_in(window)?;
         let (dialog, batch) = {
             let mut own = self.own::<ExtensionsScope>();
             let Some(page) = own.window(window) else { return Err(HostError::UnknownWindow) };
             (page.opened(), page.foreign.take_batch())
         };
         let Some((first, runner)) = batch else { return Ok(()) };
-        let by = (window, self.account.epoch(), self.kernel.lanes.source());
-        let job = self.extensions.foreign_import_step(by, dialog, first, runner);
+        let job = self.extensions.foreign_import_step((press, self.kernel.lanes.source()), dialog, first, runner);
         let result = self.submit(job).map_err(HostError::from);
-        if result.is_err()
-            && let Some(page) = self.own::<ExtensionsScope>().window(window)
-        {
+        if result.is_ok() {
+            // Of all they chose, whatever is sent after it.
+            self.conversation.change_begins(press.number);
+        } else if let Some(page) = self.own::<ExtensionsScope>().window(window) {
             page.foreign.abort_batch();
         }
         self.windows.redraw(window);

@@ -7,65 +7,114 @@ use std::io::{self, Read};
 #[cfg(unix)]
 use std::net::Shutdown;
 #[cfg(unix)]
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-#[cfg(unix)]
+#[cfg(windows)]
+use std::os::windows::io::AsHandle;
 use std::sync::Arc;
-#[cfg(unix)]
+#[cfg(windows)]
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
+#[cfg(windows)]
+use std::time::Duration;
 
 #[cfg(unix)]
-use super::unix_sys;
+use super::unix_sys::{bytes_in, has_ended_or_said_more};
+#[cfg(windows)]
+use super::windows_job;
 
-/// The end of a program, for those who read what it says. It is told once this is gone.
+/// The longest pause between two looks at a pipe that has nothing to say. Windows lets nobody wait for a pipe and for
+/// something else, and some programs are listened to for hours.
+#[cfg(windows)]
+const LONGEST_PAUSE: Duration = Duration::from_millis(50);
+
 #[cfg(unix)]
-pub(crate) struct End {
-    tells: UnixStream,
-    hears: Arc<UnixStream>,
+type Pipe = File;
+#[cfg(windows)]
+type Pipe = Box<dyn Speaks>;
+
+#[cfg(windows)]
+trait Speaks: Read + AsHandle + Send {}
+#[cfg(windows)]
+impl<T: Read + AsHandle + Send> Speaks for T {}
+
+/// Where the end of a program is told.
+#[cfg(unix)]
+type Hears = UnixStream;
+#[cfg(windows)]
+#[derive(Default)]
+struct Hears {
+    has_come: Mutex<bool>,
+    changed: Condvar,
 }
 
-#[cfg(unix)]
+/// The end of a program, for those who read what it says. It is told once this is gone.
+pub(crate) struct End {
+    #[cfg(unix)]
+    tells: UnixStream,
+    hears: Arc<Hears>,
+}
+
 impl End {
     /// To be had before the program is started.
     pub(crate) fn new() -> io::Result<Self> {
-        let (tells, hears) = UnixStream::pair()?;
-        Ok(Self { tells, hears: Arc::new(hears) })
+        #[cfg(unix)]
+        {
+            let (tells, hears) = UnixStream::pair()?;
+            Ok(Self { tells, hears: Arc::new(hears) })
+        }
+        #[cfg(windows)]
+        Ok(Self { hears: Arc::default() })
     }
 
     /// What the program says through `pipe`.
+    #[cfg(unix)]
     pub(crate) fn of(&self, pipe: impl Into<OwnedFd>) -> Said {
-        Said { pipe: Some(File::from(pipe.into())), end: Arc::clone(&self.hears), left: None }
+        self.of_pipe(File::from(pipe.into()))
+    }
+
+    /// What the program says through `pipe`.
+    #[cfg(windows)]
+    pub(crate) fn of(&self, pipe: impl Read + AsHandle + Send + 'static) -> Said {
+        self.of_pipe(Box::new(pipe))
+    }
+
+    fn of_pipe(&self, pipe: Pipe) -> Said {
+        Said { pipe: Some(pipe), end: Arc::clone(&self.hears), left: None }
     }
 
     /// The program has ended: what lies in its pipes now is the rest of what it said.
     pub(crate) fn has_come(self) {}
 }
 
-#[cfg(unix)]
 impl Drop for End {
     fn drop(&mut self) {
         // Closing it would not do: another program may hold this as well.
+        #[cfg(unix)]
         self.tells.shutdown(Shutdown::Both).ok();
+        #[cfg(windows)]
+        {
+            *self.hears.has_come.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            self.hears.changed.notify_all();
+        }
     }
 }
 
 /// What a program says through one pipe: all of it, and nothing is waited for once the program has ended.
-#[cfg(unix)]
 pub(crate) struct Said {
-    pipe: Option<File>,
-    end: Arc<UnixStream>,
+    pipe: Option<Pipe>,
+    end: Arc<Hears>,
     /// How much of what lay in the pipe when the program had ended is still to be read.
     left: Option<usize>,
 }
 
-#[cfg(unix)]
 impl Read for Said {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let Some(pipe) = self.pipe.as_mut() else { return Ok(0) };
-        if self.left.is_none() && unix_sys::has_ended_or_said_more(self.end.as_fd(), pipe.as_fd())? {
+        if self.left.is_none() && has_ended_or_said_more(&*self.end, pipe)? {
             // Counted only now that it has ended, so that nothing it said is missed.
-            self.left = Some(unix_sys::bytes_in(pipe.as_fd())?);
+            self.left = Some(bytes_in(pipe)?);
         }
         let Some(left) = self.left.as_mut() else { return pipe.read(buffer) };
         let room = buffer.len().min(*left);
@@ -78,7 +127,6 @@ impl Read for Said {
     }
 }
 
-#[cfg(unix)]
 impl Drop for Said {
     fn drop(&mut self) {
         let (Some(mut pipe), Some(_)) = (self.pipe.take(), self.left) else { return };
@@ -87,39 +135,40 @@ impl Drop for Said {
     }
 }
 
-/// Elsewhere what a program says is read until its pipe closes.
-#[cfg(not(unix))]
-pub(crate) struct End;
-
-#[cfg(not(unix))]
-impl End {
-    pub(crate) fn new() -> io::Result<Self> {
-        Ok(Self)
+/// Waits until `end` was told, or `pipe` has something to read or closes. Whether it is the end.
+#[cfg(windows)]
+fn has_ended_or_said_more(end: &Hears, pipe: &Pipe) -> io::Result<bool> {
+    let mut pause = Duration::from_millis(1);
+    let mut has_come = end.has_come.lock().unwrap_or_else(PoisonError::into_inner);
+    while !*has_come {
+        // One that cannot be looked at has closed, and reading it says so.
+        if !matches!(windows_job::bytes_in(pipe), Ok(0)) {
+            return Ok(false);
+        }
+        has_come = end.changed.wait_timeout(has_come, pause).unwrap_or_else(PoisonError::into_inner).0;
+        pause = (pause * 2).min(LONGEST_PAUSE);
     }
-
-    pub(crate) fn of(&self, pipe: impl Read + Send + 'static) -> Said {
-        Said(Box::new(pipe))
-    }
-
-    pub(crate) fn has_come(self) {}
+    Ok(true)
 }
 
-#[cfg(not(unix))]
-pub(crate) struct Said(Box<dyn Read + Send>);
-
-#[cfg(not(unix))]
-impl Read for Said {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buffer)
+/// How much lies in `pipe`, which is nothing once it has closed.
+#[cfg(windows)]
+fn bytes_in(pipe: &Pipe) -> io::Result<usize> {
+    match windows_job::bytes_in(pipe) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+        lies => lies,
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
+    #[cfg(unix)]
     use std::fs;
     use std::io::Write;
+    #[cfg(unix)]
     use std::path::{Path, PathBuf};
+    #[cfg(unix)]
     use std::process::Command;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -134,11 +183,13 @@ pub(crate) mod tests {
     }
 
     /// Those a program leaves behind with its pipes. They are gone once this is.
+    #[cfg(unix)]
     pub(crate) struct Left {
         folder: PathBuf,
         gate: File,
     }
 
+    #[cfg(unix)]
     impl Left {
         pub(crate) fn new(tag: &str) -> Self {
             let folder = std::env::temp_dir().join(format!("cp-left-{tag}-{}", std::process::id()));
@@ -175,6 +226,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for Left {
         fn drop(&mut self) {
             // Nobody comes to the gate any more, and whoever is there passes it once it closes.

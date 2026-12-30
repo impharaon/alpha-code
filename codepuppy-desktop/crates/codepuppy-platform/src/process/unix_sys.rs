@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_short, c_ulong, c_void};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 
 use super::{ProcessBirth, ProcessStamp, TreeSignal};
@@ -47,8 +47,9 @@ unsafe extern "C" {
 }
 
 /// Waits until `end` was told, or `pipe` has something to read or closes. Whether it is the end.
-pub(super) fn has_ended_or_said_more(end: BorrowedFd<'_>, pipe: BorrowedFd<'_>) -> io::Result<bool> {
-    let mut looked = [end, pipe].map(|one| Looked { at: one.as_raw_fd(), wanted: POLLIN, found: 0 });
+pub(super) fn has_ended_or_said_more(end: &impl AsFd, pipe: &impl AsFd) -> io::Result<bool> {
+    let looks_at = [end.as_fd(), pipe.as_fd()];
+    let mut looked = looks_at.map(|one| Looked { at: one.as_raw_fd(), wanted: POLLIN, found: 0 });
     // SAFETY: a writable array of two, whose descriptors stay open while they are borrowed.
     while unsafe { poll(looked.as_mut_ptr(), 2, -1) } < 0 {
         let error = io::Error::last_os_error();
@@ -60,10 +61,10 @@ pub(super) fn has_ended_or_said_more(end: BorrowedFd<'_>, pipe: BorrowedFd<'_>) 
 }
 
 /// How much lies in `pipe`.
-pub(super) fn bytes_in(pipe: BorrowedFd<'_>) -> io::Result<usize> {
+pub(super) fn bytes_in(pipe: &impl AsFd) -> io::Result<usize> {
     let mut bytes: c_int = 0;
     // SAFETY: this request writes one int to where its argument points.
-    if unsafe { ioctl(pipe.as_raw_fd(), FIONREAD, &raw mut bytes) } < 0 {
+    if unsafe { ioctl(pipe.as_fd().as_raw_fd(), FIONREAD, &raw mut bytes) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(usize::try_from(bytes).unwrap_or_default())

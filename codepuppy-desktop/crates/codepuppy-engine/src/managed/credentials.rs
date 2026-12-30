@@ -6,6 +6,7 @@
 //! says so, and whoever has the threads goes or says that nobody can.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -169,15 +170,14 @@ impl Handed {
     }
 }
 
-/// Where it stands with the credentials an engine has to be given once more.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Recovery {
-    #[default]
-    NotNeeded,
-    /// Somebody goes for it.
-    UnderWay,
-    /// Nobody could.
-    Due,
+/// Somebody goes for the credentials an engine has to be given once more. Given back also where that breaks off, so that
+/// the next one who finds them missing goes.
+struct Goes<'a>(&'a AtomicBool);
+
+impl Drop for Goes<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// The credentials of one engine, from its start until it is gone.
@@ -189,7 +189,8 @@ pub struct EngineCredentials {
     provider_keys: Sha256Digest,
     /// Held from the moment a table is put together until it was sent, so none overtakes a later one.
     handed: Mutex<Handed>,
-    recovery: Mutex<Recovery>,
+    /// Somebody goes for those it had to load without, or was asked to.
+    is_recovering: AtomicBool,
 }
 
 impl EngineCredentials {
@@ -210,7 +211,10 @@ impl EngineCredentials {
         }
         let endpoint = given.platform.clone();
         let handed = Mutex::new(Handed { loads: given.connectors, last: given, revision: 0, receipt: None });
-        Some((table, Self { names: names.clone(), endpoint, provider_keys, handed, recovery: Mutex::default() }))
+        Some((
+            table,
+            Self { names: names.clone(), endpoint, provider_keys, handed, is_recovering: AtomicBool::default() },
+        ))
     }
 
     /// The platform's endpoint it was started for; `None` where it calls no models there.
@@ -305,27 +309,18 @@ impl EngineCredentials {
     // ── what it had to load without ──────────────────────────────────────────────────────────
 
     /// It loaded without credentials, or with others than count now. Returns whether somebody is to go for them now
-    /// ([`Self::recover`]): one does at a time.
+    /// ([`Self::recover`]): one does at a time, and whoever was asked to go goes.
     pub fn is_to_recover(&self) -> bool {
-        std::mem::replace(&mut *lock(&self.recovery), Recovery::UnderWay) != Recovery::UnderWay
-    }
-
-    /// Nobody could go for them, so whoever looks at [`Self::is_due`] has somebody go.
-    pub fn nobody_goes(&self) {
-        *lock(&self.recovery) = Recovery::Due;
-    }
-
-    /// Whether they are due and nobody goes for them.
-    pub fn is_due(&self) -> bool {
-        *lock(&self.recovery) == Recovery::Due
+        !self.is_recovering.swap(true, Ordering::SeqCst)
     }
 
     /// Gives it the credentials as soon as they can be told, and asks it to load once more when nothing runs in it. Nobody
     /// ends it for that. For a thread that may wait, once it [is to](Self::is_to_recover).
     pub fn recover(&self, pipe: &dyn CredentialPipe) {
         loop {
+            let goes = Goes(&self.is_recovering);
             let is_given = self.give_again(pipe);
-            *lock(&self.recovery) = Recovery::NotNeeded;
+            drop(goes);
             // What moved while it was being told: whoever told it so left it to this thread.
             if !is_given || self.was_told(pipe) || !self.is_to_recover() {
                 return;
@@ -487,7 +482,7 @@ mod tests {
             (vec![(1, 2), (2, 2)], vec![2]),
             "it did not say that it took the first"
         );
-        assert!(credentials.was_told(&engine) && !credentials.started_without() && !credentials.is_due());
+        assert!(credentials.was_told(&engine) && !credentials.started_without());
     }
 
     /// Red where whoever tells it ends once it was told: what moved meanwhile was left to them, and nobody would say it.
@@ -508,22 +503,17 @@ mod tests {
         assert!(credentials.was_told(&engine) && credentials.is_to_recover(), "and the next one may go again");
     }
 
-    /// Red where a recovery that nobody could go for counts as one that is under way: no later one would ever go.
+    /// Red where a recovery that broke off counts as one that is under way: no later one would ever go.
     #[test]
-    fn what_nobody_could_go_for_is_due_until_somebody_does_and_ends_with_the_engine() {
+    fn one_that_broke_off_is_gone_for_by_the_next_who_finds_them_missing() {
         let models = models_at("models", Some("one"));
         let (_, credentials) = started(&models, None);
-        assert!(credentials.is_to_recover() && !credentials.is_due());
-        credentials.nobody_goes();
-        assert!(
-            credentials.is_due() && credentials.is_to_recover() && !credentials.is_due(),
-            "whoever looks next goes"
-        );
-        let goes = |engine: &Engine<'_>| engine.is_gone.set(true);
-        let engine = Engine::new(models, None, &goes, &nothing);
-        credentials.recover(&engine);
-        assert_eq!((engine.rests.take(), engine.pushes(), engine.reloads.take()), (vec![1], 0, vec![]));
-        assert!(!credentials.is_due(), "nothing is given to one that is gone");
+        assert!(credentials.is_to_recover() && !credentials.is_to_recover(), "one goes at a time");
+        let breaks = |_: &Engine<'_>| panic!("the pipe broke");
+        let engine = Engine::new(models, None, &breaks, &breaks);
+        let goes = || credentials.recover(&engine);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(goes)).is_err());
+        assert!(credentials.is_to_recover());
     }
 
     /// Red where every look sends a table, or where one the engine never confirmed counts as one it works by.

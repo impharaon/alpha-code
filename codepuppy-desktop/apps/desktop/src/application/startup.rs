@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
+use codepuppy_platform::process::EndState;
 use codepuppy_platform::system::scheduled_wake::wake_launch;
 use codepuppy_storage::CredentialLook;
 
@@ -668,12 +669,19 @@ impl DesktopHost {
         }
         let unwiped = core.finish_epoch_wipe(deadline);
         let beside = core.stop_lanes(deadline);
+        // What was decided in an engine that ended earlier may still be on its way to the disk. That of one that ended now is
+        // counted with it.
+        let unwritten =
+            core.server.engine().is_some_and(|engine| engine.decisions_written(deadline) != EndState::Ended);
         // A lane may have opened one that was asked for before.
         let terminals = end_terminals();
         let left = core.end_lanes();
         ShutdownReport {
             owned_children_remaining: engines.owned_children_remaining + terminals,
-            unconfirmed_work: left.unconfirmed + beside + usize::from(unwiped),
+            unconfirmed_work: engines.unconfirmed_work.max(usize::from(unwritten))
+                + left.unconfirmed
+                + beside
+                + usize::from(unwiped),
             work_not_begun: left.not_begun,
             ..engines
         }
@@ -695,15 +703,24 @@ impl DesktopHost {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use codepuppy_contracts::entities::CanonicalDirectory;
+    use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, ServerOwner};
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_platform::process::EndState;
     use codepuppy_platform::{InstanceClaim, claim_root};
     use codepuppy_ui::host::Env;
 
     use crate::HostEnvironment;
-    use crate::bootstrap::{LaunchMode, LaunchOptions, application, claim_data_root, desktop_host, run_at};
+    use crate::bootstrap::{
+        LaunchMode, LaunchOptions, application, claim_data_root, desktop_host, launch_config, run_at,
+    };
     use crate::composition::CompositionError;
+    use crate::composition::engine::{
+        Aspect, EngineActivatorPort, EngineInstanceId, EngineRuntimePorts, EngineSite, EngineStart, LazyEngine,
+    };
+    use crate::runtime::resource_registry::DataRootKey;
+    use crate::runtime::{StartFailure, StopReport};
     use crate::windows::WINDOW_SIZE;
 
     /// What the program makes of a data root once it has it, at its start or in the place of a process that
@@ -785,5 +802,50 @@ mod tests {
         assert!(host.beside(work));
         assert_eq!(host.shutdown(Duration::from_secs(1)).unconfirmed_work, 1);
         drop(goes_on);
+    }
+
+    /// Red where only the engine that ends with the host is asked: none runs here, and what was decided in an earlier one
+    /// would be cut off on its way to the disk, and nobody would say so.
+    #[test]
+    fn the_end_of_a_host_names_what_is_still_written_for_an_engine_that_ended_before() {
+        struct Writes(EndState);
+        impl EngineActivatorPort for Writes {
+            fn engine_owner(&self) -> ServerOwner {
+                ServerOwner::Managed
+            }
+            fn activate_engine(&self, _: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+                Err(StartFailure::clean("not-asked-for"))
+            }
+            fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
+                StopReport::Released
+            }
+            fn decisions_written(&self, _: Instant) -> EndState {
+                self.0
+            }
+            fn disconnect_engine(&self, _: EngineInstanceId) {}
+            fn is_behind(&self, _: EngineInstanceId, _: Aspect) -> bool {
+                false
+            }
+        }
+
+        let name = HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let left = |writes: EndState| {
+            let root = std::env::temp_dir().join(format!("cp-decided-{}-{writes:?}", name.as_str()));
+            let site = EngineSite {
+                channel: BuildChannel::Dev,
+                data_root: DataRootKey::of_path(&root),
+                account_epoch: AccountEpoch::new(1),
+                generation: EngineGeneration::new(1),
+            };
+            let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+            let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            let mut environment = HostEnvironment::system(|_| None);
+            let (clock, ids) = (environment.clock.clone(), environment.ids.clone());
+            let engine = LazyEngine::new(Arc::new(Writes(writes)), site, clock, ids, environment.diagnostics.clone());
+            environment.engine = Some(Arc::new(engine));
+            let host = composition.desktop_host(launch_config(None).unwrap(), environment);
+            host.shutdown(Duration::from_secs(30)).unconfirmed_work
+        };
+        assert_eq!([EndState::Ended, EndState::StillThere].map(left), [0, 1]);
     }
 }

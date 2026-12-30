@@ -45,21 +45,21 @@ use crate::sse::EngineEventStream;
 mod changes;
 mod credentials;
 mod environment;
+mod line;
 mod link;
 mod tool_policy;
-mod untaken;
 
-pub use self::changes::{LoadedPackages, PackageChanges};
+pub use self::changes::PackageChanges;
 pub use self::credentials::{Confirmation, CredentialNames, CredentialPipe, EngineCredentials, NoTable};
 pub use self::environment::{OutsideVariables, outside_variables};
+pub use self::line::{EngineWord, Line, Turn};
 pub(crate) use self::link::PipeTo;
 pub use self::link::{
     EngineStreamChannel, PendingReply, PublishedUnattended, PushedRevision, ReplyWritten, RevisionDelivery,
     SidecarCall, SidecarReply, StreamEnded, UnattendedDelivery,
 };
 use self::link::{Link, Pipes, Startup};
-pub use self::tool_policy::write_tool_policy;
-pub use self::untaken::Untaken;
+pub use self::tool_policy::{ToolSettings, write_tool_policy};
 
 /// The bridge an engine process runs first. It travels on the command line, so there is no copy on
 /// disk that could be changed.

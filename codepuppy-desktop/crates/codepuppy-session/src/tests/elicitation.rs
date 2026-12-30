@@ -64,6 +64,23 @@ fn answer(sessions: &SessionService) -> Option<serde_json::Value> {
     asked(sessions, "frm_1").unwrap().answer().map(|answer| serde_json::to_value(answer).unwrap())
 }
 
+/// Red where an answer that reached nobody counts as given: the user would think that the connector has it. Red also where
+/// what nobody asks any more cannot be put away.
+#[test]
+fn an_answer_nobody_hears_is_lost_and_only_a_question_nobody_asks_any_more_is_put_away() {
+    let mut sessions = SessionService::new();
+    ask(&mut sessions, "frm_1", "ses_1", r#"[{ "key": "path", "type": "string", "default": "a" }]"#);
+    let answer = asked(&sessions, "frm_1").unwrap().answer().unwrap();
+    let unheard = |resolution| {
+        let owner = asked(&sessions, "frm_1").unwrap().prompt.owner.clone();
+        let reply = ElicitationReply { id: id("frm_1"), owner, resolution };
+        [true, false].map(|has_ended| reply.unheard(has_ended))
+    };
+    let offline = Err(ControlFailure::EngineOffline);
+    assert_eq!(unheard(ElicitationResolution::Submitted { answer }), [offline; 2]);
+    assert_eq!(unheard(ElicitationResolution::Cancelled { message: None }), [Ok(()), offline]);
+}
+
 #[test]
 fn only_what_is_asked_for_is_shown_and_answered_and_a_wrong_answer_is_not_sent() {
     let mut sessions = SessionService::new();

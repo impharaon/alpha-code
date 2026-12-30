@@ -53,6 +53,16 @@ pub struct ElicitationReply {
     pub resolution: ElicitationResolution,
 }
 
+impl ElicitationReply {
+    /// What it comes to where no engine hears it. Once the one that asked `has_ended` nobody waits for it any more: there is
+    /// nothing left to take back, while an answer goes nowhere, which the user has to know. Any other may only be out of
+    /// reach.
+    pub const fn unheard(&self, has_ended: bool) -> Result<(), ControlFailure> {
+        let is_taken_back = matches!(self.resolution, ElicitationResolution::Cancelled { .. });
+        if is_taken_back && has_ended { Ok(()) } else { Err(ControlFailure::EngineOffline) }
+    }
+}
+
 /// A question with what the user filled in so far.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Elicitation {

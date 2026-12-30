@@ -576,7 +576,8 @@ pub struct ShutdownReport {
     /// Instances, or starts, of this process not confirmed gone when the time ran out.
     pub owned_children_remaining: usize,
     /// Accepted background work that was begun and whose end was not known when the time ran out: settings
-    /// and memory writes, prompts and every other job of the host. The registry itself has none.
+    /// and memory writes, prompts and every other job of the host. The registry knows of what
+    /// [outlived](StopReport::Outlived) the instance that set it going.
     pub unconfirmed_work: usize,
     /// Accepted background work the time ran out for before it was begun. Nothing of it was done, and
     /// nothing of it will be.
@@ -1253,6 +1254,8 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
         if had_instance {
             if key.is_managed() {
                 state.closed.stopped = state.closed.stopped.saturating_add(1);
+                let is_left = usize::from(report == StopReport::Outlived);
+                state.closed.unconfirmed_work = state.closed.unconfirmed_work.saturating_add(is_left);
             } else {
                 state.closed.disconnected = state.closed.disconnected.saturating_add(1);
             }

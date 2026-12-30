@@ -37,9 +37,7 @@ use codepuppy_contracts::primitives::{
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
-use codepuppy_contracts::session::{
-    ElicitationOwner, ElicitationResolution, PromptAdmission, PromptSubmissionSnapshot,
-};
+use codepuppy_contracts::session::{ElicitationOwner, PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_engine::configuration::HandOver;
@@ -47,7 +45,7 @@ pub use codepuppy_engine::life::Aspect;
 use codepuppy_engine::life::{Delay, End, Fact, Life, Need, Next};
 use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
-use codepuppy_engine::turns::RunningTurns;
+use codepuppy_engine::turns::{RunningTurns, begins_on_the_next};
 use codepuppy_engine::unattended::UnattendedRuns;
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError, Lineage,
@@ -352,6 +350,11 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Whether everything has ended that the engines set going which it stopped, also after it [said](StopReport::Outlived)
     /// that something had not. That is told so again. Never on the UI thread.
     fn left_over(&self) -> EndState {
+        EndState::Ended
+    }
+    /// Waits until `until` for what the user decided in one of its engines and is being written since, also in one that
+    /// ended before. Says whether that is over.
+    fn decisions_written(&self, _until: Instant) -> EndState {
         EndState::Ended
     }
     /// Closes the connection to an engine someone else runs. It must not stop it.
@@ -1194,6 +1197,11 @@ impl LazyEngine {
         self.activator.left_over()
     }
 
+    /// [`EngineActivatorPort::decisions_written`].
+    pub(crate) fn decisions_written(&self, until: Instant) -> EndState {
+        self.activator.decisions_written(until)
+    }
+
     pub const fn registry(&self) -> &HostResources {
         &self.registry
     }
@@ -1830,24 +1838,18 @@ impl LazyEngine {
             && !self.keeps_out_of_the_fence_of(engine.generation)
     }
 
-    /// Has the turn `request` asks for begin, on the next engine where the one that runs takes nothing new by now. The next
-    /// one is asked for no later than one start may take. What waits for its turn meanwhile holds none, so this ends;
-    /// it is never called on the UI thread. A message that is kept here moves to the next engine by itself, and waits
-    /// for nothing.
+    /// Has the turn `request` asks for begin, on the next engine where the one that runs takes nothing new by now
+    /// ([`begins_on_the_next`]), which is asked for no later than one start may take. What waits for its turn meanwhile
+    /// holds none, so this ends; it is never called on the UI thread. A message that is kept here moves to the next engine
+    /// by itself, and waits for nothing.
     fn begin_by(&self, subject: &'static str, request: &EngineControl) -> Option<Result<(), ControlFailure>> {
         let folder = request.goes_on_in()?;
         let is_kept = matches!(request, EngineControl::SendNow(now) if now.is_kept);
         let moves = || is_kept && self.running_generation().is_some_and(|runs| self.keeps_out_of_the_fence_of(runs));
-        let until = Instant::now() + Duration::from_millis(u64::from(ENGINE_START_WAIT_MS));
-        while Instant::now() < until && !moves() {
-            let held = self.request_blocking(LeaseOwner::Application, EngineDemand::user(subject)).ok()?;
-            let begun = self.begin_turn(held, folder, |engine| engine.control.control(request)).ok()?;
-            if begun.is_some() {
-                return begun;
-            }
-            thread::sleep(WORK_POLL);
-        }
-        None
+        begins_on_the_next(Duration::from_millis(u64::from(ENGINE_START_WAIT_MS)), moves, || {
+            let held = self.request_blocking(LeaseOwner::Application, EngineDemand::user(subject))?;
+            self.begin_turn(held, folder, |engine| engine.control.control(request))
+        })
     }
 
     /// Sends `submission` once on the engine `held` holds, by what is known of the command it goes out as
@@ -1868,13 +1870,8 @@ impl LazyEngine {
                 self.hold_turn(session, engine.generation, Some(message));
             }
             let receipt = send_prepared(engine.prompts.as_ref(), submission, looked);
-            let known = match (&receipt.admission, receipt.probed) {
-                (PromptAdmission::Admitted, _) => ReconcileOutcome::Accepted,
-                _ if receipt.definitely_refused() => ReconcileOutcome::Absent,
-                (_, looked_up) => looked_up.unwrap_or(ReconcileOutcome::StillUnknown),
-            };
             if let Some(session) = &submission.session_id {
-                self.prompt_found(session, message, known);
+                self.prompt_found(session, message, receipt.found());
             }
             receipt
         });
@@ -2436,17 +2433,13 @@ impl EngineControlPort for LazyEngine {
         if self.account().is_err() { answer.and(Err(ControlFailure::Unconfirmed)) } else { answer }
     }
 
-    /// A question is of the engine that asked it, so none is started to hear the answer. Once the one of
-    /// this application has ended nobody waits for it any more: there is nothing left to take back, while
-    /// an answer goes nowhere, which the user has to know. Any other engine may only be out of reach.
+    /// A question is of the engine that asked it, so none is started to hear the answer. Only of one of this application it
+    /// is known that it has ended ([`ElicitationReply::unheard`]).
     fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
         let demand = EngineDemand::user("conversation.question");
         let answer = self.at_running(demand, |engine| engine.control.settle_elicitation(reply));
-        answer.unwrap_or_else(|| {
-            let taken_back = matches!(reply.resolution, ElicitationResolution::Cancelled { .. });
-            let ended = self.owner == ServerOwner::Managed && self.running_generation().is_none();
-            if taken_back && ended { Ok(()) } else { Err(ControlFailure::EngineOffline) }
-        })
+        answer
+            .unwrap_or_else(|| reply.unheard(self.owner == ServerOwner::Managed && self.running_generation().is_none()))
     }
 }
 

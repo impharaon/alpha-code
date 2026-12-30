@@ -3,7 +3,7 @@
 import type { LayerAnswer, LayerList } from "./g5-layers"
 
 /** Their findings are listed until the change is joined. */
-export const OBSERVED: readonly string[] = ["composition/engine.rs", "composition/managed_engine.rs"]
+export const OBSERVED: readonly string[] = []
 
 export const ANSWERS: readonly LayerAnswer[] = [
   { file: "application/approvals.rs", fn: "follow_desk", found: "drops what submit_decision says", reason: "The card stays, and the next poll hands the answer over again." },
@@ -70,6 +70,9 @@ export const ANSWERS: readonly LayerAnswer[] = [
   { file: "composition/containers.rs", fn: "wait_gone", found: "waits in a loop", reason: "Joins what was given back: it is woken by each that is gone and stays no longer than GONE_WITHIN." },
   { file: "composition/documents/office.rs", fn: "need_office", found: "starts a thread", reason: "One at a time (Now::is_brought). Once every folder that asked is gone it goes no further than the download it is at (Now::needs_office), Documents::close ends it and waits for it to the deadline it is given, and one that does not start is published as Failed." },
   { file: "composition/launches.rs", fn: "begin_egress", found: "ConnectorLaunchReply by minted, self.proxied", reason: "What the proxy says of the lease. Where there is no proxy there are no variables for one, as ConnectorWayOut itself has it." },
+  { file: "composition/engine.rs", fn: "wait", found: "waits in a loop", reason: "One wait of one request for an engine: until the work the one before still does is over, which tells nobody, then in the registry for the start. Over with its answer or after the time of one start; nothing is asked for again." },
+  { file: "composition/managed_engine.rs", fn: "answer", found: "HostReply by self.answers, self.message", reason: "Each kind of question goes to its one owner, and the reply is what that one says, in the envelope the engine reads. The other fact is only the leave of the host to answer: without it nothing of the host is asked, and the engine is told so (HostReply::not_served)." },
+  { file: "composition/managed_engine.rs", fn: "start_unless_cancelled", found: "waits in a loop", reason: "One start, over with what the supervisor says of it. Whoever gives it up only sets a flag, so that is looked at meanwhile and has the supervisor end this start; nothing is begun again." },
   { file: "composition/pinned_files.rs", fn: "ensure", found: "waits in a loop", reason: "Whoever wants a file that is being given up waits for the end of that, for as long as they want it." },
   { file: "composition/pinned_files.rs", fn: "ensure", found: "waits in a loop (2)", reason: "Whoever wants the file waits with the others for the one download, for as long as they want it. Nothing is fetched again." },
   { file: "composition/pinned_files.rs", fn: "join", found: "starts a thread", reason: "One for each file however many wait for it. The clear gate counts it as a writer, PinnedFiles::stop_and_wait ends it and waits for it, and one that does not start is told to who wanted the file." },

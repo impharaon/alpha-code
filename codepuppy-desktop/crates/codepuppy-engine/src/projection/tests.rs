@@ -477,6 +477,34 @@ fn file_store_projects_without_touching_the_user_config() {
     assert!(!of_the_engine.is_written_since(), "it is not handed over once more for what it cannot be read for");
 }
 
+/// Red where a change of the packages takes in what the user wrote as well: a connector they gave a name that one of a
+/// package has would run in the engine before the host knows whose that name is.
+#[test]
+fn what_the_user_wrote_since_reaches_no_engine_with_a_change_of_the_packages() {
+    let root = Root::new("settled");
+    let layout = root.layout();
+    let files = EngineConfigFiles::new(&layout, Arc::new(NoHardening)).unwrap();
+    let writes = |name: &str| {
+        fs::create_dir_all(layout.root()).unwrap();
+        let written = json!({ "mcp": { "servers": { name: { "url": "https://mcp.example.test" } } } });
+        fs::write(layout.path(LayoutKey::Config), written.to_string()).unwrap();
+    };
+    let of = |skill: &str| layers(&json!({ "skills": [skill] }), &json!({}));
+    let has = || {
+        let document = parse_jsonc(&fs::read(files.last_good_path()).unwrap()).unwrap();
+        let names: Vec<_> = document["mcp"]["servers"].as_object().unwrap().keys().cloned().collect();
+        (names.join(", "), document["skills"][0].as_str().unwrap().to_owned())
+    };
+    writes("notes");
+    project_user_engine_config(&files, Some(&of("/one")));
+    writes("notes-of-the-package");
+    assert_eq!(files.renew_layers(&of("/two")), ProjectionOutcome::Written);
+    assert_eq!(has(), ("notes".to_owned(), "/two".to_owned()));
+    assert!(files.is_written_since(), "that is still to be taken in");
+    project_user_engine_config(&files, Some(&of("/two")));
+    assert_eq!((has().0, files.is_written_since()), ("notes-of-the-package".to_owned(), false));
+}
+
 #[test]
 fn malformed_commas_and_non_utf8_bytes_never_overwrite_a_valid_last_good() {
     for broken in ["{,}", "[,]", r#"{"a":,}"#, "[1,,2]"] {

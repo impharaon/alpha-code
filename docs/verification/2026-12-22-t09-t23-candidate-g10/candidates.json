@@ -2,64 +2,64 @@
   "candidates": [
     {
       "build": "native267",
-      "sourceCommit": "d50925792018cf75a2d7de13389661e208b31524",
-      "modified": [],
-      "bundleSha256": "46198a41fb890d98c042f221f6f3b536fc876e36afa59d4ebff0f101d6074179",
-      "bundleBytes": 647683642,
-      "desktopBytes": 83859792,
+      "bundleBytes": 648119687,
+      "bundleSha256": "431a74f45d8252fc51c0d178614c20b75bb47ace497b3573a29359a5625c5040",
+      "desktopBytes": 84295792,
+      "dmgBytes": 243478262,
       "files": 7281,
-      "zipBytes": 252192185,
-      "dmgBytes": 243376171
+      "modified": [],
+      "sourceCommit": "4df7951319bcd4bd55e2bf8feaad3379e752d899",
+      "zipBytes": 252369731
     }
   ],
   "steps": [
     {
       "build": "native267",
-      "step": "build",
       "held": true,
-      "seconds": 74
+      "seconds": 50,
+      "step": "build"
     },
     {
       "build": "native267",
-      "step": "verify",
       "held": true,
-      "seconds": 42
+      "seconds": 42,
+      "step": "verify"
     },
     {
       "build": "native267",
-      "step": "services",
       "held": true,
-      "seconds": 226
+      "seconds": 228,
+      "step": "services"
     },
     {
       "build": "native267",
-      "step": "upgrade",
       "held": true,
-      "seconds": 193
+      "seconds": 199,
+      "step": "upgrade"
     },
     {
       "build": "native267",
-      "step": "prepare",
       "held": true,
-      "seconds": 2
+      "seconds": 2,
+      "step": "prepare"
     },
     {
       "build": "native267",
-      "step": "cases",
       "held": true,
-      "seconds": 1111
+      "seconds": 1040,
+      "step": "cases"
     },
     {
       "build": "native267",
-      "step": "benchmarks",
       "held": true,
-      "seconds": 610
+      "seconds": 608,
+      "step": "benchmarks"
     },
     {
       "build": "native267",
-      "step": "journey-1",
       "held": true,
-      "seconds": 88
+      "seconds": 88,
+      "step": "journey-1"
     }
   ]
 }

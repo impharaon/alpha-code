@@ -1,9 +1,9 @@
 version: 0.4.0
 files:
   - url: codepuppy-mac-arm64.dmg
-    sha512: fsV7g3zsXWc+bSRKhnS/YrbPX2tJY4qdJXcDWD5s7bMAdBtdzd8xmhkmh0RKISn/EdyPW94cdnulAuB6iSkdjQ==
-    size: 243376171
+    sha512: 4jzmdDNJyZVEEj7UgkkQfpTsu+geFavuB4XM8PYI1TbOpZH0KtbCukseVCwGFtSFPOgC0h47c9hGrYI6UN0e5w==
+    size: 243478262
   - url: codepuppy-mac-arm64.zip
-    sha512: yg1mg7o+PozAw8PYDefwsXi+0Slrx3E8/MmUyT3yg5uHwr0aRtZFzmnRfmYrJlazFCWPET/qDNIkmdQz6oATsw==
-    size: 252192185
-releaseDate: '2026-12-30T01:16:39.000Z'
+    sha512: rnPDc+X0Vuue6plTL9by2Ac37m79mxnGMju4/iT0FcGp95QfC33WSS3fgtUcHU5VuwY2QiUc+a927F8H5Gjugg==
+    size: 252369731
+releaseDate: '2026-12-30T05:37:22.000Z'

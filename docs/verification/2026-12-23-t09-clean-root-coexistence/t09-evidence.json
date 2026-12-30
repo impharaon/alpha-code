@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "status": "passed",
-  "checkedAt": "2026-12-30T01:10:18.437Z",
-  "sourceCommit": "457624463e1b43e72e633c6fb603d05a3c17f44b",
+  "checkedAt": "2026-12-30T06:04:18.244Z",
+  "sourceCommit": "4df7951319bcd4bd55e2bf8feaad3379e752d899",
   "modified": [],
   "seconds": {
-    "build": 63,
-    "run": 26
+    "build": 65,
+    "run": 27
   },
   "machine": {
     "platform": "macOS-arm64",
@@ -18,9 +18,9 @@
     "kernel": "25.3.0",
     "power": "AC Power",
     "loadAverage": [
-      4.43,
-      3.23,
-      2.92
+      5.42,
+      4.14,
+      4.43
     ]
   },
   "olderClient": {
@@ -48,8 +48,8 @@
       "XDG_DATA_HOME",
       "XDG_STATE_HOME"
     ],
-    "sourceCommit": "4576244",
-    "entrySha256": "db8567f7ab5fd64ecabb023f78f002fda11f81ccea78504831b1fd22cf09cc6f",
+    "sourceCommit": "4df7951",
+    "entrySha256": "de892cb61cf1e88ed39337c66a1f18294f06be014f4ad93a079cf2878ff8abcc",
     "electron": "42.3.3",
     "flags": [
       "--use-mock-keychain",
@@ -63,13 +63,13 @@
       "/older/packages/ui-mac/out/generated-resources/connector-launchers/node/bin/node"
     ],
     "dataRoot": "/older/tmp/opencode-onboarding-<uuid>/desktop",
-    "changes": 93,
+    "changes": 92,
     "task": {
       "id": "brief",
       "prompt": "旧端的晨报",
       "runs": [
         {
-          "runId": "auto-brief-20261229-201005-251d",
+          "runId": "auto-brief-20261230-010405-ddc1",
           "status": "failed"
         }
       ]
@@ -78,7 +78,7 @@
     "exit": "0"
   },
   "native": {
-    "desktopSha256": "b5a82aef15d5d513a0af57bab6a2bd35058b8ddc192360209aad6043dd61c69e",
+    "desktopSha256": "697b85ce1bd46a39f4d14bef16a52094daa9ac135ce92e7afe819f3765ac0474",
     "engine": {
       "nodeVersion": "24.24.0",
       "engineVersion": "2.6.7",
@@ -132,8 +132,8 @@
     "nativeFilesHoldingOlderData": 0,
     "olderFilesHoldingNativeData": 0,
     "samples": {
-      "older": 140,
-      "native": 107
+      "older": 136,
+      "native": 104
     },
     "openedInTheOwnersHome": {
       "older": 0,
@@ -142,7 +142,7 @@
     "visibleWindows": 0,
     "broughtToFront": 0,
     "connections": {
-      "samples": 49,
+      "samples": 48,
       "remote": 0,
       "refused": [
         "~/.docker/run/docker.sock"

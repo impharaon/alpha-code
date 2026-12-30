@@ -41,17 +41,12 @@ use codepuppy_engine::managed::{
     outside_variables,
 };
 use codepuppy_engine::sidecar_wire::{
-    BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
-    CloudFailureNext, CloudRunReady, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWays,
-    CredentialRefEntry, CredentialsReply, CredentialsSnapshot, DocumentAnswer, DocumentRequest, EgressProxyEnv,
-    EngineHeartbeat, EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply, HostCodeError,
-    HostCodeSettleReply, HostNotice, HubDiagnosticsReply, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
-    HubRequestReply, HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
-    NetworkActivityReply, NetworkActivityReport, PackageAuthorizationReply, PackageLanguageOpen, PackageManagerControl,
-    PackageManagerEnvironment, PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap,
-    ReloadOutcome, SkillConsentFailure, SkillConsentReply, SourcesSearchReply, ToolPolicyWriteReply, UnattendedSession,
-    UnfenceReply, UnfenceRequest, UnmaskedSecret, UserFilesQuestion, VideoUnderstandReply, WorkspaceWriteProbe,
-    WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
+    BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessState, CloudRunReady, ConnectorLaunchRequest,
+    ConnectorWays, CredentialRefEntry, CredentialsSnapshot, DocumentRequest, EgressProxyEnv, EngineHeartbeat,
+    EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime, HostNotice, NetworkActivityReply, NetworkActivityReport,
+    PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment, PackageManagerReply, PermissionStep,
+    PlatformBootstrap, ReloadOutcome, UnattendedSession, UnfenceRequest, UnmaskedSecret, UserFilesQuestion,
+    WorkspaceWriteProbe, WriteProbeOutcome,
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
@@ -77,7 +72,7 @@ use codepuppy_permissions::network_activity::{EngineWork, RunningWork, WorkRepor
 use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::AccountPartition;
-use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
+use codepuppy_permissions::unfence::{EngineSessions, WorkOrigin};
 use codepuppy_platform::package_managers::{Destination, Variables, helper_beside};
 use codepuppy_platform::plugin_code::SystemCodeTools;
 use codepuppy_platform::process::LetGo;
@@ -124,7 +119,7 @@ use super::local::{data_root_fence_of, protected_in};
 use super::local_reach::LocalReach;
 use super::login_shell;
 use super::package_commands::PackageCommands;
-use super::pinned_files::{NotThere, PINNED_FILES_MANIFEST, PinnedFiles};
+use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::runtimes::PinnedRuntimes;
 use super::services::{Installed, Services};
 use super::system::engine_logs;
@@ -293,16 +288,15 @@ pub fn chats_were_not_copied(error: &AcquireError) -> bool {
     matches!(error, AcquireError::StartFailed(failure) if failure.code.as_str() == CHATS_NOT_COPIED)
 }
 
-/// What a start says that was not begun because an engine that ran before may still run.
-const PREDECESSOR_RUNNING: &str = "engine-predecessor-running";
-
 /// Whether the start that ended with `error` was not begun because nobody could confirm that the engine before
 /// it has gone: the system did not say so, or its stop failed or is overdue. The next start looks for that anew, so
 /// asking again helps.
 pub fn predecessor_may_run(error: &AcquireError) -> bool {
     match error {
         AcquireError::Quarantined | AcquireError::StopTimedOut => true,
-        AcquireError::StartFailed(failure) => failure.cleaned_up && failure.code.as_str() == PREDECESSOR_RUNNING,
+        AcquireError::StartFailed(failure) => {
+            failure.cleaned_up && failure.code.as_str() == StartError::PredecessorRunning.code()
+        }
         _ => false,
     }
 }
@@ -759,7 +753,7 @@ impl Question {
 
     /// Tells the engine what is known, or that nobody can answer. One that ended meanwhile needs no answer.
     fn send(self, known: Option<HostReply>) {
-        if let Some(answer) = known.or_else(|| not_served(&self.message))
+        if let Some(answer) = known.or_else(|| HostReply::not_served(&self.message))
             && self.engine.is_some_and(|engine| !engine.is_gone())
         {
             self.reply.send(&answer).ok();
@@ -789,87 +783,7 @@ const COMPUTER_DRIVER: &str = "computer-use";
 /// The folder of the packages an installation comes with, beside its entry.
 const PREINSTALLED_PACKAGES: &str = "catalog-v2";
 
-const NOT_SERVED: &str = "this host does not serve the request";
 const NOT_READY: &str = "the engine is still starting";
-
-fn not_served(message: &SidecarInbound) -> Option<HostReply> {
-    let error = || NOT_SERVED.to_owned();
-    Some(match message {
-        SidecarInbound::WriteProbe(_) => HostReply::WriteProbe(WorkspaceWriteProbeReply {
-            outcome: WriteProbeOutcome::Unknown,
-            detail: Some(error()),
-        }),
-        SidecarInbound::HostCodeBegin(_) => {
-            HostReply::HostCodeBegin(HostCodeBeginReply::refused(HostCodeError::RuntimeUnavailable))
-        }
-        SidecarInbound::HostCodeSettle(_) => HostReply::HostCodeSettle(HostCodeSettleReply { ok: false }),
-        SidecarInbound::HubView(_) => HostReply::HubView(HubViewReply::Failed { error: error() }),
-        SidecarInbound::HubStatus(_) => HostReply::HubStatus(HubStatusReply::Failed { error: error() }),
-        SidecarInbound::HubRequest(_) => HostReply::HubRequest(HubRequestReply::Failed { error: error() }),
-        SidecarInbound::HubDiagnostics(_) => HostReply::HubDiagnostics(HubDiagnosticsReply::Failed { error: error() }),
-        SidecarInbound::SourcesSearch(_) => HostReply::SourcesSearch(SourcesSearchReply::Failed { error: error() }),
-        SidecarInbound::PackageAuthorization(_) => {
-            HostReply::PackageAuthorization(PackageAuthorizationReply::failed(error()))
-        }
-        SidecarInbound::HubInstallSubject(_) => {
-            HostReply::HubInstallSubject(HubInstallSubjectReply::failed(InstallSubjectFailure::Unavailable))
-        }
-        SidecarInbound::WriteScope(_) => HostReply::WriteScope(WriteScopeReply {
-            result: WriteScopeResult::Failed { error: WriteScopeUnavailable::Unavailable },
-        }),
-        SidecarInbound::PackageManager(_) => HostReply::PackageManager(PackageManagerReply::UNAVAILABLE),
-        SidecarInbound::CloudAccess => {
-            HostReply::CloudAccess(CloudAccessReply { state: CloudAccessState::LoggedOut, host: None })
-        }
-        SidecarInbound::CloudCall(_) => HostReply::CloudCall(CloudCallReply::failed(
-            CloudToolFailure::new("unavailable", NOT_SERVED, CloudFailureNext::None),
-            None,
-        )),
-        SidecarInbound::PackageSource(_) => HostReply::PackageSource(NativeFileSyncReply::Failed {
-            code: NativeFileSyncFailure::Unavailable,
-            message: error(),
-        }),
-        SidecarInbound::PinnedFile(_) => {
-            let NotThere { error, failure } = NotThere::unknown(NOT_SERVED);
-            HostReply::PinnedFile(PinnedFileDelivery::Failed { error, failure })
-        }
-        SidecarInbound::ConnectorLaunch(_) => HostReply::ConnectorLaunch(ConnectorLaunchReply::Failed(error())),
-        SidecarInbound::Document(_) => HostReply::Document(DocumentAnswer::Failed(error())),
-        SidecarInbound::Credentials => HostReply::Credentials(CredentialsReply::Unavailable),
-        // Whatever nobody knows stays in the fence.
-        SidecarInbound::Unfence(_) => HostReply::Unfence(UnfenceReply(Err(UnfenceRefusal::UnknownSession))),
-        SidecarInbound::NetworkActivity(report) => {
-            HostReply::NetworkActivity(NetworkActivityReply { seq: report.seq, ok: false })
-        }
-        SidecarInbound::ToolPolicyWrite(_) => HostReply::ToolPolicyWrite(ToolPolicyWriteReply::failed(NOT_SERVED)),
-        SidecarInbound::HubInstall(_) => {
-            HostReply::HubInstall(HubInstallReply::refused(HubInstallRefusal::Unavailable))
-        }
-        SidecarInbound::SkillConsent(_) => {
-            HostReply::SkillConsent(SkillConsentReply::failed(SkillConsentFailure::StoreUnavailable))
-        }
-        SidecarInbound::VideoUnderstand(_) => HostReply::VideoUnderstand(VideoUnderstandReply::failed("unavailable")),
-        SidecarInbound::Ready(_)
-        | SidecarInbound::Heartbeat(_)
-        | SidecarInbound::FatalStartup(_)
-        | SidecarInbound::UnattendedAck(_)
-        | SidecarInbound::CredentialsUnavailable
-        | SidecarInbound::CredentialsPublished(_)
-        | SidecarInbound::Reloaded(_)
-        | SidecarInbound::FenceRevised(_)
-        | SidecarInbound::FolderReady(_)
-        | SidecarInbound::Connectors(_)
-        | SidecarInbound::LanguageService(_)
-        | SidecarInbound::LaunchChanged(_)
-        | SidecarInbound::LaunchEnded { .. }
-        | SidecarInbound::PinnedFileCancelled { .. }
-        | SidecarInbound::DocumentCancelled { .. }
-        | SidecarInbound::CloudCallCancelled { .. }
-        | SidecarInbound::CloudRunAdmitted(_)
-        | SidecarInbound::OfficeTried(_)
-        | SidecarInbound::CheckAdmitted { .. } => return None,
-    })
-}
 
 impl EngineDesk {
     /// The host's answers, with the leave to give one now. It is taken on the thread that was asked, so
@@ -1469,33 +1383,6 @@ fn text(path: &Path) -> Result<String, StartFailure> {
     path.to_str().map(str::to_owned).ok_or_else(|| StartFailure::clean("engine-path-not-unicode"))
 }
 
-/// What a start that failed is called in the diagnostics; the engine's own words stay out of them.
-const fn failure_code(cause: &StartError) -> &'static str {
-    match cause {
-        StartError::Retired => "engine-start-superseded",
-        StartError::Cancelled => "engine-start-cancelled",
-        StartError::PredecessorRunning => PREDECESSOR_RUNNING,
-        StartError::Command(_) => "engine-start-refused",
-        StartError::Launch(_) => "engine-spawn-failed",
-        StartError::Fatal(_) => "engine-startup-failed",
-        StartError::Exited => "engine-exited",
-        StartError::TimedOut => "engine-start-timed-out",
-        StartError::OtherAddress => "engine-other-address",
-        StartError::Connection(_) | StartError::Handshake(_) => "engine-connect-failed",
-        StartError::NoEvents => "engine-no-events",
-    }
-}
-
-/// How a start that broke counts against what the engine was loading; `None` for a start that did not
-/// happen or that the engine gave up by itself, for a reason it names.
-const fn broken_by(cause: &StartError) -> Option<TripReason> {
-    match cause {
-        StartError::Exited => Some(TripReason::SidecarUnexpectedExit),
-        StartError::TimedOut => Some(TripReason::HandshakeTimeout),
-        _ => None,
-    }
-}
-
 impl ManagedEngineActivator {
     /// Whether the fence of `engine` still has a folder open the user took back.
     fn keeps_a_folder(&self, engine: &KnownEngine) -> bool {
@@ -1987,11 +1874,11 @@ impl ManagedEngineActivator {
             Ok(Ok(started)) => return Ok(started),
             Ok(Err(failure)) => {
                 // One nobody waits for any more was to end.
-                let reason = broken_by(&failure.cause).filter(|_| !start.cancel.is_cancelled());
+                let reason = failure.cause.breaks_off_loading().filter(|_| !start.cancel.is_cancelled());
                 if let Some(reason) = reason {
                     self.desk.start_broke(start.generation, reason);
                 }
-                failure_code(&failure.cause)
+                failure.cause.code()
             }
             Err(_) => "engine-start-broke",
         };
@@ -2311,7 +2198,7 @@ impl ManagedEngineActivator {
         // It starts beside what is still there of those before it, which is told so once more.
         self.desk.ending.tell_aside();
         if self.desk.ownership.end_left_behind(self.config.limits.drain) != EndState::Ended {
-            return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
+            return Err(StartFailure::clean(StartError::PredecessorRunning.code()));
         }
         let Plan { mut spec, mut known, fence } = self.plan(start)?;
         known.loaded = AtomicU64::new(changes);

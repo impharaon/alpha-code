@@ -1197,3 +1197,28 @@ fn how_a_language_service_does_is_said_of_a_package_as_it_was_read_and_waits_for
     }
     assert!(decode_inbound(&inbound(1, 7, kind, message("asleep", None))).is_err());
 }
+
+/// Red where one of them gets no answer or that of another: the tool that asked would wait for as long as its turn. What is
+/// not known is never told as leave.
+#[test]
+fn what_nobody_can_answer_is_told_so_in_the_words_of_its_own_answer_and_a_notice_is_told_nothing() {
+    let directory = CanonicalDirectory::new("/work").unwrap();
+    let probe = WorkspaceWriteProbe { directory, target_path: String::from("/work/a.txt") };
+    let asked = [SidecarInbound::WriteProbe(probe), SidecarInbound::CloudAccess, SidecarInbound::Credentials];
+    let answers = asked.each_ref().map(|asked| HostReply::not_served(asked).unwrap());
+    assert_eq!(answers.each_ref().map(|answer| Some(answer.method())), asked.each_ref().map(SidecarInbound::method));
+    let [HostReply::WriteProbe(probe), HostReply::CloudAccess(cloud), HostReply::Credentials(credentials)] = answers
+    else {
+        panic!("each in its own words")
+    };
+    assert_eq!((probe.outcome, cloud.state), (WriteProbeOutcome::Unknown, CloudAccessState::LoggedOut));
+    assert_eq!(credentials, CredentialsReply::Unavailable, "not an empty table, which says that there are none");
+    let folder = FolderReady { directory: String::from("/work") };
+    for told in [
+        SidecarInbound::CredentialsUnavailable,
+        SidecarInbound::FolderReady(folder),
+        SidecarInbound::CloudCallCancelled { request: 3 },
+    ] {
+        assert_eq!((HostReply::not_served(&told), told.method()), (None, None), "{told:?}");
+    }
+}

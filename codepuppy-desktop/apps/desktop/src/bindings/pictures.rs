@@ -4,7 +4,7 @@ use codepuppy_cloud::delivery::{Delivery, DiskFailure};
 use codepuppy_cloud::{RunActivity, UnsavedImage};
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_preview::{OnShelf, ShelfPicture};
-use codepuppy_session::{MadePicture, NotSaved, PictureOutcome, PictureRefusal};
+use codepuppy_session::{MadePicture, NotSaved, PictureNow, PictureOutcome, PictureRefusal, Since};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::Picture;
 use feature_conversation::PictureStanding;
@@ -54,22 +54,20 @@ pub fn standing(
         digest: file.and_then(|file| file.made).filter(|_| is_as_made),
         picture: drawn.clone(),
     };
-    match &picture.outcome {
-        PictureOutcome::Asked => PictureStanding::Made,
-        PictureOutcome::Cancelled => PictureStanding::Cancelled,
-        PictureOutcome::Saved { path, pixels, .. } => saved(file.map_or(path, |file| &file.path), *pixels),
-        PictureOutcome::Refused(why) => refused(*why),
-        PictureOutcome::Kept { why, named, .. } => match unsaved {
-            Some(UnsavedImage::Here { path }) => saved(path, None),
-            Some(UnsavedImage::Owed(delivery)) => owed(*why, *delivery),
-            // It was saved since, which nobody keeps. What lies where it was asked to be can be another one.
-            _ => match file.filter(|_| on_shelf.is_some_and(|there| there.is_the_one(named.is_some()))) {
-                Some(file) => saved(&file.path, None),
-                // Whoever paid for it is not signed in.
-                None if *why == NotSaved::SignedOut => kept(*why, false),
-                None => PictureStanding::Untold,
-            },
-        },
+    let since = match unsaved {
+        Some(UnsavedImage::Here { path }) => Since::Here(path),
+        Some(UnsavedImage::Owed(delivery)) => Since::Owed(*delivery),
+        Some(UnsavedImage::LetGo { .. }) | None => Since::LetGo,
+    };
+    let is_it = |is_place_named| on_shelf.is_some_and(|there| there.is_the_one(is_place_named));
+    match picture.now(since, file.map(|file| file.path.as_str()), is_it) {
+        PictureNow::Asked => PictureStanding::Made,
+        PictureNow::Cancelled => PictureStanding::Cancelled,
+        PictureNow::Refused(why) => refused(why),
+        PictureNow::Saved { path, pixels } => saved(path, pixels),
+        PictureNow::Owed { why, how } => owed(why, how),
+        PictureNow::OfNobodyHere => kept(NotSaved::SignedOut, false),
+        PictureNow::Untold => PictureStanding::Untold,
     }
 }
 

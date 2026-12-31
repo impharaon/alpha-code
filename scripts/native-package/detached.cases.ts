@@ -72,6 +72,8 @@ interface Other {
   /** Changes the application before the manifest of its engine is made, and right before it is signed. After that no digest of it is made. */
   made?: (bundle: string) => void
   last?: (bundle: string) => void
+  /** Puts in a link that is refused. What that leads to is in no digest, so the one of such an application is of its files alone. */
+  link?: (bundle: string) => void
   /** What is put into the application once it was signed, where `stapler` puts the ticket, and whether the release says that it has one. */
   ticket?: string
   stapled?: boolean
@@ -118,6 +120,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   for (const name of ["The Rust standard library", ...parts, ...billedCrates(billedLocks(runtime, source)).map((crate) => `${crate.name} ${crate.version}`)]) texts.add(name, LICENCE)
   write(join(bundle, "Contents/Resources", NOTICE_FILE), `node@${runtime.node}: runtimes/engine/node/LICENSE\n${texts}`)
   other.last?.(bundle)
+  other.link?.(bundle)
   // As a candidate is: anybody can sign like this, so it stops nobody.
   execFileSync("codesign", ["--force", "--sign", "-", bundle], { stdio: "ignore" })
   if (other.ticket) write(join(bundle, TICKET_FILE), other.ticket)
@@ -137,7 +140,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   const macSigning = { signed: false, identity: null, teamId: null, notarized: false, stapled: other.stapled ?? false }
   writeRelease({ out: release, channel: CHANNEL, version: other.release ?? VERSION, publishedAt: timestamp, artifacts: [artifact(image, "darwin", "arm64", "installer"), artifact(archive, "darwin", "arm64", "updater-archive")], sbom, macSigning, privateKey })
   write(join(release, TRUST_FILE), JSON.stringify(testTrust(privateKey, timestamp)))
-  write(join(out, "candidate.json"), JSON.stringify({ platform: "macOS-arm64", channel: CHANNEL, version: other.written ?? VERSION, buildId: other.asked ?? buildId, sdkMode: BUILDS[other.asked ?? buildId], sourceCommit, modified: [], node: runtime.node, engine: runtime.engine, bundleSha256: bundleDigest((other.last ? filesBelow : bundleFiles)(bundle)), ...other.noted }))
+  write(join(out, "candidate.json"), JSON.stringify({ platform: "macOS-arm64", channel: CHANNEL, version: other.written ?? VERSION, buildId: other.asked ?? buildId, sdkMode: BUILDS[other.asked ?? buildId], sourceCommit, modified: [], node: runtime.node, engine: runtime.engine, bundleSha256: bundleDigest((other.link ? filesBelow : bundleFiles)(bundle)), ...other.noted }))
   return bundle
 }
 
@@ -228,9 +231,9 @@ onMac("a candidate that does not run here or is not all there is refused by name
   /** A candidate whose notice was changed before it was signed. */
   const notice = (change: (text: string) => string): Other => ({ last: (bundle) => edit(join(bundle, "Contents/Resources", NOTICE_FILE), change) })
   const wrong: [string, Other, string[]][] = [
-    ["a link out of the application", { last: (bundle) => symlinkSync("/etc/hosts", engineFile("assets/hosts")(bundle)) }, [`${inEngine("assets/hosts")}: is a link, and leads to no file of the application: /etc/hosts`]],
-    ["a link to a folder", { last: (bundle) => symlinkSync("runtimes", join(bundle, "Contents/Resources/also")) }, ["Contents/Resources/also: is a link, and leads to no file of the application: runtimes"]],
-    ["a link to nothing", { last: (bundle) => symlinkSync("../rg-14", engineFile("assets/rg")(bundle)) }, [`${inEngine("assets/rg")}: is a link, and leads to no file of the application: ../rg-14`]],
+    ["a link out of the application", { link: (bundle) => symlinkSync("/etc/hosts", engineFile("assets/hosts")(bundle)) }, [`${inEngine("assets/hosts")}: is a link, and leads to no file of the application: /etc/hosts`]],
+    ["a link to a folder", { link: (bundle) => symlinkSync("runtimes", join(bundle, "Contents/Resources/also")) }, ["Contents/Resources/also: is a link, and leads to no file of the application: runtimes"]],
+    ["a link to nothing", { link: (bundle) => symlinkSync("../rg-14", engineFile("assets/rg")(bundle)) }, [`${inEngine("assets/rg")}: is a link, and leads to no file of the application: ../rg-14`]],
     ["a service less", { made: (bundle) => rmSync(engineFile("video-mcp/server.js")(bundle)) }, [`${inEngine("video-mcp/server.js")}: missing`]],
     ["no document scripts", { made: (bundle) => rmSync(engineFile("document-runtime")(bundle), { recursive: true }) }, [`${inEngine("document-runtime")}: missing`]],
     ["a driver of Intel", { made: (bundle) => cpSync(program("x86_64"), engineFile(SERVICE_PROGRAMS.computerDriver)(bundle)) }, [`${inEngine(SERVICE_PROGRAMS.computerDriver)}: is for x86_64, and not for arm64`]],

@@ -247,16 +247,23 @@ fn the_first_message_of_a_chat_no_engine_began_is_in_the_new_chat_with_what_was_
         until(&mut rt, "the end of the engine nobody uses", |_| world.engine.state().open.is_empty());
         world.engine.state().stuck = true;
         fill(&mut rt, COMPOSER, "the first");
-        press(&mut rt, "conversation/send");
+        // The engine is starting until the application ends, so none of these waits for the work behind the window.
+        press_only(&mut rt, "conversation/send");
         until(&mut rt, "that it waits", |rt| world.engine.state().stuck_starts == 1 && node(rt, HELD).is_some());
         if was_elsewhere {
             let folder = host.chat(id_of(&rt)).unwrap().directory;
-            press(&mut rt, NEW_CHAT_KEY);
+            press_only(&mut rt, NEW_CHAT_KEY);
             assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (Vec::new(), ""), "it is with its own chat");
             let begun = host.session_snapshot().chats_in(&folder, "the first");
-            press(&mut rt, &chat_key(&begun[0].session));
+            press_only(&mut rt, &chat_key(&begun[0].session));
         }
-        fill(&mut rt, COMPOSER, "and then");
+        press_only(&mut rt, COMPOSER);
+        type_text(&mut rt, "and then");
+        assert_eq!(
+            (world.engine.state().given_up, node(&rt, HELD).is_some()),
+            (0, true),
+            "it waits for the engine still"
+        );
         quit(host, vec![rt]);
         assert_eq!(world.engine.prompts(), 0, "no engine had it");
 

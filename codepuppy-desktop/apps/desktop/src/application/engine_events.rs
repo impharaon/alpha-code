@@ -2410,7 +2410,9 @@ mod tests {
                 let (texts, chat, message) = left_before_it_went(folder.clone());
                 let mut kept = codepuppy_storage::Kept::new(store);
                 let found = kept.look().unwrap().run();
-                assert!(kept.found(found).is_empty() && kept.write(texts).unwrap().run(), "{name}");
+                let nothing = codepuppy_session::UnsentTexts::default();
+                assert_eq!(kept.found(found), [nothing], "{name}: nothing is kept yet");
+                assert!(kept.write(texts).unwrap().run(), "{name}");
                 left.set((folder, chat, message)).unwrap();
                 composition
             });

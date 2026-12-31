@@ -63,8 +63,14 @@ fn new_chat(has: &str) -> (SessionService, DraftKey) {
     (sessions, slot)
 }
 
+/// What is written in a composer: the text and the files.
+type Written = (String, Vec<AttachmentRef>);
+
 /// All there is in the composer of `key`, whoever looks at it: in this run, and in the next one.
-fn composer(sessions: &SessionService, key: &DraftKey) -> impl PartialEq + std::fmt::Debug + use<> {
+fn composer(
+    sessions: &SessionService,
+    key: &DraftKey,
+) -> (Written, (Option<PermissionTier>, Option<ModelPick>), usize, Written) {
     let of = |sessions: &SessionService| {
         let draft = sessions.snapshot().drafts.get(key).cloned().unwrap_or_default();
         (draft.text, draft.attachments)
@@ -90,7 +96,11 @@ fn a_question_begins_a_chat_of_its_own_and_leaves_the_new_one_as_it_is() {
         let (had, asked) = (composer(&sessions, &slot), key(1, Some(CHAT)));
         let sent = press(&mut sessions, &slot);
         assert_eq!(sessions.lower(), Some(session(CHAT)), "{has}");
-        assert_eq!(composer(&sessions, &slot), had, "{has}");
+        // Nothing changes there in this run. No engine was told of the question yet: a next run that begins now has it in the
+        // new chat, where nothing else is written.
+        let (written, chosen, beside, _) = had.clone();
+        let next = if has.is_empty() { (ASKS.to_owned(), vec![file()]) } else { written.clone() };
+        assert_eq!(composer(&sessions, &slot), (written, chosen, beside, next), "{has}");
         assert_eq!(elsewhere(&mut sessions, &slot), None, "{has}");
         let submission = sent.submission().clone();
         assert_eq!((submission.text.as_str(), submission.parts.len()), (ASKS, 1));

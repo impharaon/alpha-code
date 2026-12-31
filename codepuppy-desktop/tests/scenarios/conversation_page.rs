@@ -258,7 +258,9 @@ fn the_first_message_of_a_chat_no_engine_began_is_in_the_new_chat_with_what_was_
             press_only(&mut rt, &chat_key(&begun[0].session));
         }
         press_only(&mut rt, COMPOSER);
-        type_text(&mut rt, "and then");
+        rt.key(KeyEvent { key: Key::Text(String::from("and then")), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
         assert_eq!(
             (world.engine.state().given_up, node(&rt, HELD).is_some()),
             (0, true),

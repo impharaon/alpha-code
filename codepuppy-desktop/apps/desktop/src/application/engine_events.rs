@@ -2423,8 +2423,11 @@ mod tests {
             };
             assert!(is_listed(), "{name}");
             if has_it {
+                let mut said = history(1);
+                said.messages[0].id = message.clone();
+                said.messages[0].parts[0].payload = PartPayload::Text(TextPart { text: String::from("the first") });
                 engine.holds.lock().unwrap().insert(message);
-                engine.histories.lock().unwrap().push_back(Ok(history(1)));
+                engine.histories.lock().unwrap().push_back(Ok(said));
             } else if is_opened {
                 engine.histories.lock().unwrap().push_back(Err(EngineReadError::SessionNotFound));
             } else {

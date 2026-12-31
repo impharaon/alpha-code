@@ -20,7 +20,8 @@ async function largeWorkbook() {
   const written = new ZipWriter(new Uint8ArrayWriter())
   for (const entry of await source.getEntries())
     if (!entry.directory) await written.add(entry.filename, new Uint8ArrayReader(await entry.getData!(new Uint8ArrayWriter())))
-  await written.add("padding.bin", new Uint8ArrayReader(new Uint8Array(1024 * 1024)), { level: 0 })
+  // 大小写在条目开头,和 Excel 写的一样:渲染库读不了「不压缩、大小写在数据后面」的条目,这里要看的不是那个。
+  await written.add("padding.bin", new Uint8ArrayReader(new Uint8Array(1024 * 1024)), { level: 0, dataDescriptor: false })
   return written.close()
 }
 

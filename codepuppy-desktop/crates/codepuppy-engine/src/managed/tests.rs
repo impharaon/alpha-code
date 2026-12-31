@@ -1206,7 +1206,13 @@ fn an_engine_that_crashes_is_reported_and_its_connection_closed() {
     let bench = Bench::new("crash");
     let started = bench.start();
     *lock(&bench.host.events) = Some(started.connection.subscribe());
+    // The system closes the pipe of a process that ends before anybody can learn that it has ended. The host looks here
+    // once it has: what is told is then the engine's own end, never one the host asked for in between.
+    let looks = lock(&started.process.running.stopped);
     assert!(started.connection.send(&EngineRequest::get(&["test", "exit"])).is_err());
+    eventually("it has ended", || lock(&started.process.running.child).try_leader_status().unwrap().is_some());
+    assert!(lock(&bench.host.lost).is_empty(), "the host has not looked yet");
+    drop(looks);
     eventually("the loss is reported", || !lock(&bench.host.lost).is_empty());
     let lost = lock(&bench.host.lost).pop().unwrap();
     assert!(matches!(lost.report.process, StopOutcome::AlreadyExited(status) if status.code() == Some(3)), "{lost:?}");

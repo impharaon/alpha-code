@@ -743,7 +743,12 @@ messages! {
     }
     SettingsWsl = "settings.runtimes.wsl" { zh: "WSL", en: "WSL" }
     SettingsWslOnlyThere = "settings.runtimes.wsl.only-there" { zh: "只在 Windows 上可用", en: "Only on Windows" }
+    SettingsWslPurpose = "settings.runtimes.wsl.purpose" {
+        zh: "在 Windows 的 Linux 子系统里运行项目",
+        en: "Run projects in the Linux subsystem of Windows"
+    }
     SettingsRuntimeUnsupported = "settings.runtimes.unsupported" { zh: "不适用", en: "Not applicable" }
+    SettingsRuntimeNotYet = "settings.runtimes.not-yet" { zh: "暂不支持", en: "Not supported yet" }
     ActivityTitle = "activity.title" { zh: "后台活动", en: "Background activity" }
     ActivityGoesOn = "activity.goes-on" { zh: "{} 项进行中", en: "{} in progress" }
     ActivityEnded = "activity.ended" { zh: "最近完成", en: "Recently finished" }
@@ -871,6 +876,14 @@ messages! {
     SettingsToolsNowEnabled = "settings.tools.now.enabled" { zh: "启用", en: "Enabled" }
     SettingsToolsNowAsk = "settings.tools.now.ask" { zh: "询问", en: "Ask" }
     SettingsToolsNowDisabled = "settings.tools.now.disabled" { zh: "已停用", en: "Disabled" }
+    SettingsToolsReasonDefault = "settings.tools.reason.default" {
+        zh: "默认，自动和全部批准档直接执行，其它档询问",
+        en: "default, runs directly in Auto and Approve all; asks in other modes"
+    }
+    SettingsToolsReasonNotInReadOnly = "settings.tools.reason.not-in-read-only" {
+        zh: "默认，自动和全部批准档直接执行，请求审批档询问，只读档不执行",
+        en: "default, runs directly in Auto and Approve all; asks in Ask approval, does not run in Read-only"
+    }
     SettingsToolsReasonChanged = "settings.tools.reason.changed" {
         zh: "服务配置已变更，你之前的「启用」不再沿用",
         en: "the service configuration changed, your earlier Enable no longer carries over"

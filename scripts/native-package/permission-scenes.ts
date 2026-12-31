@@ -12,16 +12,19 @@ import { hash } from "./evidence/journal"
 import { casesIn, inside, type TestRun, wholeRun } from "./evidence/runner"
 import { anotherPackage, differences, EXPECTATIONS, factsOf, inputsOf, itemsOf, keyOf, MATRIX, type Observation, type Package, SCHEMA } from "./permissions"
 
-/** The test program whose scenes these are. */
-export const PROGRAM = "packaged_permissions"
+/** The test programs whose scenes these are. A run is of one of them: it is one program, which prints once and ends once. */
+export const PROGRAMS = ["packaged_permissions", "packaged_connections"] as const
+export type Program = (typeof PROGRAMS)[number]
 export const SCENES_FILE = "permission-scenes.json"
-const SOURCE = `codepuppy-desktop/tests/scenarios/${PROGRAM}.rs`
+const sourceIn = (program: Program) => `codepuppy-desktop/tests/scenarios/${program}.rs`
 const OUTPUT = { stdout: "permission-scenes.stdout.txt", stderr: "permission-scenes.stderr.txt" }
 const EVIDENCE = "permission-scenes-by-name"
 type Printed = Record<keyof typeof OUTPUT, string>
 
 /** What was kept of a run. What nobody wrote down is not there. */
 export interface Kept {
+  /** Records from before there were two do not say it. Theirs is the first one. */
+  program?: Program
   candidate: Partial<Package>
   /** `problems` is what went wrong beside the scenes, such as a file of the developer that was opened. */
   run: { id?: string; testProgramSha256?: string; exit?: number | null; problems: string[] }
@@ -62,16 +65,16 @@ export interface SceneRecord extends Omit<Kept, "printed" | "scenes"> {
   replayOf?: Record<string, string>
 }
 
-const sourceOf = (scene: string) => `${SOURCE}::${scene}`
+const sourceOf = (program: Program, scene: string) => `${sourceIn(program)}::${scene}`
 const alone = ({ inner: _, ...run }: TestRun): RunSaid => run
 
 /** What a run was played on and all it left, in one digest. A record in which one of these is another one is not the record of its run. */
-export const boundTo = ({ candidate, run, scenes, observations, inputs, output }: SceneRecord) =>
-  hash(JSON.stringify({ candidate, run, scenes: scenes.map(({ scene }) => scene), observations, inputs, output }))
+export const boundTo = ({ program, candidate, run, scenes, observations, inputs, output }: SceneRecord) =>
+  hash(JSON.stringify({ program, candidate, run, scenes: scenes.map(({ scene }) => scene), observations, inputs, output }))
 
 /** Every item `scene` counts for. Its own source is where a scene and its item stand side by side: the expectations do not name all of them. */
-export function itemsOfScene(scene: string) {
-  const body = new RegExp(`^fn ${scene}\\([^]*?^}$`, "m").exec(readFileSync(join(repository, SOURCE), "utf8"))?.[0] ?? ""
+export function itemsOfScene(scene: string, program: Program = PROGRAMS[0]) {
+  const body = new RegExp(`^fn ${scene}\\([^]*?^}$`, "m").exec(readFileSync(join(repository, sourceIn(program)), "utf8"))?.[0] ?? ""
   const ids = new Set([...body.matchAll(/\b(?:counted|too_late)\(\s*(?:"\w+"|\w+),\s*"(\w+)"/g)].map((call) => call[1]!))
   return itemsOf(MATRIX, EXPECTATIONS).filter((item) => ids.has(item.scene.id))
 }
@@ -89,7 +92,7 @@ function unreadable({ scenes, run }: Kept, { outer, problems }: ReturnType<typeo
 
 /** What `kept` says of every scene, what contradicts something else in it, and what it lacks. `reading` is what was found as it was read again. */
 export function judged(kept: Kept, reading: Pick<SceneRecord, "problems" | "lacks"> = { problems: [], lacks: [] }): Pick<SceneRecord, "status" | "scenes" | "outer" | "inner" | "problems" | "lacks"> {
-  const { candidate, run, scenes, observations, printed } = kept
+  const { program = PROGRAMS[0], candidate, run, scenes, observations, printed } = kept
   const { platform, sourceCommit, bundleSha256 } = candidate
   const needed = { platform, sourceCommit, bundleSha256, testProgramSha256: run.testProgramSha256, run: run.id, scenes: scenes.length }
   const lacks = [
@@ -102,7 +105,7 @@ export function judged(kept: Kept, reading: Pick<SceneRecord, "problems" | "lack
   const garbled = unreadable(kept, whole)
   const cases = casesIn(printed.stdout ?? "")
   // An observation is the one of its scene and its item: what is there twice or in the place of another one counts for nobody.
-  const due = new Map(scenes.map((scene) => [sourceOf(scene), itemsOfScene(scene)]))
+  const due = new Map(scenes.map((scene) => [sourceOf(program, scene), itemsOfScene(scene, program)]))
   const isInPlace = (one: Observation) => !!due.get(one.scene)?.some((item) => keyOf(item) === keyOf(one))
   const strange = observations.flatMap((one, at) => [
     ...(run.id === undefined || one.run === run.id ? [] : [`${keyOf(one)} was counted in another run`]),
@@ -112,12 +115,12 @@ export function judged(kept: Kept, reading: Pick<SceneRecord, "problems" | "lack
   const problems = [...run.problems, ...reading.problems, ...garbled, ...strange]
 
   const verdictOf = (scene: string): SceneVerdict => {
-    const own = observations.filter((one) => one.scene === sourceOf(scene) && one.run === run.id && isInPlace(one))
+    const own = observations.filter((one) => one.scene === sourceOf(program, scene) && one.run === run.id && isInPlace(one))
     const says = (verdict: SceneVerdict["verdict"], ...because: string[]) => ({ scene, verdict, counted: own.map(keyOf), because })
     if (!outer || garbled.length > 0 || run.exit === undefined) return says("unknown", "how the run went is not known")
     const { became, why } = cases.find(({ name }) => name === scene)!
     if (became !== "ok") return says(became === "FAILED" ? "failed" : "unknown", why ?? `the program says ${became}`)
-    const items = due.get(sourceOf(scene))!
+    const items = due.get(sourceOf(program, scene))!
     const wrong = items.flatMap((item) => own.filter((one) => keyOf(one) === keyOf(item)).flatMap((one) => differences(factsOf(item, EXPECTATIONS), one.facts).map((difference) => `${keyOf(one)} ${difference}`)))
     if (wrong.length > 0) return says("failed", ...wrong)
     const open = items.map(keyOf).filter((key) => own.filter((one) => keyOf(one) === key).length !== 1)
@@ -132,11 +135,11 @@ export function judged(kept: Kept, reading: Pick<SceneRecord, "problems" | "lack
 }
 
 function recordOf(kept: Kept, more: Pick<SceneRecord, "output" | "replayOf">, reading?: Pick<SceneRecord, "problems" | "lacks">): SceneRecord {
-  const { candidate, run, observations, scenes } = kept
+  const { program = PROGRAMS[0], candidate, run, observations, scenes } = kept
   const named = new Set(Object.values(EXPECTATIONS.scenes).map(({ scene }) => scene))
   return {
-    schemaVersion: 2, evidence: EVIDENCE, checkedAt: new Date().toISOString(), candidate, run, ...judged(kept, reading), observations,
-    inputs: inputsOf(MATRIX, SCHEMA, EXPECTATIONS), notInExpectations: scenes.filter((scene) => !named.has(sourceOf(scene))), ...more,
+    schemaVersion: 2, evidence: EVIDENCE, checkedAt: new Date().toISOString(), program, candidate, run, ...judged(kept, reading), observations,
+    inputs: inputsOf(MATRIX, SCHEMA, EXPECTATIONS), notInExpectations: scenes.filter((scene) => !named.has(sourceOf(program, scene))), ...more,
   }
 }
 /** Nothing that was kept is ever written over. */
@@ -151,7 +154,7 @@ export function keep(folder: string, kept: Omit<Kept, "printed">, printed: Print
   for (const stream of ["stdout", "stderr"] as const) write(folder, OUTPUT[stream], printed[stream])
   const of = (stream: keyof Printed) => ({ file: OUTPUT[stream], sha256: hash(printed[stream]) })
   // The player tells of a run that is not green with all that was printed. The files have that, and the judgement says what is wrong in it.
-  const problems = kept.run.problems.filter((problem) => !problem.startsWith(`${PROGRAM} ended with `))
+  const problems = kept.run.problems.filter((problem) => !problem.startsWith(`${kept.program ?? PROGRAMS[0]} ended with `))
   const made = recordOf({ ...kept, run: { ...kept.run, problems }, printed }, { output: { stdout: of("stdout"), stderr: of("stderr") } })
   const record = { ...made, bound: boundTo(made) }
   writeRecord(folder, SCENES_FILE, record)
@@ -162,7 +165,7 @@ export function keep(folder: string, kept: Omit<Kept, "printed">, printed: Print
 function keptIn(folder: string, read: (file: string) => string): { kept: Kept; output?: SceneRecord["output"]; problems: string[]; lacks: string[] } {
   if (existsSync(join(folder, SCENES_FILE))) {
     const record: SceneRecord = JSON.parse(read(SCENES_FILE))
-    const { candidate, run, scenes, observations, output, bound } = record
+    const { program, candidate, run, scenes, observations, output, bound } = record
     const printed: Kept["printed"] = {}
     const problems = bound === undefined || bound === boundTo(record) ? [] : ["the record is not that of its run: something in it is another than it was"]
     for (const [stream, { file, sha256 }] of Object.entries(output ?? {})) {
@@ -175,12 +178,12 @@ function keptIn(folder: string, read: (file: string) => string): { kept: Kept; o
     const known = Object.keys(inputs).filter((name) => record.inputs?.[name])
     problems.push(...known.filter((name) => record.inputs[name] !== inputs[name]).map((name) => `the run was made with another ${name}`))
     const lacks = [...(bound ? [] : ["bound"]), ...(known.length === Object.keys(inputs).length ? [] : ["inputs"])]
-    return { kept: { candidate, run, scenes: scenes.map(({ scene }) => scene), observations, printed }, output, problems, lacks }
+    return { kept: { program, candidate, run, scenes: scenes.map(({ scene }) => scene), observations, printed }, output, problems, lacks }
   }
   // How the two runs of 29 December were written down. What the program printed stands in the first problem, after how it ended: its output,
   // and then its errors.
   const old: { buildId: string; revision: string | null; run: string; scenes: string[]; facts: Observation[]; problems: string[] } = JSON.parse(read("by-name.json"))
-  const [, exit, said] = new RegExp(`^${PROGRAM} ended with (\\d+|null):\\n([^]*)$`).exec(old.problems[0] ?? "") ?? []
+  const [, exit, said] = new RegExp(`^${PROGRAMS[0]} ended with (\\d+|null):\\n([^]*)$`).exec(old.problems[0] ?? "") ?? []
   const counted = existsSync(join(folder, "facts")) ? readdirSync(join(folder, "facts")).toSorted().map((file) => JSON.parse(read(join("facts", file)))) : []
   const candidate = { buildId: old.buildId, ...(old.revision ? { sourceCommit: old.revision } : {}) }
   const run = { id: old.run, ...(exit === undefined ? {} : { exit: exit === "null" ? null : Number(exit) }), problems: old.problems.slice(said === undefined ? 0 : 1) }

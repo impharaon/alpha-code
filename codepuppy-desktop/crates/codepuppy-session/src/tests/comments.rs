@@ -17,7 +17,7 @@ use crate::{
     CallsUnread, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, UnsentTexts, said,
 };
 
-fn line(path: &str, side: ChangeSide, line: u32, is_changed: bool, text: &str) -> CommentedLine {
+pub(super) fn line(path: &str, side: ChangeSide, line: u32, is_changed: bool, text: &str) -> CommentedLine {
     CommentedLine {
         path: path.to_owned(),
         side,
@@ -135,6 +135,24 @@ fn a_message_says_which_comments_went_with_it() {
     let other = "<review-comments>\n- a.ts: 这一行\n</review-comments>";
     for own in ["", "看一下", &begun, &format!("{block}\n还有"), none, other] {
         assert_eq!(said(own), (own, Vec::new()), "nothing of the user's is taken for a comment");
+    }
+}
+
+/// From the press on the chat shows what goes along, as it does once the engine has the message. Red before: only how many
+/// there are was known, and the bubble had none. What may be a call by its name goes out without them.
+#[test]
+fn the_comments_of_a_message_are_seen_while_it_is_on_its_way() {
+    for (words, are_known) in [("看一下", true), ("", true), ("/deploy", false)] {
+        let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+        sessions.comment(&chat, line("src/a.ts", ChangeSide::New, 3, true, "let a = 3;"), String::from("改名"));
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: words.to_owned() }).unwrap();
+        let choice = (None, None, true);
+        let queue = codepuppy_contracts::session::PromptDelivery::Queue;
+        sessions.prepare_outgoing_submission(&chat, choice, dir(), queue, &ids, &[]).unwrap();
+        let sent = sessions.snapshot().on_its_way(&chat);
+        let [sent] = &sent[..] else { panic!("{words:?}: {sent:?}") };
+        let seen: Vec<_> = sent.commented.iter().map(|comment| (comment.path.as_str(), comment.line)).collect();
+        assert_eq!((sent.comments, seen), (1, if are_known { vec![("src/a.ts", 3)] } else { vec![] }), "{words:?}");
     }
 }
 

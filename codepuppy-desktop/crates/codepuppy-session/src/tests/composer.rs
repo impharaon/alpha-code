@@ -457,6 +457,48 @@ fn a_command_is_written_down_with_what_it_is_known_by_before_it_goes_out() {
     }
 }
 
+/// An engine that does not have the chat it is asked about, and takes no id for a command.
+struct Without;
+
+impl PromptReconcilePort for Without {
+    fn probe_admitted(&self, _: &SessionId, message: &MessageId) -> ReconcileOutcome {
+        panic!("a command has no id: {message}")
+    }
+
+    fn probe_queued(&self, _: &SessionId, _: &MessageId) -> QueuedProbe {
+        QueuedProbe::NoChat
+    }
+
+    fn probe_command(&self, _: &PromptSubmissionSnapshot, _: &SentCommand) -> ReconcileOutcome {
+        ReconcileOutcome::Absent
+    }
+}
+
+/// A command is asked for by what its chat had before, and left nothing there. Of the chat it was to begin the engine says
+/// all the same that there is none, as of any other first message: what else was written there is not left behind.
+#[test]
+fn the_chat_a_command_was_to_begin_is_asked_for_as_well() {
+    let on = EngineGeneration::new(1);
+    for (chat, found) in [(None, QueuedProbe::NoChat), (Some("ses_1"), QueuedProbe::Absent)] {
+        let (mut sessions, ids, key) = (SessionService::new(), SequentialIdMint::default(), key(1, chat));
+        sessions.apply(Command::EditDraft { key: key.clone(), text: String::from("/deploy now") }).unwrap();
+        let sent = sessions.prepare_prompt_submission(&key, dir(), PromptOrigin::Composer, &ids).unwrap();
+        let id = sent.submission().message_id.clone();
+        let save = OutgoingStep::Save { id: id.clone(), for_engine: Some(on) };
+        for step in [&save, &OutgoingStep::Send { id: id.clone(), engine: on }] {
+            sessions.begin_outgoing_step(step);
+            sessions.settle_outgoing_save(&id, Some(on), true, 0);
+        }
+        let look = SentCommand { name: String::from("deploy"), ..SentCommand::default() };
+        let looked = PromptReceipt::held_back(HeldBack::Command(look.clone()));
+        sessions.end_outgoing_send(&id, Some(on), looked, true);
+        sessions.begin_outgoing_step(&save);
+        sessions.settle_outgoing_save(&id, Some(on), true, 0);
+        let sent = sessions.snapshot().prepared(&id).unwrap();
+        assert_eq!((sent.command(), probe_outgoing(&Without, &sent)), (Some(&look), found), "{chat:?}");
+    }
+}
+
 /// While nobody knows whether the engine is still at a command of this run, what comes into the chat proves nothing of
 /// the next one either.
 #[test]

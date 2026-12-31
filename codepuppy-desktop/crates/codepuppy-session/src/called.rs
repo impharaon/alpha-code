@@ -3,6 +3,8 @@
 //! what was said to it is kept here, on this computer, from when its message is in the chat. A message nobody can say
 //! that of for sure is shown as the engine has it.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::{MessageId, SessionId};
 use codepuppy_contracts::ports::TimestampedIdMint;
 use serde::{Deserialize, Serialize};
@@ -97,8 +99,32 @@ impl Snapshot {
         Some(Called { of: kept.of, name: &kept.name, said: &kept.said, is_whole: !kept.is_cut })
     }
 
+    /// The command `id` went to its chat, where others did of which nobody may ever know more: as long as their words are
+    /// here it is known which of them the user wrote the same way.
+    pub(crate) fn finds_those_alike(&mut self, id: &MessageId) {
+        let words = |id: &MessageId| {
+            let said = self.commands.get(id).and_then(|of| of.said.as_ref()).map(|said| &said.submission);
+            let sent = self.outgoing.values().map(|rec| (&rec.submission, &rec.unclear));
+            let sent = sent.chain(self.submissions.values().map(|sent| (&sent.submission, &sent.unclear)));
+            let sent = sent.flat_map(|(own, unclear)| [own].into_iter().chain(unclear.iter().map(|of| &of.submission)));
+            said.into_iter().chain(sent).find(|sent| sent.message_id == *id).map(|sent| &sent.text)
+        };
+        let Some((goes, text)) = self.commands.get(id).zip(words(id)) else { return };
+        let is_alike = |(other, of): &(&MessageId, &CommandSent)| {
+            *other != id
+                && (&of.chat, of.sent.by_connector) == (&goes.chat, goes.sent.by_connector)
+                && words(other) == Some(text)
+        };
+        let alike: BTreeSet<_> = self.commands.iter().filter(is_alike).map(|(other, _)| other.clone()).collect();
+        for other in &alike {
+            self.commands.get_mut(other).into_iter().for_each(|of| _ = of.alike.insert(id.clone()));
+        }
+        self.commands.get_mut(id).into_iter().for_each(|goes| goes.alike.extend(alike.iter().cloned()));
+    }
+
     /// Something came to `session`, or it is known now that a command went there: keeps what was called for each message
-    /// there that a command made. That is the first one that came since the command and that no later one can have made.
+    /// there that a command made. That is the first one that came since the command and that no later one can have made. One
+    /// that the user wrote the same way may have: what they wrote is the same then.
     pub(crate) fn finds_what_was_called(&mut self, session: &SessionId) {
         let calls = &self.unsent.called;
         let went = self.commands.iter().filter(|(_, of)| &of.chat == session && of.may_run);
@@ -113,23 +139,28 @@ impl Snapshot {
             |id: &MessageId, of: &CommandSent| !calls.iter().any(|call| call.sent == *id) && !is_let_go(of);
         let has_open = went.clone().any(|(id, of)| of.said.is_some() && is_looked_for(id, of));
         let Some(chat) = self.timelines.get(session).filter(|_| has_open) else { return };
-        let came = went.map(|(id, of)| (id, of, of.sent.came_since(MadeKind::Said, chat.said_from_the_last()).ids));
-        let came: Vec<_> = came.collect();
+        let since =
+            |of: &CommandSent| of.sent.but_for(&of.alike).came_since(MadeKind::Said, chat.said_from_the_last()).ids;
+        let came: Vec<_> = went.map(|(id, of)| (id, of, since(of))).collect();
         let can_be = |message: &MessageId| {
             // Ours go by the ids they were given here, and what the engine says itself nobody called.
             !TimestampedIdMint::is_formed_here(message.as_str())
                 && !calls.iter().any(|call| call.message == *message)
                 && chat.message(message).is_some_and(|message| message.facts.said_as == SaidAs::Words)
         };
-        let mut found = Vec::new();
+        let mut found: Vec<KeptCall> = Vec::new();
         for (id, of, ids) in came.iter().filter(|(id, of, _)| is_looked_for(id, of)) {
             let Some(said) = of.said.as_ref().map(|said| &said.submission.text) else { continue };
             let is_of_a_later = |message: &str| {
-                let mut later = came.iter().filter(|(_, other, _)| other.pressed > of.pressed);
+                let is_later =
+                    |other: &MessageId, sent: &CommandSent| sent.pressed > of.pressed && !of.alike.contains(other);
+                let mut later = came.iter().filter(|(other, sent, _)| is_later(other, sent));
                 later.any(|(.., ids)| ids.iter().any(|(id, _)| *id == message))
             };
             let its = ids.iter().rev().filter(|(message, is_its)| *is_its && !is_of_a_later(message));
-            let its = its.filter_map(|(message, _)| MessageId::new(*message).ok()).find(can_be);
+            let is_taken = |message: &MessageId| found.iter().any(|call| call.message == *message);
+            let its = its.filter_map(|(message, _)| MessageId::new(*message).ok());
+            let its = its.filter(|message| !is_taken(message)).find(can_be);
             let (Some(message), Some((name, said))) = (its, slash_call(said)) else { continue };
             let is_cut = said.chars().nth(LONGEST).is_some();
             found.push(KeptCall {

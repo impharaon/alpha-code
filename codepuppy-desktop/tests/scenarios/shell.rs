@@ -33,7 +33,7 @@ use codepuppy_desktop::bindings::dialog::{CANCEL_KEY, CONFIRM_KEY, NAME_KEY};
 use codepuppy_desktop::bindings::gone::{GONE_KEY, HOME_KEY, NEW_KEY};
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::sidebar::{
-    ARCHIVED_KEY, FILTER_KEY, NEW_CHAT_KEY, NEW_KEY as NEW_AUTOMATION_KEY, REREAD_KEY, RETRY_KEY, SEARCH_KEY,
+    ARCHIVED_KEY, BACK_KEY, FILTER_KEY, NEW_CHAT_KEY, NEW_KEY as NEW_AUTOMATION_KEY, REREAD_KEY, RETRY_KEY, SEARCH_KEY,
     channel_key, chat_key, chat_part_key, package_key, project_key, project_part_key, task_key,
 };
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
@@ -149,6 +149,25 @@ fn the_sidebar_of_the_settings_leads_to_every_section_and_says_where_the_window_
     go(&mut rt, Surface::Conversation);
     press(&mut rt, Surface::Settings.tab_key());
     assert!(host.shows(id_of(&rt), Surface::Settings));
+}
+
+/// The arrow over the sections leads to the page the window came from, however many pages of the settings were read
+/// meanwhile. A window that began on one of those came from none, and goes to the chat.
+#[test]
+fn the_way_back_from_the_settings_leads_to_where_the_window_was() {
+    let world = World::new("shell-settings-back");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Settings, WINDOW_SIZE.0);
+    press(&mut rt, BACK_KEY);
+    assert!(host.shows(id_of(&rt), Surface::Conversation), "it came from no page");
+    for before in [Surface::Automations, Surface::Customization, Surface::Conversation] {
+        press(&mut rt, before.tab_key());
+        for page in [Surface::Settings.tab_key(), Surface::Account.tab_key(), SettingsSectionTab::Memory.tab_key()] {
+            press(&mut rt, page);
+        }
+        press(&mut rt, BACK_KEY);
+        assert!(host.shows(id_of(&rt), before), "the way back leads to {before:?}");
+    }
 }
 
 /// A caret and the lines around a field say that what is typed goes there. While another program has the keyboard it

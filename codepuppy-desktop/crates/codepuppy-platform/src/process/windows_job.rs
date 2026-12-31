@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::io;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::thread;
@@ -134,6 +134,14 @@ unsafe extern "system" {
         user_time: *mut FileTime,
     ) -> Bool;
     fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_group_id: u32) -> Bool;
+    fn PeekNamedPipe(
+        pipe: Handle,
+        buffer: *mut c_void,
+        buffer_size: u32,
+        bytes_read: *mut u32,
+        total_bytes_avail: *mut u32,
+        bytes_left_this_message: *mut u32,
+    ) -> Bool;
     fn CreateToolhelp32Snapshot(flags: u32, th32_process_id: u32) -> Handle;
     fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> Bool;
     fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> Bool;
@@ -252,6 +260,17 @@ enum Member {
     Gone,
     /// The system did not say. It may be a window of the user.
     Unknown,
+}
+
+/// How much lies in `pipe`. An error once it has closed and nothing is left in it.
+pub(super) fn bytes_in(pipe: &impl AsHandle) -> io::Result<usize> {
+    let (pipe, null) = (pipe.as_handle().as_raw_handle(), std::ptr::null_mut());
+    let mut bytes = 0;
+    // SAFETY: the handle is open while it is borrowed. Nothing is read, and only the count is written.
+    if unsafe { PeekNamedPipe(pipe, null, 0, null.cast(), &raw mut bytes, null.cast()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(usize::try_from(bytes).unwrap_or(usize::MAX))
 }
 
 /// Unnamed Win32 Job Object holding a [`ManagedChild`](super::ManagedChild) and every process it starts.

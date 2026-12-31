@@ -187,7 +187,7 @@ pub struct ViewProps {
     /// The parts of this computer the user can have installed; `None` until somebody looked what is here.
     pub components: Option<Vec<ComponentView>>,
     pub version: VersionView,
-    /// Whether this is Windows, whose Linux subsystem the page of the runtimes knows nothing of yet.
+    /// Whether this is Windows, which alone has a Linux subsystem.
     pub has_wsl: bool,
     pub last_error: Option<Message>,
     /// The scheme picked in this window while the document could not be read. It holds here only.

@@ -6,11 +6,11 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { registeredTests } from "../native-architecture/ts-tests"
-import { permissionSummary, scenesNamed } from "./verify-permissions"
+import { NAMED, permissionSummary, scenesNamed, toldTo } from "./verify-permissions"
 import { repository } from "./engine-runtime"
 import { hash } from "./evidence/journal"
 import { checkSummary, outcomes, summaryProblems, wholeRun } from "./evidence/runner"
-import { boundTo, isKept, itemsOfScene, judged, keep, type Kept, replay, type SceneRecord, SCENES_FILE, sceneSummary } from "./permission-scenes"
+import { boundTo, isKept, itemsOfScene, judged, keep, type Kept, PROGRAMS, replay, type SceneRecord, SCENES_FILE, sceneSummary } from "./permission-scenes"
 import { differences, EXPECTATIONS, factsOf, itemsOf, keyOf, MATRIX, missing, type Observation, type Package, type Report, recordOf, reportOf, reportProblems } from "./permissions"
 import { testsOf, verdict } from "./verify-scenes"
 
@@ -120,6 +120,9 @@ test("runner problems invalidate a zero-failure count, missing items stay diagno
 const ONCE = "one_answer_and_one_call_leave_the_fence_once"
 const STALE = "a_finished_subagent_never_lets_a_later_step_leave_the_fence"
 const INSTALL = "an_installation_in_ask_tier_asks_once_and_only_for_that_command"
+/** One of the other program, which counts for the item `home`. */
+const HOME = "an_automatic_chat_reaches_a_public_site_once_without_remembering_it"
+const IN_DOCKER = "a_connector_in_a_real_docker_container_isolates_loopback_from_host"
 // What `packaged_permissions` printed in `/Users/Shared/cp-evidence/p20/1229-193938/three` and `…/1229-200022/three`, where only the words of
 // the installation are shortened. That scene starts its own program once more, which prints a run of its own among them.
 const RED = [
@@ -270,10 +273,12 @@ test("an observation counts once, and only in the scene of its item", () => {
   expect(says((kept) => kept.observations.push(counted("staleChild", ONCE)))).toEqual(["invalid", "passed", expect.stringContaining("staleChild/unsandboxed-read was counted by")])
   expect(says((kept) => (kept.observations[0]!.to = "read"))).toEqual(["invalid", "unknown", expect.stringContaining("install/ask-read was counted by")])
   // Every scene that counts for something is found with its items, also where the expectations name none for it.
-  expect(testsOf("packaged_permissions").filter((scene) => itemsOfScene(scene).length === 0)).toEqual(["a_connector_in_a_real_docker_container_isolates_loopback_from_host"])
+  for (const program of PROGRAMS) expect(testsOf(program).filter((scene) => itemsOfScene(scene, program).length === 0)).toEqual([])
+  expect(itemsOfScene(IN_DOCKER).map(keyOf)).toEqual(["container/unsandboxed-unsandboxed"])
   for (const [id, { scene }] of Object.entries(EXPECTATIONS.scenes)) {
     const [file, name] = scene?.split("::") ?? []
-    if (file?.endsWith("/packaged_permissions.rs")) expect([...new Set(itemsOfScene(name!).map((item) => item.scene.id))]).toEqual([id])
+    const program = PROGRAMS.find((one) => file?.endsWith(`/${one}.rs`))
+    if (program) expect([...new Set(itemsOfScene(name!, program).map((item) => item.scene.id))]).toEqual([id])
   }
 })
 
@@ -394,6 +399,42 @@ test("a run that names no revision says so when it is judged again, and is no pa
 
 // Red before: such a name was played, and came to a run of nothing.
 test("a scene the program does not have is refused by its name", () => {
-  expect(scenesNamed([ONCE, INSTALL, ONCE])).toEqual([ONCE, INSTALL])
+  expect(scenesNamed([ONCE, INSTALL, ONCE])).toEqual({ program: "packaged_permissions", scenes: [ONCE, INSTALL] })
   expect(() => scenesNamed([ONCE, "a_scene_nobody_wrote"])).toThrow("packaged_permissions has no scene a_scene_nobody_wrote")
+  expect(() => scenesNamed([HOME, ONCE])).toThrow(`packaged_connections has no scene ${ONCE}`)
+})
+
+// Red before: the scenes of the connections could be played by no name, so what stood for a run of them said neither which program it was nor how it ended.
+test("a run of the connections is kept and judged as one of the permissions is, under its own program", () => inAFolder((folder) => {
+  const program = "packaged_connections" as const
+  expect(scenesNamed([HOME])).toEqual({ program, scenes: [HOME] })
+  const seen: Observation = { ...counted("home", HOME), scene: `codepuppy-desktop/tests/scenarios/${program}.rs::${HOME}` }
+  const kept = { ...GREEN_RUN, program, scenes: [HOME], observations: [seen] }
+  const printed = { stdout: ["running 1 test", `test ${HOME} ... ok`, "", "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 30 filtered out; finished in 1.00s", ""].join("\n"), stderr: "" }
+  const record = keep(folder, kept, printed)
+  expect([record.status, record.program, record.run.exit, record.run.testProgramSha256]).toEqual(["passed", program, 0, GREEN_RUN.run.testProgramSha256!])
+  expect(replay(folder).record.status).toBe("passed")
+  // The same run under the other program is none of its own, and what another program ended with is no word about it.
+  expect(judged({ ...kept, program: "packaged_permissions", printed })).toMatchObject({ status: "invalid", problems: [expect.stringContaining("which was not asked for")] })
+  expect(judged({ ...kept, printed, run: { ...kept.run, exit: 101 } })).toMatchObject({ status: "invalid", scenes: [{ verdict: "unknown" }] })
+}))
+
+// Red before: its program was told nothing of whoever starts it, so the scene could not go beyond its first line on any computer.
+test("a scene that uses the Docker of this computer is told its image and nothing else, and is blocked without it", () => {
+  const variable = NAMED[IN_DOCKER]!
+  const image = `someone/calendar@sha256:${"a".repeat(64)}`
+  const given = { [variable]: image, DOCKER_HOST: "tcp://192.0.2.1:2375", HOME: "/Users/somebody" }
+  expect(toldTo([ONCE, IN_DOCKER], given)).toEqual({ [variable]: image })
+  expect(toldTo([ONCE], given)).toEqual({})
+  for (const nameless of [{}, { [variable]: "" }, { DOCKER_HOST: given.DOCKER_HOST }]) {
+    expect(() => toldTo([ONCE, IN_DOCKER], nameless)).toThrow(`environment-blocked: ${IN_DOCKER}`)
+  }
+  // It is a scene of the program, which reads that very variable, and left out by itself it is blocked as well.
+  expect(scenesNamed(Object.keys(NAMED)).scenes).toEqual(Object.keys(NAMED))
+  const [scenes, docker] = ["scenarios/packaged_permissions.rs", "support/real_docker.rs"].map((file) => readFileSync(join(repository, "codepuppy-desktop/tests", file), "utf8"))
+  expect(docker).toContain(`pub const IMAGE: &str = "${variable}";`)
+  const why = new RegExp(`#\\[ignore = "([^"]+)"\\]\\nfn ${IN_DOCKER}\\(`).exec(scenes!)?.[1]
+  expect(why).toStartWith("environment-blocked: ")
+  const out = ["running 1 test", `test ${IN_DOCKER} ... ignored, ${why}`, "", "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s"].join("\n")
+  expect(verdict(IN_DOCKER, out)).toEqual({ status: "environment-blocked", reason: why! })
 })

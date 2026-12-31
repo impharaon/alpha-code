@@ -6,6 +6,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
+import { packedByRollup, readComponents, writeComponents, type PackedPackage } from "../../packages/ext/scripts/packed"
 import { REPAIRED_FILES, type BuildId } from "./builds"
 import { ENGINE_FILES } from "./candidate"
 import { NODE_ARCHIVES, askNode, placeNode, type NodePlatform } from "./node-runtime"
@@ -43,11 +44,12 @@ interface Chunk {
   type: "chunk" | "asset"
   fileName: string
   moduleIds: string[]
+  modules: Record<string, { renderedLength: number }>
   imports: string[]
   dynamicImports: string[]
 }
 
-/** Bundles `entry` whole: only the modules of `node`, which will run it, and the engine beside it stay outside. */
+/** Bundles `entry` whole: only the modules of `node`, which will run it, and the engine beside it stay outside. Returns the packages in it. */
 async function bundle(entry: string, out: string, name: string, node: { path: string; modules: ReadonlySet<string> }) {
   const builtin = (id: string) => id.startsWith("node:") || node.modules.has(id)
   const require = createRequire(join(repository, "packages/cli/package.json"))
@@ -55,6 +57,7 @@ async function bundle(entry: string, out: string, name: string, node: { path: st
   const { build } = await import(require.resolve("vite"))
   const { packageManagerScannerPlugin } = await import("../../packages/ext/scripts/package-manager-build")
   const modules: string[] = []
+  const packed: PackedPackage[] = []
   const imports = new Set<string>()
   const native = {
     name: "codepuppy:native-sidecar",
@@ -72,6 +75,7 @@ async function bundle(entry: string, out: string, name: string, node: { path: st
       for (const chunk of Object.values(chunks)) {
         if (chunk.type !== "chunk") throw new Error(`${name}: an asset is left beside it: ${chunk.fileName}`)
         modules.push(...chunk.moduleIds)
+        packed.push(...packedByRollup([chunk]))
         for (const id of [...chunk.imports, ...chunk.dynamicImports]) if (id !== `./${ENGINE_FILES.engine}`) imports.add(id)
       }
     },
@@ -105,6 +109,7 @@ async function bundle(entry: string, out: string, name: string, node: { path: st
   if (missing.length > 0) throw new Error(`${name} is not self-contained: ${missing.join(", ")}`)
   const desktop = modules.filter((id) => /\/packages\/ui-mac\/|\/node_modules\/electron\//.test(id))
   if (desktop.length > 0) throw new Error(`${name} contains the TypeScript desktop: ${desktop.map((id) => relative(repository, id)).join(", ")}`)
+  return packed
 }
 
 /** The extension as it was built into `built`, without the folder of the build machine that bundling wrote into it. */
@@ -169,12 +174,13 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
     buildFenceAddon({ out: at(ENGINE_FILES.fence), buildId: input.marker })
     const { buildPackageManagerHelper } = await import("../../packages/ext/scripts/build-package-manager-helper")
     buildPackageManagerHelper(at(ENGINE_FILES.packages))
-    await Promise.all([
+    const packed = [...readComponents(builtEngine), ...readComponents(builtExt), ...(await Promise.all([
       bundle(sidecar, input.out, "sidecar", node),
       bundle(join(ext, "host/main/execution-file-worker.ts"), input.out, "execution-file-worker", node),
-    ])
+    ])).flat()]
     const { buildOfficePage } = await import("../../packages/ext/scripts/build-office-page")
-    await buildOfficePage(at(dirname(ENGINE_FILES.officePage)))
+    await buildOfficePage(at(dirname(ENGINE_FILES.officePage)), packed)
+    writeComponents(input.out, packed)
     const { buildDrawingPage } = await import("../../packages/ext/scripts/build-drawing-page")
     await buildDrawingPage(at(dirname(ENGINE_FILES.drawingDiagrams)))
     writeFileSync(at(ENGINE_FILES.migrations), `${JSON.stringify({ ids: await engineMigrations() }, null, 2)}\n`)

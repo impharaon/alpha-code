@@ -3,19 +3,26 @@
 #   bash ../scripts/cargo-test-native.sh codepuppy-desktop ./tests/<layer>/<stem>.rs ...
 # Every crate's unit tests (--lib --bins) always run; each selected file adds its own `--test <stem>`
 # target (the [[test]] targets in apps/desktop/Cargo.toml are named after the file stem).
+#
+#   bash ../../scripts/cargo-test-native.sh codepuppy-engine-native+rust src/call.rs
+# Runs the unit tests of the Rust AI SDK module of the managed engine, a workspace of its own with its own compiler.
 set -uo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 step="${1:-}"; shift || true
-WORKDIR=codepuppy-desktop
-[ "$step" = "$WORKDIR" ] || { echo "::error::cargo-test-native: unknown step '$step'" >&2; exit 1; }
+case "$step" in
+  codepuppy-desktop) WORKDIR=codepuppy-desktop ;;
+  codepuppy-engine-native+rust) WORKDIR=packages/codepuppy-engine-native ;;
+  *) echo "::error::cargo-test-native: unknown step '$step'" >&2; exit 1 ;;
+esac
 [ "$#" -gt 0 ] || { echo "::error::runner needs selected files" >&2; exit 1; }
 
 prefix="${PWD#"$ROOT/$WORKDIR"}"; prefix="${prefix#/}"
 targets=()
 for f in "$@"; do
   rel="${prefix:+$prefix/}${f#./}"
-  case "$rel" in
-    tests/contracts/*.rs | tests/integration/*.rs | tests/scenarios/*.rs) ;;
+  case "$step:$rel" in
+    codepuppy-engine-native+rust:src/*.rs) [ -f "$ROOT/$WORKDIR/$rel" ] && continue ;;
+    codepuppy-desktop:tests/contracts/*.rs | codepuppy-desktop:tests/integration/*.rs | codepuppy-desktop:tests/scenarios/*.rs) ;;
     *) echo "::error::cargo-test-native: '$f' is not a native test target" >&2; exit 1 ;;
   esac
   [ -f "$ROOT/$WORKDIR/$rel" ] || { echo "::error::cargo-test-native: '$rel' does not exist" >&2; exit 1; }
@@ -45,7 +52,8 @@ mkdir -p "${runner_lock_file%/*}" &&
   { echo "::error::runner lock: 拿不到 shared 锁($runner_lock_file),本 runner 不跑" >&2; exit 1; }
 
 cd "$ROOT/$WORKDIR" || exit 1
-run=("$cargo_bin" test --workspace --lib --bins "${targets[@]}")
+run=("$cargo_bin" test --workspace --lib --bins ${targets[@]+"${targets[@]}"})
+[ "$step" = codepuppy-desktop ] || run=("$cargo_bin" test --locked --lib)
 [ -n "${GATE_REPORT_DIR:-}" ] || { "${run[@]}" 9>&-; exit; }
 # The gate adds the tests up and drops this output. What became of each one stays beside its reports, for whoever has to prove a case.
 "${run[@]}" 9>&- 2>&1 | tee "$GATE_REPORT_DIR/$step.log"

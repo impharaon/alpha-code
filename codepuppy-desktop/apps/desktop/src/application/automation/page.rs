@@ -431,7 +431,7 @@ impl HostCore {
         key: &str,
     ) -> Option<(PageTextField, String)> {
         let input = TextInput::from_key(key)?;
-        let text = self.windows.get(&window)?.parts.automation().text(self.automations(), input)?;
+        let text = self.windows.get(&window)?.parts.automation().text(self.automation.view(), input)?;
         Some((PageTextField::Automation(input), text))
     }
 
@@ -444,7 +444,7 @@ impl HostCore {
         key: &str,
         letters: &str,
     ) {
-        let task = self.automations().service().and_then(|service| service.task(&id));
+        let task = self.automation.view().service().and_then(|service| service.task(&id));
         let text = task.zip(TextInput::from_key(key)).and_then(|(task, input)| match input {
             TextInput::Name => Some((Row::Name, input, task.name.clone())),
             TextInput::Prompt => Some((Row::Prompt, input, task.prompt.clone())),
@@ -471,7 +471,7 @@ impl HostCore {
 
     /// The automation the page of `window` shows.
     pub(in crate::application) fn shown_automation(&self, window: WindowId) -> Option<AutomationId> {
-        match self.windows.get(&window)?.parts.automation().shown(self.automations()) {
+        match self.windows.get(&window)?.parts.automation().shown(self.automation.view()) {
             Page::Task(task) => Some(task.id.clone()),
             _ => None,
         }
@@ -480,7 +480,7 @@ impl HostCore {
     /// `window` makes no new automation after all. Without any other there is nothing to go back to here.
     pub(super) fn leave_new_automation(&mut self, window: WindowId) {
         self.own::<AutomationScope>().on_page(window, |part| part.new = None);
-        let has_none = self.automations().service().is_none_or(|service| service.tasks().next().is_none());
+        let has_none = self.automation.view().service().is_none_or(|service| service.tasks().next().is_none());
         if has_none {
             self.switch_surface(window, Surface::Conversation);
         }
@@ -489,7 +489,7 @@ impl HostCore {
     /// Makes the automation `window` wrote.
     pub(super) fn make_automation(&mut self, window: WindowId) -> Result<(), HostError> {
         // An unreadable ledger takes no further automation.
-        self.automations().readable()?;
+        self.automation.view().readable()?;
         let minted =
             self.kernel.ids.mint_request_id().and_then(|id| AutomationId::new(format!("auto_{}", id.as_str())));
         let minted = minted.map_err(|_| HostError::RandomSource)?;
@@ -550,7 +550,7 @@ impl HostCore {
             return Ok(());
         };
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let service = self.automations().service().filter(|service| service.task(&id).is_some());
+        let service = self.automation.view().service().filter(|service| service.task(&id).is_some());
         let service = service.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
         let now = self.kernel.clock.monotonic();
         let shown = automation_binding::Settings::of(service, &id, state.parts.automation().page(&id), now);
@@ -574,7 +574,7 @@ impl HostCore {
         id: AutomationId,
         row: Row,
     ) -> Result<(), HostError> {
-        let task = self.automations().service().and_then(|service| service.task(&id));
+        let task = self.automation.view().service().and_then(|service| service.task(&id));
         let task = task.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
         let saved = if row == Row::Name { task.name.clone() } else { task.prompt.clone() };
         let mut own = self.own::<AutomationScope>();
@@ -612,7 +612,7 @@ impl HostCore {
 
     /// Saves `change` of the automation `id`. Its row says how that goes, and why it did not.
     fn save_automation(&mut self, window: WindowId, id: AutomationId, change: Change) -> Result<(), HostError> {
-        self.automations().readable()?;
+        self.automation.view().readable()?;
         let mut own = self.own::<AutomationScope>();
         let part = own.window(window).ok_or(HostError::UnknownWindow)?;
         let ticket = part.save(&id, change.clone(), Saving::UnderWay);
@@ -636,7 +636,7 @@ impl HostCore {
 
     /// Opens the chat of `run`, which is one of its project.
     pub(super) fn open_run_chat(&mut self, window: WindowId, run: &AutomationRunId) -> Result<(), HostError> {
-        let service = self.automations().service();
+        let service = self.automation.view().service();
         let chat = service.and_then(|service| service.run(run)?.chat());
         let known = chat.map(|(session, project)| (session.clone(), project.clone()));
         let (session, project) = known.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownRun))?;
@@ -659,7 +659,7 @@ impl HostCore {
     pub(super) fn keep_automations_current(&mut self) {
         self.automation.prune_cached_reports();
         let (now, utc) = (self.kernel.clock.monotonic(), self.kernel.clock.now_utc());
-        let counts = self.automations().has_unfinished().then(|| utc.epoch_millis() / 1000);
+        let counts = self.automation.view().has_unfinished().then(|| utc.epoch_millis() / 1000);
         for window in self.windows.ids() {
             let Some(state) = self.windows.get(&window) else { continue };
             let is_shown = state.shows(Surface::Automations);

@@ -125,6 +125,14 @@ impl Claim {
         let told = self.taken.iter().map(|comment| told(comment, self.outdated.contains(&comment.id)));
         joined(told.collect()).map(|text| PromptPartSnapshotV1::Text { text })
     }
+
+    /// Those that go with it for sure, as they are in the chat once it has the message.
+    pub(crate) fn as_sent(&self) -> Vec<SentComment> {
+        match self.part().filter(|_| self.is_sure) {
+            Some(PromptPartSnapshotV1::Text { text }) => said(&text).1,
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// The claims of messages the engine has while it is not known whether they called something, by message.
@@ -418,9 +426,7 @@ impl SessionService {
 
     /// Nobody goes on with `writing` for now: it is of a window that is closed.
     pub(crate) fn leave_writing(&mut self, writing: CommentWriting) {
-        let free = (0..=u64::MAX).rev().map(WindowId::new).find(|window| !self.closed.contains(window));
-        let Some(window) = free else { return };
-        self.closed.insert(window);
+        let Some(window) = self.a_closed_window() else { return };
         let draft = DraftKey { window, ..writing.draft };
         self.snapshot.writing.insert(window, CommentWriting { draft, ..writing });
     }

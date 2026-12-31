@@ -14,7 +14,8 @@
 // `--scene` plays only the scenes it names, whether an item names them or not, and leaves one record of them (`permission-scenes.ts`).
 // `--replay` judges such a run again by what is kept of it, and starts nothing. With `--bundle` it has to be a run of that application.
 //
-// Docker, the applications, the proxies and every server are played on this computer; nothing of the user is touched.
+// Docker, the applications, the proxies and every server are played on this computer; nothing of the user is touched. What a scene uses of
+// this computer all the same is named by whoever starts it (`NAMED`), and without that name it is not played.
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { userInfo } from "node:os"
 import { join, resolve } from "node:path"
@@ -24,7 +25,7 @@ import { subjectOf } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import { ENGINE_DIRECTORY, RUNTIME_MANIFEST } from "./candidate"
 import { detachedFolder, madeFrom, type Opened, openCandidate, sourceProblems, unpack } from "./detached"
-import { isKept, keep, PROGRAM, replay, sceneSummary } from "./permission-scenes"
+import { isKept, keep, type Program, PROGRAMS, replay, sceneSummary } from "./permission-scenes"
 import { EVIDENCE_FILE, EXPECTATIONS, itemsOf, keyOf, MATRIX, missing, type Observation, type Package, type Report, reportOf, reportProblems } from "./permissions"
 import { inAHomeOfItsOwn, player } from "./play"
 import { problems as wentWrong } from "./verify-candidate"
@@ -64,16 +65,38 @@ export function permissionSummary(report: Report) {
   return `diagnostic ${validity}, ${report.run.problems.length} runner problems, ${records.length} records, ${count("compatibility")}; ${count("correctness")}`
 }
 
-/** The scenes `names` of the program, each once. One it does not have is a mistake of whoever asks, and no scene that did not run. */
-export function scenesNamed(names: string[]) {
-  const there = testsOf(PROGRAM)
+/**
+ * The scenes `names`, each once, and the program that has them. One it does not have is a mistake of whoever asks, and no scene that did not
+ * run. So is one of the other program: a run is of one, and what it printed and how it ended are that one's.
+ */
+export function scenesNamed(names: string[]): { program: Program; scenes: string[] } {
+  const program = PROGRAMS.find((one) => testsOf(one).includes(names[0]!)) ?? PROGRAMS[0]
+  const there = testsOf(program)
   const unknown = names.filter((name) => !there.includes(name))
-  if (unknown.length > 0) throw new Error(`${PROGRAM} has no scene ${unknown.join(", ")}`)
-  return [...new Set(names)]
+  if (unknown.length > 0) throw new Error(`${program} has no scene ${unknown.join(", ")}`)
+  return { program, scenes: [...new Set(names)] }
+}
+
+/** The scenes that use something of this computer nobody plays, each with the variable that names it. */
+export const NAMED: Record<string, string> = {
+  a_connector_in_a_real_docker_container_isolates_loopback_from_host: "CODEPUPPY_DOCKER_IMAGE",
+}
+
+/** What of the environment `given` the program of `scenes` is told: what they are named, and nothing else. Without a name a scene is blocked. */
+export function toldTo(scenes: string[], given: Record<string, string | undefined>) {
+  return Object.fromEntries(scenes.flatMap((scene) => {
+    const variable = NAMED[scene]
+    if (!variable) return []
+    const name = given[variable]
+    if (!name) throw new Error(`environment-blocked: ${scene} uses something of this computer, and ${variable} does not name it`)
+    return [[variable, name]]
+  }))
 }
 
 /** Plays the scenes of each program on the candidate, and gives what every program said and what the scenes counted. */
 async function playOn(opened: Opened, evidence: string, programs: Map<string, string[]>) {
+  // Said before a run of minutes in which such a scene could show nothing.
+  const told = toldTo([...programs.values()].flat(), process.env)
   const { channel, buildId } = opened.candidate
   const folder = detachedFolder("native-permissions")
   try {
@@ -83,7 +106,7 @@ async function playOn(opened: Opened, evidence: string, programs: Map<string, st
     // The computer of a scene that installs something has a user, who has a name (`tests/support/computer.rs`).
     const { username } = userInfo()
     const played = await inAHomeOfItsOwn(evidence, async (home) => {
-      const play = player(folder, app, { ...home, USER: username, LOGNAME: username, CODEPUPPY_PERMISSION_FACTS: facts, CODEPUPPY_PERMISSION_RUN: run })
+      const play = player(folder, app, { ...home, ...told, USER: username, LOGNAME: username, CODEPUPPY_PERMISSION_FACTS: facts, CODEPUPPY_PERMISSION_RUN: run })
       const ended: Awaited<ReturnType<typeof play>>[] = []
       for (const [program, tests] of programs) {
         const built = await buildReleaseTest(program, channel, buildId)
@@ -123,7 +146,7 @@ async function main() {
     if (record.status !== "passed") process.exitCode = 1
     return
   }
-  const scenes = scenesNamed(values.scene ?? [])
+  const { program, scenes } = scenesNamed(values.scene ?? [])
   if (!values.bundle) throw new Error("--bundle names the application the records are of")
   const { opened, subject } = packageAt(values.bundle)
   const without = values.missing ? [] : missing().map((item) => `${keyOf(item)} has no scene`)
@@ -144,10 +167,10 @@ async function main() {
   if (scenes.length > 0) {
     // Said before a run of minutes that could not be written down.
     if (isKept(evidence)) throw new Error(`${evidence} already keeps a run`)
-    const { run, played, observations } = await playOn(opened, evidence, new Map([[PROGRAM, scenes]]))
+    const { run, played, observations } = await playOn(opened, evidence, new Map([[program, scenes]]))
     const { out: stdout, err: stderr, facts } = played[0]!
     const { testProgramSha256, exit } = facts
-    const record = keep(evidence, { candidate: subject, run: { id: run, testProgramSha256, exit, problems: [...wentWrong] }, scenes, observations }, { stdout, stderr })
+    const record = keep(evidence, { program, candidate: subject, run: { id: run, testProgramSha256, exit, problems: [...wentWrong] }, scenes, observations }, { stdout, stderr })
     console.log(sceneSummary(record))
     if (record.status !== "passed") throw new Error(`these scenes did not pass: ${record.status}`)
     return

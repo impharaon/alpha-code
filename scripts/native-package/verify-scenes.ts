@@ -288,7 +288,7 @@ export async function diagnoseScenes(options: DiagnoseOptions): Promise<RunSumma
           new Response(child.stderr).text(),
           child.exited,
         ])
-        const signal = child.signalCode ?? null
+        const signal = child.signalCode == null ? null : `${child.signalCode}`
         const seen = watched ? foreign(plan.suite, await watched.end(), folder, developerFolders()) : undefined
         const suiteProblems = problems.splice(0)
         if (exitCode !== 0 || signal !== null) {

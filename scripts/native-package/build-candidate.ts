@@ -10,7 +10,7 @@
 // another. Nothing is published here, and the manifest is signed with a key that is made for this one build and kept nowhere.
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
@@ -37,7 +37,6 @@ import {
   forbiddenContents,
   identityProblems,
   missingContents,
-  noticeProblems,
   processorProblems,
   releaseFile,
   tellingProblems,
@@ -45,11 +44,11 @@ import {
   type Channel,
 } from "./candidate"
 import { buildEngineRuntime, repository } from "./engine-runtime"
-import { desktopNotices } from "./notices"
+import { applicationNotice, desktopNotices, noticeProblems } from "./notices"
 import { exchange, holding, strangers } from "./place"
 import { MANIFEST_FILE, TRUST_FILE, artifact, releaseProblems, testTrust, writeRelease } from "./release"
-import { billedLocks, buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
-import { serviceComponents } from "./services"
+import { billedCrates, billedLocks, buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
+import { engineParts, serviceComponents } from "./services"
 
 const workspace = join(repository, "codepuppy-desktop")
 const readJson = (path: string) => JSON.parse(readFileSync(join(repository, path), "utf8"))
@@ -147,15 +146,16 @@ function cargoEnvironment(target: string) {
   }
 }
 
-/** Whether this is the run that signs a release, by the marks the released client goes by. Every other build says it is a local one. */
-const signsRelease = (channel: Channel) => channel !== "dev" && (process.env.GITHUB_ACTIONS === "true" || process.env.CODEPUPPY_SIGN === "1")
+/** What the desktop calls itself: a release when it is built to be signed as one, by the marks the released client goes by, and a local build otherwise. */
+export const originOf = (channel: Channel, env: NodeJS.ProcessEnv = process.env) =>
+  channel !== "dev" && (env.GITHUB_ACTIONS === "true" || env.CODEPUPPY_SIGN === "1") ? "release" : "local"
 
 /** What the desktop says of its own build (`bindings/build_identity.rs`): the facts the released client is stamped with. */
 const buildFacts = (channel: Channel) => ({
   CODEPUPPY_NATIVE_CHANNEL: channel,
   CODEPUPPY_NATIVE_COMMIT: git("rev-parse", "--short=7", "HEAD"),
   CODEPUPPY_NATIVE_DATE: new Date().toISOString().slice(0, 10),
-  CODEPUPPY_NATIVE_ORIGIN: signsRelease(channel) ? "release" : "local",
+  CODEPUPPY_NATIVE_ORIGIN: originOf(channel),
 })
 
 /** Runs `cargo <command>` as the desktop of `channel` is released and returns what it printed. */
@@ -241,7 +241,7 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
   const timestamp = new Date(git("show", "-s", "--format=%cI", "HEAD")).toISOString()
   const modified = changedFiles(run("git", ["status", "--porcelain", "--untracked-files=all"], repository))
   // First of all: a crate that may not be carried like this ends the build before it takes its time.
-  const notices = desktopNotices()
+  const texts = desktopNotices(buildId)
 
   const staging = join(dirname(out), `.staging-${process.pid}`)
   /** Becomes the folder of the candidate as it is. */
@@ -260,13 +260,13 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
       }),
     ])
     assembleApplication(bundle, desktop, channel, version)
-    const notice = join(bundle, "Contents/Resources", NOTICE_FILE)
-    renameSync(join(engineDirectory(bundle), NOTICE_FILE), notice)
-    appendFileSync(notice, notices)
-
     const source = (path: string) => readFileSync(join(repository, path), "utf8")
     const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion, repaired: facts.repaired }, source)
     writeFileSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), `${JSON.stringify(runtime, null, 2)}\n`)
+    const { notice, problems: unnamed, withSource } = applicationNotice(texts, engineDirectory(bundle), runtime, engineParts(bundleFiles(engineDirectory(bundle)), source))
+    for (const name of withSource) console.log(`asks for its source, and the notice says where that is: ${name}`)
+    if (unnamed.length > 0) throw new Error(`the licences of the application do not hold:\n${unnamed.join("\n")}`)
+    writeFileSync(join(bundle, "Contents/Resources", NOTICE_FILE), notice)
     const billed = { name: BILL_NAME, version, channel, timestamp, ...billedLocks(runtime, source), runtime }
     const sbom = buildSbom(billed)
     writeFileSync(join(bundle, "Contents/Resources", SBOM_FILE), sbom)
@@ -281,7 +281,7 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
     const program = run(executable(bundle), ["--headless-smoke", "--data-root", join(staging, "asked")])
     const plist = readFileSync(join(bundle, "Contents/Info.plist"), "utf8")
     const versions = versionProblems(version, { program, plist, runtimeManifest: runtime.version, bill: JSON.parse(sbom).metadata.component.version })
-    const problems = [...missingContents(paths, channel), ...forbiddenContents(files, folders), ...processorProblems(files), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...noticeProblems(readFileSync(notice, "utf8")), ...manifestProblems(runtime), ...versions]
+    const problems = [...missingContents(paths, channel), ...forbiddenContents(files, folders), ...processorProblems(files), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...noticeProblems(notice, runtime, paths, billedCrates(billed)), ...manifestProblems(runtime), ...versions]
     if (problems.length > 0) throw new Error(`this is no candidate:\n${problems.join("\n")}`)
 
     const release = join(made, "release")
@@ -315,6 +315,8 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
       schemaVersion: 1,
       platform: "macOS-arm64",
       channel,
+      /** What the application says of itself, which nothing else of the package shows. `scripts/native-release/sign.ts` makes a release of a `release` only. */
+      origin: originOf(channel),
       version,
       buildId,
       sdkMode: runtime.sdkMode,

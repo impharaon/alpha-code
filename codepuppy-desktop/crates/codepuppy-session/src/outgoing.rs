@@ -78,6 +78,8 @@ pub const fn backoff_ms(failures: u32) -> u64 {
 pub enum QueuedProbe {
     /// Neither in the inbox nor in the session's messages.
     Absent,
+    /// Nor is there the chat it was sent to.
+    NoChat,
     /// Still lying in the engine's inbox.
     StillQueued,
     /// Already delivered as a user message of the session.
@@ -1437,6 +1439,7 @@ impl SessionService {
             rec.beside.insert(id.clone());
         }
         commands.insert(id.clone(), goes);
+        self.snapshot.finds_those_alike(id);
     }
 
     /// A queued background job (`Save`, `Send`, `Withdraw`, `Ask`) was refused by a full lane or cancelled
@@ -1550,6 +1553,12 @@ impl SessionService {
             return;
         }
         rec.active_step = None;
+        let chat = rec.submission.session_id.clone().filter(|_| outcome == QueuedProbe::NoChat);
+        if chat.is_some_and(|chat| self.chat_never_began(&chat)) {
+            // It is in its draft with everything else of that chat.
+            return;
+        }
+        let Some(rec) = self.snapshot.outgoing.get_mut(id) else { return };
         let is_never_known = rec.was_asked_for() && self.snapshot.commands.contains_key(id);
         if rec.is_only_a_draft() {
             return self.finish_outgoing_return_to_draft(id);
@@ -1604,7 +1613,7 @@ impl SessionService {
                 }
                 self.snapshot.sync_outgoing_to_unsent();
             }
-            QueuedProbe::Absent => {
+            QueuedProbe::Absent | QueuedProbe::NoChat => {
                 rec.clear_backoff();
                 if let Some(command) = self.snapshot.commands.get_mut(id) {
                     command.is_not_found = true;
@@ -2170,8 +2179,9 @@ impl SessionService {
                 let others = others.map(|(id, other)| (id, other.as_named())).collect();
                 if let (Some(chat), pressed) = of {
                     let sent = SentCommand { others, ..command };
-                    let made = BTreeSet::new();
-                    let of = CommandSent { chat, pressed, sent, may_run: false, is_not_found: false, said: None, made };
+                    let (made, alike) = (BTreeSet::new(), BTreeSet::new());
+                    let (may_run, is_not_found, said) = (false, false, None);
+                    let of = CommandSent { chat, pressed, sent, may_run, is_not_found, said, made, alike };
                     self.snapshot.commands.insert(id.clone(), of);
                 }
             }

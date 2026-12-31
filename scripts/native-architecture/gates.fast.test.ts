@@ -516,6 +516,14 @@ const mutations: Array<{ name: string; expected: string; apply: (tree: Tree) => 
     apply: appendSource("crates/codepuppy-models/src/lib.rs", "pub struct MutationLeak { pub api_key: String }"),
   },
   {
+    name: "G3 E3 a secret made of the keys of a hash map, compiled for another system only",
+    expected: "G3 E3 crates/codepuppy-platform/src/lib.rs: what nobody may guess comes from the system",
+    apply: appendSource(
+      "crates/codepuppy-platform/src/lib.rs",
+      "#[cfg(not(unix))]\nfn mutation_secret() -> u64 {\n    use std::hash::{BuildHasher, Hasher};\n    std::collections::hash_map::RandomState::new().build_hasher().finish()\n}",
+    ),
+  },
+  {
     name: "G4 illegal feature -> adapter edge",
     expected: "G4 features/settings/Cargo.toml dependencies.mutation_storage: feature-settings -> codepuppy-storage",
     apply: addDependency(
@@ -604,7 +612,7 @@ const engineBridgeLock =
 
 function proveGate(tree: Tree) {
   expect(() => checkManifests(tree, rules, { requireCompleteWorkspace: true })).not.toThrow()
-  expect(mutations.length).toBe(13)
+  expect(mutations.length).toBe(14)
   for (const mutation of mutations) {
     const mutated = mutation.apply(tree)
     expect(() => checkManifests(mutated, rules, { requireCompleteWorkspace: true }), mutation.name).toThrow(
@@ -666,7 +674,7 @@ const foundation: FoundationInputs = {
 test("§6.8: all 15 architecture, runtime, permission and plan-table inputs are locked to one merged documentation commit", () => {
   expect(snapshotNames.length).toBe(15)
   expect(Object.keys(lock.files).sort()).toEqual([...snapshotNames].sort())
-  expect(lock.commit).toBe("6e6716ce9b8494ba50273c295e1b15b4f5081f11")
+  expect(lock.commit).toBe("f695c4758c41e14c284ac11f570882686c9e0e51")
   expect(verifySnapshot()).toBe(lock.commit)
   for (const name of ["module-standards.json", "capability-wiring.json", "rust-workspaces.json", "runtime-resources.json", "permission-acceptance.json", "permission-evidence.schema.json", "plan-tables.json"]) {
     const copy = mkdtempSync(join(tmpdir(), "native-baseline-"))

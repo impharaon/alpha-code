@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PreviewResourceRef, WorkspaceId};
 use codepuppy_contracts::primitives::EpochFence;
@@ -12,7 +13,10 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("cp-platform-fs-{tag}-{}", std::process::id()));
+        // Cases run side by side, and two of them may take the same tag.
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        let (process, nth) = (std::process::id(), MADE.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(format!("cp-platform-fs-{tag}-{process}-{nth}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(std::fs::canonicalize(&dir).unwrap())
@@ -27,6 +31,13 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn two_cases_of_the_same_name_have_a_folder_each() {
+    let (one, other) = (Scratch::new("twice"), Scratch::new("twice"));
+    drop(other);
+    assert!(one.path().is_dir(), "the end of one case took the folder of another");
 }
 
 fn grant(root: &Path, real_path: &Path) -> ReadGrant {
@@ -584,6 +595,80 @@ fn act(
 fn listed(git: &WorkspaceGit) -> Vec<(String, GitChangeKind, u32, u32)> {
     let changes = git.changes().unwrap().into_iter();
     changes.map(|change| (change.path, change.kind, change.additions.unwrap(), change.deletions)).collect()
+}
+
+/// What git leaves behind may keep its pipes, and is not waited for.
+#[cfg(unix)]
+#[test]
+fn git_is_heard_to_its_end_though_its_pipes_stay_open() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::process::{Left, within};
+    let (scratch, mut git) = repository("held", &[("a.txt", "a\n")]);
+    put(&scratch, "a.txt", "b\n");
+    let changed = listed(&git);
+    assert_eq!(changed.len(), 1);
+    let left = Left::new("git");
+    let leaves = left.folder().join("git");
+    let script = format!("#!/bin/sh\n{}\nexec '{}' \"$@\"\n", left.silent(":"), git.git.display());
+    std::fs::write(&leaves, script).unwrap();
+    std::fs::set_permissions(&leaves, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git.git = leaves;
+    assert_eq!(within(move || listed(&git)), Some(changed));
+}
+
+/// The file is larger than any pipe, and its filter reads nothing of it. Git ends with whoever feeds it still at it.
+fn unread_by_its_filter(tag: &str) -> (Scratch, WorkspaceGit, Option<RevisionToken>) {
+    let (scratch, git) = repository(tag, &[("a.txt", "a\n"), (".gitattributes", "a.txt filter=own\n")]);
+    put(&scratch, "a.txt", &"b".repeat(2_000_000));
+    let seen = git.changes().unwrap().remove(0).seen;
+    for (name, value) in [("filter.own.clean", "echo kept"), ("filter.own.required", "true")] {
+        assert!(git.run(&["config", name, value], GIT_READ_TIMEOUT).unwrap().0.success());
+    }
+    (scratch, git, seen)
+}
+
+/// Whether it fails or not, what it left behind holds the pipe the file is fed through and reads nothing.
+#[cfg(unix)]
+#[test]
+fn git_that_has_ended_is_not_waited_for_though_nobody_reads_the_file_it_was_fed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::process::{Left, within};
+    for (tag, then, says, staged) in
+        [("unread-fails", "exit 1", Err(GitError::Refused), "a\n"), ("unread-ends", ":", Ok(()), "kept\n")]
+    {
+        let (_scratch, mut git, seen) = unread_by_its_filter(tag);
+        let left = Left::new(tag);
+        let real = git.git.clone();
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *' hash-object '*) exec 3<&0; {}; {then} ;; esac\nexec '{}' \"$@\"\n",
+            left.silent(":"),
+            real.display()
+        );
+        let stands_in = left.folder().join("git");
+        std::fs::write(&stands_in, script).unwrap();
+        std::fs::set_permissions(&stands_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git.git = stands_in;
+        let ended = within(move || (git.stage("a.txt", seen.as_ref()), git));
+        let (said, mut git) = ended.expect("it waits for whoever feeds git");
+        assert_eq!(said, says, "{tag}");
+        git.git = real;
+        assert_eq!(git.run(&["show", ":a.txt"], GIT_READ_TIMEOUT).unwrap().1, staged.as_bytes(), "{tag}");
+    }
+}
+
+/// A filter takes of a file what it needs. All of the file is compared with what the user saw nevertheless.
+#[test]
+fn a_large_file_whose_filter_does_not_read_it_is_staged_only_as_it_was_seen() {
+    let (scratch, git, seen) = unread_by_its_filter("unread");
+    let staged = || git.run(&["show", ":a.txt"], GIT_READ_TIMEOUT).unwrap().1;
+    put(&scratch, "a.txt", &"c".repeat(2_000_000));
+    assert_eq!(git.stage("a.txt", seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(staged(), b"a\n");
+    put(&scratch, "a.txt", &"b".repeat(2_000_000));
+    git.stage("a.txt", seen.as_ref()).unwrap();
+    assert_eq!(staged(), b"kept\n");
 }
 
 /// The contracts carry no path that is not UTF-8. That one is left out, and those after it are listed as they are.

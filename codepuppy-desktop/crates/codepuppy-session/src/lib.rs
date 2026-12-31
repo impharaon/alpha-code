@@ -443,6 +443,9 @@ pub(crate) struct CommandSent {
     /// The names an engine gave to what it left in the queue, as far as they were asked for.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) made: BTreeSet<MessageId>,
+    /// Those of its chat that the user wrote the same way, letter by letter.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) alike: BTreeSet<MessageId>,
 }
 
 impl CommandSent {

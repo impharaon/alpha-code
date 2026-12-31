@@ -1516,6 +1516,7 @@ mod approvals {
 
     /// The page lists what is allowed for good and what is allowed until the engine ends. The button of a row
     /// ends the connections of that site alone, and the next one is asked about.
+    #[cfg(unix)]
     #[test]
     fn a_site_is_taken_back_on_the_page_and_its_connection_ends_at_once() {
         const ONCE: &str = "once.example.org:443";
@@ -2704,6 +2705,7 @@ mod launch_inputs {
     mod at_work {
         use std::cell::{Cell, RefCell};
         use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicBool;
 
         use codepuppy_contracts::entities::{CanonicalDirectory, InboxItemId, MessageId, WindowId, WorkspaceId};
         use codepuppy_contracts::permissions::PermissionTier;
@@ -2747,7 +2749,7 @@ mod launch_inputs {
             feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab},
             feature_workspace::FeatureAction as WorkspaceAction,
             std::net::SocketAddr,
-            std::sync::atomic::{AtomicBool, Ordering},
+            std::sync::atomic::Ordering,
         };
 
         use super::*;

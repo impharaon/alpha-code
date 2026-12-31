@@ -436,7 +436,7 @@ impl HostCore {
     /// Reads now and then how the cloud keeps the automations and what it ran, including without a window
     /// whenever open wishes remain on disk. Returns whether it asked.
     pub(super) fn follow_cloud_schedules(&mut self) -> bool {
-        let has_wishes = self.automations().service().is_some_and(AutomationService::has_open_cloud_wishes);
+        let has_wishes = self.automation.view().service().is_some_and(AutomationService::has_open_cloud_wishes);
         if self.windows.ids().is_empty() && !has_wishes {
             return false;
         }
@@ -447,7 +447,7 @@ impl HostCore {
             self.restore_cloud();
             return true;
         }
-        let (view, now) = (self.automations(), self.kernel.clock.now_utc());
+        let (view, now) = (self.automation.view(), self.kernel.clock.now_utc());
         let (Some(service), Some(owner)) = (view.service(), cloud_owner(&self.account)) else { return false };
         let Some(on_record) = service.cloud_ledger_record(owner, now, self.automation.in_flight_wishes.as_ref()) else {
             return false;
@@ -506,9 +506,9 @@ impl HostCore {
     /// Asks the cloud now for the files of the run `job` it did not hand over before. A look that is on its way
     /// does that. Only the account it ran for has them.
     pub(super) fn fetch_cloud_files(&mut self, job: &CloudJobId) -> Result<(), HostError> {
-        if let Some(service) = self.automations().service() {
+        if let Some(service) = self.automation.view().service() {
             service.cloud_run_for(job, self.account.signed_in().as_ref()).map_err(AutomationError::Domain)?;
-            self.automations().look_at_schedules_now();
+            self.automation.view().look_at_schedules_now();
             self.follow_cloud_schedules();
         }
         Ok(())
@@ -516,7 +516,7 @@ impl HostCore {
 
     /// Shows what the run `job` of the cloud found out, or else its first file, in the project that was saved in.
     pub(super) fn open_cloud_files(&mut self, window: WindowId, job: &CloudJobId) -> Result<(), HostError> {
-        let service = self.automations().service().ok_or(AutomationError::Domain(LedgerError::NoReport))?;
+        let service = self.automation.view().service().ok_or(AutomationError::Domain(LedgerError::NoReport))?;
         match service.cloud_run_target(job).map_err(AutomationError::Domain)? {
             CloudRunTarget::Answer { automation, report, text } => {
                 if self.automation.report(&report).is_none() {

@@ -1,10 +1,10 @@
 {
   "source": "impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets",
   "planSource": "docs/specs/codepuppy-native-upgrade/plan.md",
-  "planSha256": "3ba4391eb327e9c1331a5248135c9a369c87fd83ddd768dce24425532a36f9a5",
+  "planSha256": "f71328e3420563a89d297b535638676881588e35389ec17e6521e191937e6365",
   "designSource": "docs/specs/codepuppy-native-upgrade/design.md",
-  "designSha256": "4bdead727199bdee4d708d6547a57dc4db3ae62450be241a13a929a8ef4ed785",
-  "commit": "6e6716ce9b8494ba50273c295e1b15b4f5081f11",
+  "designSha256": "014833f9f025f155a54ee067f6f154e08f69f2371cf518d5283dee4349d45524",
+  "commit": "f695c4758c41e14c284ac11f570882686c9e0e51",
   "files": {
     "architecture.json": "5f3bad16666a9a1eb5949408556b31dbe40940b22ec8095490c2eee61a436da9",
     "contracts.json": "773d732c7e323e8caec7f95ff99b380f6ac84e41475a4415f6bf6f73d331b2a0",
@@ -20,6 +20,6 @@
     "rust-workspaces.json": "51050a62781e51a8fa98df0e06eba83066ef37b942f057d5803130064c6d01cb",
     "permission-acceptance.json": "4c9c3824b76dd808a4b4fb3d6bcb723b104defc6fbe6e30aa13b30765c3ebe64",
     "permission-evidence.schema.json": "a1d089ecc56d3433cc3e3870d14084d14eaa0ff3227ddc3381912966981b6e1c",
-    "plan-tables.json": "64df7453ed0d24a99a841d69cb1f39fd9b633037bc7963ec69d47e09bc40e676"
+    "plan-tables.json": "f802fd9905bb36983a43cecbf2129aa33db683d451edd86b2e05848c7f66a2e4"
   }
 }

@@ -230,6 +230,82 @@ fn a_message_that_did_not_go_out_is_a_text_that_was_not_sent() {
     quit(host, vec![rt]);
 }
 
+/// The first message of a chat waits for an engine that does not come, the user writes on behind it, and the application
+/// ends. The next run has both in the new chat: the message in its row, as one that was not sent, and the text in the
+/// composer. It goes out from there once and begins the chat, and no later run has it again. A user who was in another chat
+/// in between, by which this one had a name already, finds it in the list with both. The engine has no such chat, so once it
+/// was asked the window is in the new chat with both, and all goes on from there in the same way. Red before: then both were
+/// kept in a chat that stood in no list, and the user found neither.
+#[test]
+fn the_first_message_of_a_chat_no_engine_began_is_in_the_new_chat_with_what_was_written_behind_it() {
+    for was_elsewhere in [false, true] {
+        let world = World::new(&format!("chat-never-began-{was_elsewhere}"));
+        let host = world.start();
+        let mut rt = window(&host);
+        ready_to_chat(&world, &mut rt, "acct_a");
+        world.clock.advance_millis(11 * 60_000);
+        refresh(&mut rt);
+        until(&mut rt, "the end of the engine nobody uses", |_| world.engine.state().open.is_empty());
+        world.engine.state().stuck = true;
+        fill(&mut rt, COMPOSER, "the first");
+        // The engine is starting until the application ends, so none of these waits for the work behind the window.
+        press_only(&mut rt, "conversation/send");
+        until(&mut rt, "that it waits", |rt| world.engine.state().stuck_starts == 1 && node(rt, HELD).is_some());
+        if was_elsewhere {
+            let folder = host.chat(id_of(&rt)).unwrap().directory;
+            press_only(&mut rt, NEW_CHAT_KEY);
+            assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (Vec::new(), ""), "it is with its own chat");
+            let begun = host.session_snapshot().chats_in(&folder, "the first");
+            press_only(&mut rt, &chat_key(&begun[0].session));
+        }
+        press_only(&mut rt, COMPOSER);
+        rt.key(KeyEvent { key: Key::Text(String::from("and then")), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        assert_eq!(
+            (world.engine.state().given_up, node(&rt, HELD).is_some()),
+            (0, true),
+            "it waits for the engine still"
+        );
+        quit(host, vec![rt]);
+        assert_eq!(world.engine.prompts(), 0, "no engine had it");
+
+        world.engine.state().stuck = false;
+        let host = world.start();
+        let mut rt = window(&host);
+        let has = |rt: &Runtime<WindowShell>| (waiting(rt), value(rt, COMPOSER));
+        let all = (vec!["the first".to_owned()], "and then".to_owned());
+        if was_elsewhere {
+            assert_eq!(has(&rt), (Vec::new(), String::new()), "the new chat is another one");
+            let listed = chats(&rt);
+            assert_eq!(listed.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["the first"]);
+            press_only(&mut rt, &listed[0].1);
+            assert_eq!(has(&rt), all, "it is as the user left it, before any engine is asked");
+            until(&mut rt, "that no engine has it", |rt| host.chat(id_of(rt)).unwrap().session.is_none());
+            assert_eq!(chats(&rt), [], "it is in one place only");
+        }
+        assert_eq!(has(&rt), all, "elsewhere: {was_elsewhere}");
+        let menu = queued_menu_key(QUEUE, 0);
+        press(&mut rt, &menu);
+        press(&mut rt, &menu_item_key(&menu, 0));
+        until(&mut rt, "the message", |rt| world.engine.prompts_of("the first") == 1 && node(rt, STOP).is_some());
+        assert_eq!(has(&rt), (Vec::new(), "and then".to_owned()), "elsewhere: {was_elsewhere}");
+        let begun = host.chat(id_of(&rt)).unwrap().session.unwrap();
+        world.engine.end_turn(begun.as_str());
+        until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+        quit(host, vec![rt]);
+
+        let host = world.start();
+        let mut rt = window(&host);
+        assert_eq!(has(&rt), (Vec::new(), String::new()), "elsewhere: {was_elsewhere}");
+        go_back_to(&host, &mut rt, begun.as_str());
+        assert_eq!(has(&rt), (Vec::new(), "and then".to_owned()), "elsewhere: {was_elsewhere}");
+        assert_eq!(world.engine.prompts_of("the first"), 1, "elsewhere: {was_elsewhere}");
+        quit(host, vec![rt]);
+        world.nothing_left_this_computer();
+    }
+}
+
 /// Full access was chosen for what is written, and taken back before it was sent, without another word. After a
 /// restart it is sent as it was left.
 #[test]
@@ -918,7 +994,7 @@ fn a_command_whose_answer_is_lost_runs_once() {
 
 /// A command nobody knows the outcome of is in the composer again, and the page says so. Nothing goes to the engine for
 /// as long as nobody presses, and at the press that is asked first what came of it: what ran is not run once more, and
-/// what left nothing runs then.
+/// what left nothing runs then. The chat says what the user wrote, whichever of the two presses it came of.
 #[test]
 fn a_command_that_is_pressed_again_is_looked_for_before_it_runs() {
     let world = World::new("chat-commands-again");
@@ -957,8 +1033,7 @@ fn a_command_that_is_pressed_again_is_looked_for_before_it_runs() {
         world.engine.cut_streams();
         until(&mut rt, "the message of the command", |rt| {
             world.clock.advance_millis(1_000);
-            let is_said = |(at, text): &(String, String)| at.starts_with("conversation/item-") && text.contains(said);
-            runs() > 0 && drawn(rt).iter().any(is_said)
+            runs() > 0 && called(rt).last() == Some(&text)
         });
         assert_eq!((given() - before, runs()), (if has_run { 1 } else { 2 }, 1), "{said}");
         world.engine.end_turn(&session);
@@ -1861,6 +1936,7 @@ fn a_file_that_cannot_go_along_is_named_before_anything_is_sent() {
 
 /// What the application keeps its credentials in goes along with no message, whatever link in the folder leads
 /// there and whether it was there as the file was chosen. Nothing is copied into the folder either.
+#[cfg(unix)]
 #[test]
 fn a_link_into_the_credentials_of_the_application_goes_nowhere() {
     let world = World::new("chat-files-credentials");
@@ -1908,6 +1984,7 @@ fn a_link_into_the_credentials_of_the_application_goes_nowhere() {
 
 /// A document is copied into the folder the application has in the chat's, which keeps itself out of the version
 /// control with a file of its own. Nothing is written where a link in the place of that file leads.
+#[cfg(unix)]
 #[test]
 fn the_copy_of_a_document_writes_nothing_where_a_link_leads() {
     let world = World::new("chat-files-ignored");
@@ -2202,6 +2279,7 @@ fn a_document_nobody_read_says_so_and_is_asked_for_again() {
 
 /// A folder with a link in the place of the application's own directory gets no copy of a document at the other
 /// end: the message is not sent, and what was written and attached stays.
+#[cfg(unix)]
 #[test]
 fn a_document_is_not_copied_through_a_link_out_of_the_folder() {
     let world = World::new("chat-link");

@@ -26,6 +26,7 @@ use codepuppy_platform::fs_identity::digest_contained_file;
 use codepuppy_platform::own_files;
 use codepuppy_platform::page_files::PageRequestFiles;
 use codepuppy_platform::process::EndState;
+use codepuppy_platform::{PackedPrograms, host_target};
 use codepuppy_preview::{NotDrawn, PageFault, PageOrder, PagePort, PageSize, PageUse, PagesUnderWay};
 use codepuppy_storage::relative_path;
 use codepuppy_storage::runtime_snapshot::read_published;
@@ -49,7 +50,7 @@ mod slides;
 
 const ASSETS: &str = "document-assets";
 const SCRIPTS: &str = "document-runtime";
-const OFFICE_PYTHON: &str = "office-runtime/bin/python3";
+const OFFICE_PYTHON: &str = PackedPrograms::of(host_target()).office_python;
 /// What every connector for documents is, each with its own word.
 const OFFICE_SERVER: &str = "office-mcp/server.py";
 /// The files among the assets by name and digest, and the templates of the installation.

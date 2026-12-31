@@ -287,7 +287,7 @@ impl HostCore {
         self.models_cleared(engine, custom);
         self.approvals.cleared(approvals);
         self.extensions_cleared(extensions);
-        self.automations_cleared(automation);
+        self.automation.cleared(automation);
         self.settings_cleared();
         self.look_at_runtimes().ok();
         self.kernel.redraw();

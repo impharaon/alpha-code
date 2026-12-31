@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::SystemFailure;
 use super::sounds::SoundPort;
+use crate::process::start;
 use crate::{HostTarget, host_target};
 
 macro_rules! sounds {
@@ -119,7 +120,7 @@ impl SoundPort for SoundPlayer {
         let file = self.file(sound, ships).map_err(|error| SystemFailure::from(&error))?;
         let mut player = Command::new(&self.player);
         player.arg(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        *plays = Some(player.spawn().map_err(|error| SystemFailure::from(&error))?);
+        *plays = Some(start(&mut player).map_err(|error| SystemFailure::from(&error))?);
         Ok(())
     }
 }

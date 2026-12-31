@@ -2,6 +2,7 @@
 //! office program is a file that nobody runs.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -456,6 +457,7 @@ fn nothing_goes_on_for_an_engine_that_is_gone() {
     assert!(!left.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_chat_is_told_why_it_makes_no_documents() {
     let bench = Bench::new(b"image");
@@ -918,6 +920,7 @@ fn slides_are_drawn_with_the_office_program_that_is_there_and_kept() {
 }
 
 /// Its Python has to be one that can be run, and what the connectors are has to lie in the application.
+#[cfg(unix)]
 #[test]
 fn the_document_runtime_is_there_when_its_python_can_be_run_and_the_connectors_are_its_own() {
     let bench = Bench::new(b"an image");

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <!-- What the application asks for, a command of the user or the computer driver it starts asks for in its name: without this, macOS
+       refuses to control another application and does not even ask the user. Info.plist carries the words it asks with. -->
+  <key>com.apple.security.automation.apple-events</key><true/>
+</dict></plist>

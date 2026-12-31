@@ -328,7 +328,7 @@ impl AutomationEnginePort for EngineConnectionHandle {
 
     fn probe(&self, staged: &StagedPromptRef) -> StagedProbe {
         let found = self.locate(&staged.session_id, &staged.message_id).and_then(|located| match located {
-            Located::Absent => Ok(StagedProbe::Absent),
+            Located::Absent | Located::NoSession => Ok(StagedProbe::Absent),
             Located::Queued(item) => {
                 let delivery = delivery_of(&item).ok_or(EngineReadError::Malformed)?;
                 Ok(StagedProbe::Pending { delivery })

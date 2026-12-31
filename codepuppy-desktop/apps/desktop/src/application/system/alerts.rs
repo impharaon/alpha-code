@@ -67,6 +67,15 @@ impl SystemScope {
     }
 }
 
+impl Own<'_, SystemScope> {
+    /// `window` shows the chat `session`, or began it: what becomes of it is that window's to show.
+    pub(in crate::application) fn chat_is_in(&mut self, window: WindowId, session: &SessionId) {
+        if let Some(part) = self.window(window) {
+            part.chats.insert(session.clone());
+        }
+    }
+}
+
 /// What an approval is asked for, in a word.
 const fn asks_to(action: &ApprovalAction) -> Message {
     match action {
@@ -81,10 +90,6 @@ const fn asks_to(action: &ApprovalAction) -> Message {
 }
 
 impl HostCore {
-    fn said(&self, message: Message) -> String {
-        codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(message).to_owned()
-    }
-
     /// Tells the user of `alert`, as far as they want that: now, or at a later look when the lane has no place for it.
     /// Returns whether there is anything to tell them by.
     pub(in crate::application) fn tell_user(&mut self, alert: Alert) -> bool {
@@ -184,13 +189,6 @@ impl HostCore {
         if showing.is_empty() { windows.into_iter().filter(had).collect() } else { showing }
     }
 
-    /// `window` shows the chat `session`, or began it: what becomes of it is that window's to show.
-    pub(in crate::application) fn chat_is_in(&mut self, window: WindowId, session: &SessionId) {
-        if let Some(part) = self.own::<SystemScope>().window(window) {
-            part.chats.insert(session.clone());
-        }
-    }
-
     /// The turn of the chat `session` ended by itself, or was cut off. A chat that works for another one, or for an
     /// automation, is none of those the user knows: whoever it works for has something to tell.
     pub(in crate::application) fn turn_over(&mut self, session: &SessionId) {
@@ -208,7 +206,7 @@ impl HostCore {
             })
         });
         let answer = last.map(|message| message.id.clone());
-        let failure = is_cut_off.then(|| self.said(Message::ConversationCutOff)).or(failure);
+        let failure = is_cut_off.then(|| self.kernel.text(Message::ConversationCutOff)).or(failure);
         let (kind, title) = match failure {
             Some(_) => (AlertKind::Errors, Message::AlertFailed),
             None if goes_on => return,
@@ -219,7 +217,7 @@ impl HostCore {
         }
         let notice = Notice {
             id: format!("turn-{}", session.as_str()),
-            title: self.said(title),
+            title: self.kernel.text(title),
             body: failure.unwrap_or_default(),
             group: Some(session.as_str().to_owned()),
             sound: false,
@@ -254,8 +252,8 @@ impl HostCore {
             let folder = chats.chat_folder(&chat).cloned();
             let notice = Notice {
                 id: card.request.as_str().to_owned(),
-                title: self.said(Message::AlertWaits),
-                body: self.said(asks_to(&card.facts.action)),
+                title: self.kernel.text(Message::AlertWaits),
+                body: self.kernel.text(asks_to(&card.facts.action)),
                 group: Some(chat.as_str().to_owned()),
                 sound: false,
                 target: NotificationTarget::Chat { session: chat, folder },
@@ -284,8 +282,8 @@ impl HostCore {
         for (job, kind, succeeded) in ended {
             let notice = Notice {
                 id: job.as_str().to_owned(),
-                title: self.said(if succeeded { Message::AlertJobDone } else { Message::AlertJobFailed }),
-                body: self.said(kind_name(kind.as_deref())),
+                title: self.kernel.text(if succeeded { Message::AlertJobDone } else { Message::AlertJobFailed }),
+                body: self.kernel.text(kind_name(kind.as_deref())),
                 group: None,
                 sound: false,
                 target: NotificationTarget::Page(NotificationPage::Customization),
@@ -298,7 +296,7 @@ impl HostCore {
     pub(super) fn chats_backed_up(&mut self, copy: &Path) {
         let notice = Notice {
             id: String::from("chats-backed-up"),
-            title: self.said(Message::ChatsBackedUp),
+            title: self.kernel.text(Message::ChatsBackedUp),
             body: copy.display().to_string(),
             group: None,
             sound: false,

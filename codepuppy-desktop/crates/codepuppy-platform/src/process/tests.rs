@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 
 use super::*;
 
@@ -1103,4 +1103,113 @@ fn tracked_group_rechecks_exact_birth_stamp_before_every_signal() {
     assert_eq!(group.end(Duration::from_millis(80)), EndState::Ended);
     let _ = reaped.join().unwrap();
     assert_eq!(process_birth(child_pid), ProcessBirth::Ended);
+}
+
+/// A start that hangs until this is gone. To all others that is a turn nobody gives back. A real one would be a copy of
+/// this program with all it has open, and other cases wait for their ports and locks to be free.
+#[cfg(unix)]
+pub(crate) struct Hanging(u64);
+
+#[cfg(unix)]
+impl Hanging {
+    pub(crate) fn new() -> Self {
+        Self(STARTS.take())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Hanging {
+    fn drop(&mut self) {
+        STARTS.give_back(self.0);
+    }
+}
+
+/// A pipe that is just being made is taken along by whatever is started meanwhile, so nothing is.
+#[cfg(unix)]
+#[test]
+#[allow(unsafe_code)]
+fn no_program_is_started_while_another_one_is() {
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    let turn = Arc::new(Turn::new());
+    let (mut here, there) = UnixStream::pair().unwrap();
+    let mut command = Command::new("/usr/bin/true");
+    // SAFETY: before the program begins this only writes to and reads from a socket that is open already.
+    unsafe {
+        command.pre_exec(move || {
+            (&there).write_all(b"1")?;
+            (&there).read_exact(&mut [0])
+        });
+    }
+    let its = Arc::clone(&turn);
+    let starts = thread::spawn(move || start_in(&its, &mut command, &can_be_run).unwrap().wait().unwrap());
+    // It is being started, and stays there until it is let go.
+    here.read_exact(&mut [0]).unwrap();
+    let is_alone = turn.taken().since.is_some();
+    here.write_all(b"1").unwrap();
+    assert!(starts.join().unwrap().success());
+    assert!(is_alone, "another program could be started meanwhile");
+    assert!(turn.taken().since.is_none(), "whoever comes next would wait for nobody");
+}
+
+/// One that hangs has made its pipes long ago.
+#[test]
+fn whoever_starts_a_program_waits_a_moment_for_another_start_and_no_longer() {
+    let turn = Arc::new(Turn::new());
+    let (hangs, second) = (turn.take(), Arc::clone(&turn));
+    let since = turn.taken().since.unwrap();
+    let which = within(move || second.take()).expect("it waits for the one that hangs");
+    assert!(since.elapsed() >= MOMENT, "it did not wait at all");
+    // The first one comes back late, and gives back nothing that is another one's.
+    turn.give_back(hangs);
+    assert!(turn.taken().since.is_some());
+    turn.give_back(which);
+    assert!(turn.taken().since.is_none(), "whoever comes next would wait for nobody");
+}
+
+/// The first one goes on only once the other is through.
+#[cfg(unix)]
+#[test]
+fn a_program_that_hangs_at_its_start_holds_up_no_other() {
+    let hangs = Hanging::new();
+    let other = within(|| start(&mut Command::new("/usr/bin/true")).unwrap().wait().unwrap());
+    drop(hangs);
+    assert!(other.expect("it waits for the one that hangs").success());
+}
+
+/// Whoever ends a terminal counts on that. A tool is asked for as long as its time is not over, and waiting for the one
+/// that hangs is part of it.
+#[cfg(unix)]
+#[test]
+fn a_tool_has_no_more_than_its_time_though_another_program_hangs_at_its_start() {
+    use crate::subprocess::{RunError, ToolRun, run_while};
+    let hangs = Hanging::new();
+    let (program, args) = (Path::new("/bin/sleep"), vec!["600".into()]);
+    let tool = ToolRun { program, args, stdin: Vec::new(), timeout: MOMENT / 2, stdout_cap: 0 };
+    let (began, mut last) = (Instant::now(), Duration::ZERO);
+    let ran = run_while(tool, &mut || {
+        last = began.elapsed();
+        true
+    });
+    drop(hangs);
+    assert_eq!(ran.unwrap_err(), RunError::TimedOut);
+    assert!(last < MOMENT, "it still had time after {last:?}");
+}
+
+/// The first folder of the `PATH` may be on a drive that does not answer. Whoever wants something there waits for it
+/// without having the turn.
+#[test]
+fn a_program_is_looked_for_in_its_path_up_to_where_it_is_before_it_has_the_turn() {
+    let turn = Turn::new();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let is_there = |place: &Path| {
+        assert!(turn.taken().since.is_none(), "all others would wait for {}", place.display());
+        asked.borrow_mut().push(place.to_owned());
+        place == Path::new("/nowhere/second").join("git")
+    };
+    let path = std::env::join_paths(["/nowhere/first", "/nowhere/second", "/nowhere/third"]).unwrap();
+    start_in(&turn, Command::new("git").env("PATH", path).current_dir("/nowhere"), &is_there).unwrap_err();
+    start_in(&turn, &mut Command::new("/nowhere/tool"), &is_there).unwrap_err();
+    let looked = ["/nowhere", "/nowhere/first/git", "/nowhere/second/git", "/nowhere/tool"].map(PathBuf::from);
+    assert_eq!(*asked.borrow(), looked);
 }

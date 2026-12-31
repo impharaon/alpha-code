@@ -14,7 +14,7 @@ import { readPriorEnforcedMethods } from "./g5-methods"
 import { HOST_SOURCES } from "./g5-host.cases"
 import { checkG5, checkManifests, checkPolicy, readWorkspaceSources } from "./rules"
 // G11 reads this checkout and asks scripts/adr.py, T08 replays the engine's reader over a folder, a candidate is unpacked and started,
-// and a program that is no Node is asked which one it is.
+// a program that is no Node is asked which one it is, and a small package goes through the steps of a release.
 import "./g11-checkout.cases"
 import "./t08-reader.cases"
 import "../native-package/detached.cases"
@@ -24,6 +24,7 @@ import "../native-package/notices.cases"
 import "../native-package/place.cases"
 import "../native-package/verify-on-screen.cases"
 import "../native-package/verify-upgrade.cases"
+import "../native-release/release.cases"
 import "../native-sdk-probe/live/packaged.cases"
 
 const repoRoot = join(import.meta.dir, "../..")
@@ -273,11 +274,11 @@ test.if(hasRealWorkspace)("g5-methods: --compact reports all files under 6000 ch
   expect(parsed.scopes.missingScope).toEqual([])
   expect(parsed.topHints.length + parsed.omitted).toBe(parsed.counts.totalHints)
 
-  // D: `shell.rs::chat_is_there` must NOT count edits to the next method's (`write_arrangement`) doc comments.
+  // D: `runtimes.rs::runtimes_effect` must NOT count edits to the next method's (`follow_runtimes`) doc comments.
   const full = spawnSync(process.execPath, [script], { encoding: "utf8" })
   expect(full.status).toBe(0)
   const fullJson = JSON.parse(full.stdout)
-  expect(fullJson.hints.find((h: { file: string; method: string }) => h.file === "shell.rs" && h.method === "chat_is_there")?.changes).toBe(0)
+  expect(fullJson.hints.find((h: { file: string; method: string }) => h.file === "runtimes.rs" && h.method === "runtimes_effect")?.changes).toBe(0)
 
   // B: nonexistent workspace exits non-zero loudly.
   const badWs = spawnSync(process.execPath, [script, "--workspace", join(tmpdir(), "missing-ws-g5-" + Date.now()), "--compact"], { encoding: "utf8" })

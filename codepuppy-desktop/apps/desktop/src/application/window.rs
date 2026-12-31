@@ -12,7 +12,6 @@ impl HostCore {
     /// Switches `window` to `surface`; a native preview view follows its mode. The workspace opens beside
     /// the chat, which the window goes to for it.
     pub(super) fn switch_surface(&mut self, window: WindowId, surface: Surface) {
-        self.keep_way_back(window, surface);
         let Some(state) = self.windows.get_mut(&window) else { return };
         let before = state.summary.surface;
         let surface = if surface == Surface::Workspace {
@@ -24,6 +23,7 @@ impl HostCore {
         state.summary.surface = surface;
         // What is open over the composer closes with the chat.
         state.summary.composer_picker_open &= surface == Surface::Conversation;
+        self.own::<ShellScope>().keep_way_back(window, before, surface);
         if before == Surface::Models {
             self.own::<ModelsScope>().leave_providers(window);
         }
@@ -334,7 +334,7 @@ impl DesktopHost {
             CommandRoute::OpenBackups => return self.core.borrow_mut().open_backups(window),
             CommandRoute::UninstallHelp => self.core.borrow_mut().open_uninstall_help(window),
             CommandRoute::Licences => return self.core.borrow_mut().open_licences(window),
-            CommandRoute::About => return self.core.borrow_mut().show_about(window, true),
+            CommandRoute::About => return self.core.borrow_mut().own::<SystemScope>().show_about(window, true),
             CommandRoute::ClearData => return self.core.borrow_mut().own::<ClearScope>().ask_what_to_clear(window),
         }
         Ok(())

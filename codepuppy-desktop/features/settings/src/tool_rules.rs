@@ -74,7 +74,8 @@ pub struct RuleRow {
     pub label: ChoiceLabel,
     pub icon: Option<IconName>,
     pub badges: Vec<(ChoiceLabel, Tone)>,
-    /// Why nothing can be chosen, or why the choice of the user does not count any more.
+    /// Why nothing can be chosen, why the choice of the user does not count any more, or in which tiers what stands on the
+    /// control does not.
     pub why: Option<ChoiceLabel>,
     /// Whether nothing the user chooses changes it.
     pub is_locked: bool,

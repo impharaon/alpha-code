@@ -28,6 +28,9 @@ rune-notify = { workspace = true }
 rune-objc = { workspace = true, features = ["foundation", "app-kit", "core-graphics"] }
 rune-update = { workspace = true }
 
+[target.'cfg(not(unix))'.dependencies]
+getrandom = { workspace = true }
+
 # It draws in a real window, which the main thread of a process does.
 [[test]]
 name = "native_web_views"

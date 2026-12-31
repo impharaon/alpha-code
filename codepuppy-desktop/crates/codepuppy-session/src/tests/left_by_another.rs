@@ -119,7 +119,7 @@ struct Has(QueuedProbe);
 impl PromptReconcilePort for Has {
     fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
         match self.0 {
-            QueuedProbe::Absent => ReconcileOutcome::Absent,
+            QueuedProbe::Absent | QueuedProbe::NoChat => ReconcileOutcome::Absent,
             QueuedProbe::StillUnknown => ReconcileOutcome::StillUnknown,
             QueuedProbe::StillQueued | QueuedProbe::Delivered => ReconcileOutcome::Accepted,
         }

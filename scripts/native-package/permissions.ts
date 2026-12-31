@@ -85,7 +85,7 @@ export interface Observation {
   /** What becomes of a difference that was found: its task and what is done. */
   disposal?: string
 }
-export type Evidence = Record<string, string | object>
+export type Evidence = Record<string, string | object> & { compatibility: string; correctness: string }
 /** The package the records are of, down to the Node it brings and the digest of the list of everything in its engine. */
 export interface Package extends Subject {
   node: string

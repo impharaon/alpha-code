@@ -981,7 +981,7 @@ impl HostCore {
             self.extensions.look_again();
         }
         if self.cloud.answered().automations.swap(false, Ordering::SeqCst) {
-            self.read_automations_here();
+            self.automation.read_back();
         }
     }
 }

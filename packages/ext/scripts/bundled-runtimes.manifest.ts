@@ -163,7 +163,6 @@ export const bundledServices: BundledRuntimeManifest = {
     // #1882 R-04:声明是生成物,只存在于忽略输出;进包位置不变(office-mcp/tools.json)。
     resource({ id: "office-mcp-tools", build: ["office-mcp-tools"], source: OFFICE_MCP_TOOLS, destination: "office-mcp/tools.json" }),
     resource({ id: "document-runtime", source: "resources/document-runtime", destination: "document-runtime" }),
-    resource({ id: "notice", source: "resources/NOTICE.txt", destination: "NOTICE.txt" }),
     resource({ id: "catalog-v2", source: "resources/catalog-v2", destination: "catalog-v2" }),
     resource({
       id: "ripgrep", targets: [MAC], build: ["ripgrep"], source: join(RIPGREP_BUILD_DIR, "arm64"), destination: "ripgrep",

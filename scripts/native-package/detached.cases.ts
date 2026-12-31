@@ -7,15 +7,16 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { buildFenceAddon } from "../../packages/ext/scripts/build-fence-addon"
-import { changedFiles, infoPlist, machineFolders, runtimeManifest, spellings } from "./build-candidate"
+import { changedFiles, infoPlist, machineFolders, originOf, runtimeManifest, spellings } from "./build-candidate"
 import { bundleFiles, filesBelow } from "./bundle-files"
 import { BUILDS, ENGINE_VERSION, type BuildId, type SdkMode } from "./builds"
-import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, NOTICE_FILE, PROGRAM_NOTICES, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, SERVICES, SERVICE_PROGRAMS, appBundle, bundleDigest, engineDirectory, executable, identityProblems, processors, releaseFile, tellingProblems } from "./candidate"
+import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, NOTICE_FILE, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, SERVICES, SERVICE_PROGRAMS, TICKET_FILE, appBundle, bundleDigest, engineDirectory, executable, identityProblems, processors, releaseFile, tellingProblems, type Channel } from "./candidate"
 import { detachedEnvironment, detachedFolder, developerFolders, openCandidate, unpack as unpackOpened } from "./detached"
 import { repository } from "./engine-runtime"
 import { NODE_VERSION } from "./node-runtime"
+import { INSIDE, insideName, Texts } from "./notices"
 import { MANIFEST_FILE, RELEASED_VERSION, TRUST_FILE, artifact, publishedTrust, testTrust, writeRelease } from "./release"
-import { billedLocks, buildSbom, type RuntimeManifest } from "./sbom"
+import { billedCrates, billedLocks, buildSbom, type RuntimeManifest } from "./sbom"
 import { linked } from "./verify-candidate"
 
 const folder = realpathSync(mkdtempSync(join(tmpdir(), "candidate-gate-")))
@@ -50,6 +51,8 @@ const edit = (file: string, change: (text: string) => string) => {
   writeFileSync(file, change(was), "latin1")
 }
 
+/** One that every part of the small release can be under. */
+const LICENCE = "Permission is hereby granted, free of charge, to any person"
 interface Other {
   /** The Cargo.lock the bill is made of. */
   billed?: (lock: string) => string
@@ -69,6 +72,11 @@ interface Other {
   /** Changes the application before the manifest of its engine is made, and right before it is signed. After that no digest of it is made. */
   made?: (bundle: string) => void
   last?: (bundle: string) => void
+  /** Puts in a link that is refused. What that leads to is in no digest, so the one of such an application is of its files alone. */
+  link?: (bundle: string) => void
+  /** What is put into the application once it was signed, where `stapler` puts the ticket, and whether the release says that it has one. */
+  ticket?: string
+  stapled?: boolean
   /** Changes the folder that is archived, which holds a copy of the application. */
   archived?: (folder: string) => void
   /** What `candidate.json` says beside the rest, whatever is true. */
@@ -89,10 +97,9 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   write(join(bundle, "Contents/Info.plist"), (other.identity ?? ((plist: string) => plist))(infoPlist(CHANNEL, other.plist ?? VERSION)))
   // The engines of two builds are not the same files.
   for (const file of [...Object.values(ENGINE_FILES), "node/LICENSE", "assets/web-tree-sitter/tree-sitter.wasm"]) write(engine(file), `${file} of ${buildId}\n`)
-  write(engine(ENGINE_FILES.drawingComponents), JSON.stringify([{ name: `draws-${buildId}`, version: "1.0.0", license: "MIT" }]))
   for (const { destination, requiredFiles } of SERVICES) for (const file of requiredFiles.length > 0 ? requiredFiles : ["a file"]) write(engine(/\.\w+$/.test(destination) ? destination : join(destination, file)), `${destination}\n`)
-  renameSync(engine(NOTICE_FILE), join(bundle, "Contents/Resources", NOTICE_FILE))
-  edit(join(bundle, "Contents/Resources", NOTICE_FILE), (text) => `${text}${PROGRAM_NOTICES}\n`)
+  for (const list of [ENGINE_FILES.packed, ENGINE_FILES.drawingComponents, ENGINE_FILES.driverComponents, ENGINE_FILES.videoComponents]) write(engine(list), JSON.stringify([{ name: `in-${dirname(list)}-of-${buildId}`, version: "1.0.0", license: "MIT" }]))
+  write(engine("pinned-files.json"), JSON.stringify({ files: [] }))
   // As the Python of the Office service names itself.
   rmSync(engine("office-runtime/bin/python3"))
   symlinkSync("python3.11", engine("office-runtime/bin/python3"))
@@ -108,9 +115,16 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   const billed = { ...locks, cargoLock: other.billed?.(cargoLock) ?? cargoLock }
   const sbom = buildSbom({ name: BILL_NAME, version: other.bill ?? VERSION, channel: CHANNEL, timestamp, ...billed, runtime })
   write(join(bundle, "Contents/Resources", SBOM_FILE), sbom)
+  const parts = [{ name: "opencode", version: runtime.engine }, ...(runtime.components ?? [])].map((part) => (part.version ? `${part.name}@${part.version}` : part.name))
+  const texts = new Texts()
+  for (const name of ["The Rust standard library", ...parts, ...billedCrates(billedLocks(runtime, source)).map((crate) => `${crate.name} ${crate.version}`)]) texts.add(name, LICENCE)
+  for (const filled of INSIDE.filter(({ part }) => parts.includes(part))) for (const one of filled.holds) texts.add(insideName(filled, one), one.text ? readFileSync(join(import.meta.dir, one.text.file), "utf8") : LICENCE)
+  write(join(bundle, "Contents/Resources", NOTICE_FILE), `node@${runtime.node}: runtimes/engine/node/LICENSE\n${texts}`)
   other.last?.(bundle)
+  other.link?.(bundle)
   // As a candidate is: anybody can sign like this, so it stops nobody.
   execFileSync("codesign", ["--force", "--sign", "-", bundle], { stdio: "ignore" })
+  if (other.ticket) write(join(bundle, TICKET_FILE), other.ticket)
 
   const release = join(out, "release")
   mkdirSync(release)
@@ -124,10 +138,10 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   const image = archive.replace(/zip$/, "dmg")
   write(image, "an image nobody opens")
   const privateKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string
-  const macSigning = { signed: false, identity: null, teamId: null, notarized: false, stapled: false }
+  const macSigning = { signed: false, identity: null, teamId: null, notarized: false, stapled: other.stapled ?? false }
   writeRelease({ out: release, channel: CHANNEL, version: other.release ?? VERSION, publishedAt: timestamp, artifacts: [artifact(image, "darwin", "arm64", "installer"), artifact(archive, "darwin", "arm64", "updater-archive")], sbom, macSigning, privateKey })
   write(join(release, TRUST_FILE), JSON.stringify(testTrust(privateKey, timestamp)))
-  write(join(out, "candidate.json"), JSON.stringify({ platform: "macOS-arm64", channel: CHANNEL, version: other.written ?? VERSION, buildId: other.asked ?? buildId, sdkMode: BUILDS[other.asked ?? buildId], sourceCommit, modified: [], node: runtime.node, engine: runtime.engine, bundleSha256: bundleDigest((other.last ? filesBelow : bundleFiles)(bundle)), ...other.noted }))
+  write(join(out, "candidate.json"), JSON.stringify({ platform: "macOS-arm64", channel: CHANNEL, version: other.written ?? VERSION, buildId: other.asked ?? buildId, sdkMode: BUILDS[other.asked ?? buildId], sourceCommit, modified: [], node: runtime.node, engine: runtime.engine, bundleSha256: bundleDigest((other.link ? filesBelow : bundleFiles)(bundle)), ...other.noted }))
   return bundle
 }
 
@@ -215,10 +229,12 @@ const engineFile = (file: string) => (bundle: string) => join(engineDirectory(bu
 const inEngine = (file: string) => `Contents/Resources/runtimes/engine/${file}`
 onMac("a candidate that does not run here or is not all there is refused by name, though every signature and digest holds", () => {
   const node = engineFile(ENGINE_FILES.node)
+  /** A candidate whose notice was changed before it was signed. */
+  const notice = (change: (text: string) => string): Other => ({ last: (bundle) => edit(join(bundle, "Contents/Resources", NOTICE_FILE), change) })
   const wrong: [string, Other, string[]][] = [
-    ["a link out of the application", { last: (bundle) => symlinkSync("/etc/hosts", engineFile("assets/hosts")(bundle)) }, [`${inEngine("assets/hosts")}: is a link, and leads to no file of the application: /etc/hosts`]],
-    ["a link to a folder", { last: (bundle) => symlinkSync("runtimes", join(bundle, "Contents/Resources/also")) }, ["Contents/Resources/also: is a link, and leads to no file of the application: runtimes"]],
-    ["a link to nothing", { last: (bundle) => symlinkSync("../rg-14", engineFile("assets/rg")(bundle)) }, [`${inEngine("assets/rg")}: is a link, and leads to no file of the application: ../rg-14`]],
+    ["a link out of the application", { link: (bundle) => symlinkSync("/etc/hosts", engineFile("assets/hosts")(bundle)) }, [`${inEngine("assets/hosts")}: is a link, and leads to no file of the application: /etc/hosts`]],
+    ["a link to a folder", { link: (bundle) => symlinkSync("runtimes", join(bundle, "Contents/Resources/also")) }, ["Contents/Resources/also: is a link, and leads to no file of the application: runtimes"]],
+    ["a link to nothing", { link: (bundle) => symlinkSync("../rg-14", engineFile("assets/rg")(bundle)) }, [`${inEngine("assets/rg")}: is a link, and leads to no file of the application: ../rg-14`]],
     ["a service less", { made: (bundle) => rmSync(engineFile("video-mcp/server.js")(bundle)) }, [`${inEngine("video-mcp/server.js")}: missing`]],
     ["no document scripts", { made: (bundle) => rmSync(engineFile("document-runtime")(bundle), { recursive: true }) }, [`${inEngine("document-runtime")}: missing`]],
     ["a driver of Intel", { made: (bundle) => cpSync(program("x86_64"), engineFile(SERVICE_PROGRAMS.computerDriver)(bundle)) }, [`${inEngine(SERVICE_PROGRAMS.computerDriver)}: is for x86_64, and not for arm64`]],
@@ -227,8 +243,17 @@ onMac("a candidate that does not run here or is not all there is refused by name
     ["a Node that is a script", { made: (bundle) => write(node(bundle), "#!/bin/sh\n", 0o755) }, [`${inEngine(ENGINE_FILES.node)}: is no program`]],
     ["no licence of Node", { made: (bundle) => rmSync(engineFile("node/LICENSE")(bundle)) }, [`${inEngine("node/LICENSE")}: missing`]],
     ["no assets", { made: (bundle) => rmSync(engineFile("assets")(bundle), { recursive: true }) }, [`${inEngine("assets")}: missing`]],
-    ["a notice that is silent about the program", { made: (bundle) => edit(join(bundle, "Contents/Resources", NOTICE_FILE), (text) => text.replace(PROGRAM_NOTICES, "")) }, ["Contents/Resources/NOTICE.txt: names no crate of the program"]],
+    ["a notice that is silent about the program", notice((text) => text.replace("The Rust standard library\n", "")), ["Contents/Resources/NOTICE.txt: names no crate of the program"]],
+    ["a notice that is silent about what is packed", notice((text) => text.replace("in-cua-mcp-of-native267@1.0.0\n", "")), ["Contents/Resources/NOTICE.txt: does not name in-cua-mcp-of-native267@1.0.0"]],
+    ["a notice that is silent about what a publisher built into a file", notice((text) => text.replace("OpenSSL 3.5.5, in cpython@3.11.15\n", "")), ["Contents/Resources/NOTICE.txt: does not name OpenSSL 3.5.5, in cpython@3.11.15"]],
+    ["a notice that has the name of what is packed and no text", notice((text) => `in-cua-mcp-of-native267@1.0.0\n${text.replace("in-cua-mcp-of-native267@1.0.0\n", "")}`), ["Contents/Resources/NOTICE.txt: names in-cua-mcp-of-native267@1.0.0, and has neither the text of its licence nor the place of it"]],
+    ["a notice of what is not there", notice((text) => `electron@43.1.0\n${text}`), ["Contents/Resources/NOTICE.txt: names electron@43.1.0, which is not in the application"]],
+    ["a notice that names a wrong place", notice((text) => text.replace("engine/node/LICENSE", "engine/node_modules/node/LICENSE")), [`Contents/Resources/NOTICE.txt: says that the licence of node@${NODE_VERSION} lies in runtimes/engine/node_modules/node/LICENSE, and nothing does`]],
+    ["no list of what is packed", { made: (bundle) => rmSync(engineFile(ENGINE_FILES.videoComponents)(bundle)) }, [`${inEngine(ENGINE_FILES.videoComponents)}: missing`]],
     ["no icon", { made: (bundle) => rmSync(join(bundle, "Contents/Resources/icon.icns")) }, ["Contents/Resources/icon.icns: missing"]],
+    ["a ticket the release does not know", { ticket: "s8ch, and the rest" }, ["the release and the application do not agree on the ticket of Apple"]],
+    ["a ticket that is not there", { stapled: true }, ["the release and the application do not agree on the ticket of Apple"]],
+    ["another file in the place of the ticket", { ticket: "a note", stapled: true }, [`${TICKET_FILE}: is no ticket of Apple`]],
     ["a file of nobody", { made: (bundle) => write(join(bundle, "Contents/Resources/notes.txt"), "") }, ["Contents/Resources/notes.txt: has no place in a candidate"]],
     ["a folder of this machine", { made: (bundle) => write(engineFile(ENGINE_FILES.engine)(bundle), `// ${folder}/packages/opencode`) }, [`${inEngine(ENGINE_FILES.engine)}: names a folder of a build machine, ${dirname(folder)}`]],
     ["a note that names a file of here", { noted: { modified: [`${folder}/notes.txt`] } }, [`candidate.json: names a folder of a build machine, ${dirname(folder)}`]],
@@ -238,6 +263,10 @@ onMac("a candidate that does not run here or is not all there is refused by name
     const bundle = candidate(name, "native267", other)
     expect(reasons(bundle), name).toEqual(expected)
   }
+  // The bill lists the crates, so the notice names each of them.
+  expect(reasons(candidate("a notice that is silent about a crate", "native267", notice((text) => text.replace(/^serde \d.*\n/m, ""))))).toEqual([expect.stringMatching(/^Contents\/Resources\/NOTICE\.txt: does not name serde \d/)])
+  // A notarized one has its ticket.
+  expect(reasons(candidate("a ticket of Apple", "native267", { ticket: "s8ch, and the rest", stapled: true }))).toEqual([])
   // One for both processors runs here.
   expect(reasons(candidate("a Node for both", "native267", { made: (bundle) => cpSync(program("x86_64", "arm64"), node(bundle)) }))).toEqual([])
   expect(existsSync(mark), "a program of a candidate ran").toBe(false)
@@ -361,6 +390,12 @@ test("what is said of uncommitted changes names no file that is in no commit", (
   expect(changedFiles("")).toEqual([])
   expect(changedFiles(" M scripts/a.ts\nM  scripts/b.ts\nR  old.ts -> /new secret.ts\n D gone.ts\n")).toEqual(["scripts/a.ts", "scripts/b.ts", "old.ts", "gone.ts"])
   expect(changedFiles(" M scripts/a.ts\n?? customer list.txt\nA  notes.md\n")).toEqual(["scripts/a.ts", "(2 files in no commit)"])
+})
+
+test("an application calls itself a release only when it was built to be signed as one, and one for developers never does", () => {
+  const said = (channel: Channel) => [{ CODEPUPPY_SIGN: "1" }, { GITHUB_ACTIONS: "true" }, {}, { CODEPUPPY_SIGN: "0" }, { GITHUB_ACTIONS: "false" }].map((env) => originOf(channel, env))
+  for (const channel of ["prod", "beta"] as const) expect(said(channel), channel).toEqual(["release", "release", "local", "local", "local"])
+  expect(said("dev")).toEqual(["local", "local", "local", "local", "local"])
 })
 
 test("a package of every channel has the names of the released one, and of no other", () => {

@@ -10,6 +10,7 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
 use super::SystemFailure;
+use crate::process::start;
 use crate::{HostTarget, host_target};
 
 /// A new start of this application. Used on a lane.
@@ -74,7 +75,7 @@ fn arrange(opens: &[OsString]) -> io::Result<Option<ChildStdin>> {
         // What ends this process from a terminal does not end it.
         waits.process_group(0);
     }
-    Ok(waits.spawn()?.stdin.take())
+    Ok(start(&mut waits)?.stdin.take())
 }
 
 impl RelaunchPort for SystemRelaunch {

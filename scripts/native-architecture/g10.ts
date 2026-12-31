@@ -173,7 +173,7 @@ function checkBundleRules(report: Report) {
     if (forbiddenContents([{ path, bytes: Buffer.from(text) }], machine).length === 0) report("bundle-rule", subject, location, `a candidate with ${path} (${subject}) is not refused`)
   }
   // One that names no file is there when anything lies in its place.
-  const services = SERVICES.filter(service => service.destination !== NOTICE_FILE)
+  const services = SERVICES
     .flatMap(({ destination, requiredFiles }) => (requiredFiles.length > 0 ? requiredFiles.map(file => `${destination}/${file}`) : [destination]))
     .filter((path, _, all) => !all.some(other => other.startsWith(`${path}/`)) && !Object.values(SERVICE_PROGRAMS).some(program => program.startsWith(`${path}/`)))
   const names = [
@@ -230,7 +230,7 @@ function checkLayout(files: Map<string, string>, report: Report) {
 
 function checkScripts(scripts: Map<string, string>, report: Report) {
   const uses = {
-    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "processorProblems(", "tellingProblems(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "= desktopNotices()", "...noticeProblems(", "await holding(out,", "exchange(made, out)"],
+    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "processorProblems(", "tellingProblems(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "= desktopNotices(", "= applicationNotice(", "...noticeProblems(", "await holding(out,", "exchange(made, out)", "NATIVE_ORIGIN: originOf(", " origin: originOf("],
     "engine-runtime.ts": ["placeNode(", "askNode(", "await placeServices(", "signPrograms(", "await checkServices("],
     "engine-drive.ts": ["= runningProblems(", "= turnProblems("],
     "verify-candidate.ts": ["openCandidate(", "unpack(opened,", "...links.problems", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "await checkServices(", "lsof", `"otool"`, "ownedChildrenAfterExit", "smokeProblems(", "strayEngine("],

@@ -20,7 +20,7 @@ use codepuppy_extensions::process::AppPlaces;
 use codepuppy_platform::addon_runners::AddonRunners;
 use codepuppy_platform::assets::holds_exactly;
 use codepuppy_platform::network::file_address;
-use codepuppy_platform::own_folder;
+use codepuppy_platform::{PackedPrograms, host_target, own_folder};
 use codepuppy_storage::{read_raw, relative_path};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -31,7 +31,7 @@ use super::pinned_files::{EntryRecipe, PinnedFile, PinnedFiles};
 const LAUNCHERS: &str = "connector-launchers";
 /// Lists every file of the launchers with its digest, beside them.
 const LAUNCHERS_LIST: &str = "runtime.json";
-const OFFICE_PYTHON: &str = "office-runtime/bin/python3";
+const OFFICE_PYTHON: &str = PackedPrograms::of(host_target()).office_python;
 /// The connectors that come with the installation.
 const DECLARATIONS: &str = "office-mcp/tools.json";
 /// Below the connectors' own folder: where the pinned Python lies as `uv` looks for it, and what a connector of
@@ -143,11 +143,12 @@ impl Services {
         let text = |path: PathBuf| path.into_os_string().into_string().ok();
         let caches = declarations.iter().filter(|(_, declared)| declared.command.iter().any(|word| word == CACHE));
         let caches = caches.map(|(id, _)| Some((id.clone(), text(runtime.join(CACHES).join(id))?)));
-        let cli = |name: &str| text(folder.join("node/lib/node_modules/npm/bin").join(name));
+        let programs = PackedPrograms::of(platform.system());
+        let cli = |name: &str| text(folder.join(programs.npm).join(name));
         let program = |name: &str| text(folder.join("uv").join(name));
         let paths = LauncherPaths {
-            uv: program("uv")?,
-            uvx: program("uvx")?,
+            uv: program(programs.uv)?,
+            uvx: program(programs.uvx)?,
             node: text(node.to_path_buf())?,
             npm_cli: cli("npm-cli.js")?,
             npx_cli: cli("npx-cli.js")?,

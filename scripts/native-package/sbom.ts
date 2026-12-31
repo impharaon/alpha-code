@@ -40,6 +40,8 @@ export interface Component {
   name: string
   version?: string
   purl?: string
+  /** `optional` is what the application does not hold and fetches when it is asked for. */
+  scope?: "optional"
   hashes?: { alg: "SHA-256"; content: string }[]
   licenses?: License[]
 }
@@ -69,6 +71,8 @@ export const billedLocks = (runtime: Pick<RuntimeManifest, "sdkMode">, read: (pa
   ...(runtime.sdkMode === "rust" ? { engineLock: read(join(dirname(classes.engineNative.candidateManifest), "Cargo.lock")) } : {}),
 })
 const cratesOf = (lock: string) => (Bun.TOML.parse(lock) as { package?: Crate[] }).package ?? []
+/** The crates a bill of these locks lists: all they pin, also what only builds a program or is for another system. */
+export const billedCrates = ({ cargoLock, engineLock }: Pick<SbomInput, "cargoLock" | "engineLock">) => [cargoLock, engineLock ?? ""].flatMap(cratesOf)
 
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex")
 const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
@@ -90,7 +94,7 @@ function crateComponent(crate: Crate) {
 export function buildSbom(input: SbomInput): string {
   const { runtime, engineLock } = input
   // A crate that both pin is one component.
-  const crates = [...cratesOf(input.cargoLock), ...(engineLock ? cratesOf(engineLock) : [])].map(crateComponent)
+  const crates = billedCrates(input).map(crateComponent)
   const files = runtime.files.flatMap((file) => ("link" in file ? [] : [file]))
   const node = files.find((file) => /^node\/(bin\/node|node\.exe)$/.test(file.path))
   const components = [

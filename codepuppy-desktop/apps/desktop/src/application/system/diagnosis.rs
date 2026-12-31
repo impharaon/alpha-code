@@ -86,6 +86,22 @@ impl Diagnosis {
     }
 }
 
+impl Own<'_, SystemScope> {
+    /// How an export or a new start ended is said until the settings are left.
+    pub(in crate::application) fn forget_outcomes(&mut self) {
+        if self.windows().into_iter().any(|window| self.shows(window, Surface::Settings)) {
+            return;
+        }
+        let Diagnosis { export, restart, .. } = &mut self.diagnosis;
+        if matches!(export, LogsExport::Done { .. } | LogsExport::Failed { .. }) {
+            *export = LogsExport::Idle;
+        }
+        if matches!(restart, EngineRestart::Done | EngineRestart::Failed) {
+            *restart = EngineRestart::Idle;
+        }
+    }
+}
+
 const NOT_EXPORTED: HostError = HostError::OperationRefused(Message::LogsNotExported);
 const FAILED: LogsExport = LogsExport::Failed { why: Message::LogsNotExported };
 
@@ -224,20 +240,6 @@ impl HostCore {
         self.system.diagnosis.restart = EngineRestart::Running;
         self.kernel.redraw();
         Ok(())
-    }
-
-    /// How an export or a new start ended is said until the settings are left.
-    pub(in crate::application) fn forget_outcomes(&mut self) {
-        if self.windows.values().any(|state| state.shows(Surface::Settings)) {
-            return;
-        }
-        let Diagnosis { export, restart, .. } = &mut self.system.diagnosis;
-        if matches!(export, LogsExport::Done { .. } | LogsExport::Failed { .. }) {
-            *export = LogsExport::Idle;
-        }
-        if matches!(restart, EngineRestart::Done | EngineRestart::Failed) {
-            *restart = EngineRestart::Idle;
-        }
     }
 }
 

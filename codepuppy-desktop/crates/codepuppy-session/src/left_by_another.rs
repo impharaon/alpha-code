@@ -198,7 +198,7 @@ pub fn take_out(
         let answer = item.map(|item| control.control(&EngineControl::CancelQueued { session: chat.clone(), item }));
         match prompts.probe_queued(chat, id) {
             QueuedProbe::Delivered => taken.arrived.push(id.clone()),
-            QueuedProbe::Absent if answer.is_none_or(lets_go) => taken.gone.push(id.clone()),
+            QueuedProbe::Absent | QueuedProbe::NoChat if answer.is_none_or(lets_go) => taken.gone.push(id.clone()),
             _ => taken.is_all = false,
         }
     }
@@ -488,17 +488,17 @@ impl SessionService {
     }
 
     /// What an earlier run kept, as it is for the account that is known by now. A comment that is being written is of no
-    /// message, so it is there whoever is signed in.
+    /// message, so it is there whoever is signed in, and so is its chat when no engine has named that.
     pub(crate) fn for_this_account(&mut self, mut texts: UnsentTexts) -> UnsentTexts {
         let AccountSeen::Known(here) = self.account_seen.clone() else { return texts };
-        let writing = std::mem::take(&mut texts.writing);
+        let (writing, unproven) = (std::mem::take(&mut texts.writing), texts.unproven.clone());
         let mut earlier = Self::default();
         earlier.snapshot.unsent.given_back.clone_from(&self.snapshot.unsent.given_back);
         earlier.unsent_read(texts);
         earlier.account_is(here);
         earlier.snapshot.sync_outgoing_to_unsent();
         self.returned_queued.append(&mut earlier.returned_queued);
-        earlier.snapshot.unsent.writing = writing;
+        (earlier.snapshot.unsent.writing, earlier.snapshot.unsent.unproven) = (writing, unproven);
         earlier.snapshot.unsent
     }
 
@@ -565,7 +565,7 @@ impl SessionService {
                 self.is_in_its_chat(id);
                 return Ok(ReconcileOutcome::Accepted);
             }
-            QueuedProbe::StillQueued | QueuedProbe::Absent => of_id.for_each(Left::retries),
+            QueuedProbe::StillQueued | QueuedProbe::Absent | QueuedProbe::NoChat => of_id.for_each(Left::retries),
             QueuedProbe::StillUnknown => {}
         }
         Ok(ReconcileOutcome::StillUnknown)

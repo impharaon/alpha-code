@@ -77,9 +77,12 @@ pub(super) enum LaneName {
     /// Waits for a user who signs in with a connector's service, or closed that page: nothing else
     /// may wait with it.
     ConnectorSignIn,
-    /// Packages are fetched, checked and unpacked here, however long that takes. While none is, what else
-    /// a plugin needs of the outside is done here. Its ledger is written on the host lane, afterwards.
+    /// Packages are fetched, checked and unpacked here, however long that takes. The ledger of the plugins is written on
+    /// the host lane, afterwards.
     ExtensionIo,
+    /// While no package is fetched, what else a plugin needs of the outside is done here: the catalog is read, a connector
+    /// is tried or signed out of. A package that is wanted meanwhile waits for none of it.
+    ExtensionCall,
     /// Extensions that are not in the catalogue are looked for and fetched here, which may take minutes: one of
     /// [`LaneName::sources`]. Nothing is written, so quitting does not wait for it.
     Source(u8),
@@ -108,6 +111,7 @@ impl LaneName {
             Self::Engine,
             Self::ConnectorSignIn,
             Self::ExtensionIo,
+            Self::ExtensionCall,
             Self::Models,
             Self::Update,
         ];
@@ -143,7 +147,8 @@ impl LaneName {
             | Self::Cloud
             | Self::Slides
             | Self::ConnectorSignIn
-            | Self::ExtensionIo => InAClear::Writes,
+            | Self::ExtensionIo
+            | Self::ExtensionCall => InAClear::Writes,
             Self::Files | Self::Folder => InAClear::Reads,
             Self::Engine => InAClear::HasTheClear,
             Self::Request(_) | Self::Terminal | Self::Source(_) | Self::Models | Self::Update => InAClear::Apart,
@@ -176,6 +181,7 @@ impl LaneName {
             Self::Engine => "engine",
             Self::ConnectorSignIn => "connector-sign-in",
             Self::ExtensionIo => "extension-io",
+            Self::ExtensionCall => "extension-call",
             Self::Source(at) => SOURCE_NAMES[at as usize],
             Self::Models => "models",
             Self::Update => "update",
@@ -236,8 +242,10 @@ pub(super) struct Lanes {
     pub(super) engine: HostLane,
     /// The sign-ins with the services of connectors.
     pub(super) connector_sign_in: HostLane,
-    /// The files of the packages that are being installed, and what else a plugin needs of the outside.
+    /// The files of the packages that are being installed.
     pub(super) extension_io: HostLane,
+    /// What else a plugin needs of the outside.
+    pub(super) extension_call: HostLane,
     /// What is looked for and fetched outside the catalogue, and what is sealed of the packages that are on: a question
     /// of the key store to the user holds up none of the others.
     pub(super) source: [HostLane; SOURCES],
@@ -270,6 +278,7 @@ impl Lanes {
             engine: LaneName::Engine.start(diagnostics, writes, waker),
             connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics, writes, waker),
             extension_io: LaneName::ExtensionIo.start(diagnostics, writes, waker),
+            extension_call: LaneName::ExtensionCall.start(diagnostics, writes, waker),
             source: LaneName::sources().map(|lane| lane.start(diagnostics, writes, waker)),
             models: LaneName::Models.start(diagnostics, writes, waker),
             update: LaneName::Update.start(diagnostics, writes, waker),
@@ -389,10 +398,16 @@ impl Kernel {
             LaneName::Engine => &mut self.lanes.engine,
             LaneName::ConnectorSignIn => &mut self.lanes.connector_sign_in,
             LaneName::ExtensionIo => &mut self.lanes.extension_io,
+            LaneName::ExtensionCall => &mut self.lanes.extension_call,
             LaneName::Source(at) => &mut self.lanes.source[at as usize],
             LaneName::Models => &mut self.lanes.models,
             LaneName::Update => &mut self.lanes.update,
         }
+    }
+
+    /// `message` as the application says it where no window does.
+    pub(super) fn text(&self, message: Message) -> String {
+        codepuppy_ui::I18nCatalog::new(self.locale).text(message).to_owned()
     }
 
     /// Whether anything of the account is on its way, or what came of it is not kept yet.

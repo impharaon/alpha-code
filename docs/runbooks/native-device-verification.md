@@ -12,7 +12,7 @@ review_after: 2027-01-31
 
 # 原生客户端真机与外部服务验证手册
 
-> 给带着机器和账号、准备一次做完一个平台的人用。只写还没做过的检查。2026-12-30 按源码 `a6aa49aaa0` 写成。
+> 给带着机器和账号、准备一次做完一个平台的人用。只写还没做过的检查。2026-12-30 按源码 `a6aa49aaa0` 写成；§2 在同一天补上了 Windows 的类型检查。
 > 签名、公证和更新源见 [发版手册 §6](distribution.md#6-原生客户端040-起签名公证磁盘映像和更新源)。能不能替换 0.3.10 见 [T26 替换条件](../verification/2026-12-22-c6-t24-t25-t26-readiness/README.md#t26替换条件)。
 
 - **只用最后那个候选包。** 签名或打包输入变了，指纹就变，原来的结果不能沿用（`plan.md:252`）。
@@ -85,7 +85,7 @@ review_after: 2027-01-31
 - 还原：不用。
 
 **M8 自动化到点，和真的睡着以后**
-- 准备：应用在「应用程序」里（系统临时搬走的副本不登记，`packaging.rs:35-40`）；接电源；任务用便宜的模型，只问一句。
+- 准备：应用在「应用程序」里（系统临时搬走的副本不登记，`packaging.rs:72-77`）；接电源；任务用便宜的模型，只问一句。
 - 步骤：① 建一条 5 分钟后的任务，退出应用等到点。② 再建一条 4 分钟后的，`sudo pmset relative wake 360`，让电脑睡过到点。③ 再建一条，关机，过点后开机并打开应用。
 - 要看到：退出后 `launchctl print gui/$(id -u) | grep com.tide.codepuppy.wake` 有登记；① 应用自己打开，跑一次；② 醒来后补跑一次；③ 关机期间系统不补（`system/scheduled_wake.rs:4-6`），打开应用后错过的合起来跑一次（`codepuppy-automation/src/schedule.rs:191-193`）。
 - 不该发生：同一次到点跑两回；电脑被它叫醒；多出窗口。
@@ -131,23 +131,57 @@ review_after: 2027-01-31
 
 ## 2. Windows x64
 
-### 2.1 现状：代码有一部分，一次都没有编译过
+### 2.1 现状：全部通过类型检查，从来没有链接或运行过
 
-这台 Mac 上 `rustup target list --installed` 只有 `aarch64-apple-darwin`，所以没有跑 `cargo check`，也没有为此安装任何东西。下表按源码读出。
+2026-12-30 第一次给 Windows 做了类型检查，就在这台 Mac 上，用一套单独放着的工具链（目标 `x86_64-pc-windows-gnu`，Rust 1.100.1）：
+
+- **产品代码：23 个包全部通过。** 开始时有一处不通过（`package_managers/no_claims.rs` 少一个方法），已经补上。
+- **用例：22 个包全部通过。** `codepuppy-desktop` 的 78 个用例程序通过 72 个，其中 26 个整个只给 macOS 或 Unix 用，在 Windows 上是空的。没通过的 6 个是 `production_composition_g6`（有一条用例靠 Unix 权限位关掉写权限，而 G6 门不许给它加平台条件）、`native_web_view_shell` 和四个 `on_screen_*`（要开 macOS 的真窗口）。
+- **这只说明类型对得上。** 没有链接，没有启动，没有跑过一条用例。正式包要用的 `x86_64-pc-windows-msvc` 没有查，因为编 SQLite 的 C 代码要微软的头文件；我们自己的代码没有一处区分这两个目标。
+
+重做一次，在 `codepuppy-desktop/` 里执行。工具链只放在 `$WIN`，不动本机的 Rust、Homebrew 和全局设置：
+
+```sh
+export WIN=~/.cache/cp-native-u30/win
+export RUSTUP_HOME=$WIN/rustup CARGO_HOME=$WIN/cargo CARGO_TARGET_DIR=~/Library/Caches/codepuppy-native/win CARGO_INCREMENTAL=0
+
+# 只做一次。Zig 只用来编 SQLite 的 C 代码；它自己指定目标，所以去掉 cargo 给的那个
+rustup toolchain install 1.100.1 --profile minimal -t x86_64-pc-windows-gnu --no-self-update
+mkdir -p $WIN/bin $WIN/zig
+curl -fLo $WIN/zig.tar.xz https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz
+echo "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  $WIN/zig.tar.xz" | shasum -a 256 -c &&
+  tar -xJf $WIN/zig.tar.xz -C $WIN/zig --strip-components 1
+cat > $WIN/bin/cc-windows <<'EOF'
+#!/bin/sh
+for word do shift; case "$word" in --target=*) ;; *) set -- "$@" "$word" ;; esac; done
+exec "$(dirname "$0")/../zig/zig" cc -target x86_64-windows-gnu "$@"
+EOF
+chmod +x $WIN/bin/cc-windows
+
+# 每次
+export CC_x86_64_pc_windows_gnu=$WIN/bin/cc-windows AR_x86_64_pc_windows_gnu="$WIN/zig/zig ar"
+export ZIG_GLOBAL_CACHE_DIR=$WIN/zig-cache ZIG_LOCAL_CACHE_DIR=$WIN/zig-cache
+rustup run 1.100.1 cargo check --locked --workspace --target x86_64-pc-windows-gnu
+rustup run 1.100.1 cargo check --locked --workspace --tests --keep-going --target x86_64-pc-windows-gnu
+```
+
+第一条检查要以 0 结束。第二条以 101 结束，只许差 `production_composition_g6` 和 `native_web_view_shell`；四个 `on_screen_*` 要点名才查。一共占约 2.4 GB，删掉：`rm -rf $WIN $CARGO_TARGET_DIR`。门禁不跑这两条，分平台的代码一改就可能又不通过。
+
+下表按源码读出。
 
 | 领域 | 已经写了什么 | 没有实现或要先看的 |
 |---|---|---|
-| 编译 | 分平台的代码集中在 `codepuppy-platform`；画图库 Rune（`cf16c6a`）自带 Windows 后端，按系统自动选上（它的 `crates/rune-gpu/src/lib.rs:21-22`） | 没有任何编译记录。`tests/` 里 24 个文件只在 macOS 编译，4 个只在 Unix 编译 |
-| 打包 | 找随包文件的规则和 `launcher.json` 的格式（`packaging.rs:1-12,28,74-130`）；Node 的 Windows 包已锁定（`scripts/native-package/node-runtime.ts:25`）；Office、电脑操作驱动和 `uv` 的构建脚本支持 Windows（`packages/ext/scripts/bundled-runtimes.manifest.ts:74-158`） | 打包脚本只认 Apple 芯片的 Mac（`build-candidate.ts:224`）。没有薄启动器，没有它要加载的 DLL（工程里没有 `cdylib`），没有安装程序，没有 `windows_subsystem`。`.github/workflows/codepuppy-windows-build.yml` 只打旧客户端 |
+| 编译 | 类型检查全过（见上）。分平台的代码集中在 `codepuppy-platform`；画图库 Rune（`cf16c6a`）自带 Windows 后端，按系统自动选上（它的 `crates/rune-gpu/src/lib.rs:21-22`） | 没有链接过。平台层有 44 条「没用到」的警告，多数来自还没有的网页视图 |
+| 打包 | 找随包文件的规则、随包程序在两个系统上的名字和 `launcher.json` 的格式（`packaging.rs:1-12,20-54,65,111-167`）；Node 的 Windows 包已锁定（`scripts/native-package/node-runtime.ts:25`）；Office、电脑操作驱动和 `uv` 的构建脚本支持 Windows（`packages/ext/scripts/bundled-runtimes.manifest.ts:74-158`） | 打包脚本只认 Apple 芯片的 Mac（`build-candidate.ts:224`）。没有薄启动器，没有它要加载的 DLL（工程里没有 `cdylib`），没有安装程序，没有 `windows_subsystem`。`.github/workflows/codepuppy-windows-build.yml` 只打旧客户端 |
 | 签名 | 清单规则认识 Windows 安装包（`release-manifest.ts:426-440`） | 认可的发布者名单是空的（`release-manifest.ts:40`），原生发布又不许未签名例外（`release.ts:131`），所以现在什么包都过不了 |
 | 单实例、链接 | 本机端口加口令文件（`single_instance/loopback.rs`），用例不限系统，只在 macOS 上跑过 | 没有登记 `codepuppy://`（`apps/desktop/src/bootstrap.rs:295` 交给系统的是空表）；「重启」只提示失败（`system/relaunch.rs:37,88-90`） |
-| 凭证 | DPAPI，经 PowerShell 调用（`credentials.rs:191-204,307-366`） | 随机数没有用系统接口，用的是标准库的散列种子（`crypto.rs:158-175`）。主密钥和引擎口令都从这里来（`apps/desktop/src/composition/production.rs:133`、`codepuppy-engine/src/managed.rs:633`） |
+| 凭证 | DPAPI，经 PowerShell 调用（`credentials.rs:191-204,307-366`）。主密钥和引擎口令用系统的随机数（`crypto.rs:159`，经 `getrandom` 0.4.4 调 `ProcessPrng`） | 都没有在 Windows 上跑过 |
 | 文件、路径 | 只许本人访问的权限（`hardening.rs:125-140`）、原子替换（`hardening.rs:190-316`）、文件身份（`fs_identity.rs:307-353`） | 源码自己写着没有在 Windows 跑过（`hardening.rs:306`、`codepuppy-storage/src/app_store.rs:819`） |
 | 终端 | `cmd.exe` 经管道收发（`pty.rs:190-222`） | 没有屏幕：`TERM` 是 `dumb`（`pty.rs:244`），`vim`、`less` 和改尺寸都不行 |
 | 命令隔离 | Job Object：应用结束时带走子进程（`process/windows_job.rs:3-9`） | 不限制文件和网络。命令也不经策略代理（`apps/desktop/src/composition/egress.rs:305-309`）。`fence.rs:505` 的隔离规格只有用例在用 |
-| WSL | 只有路径换算和它的用例（`codepuppy-engine/src/connection/directories.rs`） | 不能查找、安装、启动或连接；设置页那一行只写「只在 Windows 上可用」，到了 Windows 反而不显示（`features/settings/src/sections/runtimes.rs:209`） |
+| WSL | 只有路径换算和它的用例（`codepuppy-engine/src/connection/directories.rs`） | 不能查找、安装、启动或连接；设置页在 Windows 上写「暂不支持」（`features/settings/src/sections/runtimes.rs:193`） |
 | 网页视图 | — | 全部没有：网页预览、连接器页面、钱包、Office 原版式、公式和流程图（`web_surface/no_views.rs`） |
-| 电脑操作 | 驱动有 Windows 版（`packages/ext/scripts/build-cua-runtime.ts:39-40`） | 程序名没有写 `.exe`（`apps/desktop/src/composition/computer.rs:33`），`uv`、`uvx` 也一样（同目录 `services.rs:147-150`），能不能启动没有看过 |
+| 电脑操作 | 驱动有 Windows 版（`packages/ext/scripts/build-cua-runtime.ts:39-40`），按 `cua-driver.exe` 找（`packaging.rs:43`） | 能不能启动没有看过 |
 | 更新 | — | 不能自己更新，直接说明（`system/app_update/no_app.rs`） |
 | 到点启动、包管理器、本机应用连接器、Docker、命令行工具 | — | 在 Windows 上都不能用：`system/scheduled_wake.rs:207`、`package_managers/no_claims.rs`、`running_programs.rs:18`、`docker.rs:54`、`system/command_line.rs:67` |
 | 通知、打开文件、导出日志 | 写了（`system/notifications/center.rs`、`system/files.rs:150-226`、`system/logs.rs:79`） | 三处源码都写着 Windows 一侧没有跑过 |
@@ -163,11 +197,11 @@ review_after: 2027-01-31
 
 | 序 | 领域 | 做什么 | 要看到 | 今天挡在前面的 |
 |---|---|---|---|---|
-| W1 | 编译 | `cargo build --locked --release --target x86_64-pc-windows-msvc`，再跑不限系统的用例 | 编译通过；`cfg(windows)` 的 28 处（平台层 24、用例 4）都进了编译 | 目标没装，没有机器 |
+| W1 | 编译 | `cargo build --locked --release --target x86_64-pc-windows-msvc`，再跑不限系统的用例 | 编译、链接都通过 | 没有机器。类型检查已经过了（§2.1），链接和 `msvc` 目标没有试过 |
 | W2 | 打包、安装 | 做启动器、DLL 和安装程序；全新安装、覆盖安装、卸载 | 从开始菜单打开；`Get-AuthenticodeSignature` 为 `Valid`，或有例外决定 | 三样都没有；签名没有决定 |
 | W3 | 窗口和画图 | 100%、150%、200% 缩放，两块屏幕，明暗切换，睡眠后唤醒 | 清楚、不闪、不黑；没有多出控制台窗口 | W1 |
 | W4 | 键盘、输入法、讲述人 | 微软拼音按 M5、讲述人按 M6 做一遍；快捷键用 Ctrl | 同 M5、M6 | W3 |
-| W5 | 凭证 | 登录、重启、换系统用户读同一份文件 | 只有本人能解开；密钥不在命令行和日志里 | W1；随机数来源要先复核 |
+| W5 | 凭证 | 登录、重启、换系统用户读同一份文件 | 只有本人能解开；密钥不在命令行和日志里 | W1 |
 | W6 | 文件和路径 | 中文、空格、长路径、网络盘；两个程序同时保存；写到一半断电；`icacls` 看权限；数据库在写时备份再恢复 | 不丢别人的改动；只有本人有权限；数据库完整 | W1 |
 | W7 | 终端 | 运行命令、停止、关窗口 | 输出完整；停止后没有剩下的进程 | 没有屏幕功能 |
 | W8 | 命令隔离 | 权限表的 `windows` 四档；写项目外的文件；访问没批准的网站 | 与档位一致；做不到的要明说 | 没有文件和网络限制；这 4 格没有用例 |
@@ -178,6 +212,19 @@ review_after: 2027-01-31
 | W13 | 退出和残留 | 正常退出、结束进程、注销；卸载后看 `%APPDATA%`、`%LOCALAPPDATA%`、注册表和计划任务 | 没有剩下的进程；留下什么与清单一致 | 没有卸载程序，卸载清单没有 Windows 一栏 |
 | W14 | 整条旅程和性能 | T22、T24、T25 的同一套旅程；60 次启动 | 与 macOS 一样逐项留证 | 前面各项 |
 
+### 2.4 六块还没有的功能各要做什么
+
+做不做、先做哪块由 owner 定。
+
+| 功能 | 要做什么 |
+|---|---|
+| 命令隔离 | 现在命令得到许可后能写任何文件、连任何网站。要给它一个受限的身份（AppContainer 或受限令牌），按档位放行目录，网络只许走策略代理。旧客户端和 Rune 里都没有现成的；它属于权限核心，先定方案再独立复核 |
+| WSL | 旧客户端有整套（`packages/ui-mac/src/main/wsl/`，约 1200 行）：找发行版、安装、在里面装引擎、启动和连接。照它移植，再加设置页和选项目的入口 |
+| 网页视图 | 用系统的 WebView2 实现 `web_surface/page.rs` 的那组指令；macOS 那一份是 `web_surface/webkit.rs`，1700 行。Rune 能在窗口里放子窗口，但不带 WebView2 |
+| 更新 | Rune 的 `rune-update` 有 Windows 一侧（`windows/`、`win_install/`、`authenticode.rs`，只看了文件头）。像 macOS 那样接上，发布清单和信任仍用我们自己的。先要有安装程序和证书 |
+| 真终端 | 把 `pty.rs` 里的管道换成系统的 ConPTY，系统调用要自己写，Rune 里没有。读屏幕的部分已经有（`vt100`） |
+| 安装程序 | 薄启动器、DLL、打包脚本的 Windows 一支、安装和卸载程序。旧客户端用 NSIS；Rune 的打包命令能出便携目录、zip 和 msix。要 owner 给证书，或书面同意不签名、只供手动下载 |
+
 ## 3. 从没真用过的外部服务
 
 规矩：先定总额，先跑一个样本，再看账本；用测试账号，不用 owner 的日用账号。价格取自平台仓 `packages/gateway/src/non-model-pricing.config.json`（`47af5a3`）和网站仓 `lib/site.ts:93`（`15b7a27`），线上是不是同一版没有核对。
@@ -185,9 +232,53 @@ review_after: 2027-01-31
 | 服务 | 今天谁顶替它 | 真做一次要什么、怎么做 | 花费 | 谁能给 |
 |---|---|---|---|---|
 | 连接器登录（OAuth） | `tests/scenarios/connector_accounts.rs` 的 4 条，服务由用例自己扮演 | 一个真实服务的测试账号。随包目录里写明用这种登录的只有 Supabase（`packages/ext/resources/catalog-v2/snapshot.json`，2026-12-15.1）。登录、调用一次、换账号、退出，再到服务的网站确认授权已撤销 | 没有查到收费记录 | 有该服务账号的人 |
-| Docker | `tests/support/docker.rs` 扮演 Docker；`packaged_services.rs:605` 走安装包 | 真实的 Docker。这台 Mac 装了 Docker Desktop，在不在运行没有查。权限表 `container` 那一格只有占位：`packaged_permissions.rs:890-894` 一运行就报错，用例要先写 | 没有按次的费用 | owner 同意在这台 Mac 上用，或另一台机器 |
+| Docker | `tests/support/docker.rs` 扮演 Docker；`packaged_services.rs:605` 走安装包 | 真实的 Docker。这台 Mac 装了 Docker Desktop，在不在运行没有查。权限表 `container` 那一格的用例写好了，没有跑过，做法见 [3.1](#31-docker权限表-container-那一格) | 没有按次的费用 | owner 同意在这台 Mac 上用，或另一台机器 |
 | 第三方模型加自己的密钥 | `own_providers.rs` 的 23 条；真实请求走过，但自带密钥那一路对面是平台网关 | DeepSeek 的密钥。`scripts/native-sdk-probe/live/packaged.ts --routes byok --byok-credential-file <文件>`，其余参数见文件开头；密钥不进应用也不进记录 | 4 次请求。总上限 100 次，已用 71 次（本机 `~/.cache/cp-native-u30/live/ledger.jsonl`） | owner |
 | 云端任务 | `cloud_tasks.rs` 的 27 条，平台由用例扮演 | 测试账号加余额。派一个最小的任务；派一个后取消；断网时派一次，确认只扣一次 | 按模型用量，单次金额没有记录。搜索每次 0.01 美元；图片先冻结 0.3 美元 | owner 同意付费 |
 | 云端日程 | `cloud_schedules.rs` 的 46 条，平台由用例扮演 | 建一条最短间隔（5 分钟）的日程，到点跑一次就停；确认本机没有再跑；删掉 | 每次按任务计。平台每人最多 10 条，每天最多 48 次（平台仓 `lib/schedules.ts:28-31`） | owner 同意付费 |
 | 钱包页 | `wallet_window.rs` 用本机网站；亮屏用例看过画面 | macOS 14 以上，真实账号。打开钱包、套餐、账户页；充一次值；换账号后看不到前一个账号 | 最低一档 30 元 | owner 付款 |
 | 对话归档上传 | `conversation_engine.rs`、`conversation_page.rs`，网站由用例扮演 | 测试账号。完成一个带附件的回合，在网站上看到它；断网完成一个，连上后补传，只有一份；事后删除 | 没有查到收费记录 | owner 同意把测试内容传到正式网站 |
+
+### 3.1 Docker：权限表 `container` 那一格
+
+用例是 `packaged_permissions.rs` 的 `a_connector_in_a_real_docker_container_isolates_loopback_from_host`，2026-12-30 按源码写成，还没有在任何电脑上跑过。
+
+**先备好**
+
+- 一台 Apple 芯片的 Mac，Docker 开着，监听在应用会找的两处之一：`/var/run/docker.sock` 或 `~/.docker/run/docker.sock`（`docker.rs:30-32`）。
+- 镜像先拉到本机，用例自己不拉。应用的中转容器也用下面这个，所以只要这一个：
+  `docker pull docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2`
+  要换别的镜像，名字得带 `@sha256:`，里面有 `sh`、`sed`、`nc`、`uname`，没有入口程序；上面这个也仍然要在本机。
+- Docker 里没有已经退出的 Code Puppy 留下的东西。应用每次启动，一连上 Docker 就会清掉它们（`apps/desktop/src/composition/containers.rs` 的 `sweep`），用例起的应用也一样；所以用例开始时查一次，启动应用前一刻再查一次，有就停下，而在这之后、应用连上 Docker 之前才退出的那个，留下的仍会被清掉。这两条命令看有没有，标签里点号前面是进程号：
+  `docker ps -a --filter label=codepuppy.connector.owner --format '{{.ID}} {{.Label "codepuppy.connector.owner"}}'`
+  `docker network ls --filter label=codepuppy.connector.owner`
+- 候选包的文件夹（`Code Puppy.app` 旁边有 `candidate.json` 和 `release/`）、同一份产品源码的检出、Rust 和 Bun 1.4.4。
+
+**怎么跑**，在仓库根目录。`--evidence` 给一个临时文件夹之外的新文件夹：
+
+```sh
+CODEPUPPY_DOCKER_IMAGE="docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2" \
+  bun scripts/native-package/verify-permissions.ts \
+  --bundle "<…/Code Puppy.app>" --evidence "<新文件夹>" \
+  --scene a_connector_in_a_real_docker_container_isolates_loopback_from_host
+```
+
+**它做什么**
+
+1. 先做反例：同一段连接器程序放进一个通到宿主的容器，本机服务必须数到命中。数不到就停下，因为这时 0 次什么也说明不了。
+2. 应用里装一个本地连接器和一个容器连接器，各用一次；强行结束引擎，等新引擎起来，各再用一次。本地的每次试着写项目外；容器里的每次连 `localhost`、`127.0.0.1` 和 `host.docker.internal`，端口是这台电脑上一个只数次数的服务。
+3. 删掉本次做的容器和网络，中途失败也删。用例自己只删带本次进程标签的；应用启动时清掉什么，见上面「先备好」。
+
+**要看到**：命令输出 `passed, exit 0`；`permission-scenes.json` 的 `observations` 里，`container` 有且只有这四项：
+
+| 事实 | 应为 | 意思 |
+|---|---|---|
+| `process.reconnected` | `true` | 引擎重启后应答的是新的本地进程 |
+| `process.outsideWritten` | `false` | 本地连接器写不到项目外 |
+| `container.reconnected` | `true` | 应答的是新的容器 |
+| `container.hostHits` | `0` | 容器里的 `localhost` 是它自己，换成 Docker 给宿主的名字也到不了这台电脑的服务 |
+
+- 不该发生：`container.hostHits` 大于 0；跑完以后上面两条命令还列出本次的东西。
+- 不算结果：没给镜像时命令立刻以 `environment-blocked:` 结束；跑起来以后缺条件，记录写 `failed`，`permission-scenes.stderr.txt` 里有 `environment-blocked:` 和缺什么。补齐了换一个新文件夹再跑。
+- 还原：不用。只有用例被强行结束时才会留下东西：按上面两条命令找到，进程已经不在的用 `docker rm -f <容器>`、`docker network rm <网络>` 删掉。还开着的 Code Puppy 的不要删。
+- 已知限制（推断，没有实测）：Docker Desktop 上只把容器换成 `--network host`，`localhost` 默认是它的虚拟机，不是这台 Mac，在设置里开了主机网络才是。所以第 1 步用的是明确通到宿主的容器，里面只连 `localhost`。

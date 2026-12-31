@@ -108,7 +108,7 @@ fn a_start_that_stopped_says_what_at_and_is_begun_again_once() {
     press(&mut rt, &fold_key(&details));
     assert!(format!("{:?}", rt.elements()).contains("ETIMEDOUT"));
 
-    let held = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionIo);
+    let held = host(&rt).core.borrow_mut().hold_lane(LaneName::ExtensionCall);
     press_only(&mut rt, &help());
     press_only(&mut rt, &help());
     drop(held);

@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout, ExitStatus};
-use std::sync::Arc;
+use std::process::{ChildStdin, ExitStatus};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ use crate::fs_identity::{
 use crate::hardening::{copy_extended_attributes, create_empty_exclusive, is_executable, make_executable};
 use crate::network::cloud::output::{OutputRefusal, ProjectFolder};
 use crate::network::cloud::runs::saved_runs;
-use crate::process::{ManagedChild, ProcessSpec};
+use crate::process::{End, ManagedChild, ProcessSpec, Said};
 use crate::{HostTarget, host_target};
 
 /// Default bytes per preview chunk.
@@ -784,6 +784,10 @@ impl WorkspaceGit {
         };
         let file_check = file.try_clone().map_err(|err| GitError::NotRun(failure_of(err.kind())))?;
         let (oid, streamed_digest) = self.hash_blob_reader(file, Some(&repo_path))?;
+        let is_as_seen = match streamed_digest {
+            Some(digest) => digest == *expected,
+            None => self.is_as_seen(&path, Some(expected)),
+        };
 
         let fstat_after = file_check.metadata().map_err(|_| GitError::Changed)?;
         let link_after = place.symlink_metadata().map_err(|_| GitError::Changed)?;
@@ -792,8 +796,7 @@ impl WorkspaceGit {
         }
         let stamp_after = stat_revision(&place, &fstat_after).map_err(|_| GitError::Changed)?;
         let link_stamp_after = stat_revision(&place, &link_after).map_err(|_| GitError::Changed)?;
-        let matches_seen = streamed_digest == *expected
-            || (has_ctime_stamp() && RevisionToken::from_digest(stamp_before) == *expected);
+        let matches_seen = is_as_seen || (has_ctime_stamp() && RevisionToken::from_digest(stamp_before) == *expected);
         if !matches_seen || stamp_after != stamp_before || link_stamp_after != stamp_before {
             return Err(GitError::Changed);
         }
@@ -820,48 +823,38 @@ impl WorkspaceGit {
         Ok(())
     }
 
+    /// The blob git makes of what `reader` has, and the digest of all that. There is none when git ended well without it
+    /// all, as it does for a file whose filter reads only a part.
     fn hash_blob_reader<R: Read + Send + 'static>(
         &self,
         mut reader: R,
         filter_repo_path: Option<&str>,
-    ) -> Result<(String, RevisionToken), GitError> {
+    ) -> Result<(String, Option<RevisionToken>), GitError> {
         let mut args = vec!["hash-object", "-w", "--stdin"];
         if let Some(repo_path) = filter_repo_path {
             args.extend(["--path", repo_path]);
         }
-        let feed = move |mut stdin: ChildStdin| -> Result<RevisionToken, ErrorKind> {
+        let feed = move |stdin: &mut ChildStdin| -> Result<RevisionToken, ErrorKind> {
             let mut hasher = Sha256Hasher::new();
             let mut buf = vec![0u8; 256 * 1024];
-            let mut write_err = None;
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => return Ok(RevisionToken::from_digest(hasher.finalize())),
                     Ok(n) => {
                         hasher.update(&buf[..n]);
-                        if write_err.is_none()
-                            && let Err(err) = stdin.write_all(&buf[..n])
-                        {
-                            write_err = Some(err.kind());
-                        }
+                        stdin.write_all(&buf[..n]).map_err(|err| err.kind())?;
                     }
-                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
                     Err(err) => return Err(err.kind()),
                 }
             }
-            drop(stdin);
-            if let Some(kind) = write_err
-                && kind != ErrorKind::BrokenPipe
-            {
-                return Err(kind);
-            }
-            Ok(RevisionToken::from_digest(hasher.finalize()))
         };
         let (status, fed, printed) =
             self.run_io(&args, GIT_WRITE_TIMEOUT, Some(feed), |pipe| read_at_most(pipe, GIT_OUTPUT_BYTES))?;
         let digest = match fed {
-            Some(Ok(digest)) => digest,
+            Some(Ok(digest)) => Some(digest),
+            None | Some(Err(ErrorKind::BrokenPipe)) => None,
             Some(Err(kind)) => return Err(GitError::NotRun(failure_of(kind))),
-            None => return Err(GitError::Refused),
         };
         let (printed, whole) = printed.unwrap_or_default();
         if !whole {
@@ -1178,20 +1171,21 @@ impl WorkspaceGit {
         &self,
         args: &[&str],
         timeout: Duration,
-        take: impl FnOnce(ChildStdout) -> T + Send + 'static,
+        take: impl FnOnce(Said) -> T + Send + 'static,
     ) -> Result<(ExitStatus, Option<T>), GitError> {
-        let no_stdin: Option<fn(ChildStdin)> = None;
+        let no_stdin: Option<fn(&mut ChildStdin)> = None;
         let (status, _, out) = self.run_io(args, timeout, no_stdin, take)?;
         Ok((status, out))
     }
 
-    /// Runs git with optional `feed` writing to `stdin` and `take` reading `stdout` on dedicated threads.
+    /// Runs git with optional `feed` writing to `stdin` and `take` reading `stdout` on dedicated threads. There is nothing
+    /// of `feed` when git ended before that was through.
     fn run_io<I, T>(
         &self,
         args: &[&str],
         timeout: Duration,
-        feed: Option<impl FnOnce(ChildStdin) -> I + Send + 'static>,
-        take: impl FnOnce(ChildStdout) -> T + Send + 'static,
+        feed: Option<impl FnOnce(&mut ChildStdin) -> I + Send + 'static>,
+        take: impl FnOnce(Said) -> T + Send + 'static,
     ) -> Result<(ExitStatus, Option<I>, Option<T>), GitError>
     where
         I: Send + 'static,
@@ -1225,17 +1219,27 @@ impl WorkspaceGit {
         let options = ["--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"];
         let spec = options.iter().chain(args).fold(base, |spec, arg| spec.arg(*arg));
         let failed = |error: std::io::Error| GitError::NotRun(failure_of(error.kind()));
+        let end = End::new().map_err(failed)?;
         let mut child = ManagedChild::spawn(&spec).map_err(failed)?;
-        let writer = match (feed, child.take_stdin()) {
-            (Some(feed), Some(stdin)) => Some(thread::spawn(move || feed(stdin))),
+        let fed = match (feed, child.take_stdin()) {
+            (Some(feed), Some(mut stdin)) => {
+                let (tells, fed) = mpsc::channel();
+                thread::spawn(move || {
+                    // Before the pipe closes, so that this is known once git has read all there was to it.
+                    tells.send(feed(&mut stdin)).ok();
+                    drop(stdin);
+                });
+                Some(fed)
+            }
             (_, stdin) => {
                 drop(stdin);
                 None
             }
         };
-        let answer = child.take_stdout().map(|pipe| thread::spawn(move || take(pipe)));
+        let answer = child.take_stdout().map(|pipe| end.of(pipe)).map(|said| thread::spawn(move || take(said)));
         // Read so that git never waits for it, and shown nowhere.
-        let complaint = child.take_stderr().map(|pipe| thread::spawn(move || read_at_most(pipe, 0)));
+        let complaint = child.take_stderr().map(|pipe| end.of(pipe));
+        let complaint = complaint.map(|said| thread::spawn(move || read_at_most(said, 0)));
         let deadline = Instant::now() + timeout;
         let status = loop {
             match child.try_status().map_err(failed)? {
@@ -1247,10 +1251,12 @@ impl WorkspaceGit {
                 None => thread::sleep(Duration::from_millis(5)),
             }
         };
+        end.has_come();
         if let Some(complaint) = complaint {
             complaint.join().ok();
         }
-        let fed = writer.and_then(|w| w.join().ok());
+        // Not waited for: others may hold the pipe and read nothing, and then `feed` never comes back.
+        let fed = fed.and_then(|fed| fed.try_recv().ok());
         Ok((status, fed, answer.and_then(|answer| answer.join().ok())))
     }
 }

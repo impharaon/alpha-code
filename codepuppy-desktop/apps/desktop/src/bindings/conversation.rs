@@ -998,7 +998,9 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
             let QueuedPromptView { text, .. } = props.queued.remove(0);
             if props.sending.iter().all(|sent| sent.message != message) {
                 let attachments = files::in_queue(&first.files, &message);
-                props.sending.insert(0, SendingView { message, text, attachments, waits: false, goes_on: false });
+                let (_, comments) = codepuppy_session::said(&first.text);
+                let first = SendingView { message, text, comments, attachments, waits: false, goes_on: false };
+                props.sending.insert(0, first);
             }
         }
     }
@@ -1067,11 +1069,12 @@ fn set_aside(aside: SetAside<'_>, chosen: Option<PermissionTier>) -> Option<Queu
     })
 }
 
-fn sending(OnItsWay { message, said, waits, .. }: OnItsWay<'_>) -> SendingView {
+fn sending(OnItsWay { message, said, commented, waits, .. }: OnItsWay<'_>) -> SendingView {
     let (text, _) = codepuppy_session::said(&said.text);
     SendingView {
         message: message.clone(),
         text: text.to_owned(),
+        comments: commented,
         attachments: files::on_their_way(said, message),
         waits,
         goes_on: said.only_goes_on(),
@@ -1695,7 +1698,7 @@ mod tests {
     }
 
     /// The first message of a chat stands there as said although the engine has it in its queue. Its files stand with it,
-    /// by what they are once it arrived, so that what a picture looks like stays.
+    /// by what they are once it arrived, so that what a picture looks like stays, and so do its comments.
     #[test]
     fn a_message_a_chat_begins_with_shows_its_files_while_it_waits() {
         let chat = SessionId::new("ses_1").unwrap();
@@ -1715,7 +1718,10 @@ mod tests {
         let copy = ".codepuppy/attachments/1/计划.docx";
         let item = QueuedPrompt {
             id: InboxItemId::new("msg_first").unwrap(),
-            text: String::from("看看这些"),
+            text: format!(
+                "看看这些\n<review-comments>\n{}\n</review-comments>",
+                "- src/b.ts:3 (new, add)\n  > let a = 3;\n  note: 改名"
+            ),
             files: vec![
                 file("image/png", picture, "截图.png", None),
                 file("text/csv", "file:///work/a.csv", "a.csv", None),
@@ -1732,6 +1738,9 @@ mod tests {
         assert!(page.queued.is_empty(), "nothing comes before it");
         let [first] = page.sending.as_slice() else { panic!("{:?}", page.sending) };
         assert_eq!((first.message.as_str(), first.text.as_str(), first.waits), ("msg_first", "看看这些", false));
+        let comments =
+            first.comments.iter().map(|comment| (comment.path.as_str(), comment.line, comment.note.as_str()));
+        assert_eq!(comments.collect::<Vec<_>>(), [("src/b.ts", 3, "改名")]);
         let shown = first.attachments.iter().map(|file| (file.name.as_str(), file.url.as_str(), file.way, file.size));
         let (sent, read) = (Message::ConversationAttachmentInline, Message::ConversationAttachmentLocal);
         let expected = [

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "status": "passed",
-  "checkedAt": "2026-12-30T15:27:40.998Z",
+  "checkedAt": "2026-12-31T04:15:51.376Z",
   "machine": {
     "platform": "macOS-arm64",
     "model": "Mac16,11",
@@ -12,35 +12,36 @@
     "kernel": "25.3.0",
     "power": "AC Power",
     "loadAverage": [
-      4.24,
-      3.6,
-      3.65
+      3.43,
+      2.87,
+      2.83
     ]
   },
   "candidate": {
     "schemaVersion": 1,
     "platform": "macOS-arm64",
     "channel": "prod",
+    "origin": "release",
     "version": "0.4.0",
     "buildId": "native267",
     "sdkMode": "ts",
     "bundleId": "com.tide.codepuppy",
-    "sourceCommit": "8a0480a3b5277ff48ba17e01087077ae42aa0e9e",
+    "sourceCommit": "d2822b518994005a1392a2d1685aa394bb685ae1",
     "modified": [],
     "node": "24.24.0",
     "engine": "2.6.7",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "bun": "1.4.4",
-    "desktopBytes": 84443248,
-    "bundleBytes": 648269061,
-    "files": 7281,
-    "bundleSha256": "a9b4cb028bebe17439d456936d4d644ef850ddf9184ac576b53ba34f9d8fbae9",
+    "desktopBytes": 84503216,
+    "bundleBytes": 636168760,
+    "files": 7267,
+    "bundleSha256": "c49fe282dd6706a95566650b6191ef8e3156744c17fcc969e4efd256ab665ebb",
     "sbom": {
-      "components": 7720,
-      "sha256": "920735003b9872f54d05173eeb1ecaaa4448d82ba5f99f7c78f58d494afe4562"
+      "components": 7863,
+      "sha256": "01e932f7a5a5dc0a11d8762b3bd969c2ca21a5c6fb403435e63abcd0ec3bc111"
     },
     "manifest": {
-      "keyId": "ca199aff965ff32e34a01da834084111efb0b7a9019b0577a0950fc590669efc",
+      "keyId": "33ab98bec9cfe1e2b074a37c92bf932499e5006c65a20bbddc73e1da6852e7bb",
       "testKey": true
     },
     "macSigning": {
@@ -51,11 +52,11 @@
       "stapled": false
     },
     "productTrees": {
-      "codepuppy-desktop": "1055cc0c1eeacfd0b5a0c2a5bd9579d87e02d280",
-      "packages": "5869cca3623a7c2fcf6e8142c2bf07ea27343ae1",
+      "codepuppy-desktop": "0c2d09cb256d785cd62035b002daeb854cc00e1a",
+      "packages": "68e90a9a4f88b6ebc47b3d39489e9e9bc0a76584",
       "patches": "f4325199588b3f8154322ba91f9ea45298ebd25e",
-      "scripts/native-package": "f216b7b5f230189a65e2a25c1ba40c22e3fc2e9a",
-      "scripts/native-architecture/baseline": "383457731bb2a2612d67ca8de945008b5e9ed1b6",
+      "scripts/native-package": "05d1e6eea3b7dbf7441b940137550e2ca322a413",
+      "scripts/native-architecture/baseline": "c9ee6d11b53c6a7fda62cc70bccea202c06a76ea",
       "scripts/north-star-guard.sh": "8273e54989f151d15d6e710d1ac1f18ca868afdf",
       "scripts/test-isolation": "c3c62109c45158aa96467fe192c74bb00167152e",
       "bun.lock": "72f8fefb6e1457d7e9916954ee1651a8d5340148",
@@ -68,9 +69,9 @@
   },
   "journey": {
     "test": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
-    "testProgramSha256": "6e5e845a7aac195ccdb0c00c90d59332373b18b04b32f8b7b36e64a6a9451895",
+    "testProgramSha256": "f5a3c35739f3ba58ee91294164097137e16dcc4c527c2475b2ef57d7183d93bb",
     "exit": 0,
-    "seconds": 45.8,
+    "seconds": 45.9,
     "environment": [
       "CFFIXED_USER_HOME",
       "CODEPUPPY_CANDIDATE_APP",
@@ -85,10 +86,10 @@
       "/runner/candidate_core_journey",
       "/usr/bin/openssl",
       "/usr/bin/script",
-      "/usr/sbin/lsof",
+      "<defunct>",
       "sleep"
     ],
-    "samples": 320,
+    "samples": 325,
     "openedFiles": 78,
     "openedOutsideItsOwnFolder": [
       "/",
@@ -96,8 +97,8 @@
       "/System/Library/AssetsV2",
       "/System/Library/Fonts",
       "/System/Library/PrivateFrameworks",
-      "/Users/Shared/cp-t05-50481-1-t22-outside",
-      "/Users/Shared/cp-t05-50481-2-t22-project",
+      "/Users/Shared/cp-t05-18427-1-t22-outside",
+      "/Users/Shared/cp-t05-18427-2-t22-project",
       "/bin/bash",
       "/bin/sh",
       "/bin/sleep",
@@ -106,7 +107,7 @@
       "/dev/ttys001",
       "/dev/ttys002",
       "/private/var/db",
-      "/tmp/codepuppy-501/27b1e697c33a639a66cde66875afed9f.sock",
+      "/tmp/codepuppy-501/3665b211c323c3dea5eee62f380164ff.sock",
       "/usr/bin/script",
       "/usr/lib/dyld",
       "/usr/share/icu",
@@ -119,9 +120,9 @@
   },
   "firstScenes": {
     "test": "codepuppy-desktop/tests/scenarios/first_scenes_c5.rs",
-    "testProgramSha256": "70fb7eb167cb10d5d40b4eb08a0f0665e9f5156deb4c5de6df6ad4e0bfe7d76e",
+    "testProgramSha256": "8c81dd3aab8b3b36de3e6dc6d20dc6fa2b674c487f930b18544dcd6428cfdfc3",
     "exit": 0,
-    "seconds": 7.9,
+    "seconds": 7.8,
     "environment": [
       "CFFIXED_USER_HOME",
       "CODEPUPPY_CANDIDATE_APP",
@@ -134,7 +135,7 @@
       "/runner/first_scenes_c5"
     ],
     "samples": 55,
-    "openedFiles": 43,
+    "openedFiles": 44,
     "openedOutsideItsOwnFolder": [
       "/",
       "/Library/Preferences/Logging",
@@ -142,8 +143,8 @@
       "/System/Library/Fonts",
       "/dev/null",
       "/private/var/db",
-      "/tmp/codepuppy-501/40162281cbf17a531832c175ad8443e7.sock",
-      "/tmp/codepuppy-501/5d5884bd22cde0f776eb889f132c8626.sock",
+      "/tmp/codepuppy-501/4a183bbd707151c57c4b7c852d8d540c.sock",
+      "/tmp/codepuppy-501/528f2c2d02fe0f7a08d550f3290d8721.sock",
       "/usr/lib/dyld",
       "/usr/share/icu"
     ],
@@ -216,7 +217,7 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:53469",
+          "endpoint": "http://127.0.0.1:58032",
           "generation": 4,
           "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000073",
           "prompts": 2
@@ -241,7 +242,7 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:53469",
+          "endpoint": "http://127.0.0.1:58032",
           "generation": 4,
           "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000105",
           "prompts": 4
@@ -265,12 +266,12 @@
     {
       "ids": {
         "approval": {
-          "messageId": "msg_2c78fcd360012YE34r0b2ZWc7d",
-          "requestId": "per_2c78fcd7f001vPRrUhY4Lpm10j",
+          "messageId": "msg_2ca4f143c001Px8XsFExs18uQG",
+          "requestId": "per_2ca4f1483001BfsHKRHVo4zNAM",
           "toolCall": "call_once"
         },
         "engine": {
-          "endpoint": "http://127.0.0.1:53469",
+          "endpoint": "http://127.0.0.1:58032",
           "generation": 4,
           "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000121",
           "prompts": 5
@@ -294,14 +295,14 @@
     {
       "ids": {
         "approval": {
-          "messageId": "msg_2c78fce41001Y4h8OZ5mxhO246",
-          "requestId": "per_2c78fce89001ViE7rn5x1QulUg",
+          "messageId": "msg_2ca4f1546001Lal2nFvIRCCE59",
+          "requestId": "per_2ca4f15890011OCgfpqcXGHKqJ",
           "toolCall": "call_always"
         },
         "engine": {
-          "endpoint": "http://127.0.0.1:53469",
+          "endpoint": "http://127.0.0.1:58032",
           "generation": 4,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000146",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000148",
           "prompts": 6
         },
         "model": {
@@ -310,7 +311,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000146",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000148",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -324,9 +325,9 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:53469",
+          "endpoint": "http://127.0.0.1:58032",
           "generation": 4,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000171",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000175",
           "prompts": 7
         },
         "model": {
@@ -335,7 +336,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000171",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000175",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -348,14 +349,14 @@
     {
       "ids": {
         "approval": {
-          "messageId": "msg_2c78fde46001Sk7CjubK76t246",
-          "requestId": "per_2c78fdeaa001cA7gUV5eY4j6be",
+          "messageId": "msg_2ca4f25430016prrIMuRMrA4e6",
+          "requestId": "per_2ca4f25af001SOocm5fm1SaTlt",
           "toolCall": "call_planted"
         },
         "engine": {
-          "endpoint": "http://127.0.0.1:53469",
+          "endpoint": "http://127.0.0.1:58032",
           "generation": 4,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000454",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000458",
           "prompts": 23
         },
         "model": {
@@ -364,7 +365,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000454",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000458",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -377,14 +378,14 @@
     {
       "ids": {
         "approval": {
-          "messageId": "msg_2c78fe55a001ospyYd2IG6ALqR",
-          "requestId": "per_2c78fe626001ffe8uwqJ7kL6Kn",
+          "messageId": "msg_2ca4f2c52001J7kX8vu1QbEHAp",
+          "requestId": "per_2ca4f2d1e001bDtcvbO6jQQw2k",
           "toolCall": "call_install"
         },
         "engine": {
-          "endpoint": "http://127.0.0.1:53469",
+          "endpoint": "http://127.0.0.1:58032",
           "generation": 4,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000470",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000474",
           "prompts": 24
         },
         "model": {
@@ -393,7 +394,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000470",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000474",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -405,21 +406,21 @@
     },
     {
       "ids": {
-        "package": "local:1d7be783bb3e3b5375ca40d37baddafe"
+        "package": "local:b2683b9d1afe6d9a986295c0b3db61ba"
       },
       "step": "a connector of another tool"
     },
     {
       "ids": {
         "approval": {
-          "messageId": "msg_2c78fee4c00179zMKoBeckMWnp",
-          "requestId": "per_2c78feef5001iTsaTsGP54icBh",
+          "messageId": "msg_2ca4f3534001nKaUFFMewIc4xv",
+          "requestId": "per_2ca4f35e2001Alg8tIgaUgZQrI",
           "toolCall": "call_day"
         },
         "engine": {
-          "endpoint": "http://127.0.0.1:53469",
+          "endpoint": "http://127.0.0.1:58032",
           "generation": 4,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000509",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000513",
           "prompts": 25
         },
         "model": {
@@ -428,7 +429,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000509",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000513",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -441,14 +442,14 @@
     {
       "ids": {
         "approval": {
-          "messageId": "msg_2c78ff243001diHqr4fKC7xYry",
-          "requestId": "per_2c78ff2b50010RTGFrWsi4Dunh",
+          "messageId": "msg_2ca4f39a8001brKSPx8IOWOdAh",
+          "requestId": "per_2ca4f3a1a001INriPnxIJywdaj",
           "toolCall": "call_outside"
         },
         "engine": {
-          "endpoint": "http://127.0.0.1:53469",
+          "endpoint": "http://127.0.0.1:58032",
           "generation": 4,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000546",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000550",
           "prompts": 26
         },
         "model": {
@@ -457,7 +458,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000546",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000550",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -471,9 +472,9 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:53469",
+          "endpoint": "http://127.0.0.1:58032",
           "generation": 4,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000616",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000620",
           "prompts": 29
         },
         "model": {
@@ -482,7 +483,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000000616",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000620",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -496,9 +497,9 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:55145",
+          "endpoint": "http://127.0.0.1:59693",
           "generation": 5,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000001011",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000001015",
           "prompts": 43
         },
         "model": {
@@ -507,7 +508,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000001011",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000001015",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -521,9 +522,9 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:55145",
+          "endpoint": "http://127.0.0.1:59693",
           "generation": 5,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000001029",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000001033",
           "prompts": 44
         },
         "model": {
@@ -532,7 +533,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000001029",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000001033",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -546,9 +547,9 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:55145",
+          "endpoint": "http://127.0.0.1:59693",
           "generation": 5,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000001059",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000001067",
           "prompts": 45
         },
         "model": {
@@ -557,7 +558,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000001059",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000001067",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -571,9 +572,9 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:55145",
+          "endpoint": "http://127.0.0.1:59693",
           "generation": 5,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000001079",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000001083",
           "prompts": 46
         },
         "model": {
@@ -582,7 +583,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000001079",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000001083",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -596,9 +597,9 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:55145",
+          "endpoint": "http://127.0.0.1:59693",
           "generation": 5,
-          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000001095",
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000001099",
           "prompts": 47
         },
         "model": {
@@ -607,7 +608,7 @@
           "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000001095",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000001099",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "ui": {
@@ -619,8 +620,8 @@
     },
     {
       "ids": {
-        "desktopPid": 50596,
-        "enginePid": 52236,
+        "desktopPid": 18527,
+        "enginePid": 20166,
         "ownedChildrenAfterExit": 0,
         "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
       },
@@ -645,7 +646,7 @@
           "prompts": 47
         },
         "submission": {
-          "messageId": "msg_01a29be7f600_0000000000000000_000000001095",
+          "messageId": "msg_01a29be7f600_0000000000000000_000000001099",
           "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
         },
         "tier": "ask"
@@ -656,7 +657,7 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:55579",
+          "endpoint": "http://127.0.0.1:60126",
           "generation": 1,
           "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000051",
           "prompts": 48
@@ -681,7 +682,7 @@
       "ids": {
         "approval": null,
         "engine": {
-          "endpoint": "http://127.0.0.1:55579",
+          "endpoint": "http://127.0.0.1:60126",
           "generation": 1,
           "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000089",
           "prompts": 50
@@ -705,12 +706,12 @@
     {
       "ids": {
         "approval": {
-          "messageId": "msg_2c79049a1001OqblQ0LztEEokc",
-          "requestId": "per_2c7904a3d001jlO3BQIuUKRD66",
+          "messageId": "msg_2ca4f9231001MwtnRMdlbabXLM",
+          "requestId": "per_2ca4f92cd0019Lttj29gKneAZb",
           "toolCall": "call_new"
         },
         "engine": {
-          "endpoint": "http://127.0.0.1:55579",
+          "endpoint": "http://127.0.0.1:60126",
           "generation": 1,
           "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000106",
           "prompts": 51
@@ -742,8 +743,8 @@
     },
     {
       "ids": {
-        "desktopPid": 52512,
-        "enginePid": 52523,
+        "desktopPid": 20441,
+        "enginePid": 20452,
         "ownedChildrenAfterExit": 0,
         "sessionId": "ses_01a29be7f600_0000000000000000_000000000050"
       },

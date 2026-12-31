@@ -2,7 +2,7 @@
 // it is `scripts/native-architecture/gates.fast.test.ts`. It needs no candidate: what a candidate showed is in the evidence.
 import { expect, test } from "bun:test"
 import { join, resolve } from "node:path"
-import { ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, SERVICE_PROGRAMS, forbiddenContents, missingContents } from "../native-package/candidate"
+import { ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, SERVICE_PROGRAMS, TICKET_FILE, forbiddenContents, missingContents } from "../native-package/candidate"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, UPGRADE_FILE, feedBridgeProblems } from "../native-package/release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
 import { checkG10, collectG10Violations, G10_EVIDENCE, G10_GATE, readG10Inputs, type G10Inputs } from "./g10"
@@ -12,6 +12,8 @@ const root = resolve(import.meta.dir, "../..")
 const files = readWorkspaceSources(join(root, "codepuppy-desktop"))
 const inputs = readG10Inputs(root)
 type Tree = { files: Map<string, string>; inputs: G10Inputs }
+/** How a ticket begins: the same twelve bytes in Google Chrome, Visual Studio Code, Telegram and nine more applications as their publishers released them. */
+const TICKET = Buffer.from("7338636801000000f0050000", "hex").toString("latin1")
 
 const found = ({ files, inputs }: Tree) => collectG10Violations(files, inputs).violations.map(({ rule, subject }) => `${rule}: ${subject}`)
 const real = (): Tree => ({ files: new Map(files), inputs: { ...inputs, scripts: new Map(inputs.scripts), evidence: new Map(inputs.evidence) } })
@@ -92,6 +94,11 @@ test("a candidate holds nothing of Electron, of the TypeScript desktop or of a d
     ["has no place", "Contents/Resources/readme.md"],
     ["has no place", "Contents/MacOS/codepuppy-desktop"],
     ["has no place", engine("../other/index.js")],
+    // The list of what is sealed has the name of the ticket, and a ticket lies in one place only.
+    ["is no ticket of Apple", TICKET_FILE, "<plist version=\"1.0\">"],
+    ["is no ticket of Apple", TICKET_FILE],
+    ["has no place", "Contents/Resources/CodeResources", TICKET],
+    ["has no place", "Contents/CodeResources.txt", TICKET],
     ["a link to Electron", `Contents/MacOS/${PRODUCT_NAMES.prod}`, "@rpath/Electron Framework.framework/Electron Framework"],
     ["Electron run as Node", engine(ENGINE_FILES.entry), `env.ELECTRON_RUN_AS_NODE = "1"`],
     ["Electron run as Node", "Contents/Info.plist", "<key>ELECTRON_RUN_AS_NODE</key><string>1</string>"],
@@ -115,6 +122,7 @@ test("a candidate holds nothing of Electron, of the TypeScript desktop or of a d
   for (const [why, path, text] of refused) expect(forbiddenContents(at(path, text), machine), path).toEqual([expect.stringContaining(why)])
   // Taking the variable away, comparing it, and the published files of others are none of that.
   const allowed: [string, string][] = [
+    [TICKET_FILE, TICKET],
     [engine(ENGINE_FILES.entry), "delete process.env.ELECTRON_RUN_AS_NODE"],
     [engine(ENGINE_FILES.entry), `if (env.ELECTRON_RUN_AS_NODE === "1") leave()`],
     [engine("assets/web-tree-sitter/tree-sitter.wasm"), "/Users/runner/work/tree-sitter"],
@@ -164,8 +172,8 @@ test("a package has the identity of the released client and shares nothing else 
 
 test("the packaging scripts keep their checks and take nothing from an Electron build", () => {
   const builder = "packaging-script: build-candidate.ts"
-  for (const call of ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems("]) expect(found(script("build-candidate.ts", call, "skip(")), call).toEqual([builder])
-  for (const call of ["chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "= desktopNotices()", "...noticeProblems("]) expect(found(script("build-candidate.ts", call, "skip")), call).toEqual([builder])
+  for (const call of ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "NATIVE_ORIGIN: originOf(", " origin: originOf("]) expect(found(script("build-candidate.ts", call, "skip(")), call).toEqual([builder])
+  for (const call of ["chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "= desktopNotices(", "= applicationNotice(", "...noticeProblems("]) expect(found(script("build-candidate.ts", call, "skip")), call).toEqual([builder])
   for (const [name, call] of [["engine-runtime.ts", "placeNode("], ["engine-runtime.ts", "askNode("], ["engine-drive.ts", "= runningProblems("], ["detached.ts", "refuse(manifestProblems("], ["detached.ts", "...versionProblems("], ["detached.ts", "...identityProblems("], ["detached.ts", "...noticeProblems("]] as const)
     expect(found(script(name, call, "skip")), `${name} ${call}`).toEqual([`packaging-script: ${name}`])
   // Nothing of a candidate is chosen by whoever happens to build it.

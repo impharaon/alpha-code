@@ -103,13 +103,6 @@ impl HostCore {
         Ok(())
     }
 
-    fn close_palette(&mut self, window: WindowId) {
-        if let Some(part) = self.own::<PaletteScope>().window(window) {
-            part.open = None;
-        }
-        self.windows.redraw(window);
-    }
-
     pub(super) fn type_palette(&mut self, window: WindowId, query: String) {
         let mut own = self.own::<PaletteScope>();
         let Some(open) = own.window(window).and_then(|part| part.open.as_mut()) else { return };
@@ -227,6 +220,13 @@ impl HostCore {
 }
 
 impl Own<'_, PaletteScope> {
+    fn close(&mut self, window: WindowId) {
+        if let Some(part) = self.window(window) {
+            part.open = None;
+        }
+        self.redraw(window);
+    }
+
     fn files(&mut self, window: WindowId) -> Option<&mut FileSearch> {
         Some(&mut self.window(window)?.open.as_mut()?.files)
     }
@@ -246,7 +246,7 @@ impl DesktopHost {
                 PalettePress::Open(at) => {
                     let target = rows.and_then(|rows| rows.pressed(drawn.as_ref(), at).cloned());
                     if target.is_some() {
-                        core.close_palette(window);
+                        own.close(window);
                     }
                     target
                 }
@@ -266,7 +266,7 @@ impl DesktopHost {
                     None
                 }
                 PalettePress::Close => {
-                    core.close_palette(window);
+                    own.close(window);
                     None
                 }
             }

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PreviewResourceRef, WorkspaceId};
 use codepuppy_contracts::primitives::EpochFence;
@@ -12,7 +13,10 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("cp-platform-fs-{tag}-{}", std::process::id()));
+        // Cases run side by side, and two of them may take the same tag.
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        let (process, nth) = (std::process::id(), MADE.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(format!("cp-platform-fs-{tag}-{process}-{nth}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(std::fs::canonicalize(&dir).unwrap())
@@ -27,6 +31,13 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn two_cases_of_the_same_name_have_a_folder_each() {
+    let (one, other) = (Scratch::new("twice"), Scratch::new("twice"));
+    drop(other);
+    assert!(one.path().is_dir(), "the end of one case took the folder of another");
 }
 
 fn grant(root: &Path, real_path: &Path) -> ReadGrant {

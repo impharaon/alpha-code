@@ -384,6 +384,9 @@ test.each([false,true])("video cancel only recovers fully sent unknown admission
 })
 
 
+/** The record of the only task. While it is written anew, the file that takes its place lies beside it for a moment. */
+const recordFile=async()=>path.join(root,"cloud",(await readdir(path.join(root,"cloud"))).find((name)=>name.endsWith(".json"))!)
+
 test("video privacy-card cancellation never dispatches media",async()=>{
  const h=await harness("/project/.ssh/speech.mp4"),service=createMainVideoService(h.deps)
  const started=await service.start(call,await h.prepared(), h.referencePath)
@@ -393,7 +396,7 @@ test("video privacy-card cancellation never dispatches media",async()=>{
  expect(preview).toBeDefined()
  h.deps.upload.cancel(1,preview!.requestId)
  expect((await state(service,started.requestId)).error).toBe("cancelled")
- const file=path.join(root,"cloud",(await readdir(path.join(root,"cloud")))[0]!)
+ const file=await recordFile()
  for(let i=0;i<30_000;i++){if(JSON.parse(await readFile(file,"utf8")).attempts[0].state === "cancelled")break;await Bun.sleep(1)}
  expect(h.requests).toHaveLength(0)
 })
@@ -465,11 +468,11 @@ test("cancel intent remains durable when full-body progress persistence is still
   const cancelling=service.cancel(started.requestId,call)
   await Promise.race([cancelling,Bun.sleep(20)])
   release.resolve();await persisted.promise;await cancelling
-  const file=path.join(root,"cloud",(await readdir(path.join(root,"cloud")))[0]!)
+  const file=await recordFile()
   expect(JSON.parse(await readFile(file,"utf8")).cancelled).toBe(true)
  }finally{
   release.resolve();response.resolve()
-  const file=path.join(root,"cloud",(await readdir(path.join(root,"cloud")))[0]!)
+  const file=await recordFile()
   for(let i=0;i<30_000;i++){if(JSON.parse(await readFile(file,"utf8")).attempts[0].state === "cancelled")break;await Bun.sleep(1)}
   spy.mockRestore()
  }

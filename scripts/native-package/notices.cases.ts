@@ -330,6 +330,8 @@ test("what a publisher built into a file of his stands in the notice with its te
   expect(told(notice).filter(([, text]) => text!.includes("Copyright (C) 1997 - 2002, Makoto Matsumoto and Takuji Nishimura")).map(([names]) => names)).toEqual([
     [python("Mersenne Twister"), python("SipHash24"), python("The code of Sun Microsystems in audioop"), python("The interface to kqueue"), python("cfuhash"), python("strtod and dtoa")],
   ])
+  // This one has the line in it that stands between the texts, and is told whole.
+  expect(told(notice)).toContainEqual([["AWS-LC 5.5.0, in uv@0.13.10"], expect.stringMatching(/SPDX-License-Identifier: Apache-2\.0 OR ISC\n[^]*\n ={80}\n[^]*Permission is hereby granted, free of charge/)])
   // The script lies packed in a wheel.
   expect(told(notice)).toContainEqual([["meriyah 6.1.4, in ejs yt_dlp_ejs-0.8.0.dist-info/licenses/LICENSE"], expect.stringContaining("Copyright (c) 2019 and later, KFlash and others.")])
   expect(notice).toContain("\nIts source: https://gitlab.com/libeigen/eigen/-/archive/5.0.1/eigen-5.0.1.tar.gz\n")

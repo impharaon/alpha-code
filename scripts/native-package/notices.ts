@@ -259,7 +259,8 @@ const OF_LIBGIT2 = taken("libgit2", "the file libgit2/COPYING of https://static.
 /**
  * No tool finds these, so whoever reads of one names it here. They were found in the lists of the publishers (`pythonbuild/downloads.py` and
  * `cpython-unix` of python-build-standalone 20260310, and `cmake` of sherpa-onnx 2.0.3), and in the heads of the sources. What asks for its source as
- * well stands in `WITH_SOURCE`.
+ * well stands in `WITH_SOURCE`. Not told of yet are the crates of Rust in uv, cua-driver, ripgrep, pydantic_core, opencode-pty, fff, ffi-rs and
+ * photon: nothing beside those says which they are.
  */
 export const INSIDE: readonly Filled[] = [
   {
@@ -376,6 +377,19 @@ export const INSIDE: readonly Filled[] = [
     ],
   },
   {
+    part: "uv@0.13.10",
+    at: "connector-launchers/uv/uv",
+    holds: [
+      {
+        what: "AWS-LC 5.5.0",
+        mark: "aws_lc_0_44_0",
+        licence: "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)",
+        text: taken("aws-lc", "the file aws-lc/LICENSE of https://static.crates.io/crates/aws-lc-sys/aws-lc-sys-0.44.0.crate"),
+      },
+      { what: "jemalloc 5.3.0", mark: "5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7", licence: "BSD-2-Clause", text: taken("jemalloc", "https://github.com/jemalloc/jemalloc/blob/e13ca993e8ccb9ba9847cc330696e02839f328f7/COPYING") },
+    ],
+  },
+  {
     part: "ripgrep@16.0.0",
     // `assets/ripgrep/rg` is the same file.
     at: "ripgrep/rg",
@@ -485,7 +499,8 @@ export class Texts {
 
   add(name: string, text: string) {
     const words = wordsOf(text)
-    this.covers.set(words, this.covers.get(words) ?? { text: text.replaceAll("\r\n", "\n").trim(), names: new Set() })
+    // A line that looks like the one between the sections would end this one, so it is moved in.
+    this.covers.set(words, this.covers.get(words) ?? { text: text.replaceAll("\r\n", "\n").trim().replace(/^={80}$/gm, " $&"), names: new Set() })
     this.covers.get(words)!.names.add(name)
     return words
   }

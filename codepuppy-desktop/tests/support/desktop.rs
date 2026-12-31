@@ -797,20 +797,20 @@ pub fn out_of_view<'a>(rt: &Runtime<WindowShell>, keys: &[&'a str]) -> Vec<&'a s
     keys.iter().copied().filter(|key| !inside(key)).collect()
 }
 
-/// Turns the wheel over the part of the window `key` is in until `key` is wholly in view.
+/// Turns the wheel over the part of the window `key` is in until `key` is wholly in view, however long the page is. It
+/// cannot be scrolled there once a turn moves nothing any more.
 pub fn scroll_to(rt: &mut Runtime<WindowShell>, key: &str) {
     let [left, top, width, height] = place_of(rt, key);
-    for _ in 0..40 {
-        if out_of_view(rt, &[key]).is_empty() {
-            return;
-        }
-        let above = element(rt, key).unwrap().rect[1] < top;
+    while !out_of_view(rt, &[key]).is_empty() {
+        let before = element(rt, key).unwrap().rect;
+        let above = before[1] < top;
         rt.wheel(left + width / 2.0, top + height / 2.0, if above { 80.0 } else { -80.0 });
         rt.frame(1.0 / 60.0);
         rt.settle_all();
         rt.frame(0.0);
+        let after = element(rt, key).unwrap_or_else(|| panic!("{key} not drawn")).rect;
+        assert!(after != before, "{key} cannot be scrolled into view: {after:?}");
     }
-    panic!("{key} cannot be scrolled into view: {:?}", element(rt, key).unwrap().rect);
 }
 
 /// Types `size` over the font size `rt` shows and applies it with Return, without waiting for the

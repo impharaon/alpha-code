@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "status": "passed",
-  "checkedAt": "2026-12-30T14:46:52.444Z",
-  "sourceCommit": "8a0480a3b5277ff48ba17e01087077ae42aa0e9e",
+  "checkedAt": "2026-12-31T03:35:41.356Z",
+  "sourceCommit": "d2822b518994005a1392a2d1685aa394bb685ae1",
   "modified": [],
   "seconds": {
-    "build": 67,
-    "run": 27
+    "build": 23,
+    "run": 26
   },
   "machine": {
     "platform": "macOS-arm64",
@@ -18,9 +18,9 @@
     "kernel": "25.3.0",
     "power": "AC Power",
     "loadAverage": [
-      4.11,
-      3.01,
-      3.44
+      3.53,
+      2.65,
+      2.53
     ]
   },
   "olderClient": {
@@ -48,8 +48,8 @@
       "XDG_DATA_HOME",
       "XDG_STATE_HOME"
     ],
-    "sourceCommit": "8a0480a",
-    "entrySha256": "5df83db1d90df93041e1485ac9f3d9bcf128b0a83d5384ebaea807ece72e15fd",
+    "sourceCommit": "0dfad86",
+    "entrySha256": "8d42aa93ddc968ec92da0b95a4e19c403f54321d72e8d0718bd9dc961da5bb77",
     "electron": "42.3.3",
     "flags": [
       "--use-mock-keychain",
@@ -63,13 +63,13 @@
       "/older/packages/ui-mac/out/generated-resources/connector-launchers/node/bin/node"
     ],
     "dataRoot": "/older/tmp/opencode-onboarding-<uuid>/desktop",
-    "changes": 94,
+    "changes": 73,
     "task": {
       "id": "brief",
       "prompt": "旧端的晨报",
       "runs": [
         {
-          "runId": "auto-brief-20261230-094639-c6ae",
+          "runId": "auto-brief-20261230-223532-fda6",
           "status": "failed"
         }
       ]
@@ -78,7 +78,7 @@
     "exit": "0"
   },
   "native": {
-    "desktopSha256": "ed6ddfc407b008282043d523761235f90be0bc47903613b99ca7314806033377",
+    "desktopSha256": "b6e4eaf86d934331042c612ba9953bb34c5c252106d2f0250b6dede9d9ddb63c",
     "engine": {
       "nodeVersion": "24.24.0",
       "engineVersion": "2.6.7",
@@ -92,7 +92,6 @@
       ]
     },
     "programs": [
-      "(node)",
       "/native/Applications/Code Puppy.app/Contents/MacOS/Code Puppy",
       "/native/Applications/Code Puppy.app/Contents/Resources/runtimes/engine/node/bin/node",
       "/native/runner/candidate_packaging_and_backup"
@@ -110,11 +109,11 @@
   "together": {
     "olderAlive": true,
     "nativeAlive": true,
-    "olderChanges": 48,
+    "olderChanges": 28,
     "nativeChanges": 40
   },
   "afterNativeWasKilled": {
-    "olderChanges": 38,
+    "olderChanges": 37,
     "nativeRootUnchanged": true
   },
   "isolation": {
@@ -133,8 +132,8 @@
     "nativeFilesHoldingOlderData": 0,
     "olderFilesHoldingNativeData": 0,
     "samples": {
-      "older": 131,
-      "native": 101
+      "older": 127,
+      "native": 95
     },
     "openedInTheOwnersHome": {
       "older": 0,
@@ -143,7 +142,7 @@
     "visibleWindows": 0,
     "broughtToFront": 0,
     "connections": {
-      "samples": 47,
+      "samples": 44,
       "remote": 0,
       "refused": [
         "~/.docker/run/docker.sock"

@@ -4,20 +4,20 @@
  "specification": "alpha-work@ff38dc1",
  "productBaseline": "alpha-code@939bd1ecc0",
  "candidate": {
-  "sourceCommit": "8a0480a3b5277ff48ba17e01087077ae42aa0e9e",
+  "sourceCommit": "d2822b518994005a1392a2d1685aa394bb685ae1",
   "productTrees": {
-   "codepuppy-desktop": "1055cc0c1eeacfd0b5a0c2a5bd9579d87e02d280",
-   "packages": "5869cca3623a7c2fcf6e8142c2bf07ea27343ae1",
+   "codepuppy-desktop": "0c2d09cb256d785cd62035b002daeb854cc00e1a",
+   "packages": "68e90a9a4f88b6ebc47b3d39489e9e9bc0a76584",
    "patches": "f4325199588b3f8154322ba91f9ea45298ebd25e",
-   "scripts/native-package": "f216b7b5f230189a65e2a25c1ba40c22e3fc2e9a",
-   "scripts/native-architecture/baseline": "383457731bb2a2612d67ca8de945008b5e9ed1b6",
+   "scripts/native-package": "05d1e6eea3b7dbf7441b940137550e2ca322a413",
+   "scripts/native-architecture/baseline": "c9ee6d11b53c6a7fda62cc70bccea202c06a76ea",
    "scripts/north-star-guard.sh": "8273e54989f151d15d6e710d1ac1f18ca868afdf",
    "scripts/test-isolation": "c3c62109c45158aa96467fe192c74bb00167152e",
    "bun.lock": "72f8fefb6e1457d7e9916954ee1651a8d5340148",
    "package.json": "cb7a9c688166f8270df40856582edaf5373bc7fd"
   },
   "changedInputs": [],
-  "bundleSha256": "a9b4cb028bebe17439d456936d4d644ef850ddf9184ac576b53ba34f9d8fbae9",
+  "bundleSha256": "c49fe282dd6706a95566650b6191ef8e3156744c17fcc969e4efd256ab665ebb",
   "platform": "macOS-arm64",
   "version": "0.4.0",
   "channel": "prod",
@@ -2898,18 +2898,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 1564,
+     "coldFrame": 1705.7,
      "warmFrame": "notApplicable",
-     "interactive": 1571.9,
-     "admission": 70.5,
+     "interactive": 1712.7,
+     "admission": 74.9,
      "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 113.1,
-     "firstModelRequestToToolProcessObservedMs": 101.6,
-     "firstToolProcessToNextModelObservedMs": 35.5,
-     "repeatModelRequestToToolProcessObservedMs": 71.4,
-     "repeatToolProcessToNextModelObservedMs": 31.4
+     "sendToModelServerObservedMs": 118,
+     "firstModelRequestToToolProcessObservedMs": 102.4,
+     "firstToolProcessToNextModelObservedMs": 35.1,
+     "repeatModelRequestToToolProcessObservedMs": 73.1,
+     "repeatToolProcessToNextModelObservedMs": 31.3
     },
     "invariantsAllZero": true
    },
@@ -2925,17 +2925,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 45.4,
-     "interactive": 48.8,
-     "admission": 70.5,
+     "warmFrame": 45.7,
+     "interactive": 49.2,
+     "admission": 73.9,
      "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 109.7,
-     "firstModelRequestToToolProcessObservedMs": 96.8,
-     "firstToolProcessToNextModelObservedMs": 35.2,
-     "repeatModelRequestToToolProcessObservedMs": 71.3,
-     "repeatToolProcessToNextModelObservedMs": 31.7
+     "sendToModelServerObservedMs": 113.9,
+     "firstModelRequestToToolProcessObservedMs": 99.4,
+     "firstToolProcessToNextModelObservedMs": 35.8,
+     "repeatModelRequestToToolProcessObservedMs": 71,
+     "repeatToolProcessToNextModelObservedMs": 32.1
     },
     "invariantsAllZero": true
    },
@@ -2950,18 +2950,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 1551.3,
+     "coldFrame": 1715.7,
      "warmFrame": "notApplicable",
-     "interactive": 1559.4,
-     "admission": 77.4,
+     "interactive": 1722.4,
+     "admission": 77.6,
      "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 121.6,
-     "firstModelRequestToToolProcessObservedMs": 101.8,
-     "firstToolProcessToNextModelObservedMs": 38.6,
-     "repeatModelRequestToToolProcessObservedMs": 72.4,
-     "repeatToolProcessToNextModelObservedMs": 34
+     "sendToModelServerObservedMs": 120.7,
+     "firstModelRequestToToolProcessObservedMs": 99.3,
+     "firstToolProcessToNextModelObservedMs": 39,
+     "repeatModelRequestToToolProcessObservedMs": 75.7,
+     "repeatToolProcessToNextModelObservedMs": 34.3
     },
     "invariantsAllZero": true
    },
@@ -2977,17 +2977,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 44.9,
-     "interactive": 48.3,
-     "admission": 76.3,
+     "warmFrame": 46,
+     "interactive": 49.4,
+     "admission": 77.7,
      "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 119,
-     "firstModelRequestToToolProcessObservedMs": 98.4,
-     "firstToolProcessToNextModelObservedMs": 38.6,
-     "repeatModelRequestToToolProcessObservedMs": 73.3,
-     "repeatToolProcessToNextModelObservedMs": 35
+     "sendToModelServerObservedMs": 120.6,
+     "firstModelRequestToToolProcessObservedMs": 100.7,
+     "firstToolProcessToNextModelObservedMs": 39,
+     "repeatModelRequestToToolProcessObservedMs": 72.7,
+     "repeatToolProcessToNextModelObservedMs": 34.6
     },
     "invariantsAllZero": true
    },
@@ -3002,18 +3002,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 1556.3,
+     "coldFrame": 1712.8,
      "warmFrame": "notApplicable",
-     "interactive": 1563.1,
-     "admission": 95.1,
+     "interactive": 1719.5,
+     "admission": 98,
      "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 146,
-     "firstModelRequestToToolProcessObservedMs": 101.6,
-     "firstToolProcessToNextModelObservedMs": 50.2,
-     "repeatModelRequestToToolProcessObservedMs": 74.3,
-     "repeatToolProcessToNextModelObservedMs": 46.9
+     "sendToModelServerObservedMs": 146.9,
+     "firstModelRequestToToolProcessObservedMs": 101.5,
+     "firstToolProcessToNextModelObservedMs": 50.7,
+     "repeatModelRequestToToolProcessObservedMs": 74.6,
+     "repeatToolProcessToNextModelObservedMs": 46.7
     },
     "invariantsAllZero": true
    },
@@ -3029,17 +3029,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 45.4,
-     "interactive": 48.9,
-     "admission": 94.1,
+     "warmFrame": 44.6,
+     "interactive": 48,
+     "admission": 96.9,
      "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 142.8,
-     "firstModelRequestToToolProcessObservedMs": 102.1,
-     "firstToolProcessToNextModelObservedMs": 50.4,
-     "repeatModelRequestToToolProcessObservedMs": 76.5,
-     "repeatToolProcessToNextModelObservedMs": 46.8
+     "sendToModelServerObservedMs": 144.9,
+     "firstModelRequestToToolProcessObservedMs": 100.8,
+     "firstToolProcessToNextModelObservedMs": 51.2,
+     "repeatModelRequestToToolProcessObservedMs": 78.7,
+     "repeatToolProcessToNextModelObservedMs": 47.1
     },
     "invariantsAllZero": true
    },
@@ -3054,18 +3054,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 1563.8,
+     "coldFrame": 1717.8,
      "warmFrame": "notApplicable",
-     "interactive": 1570.7,
-     "admission": 117.7,
+     "interactive": 1724.1,
+     "admission": 120.1,
      "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 180,
-     "firstModelRequestToToolProcessObservedMs": 108.6,
-     "firstToolProcessToNextModelObservedMs": 67.8,
-     "repeatModelRequestToToolProcessObservedMs": 82.1,
-     "repeatToolProcessToNextModelObservedMs": 63
+     "sendToModelServerObservedMs": 182.2,
+     "firstModelRequestToToolProcessObservedMs": 105.1,
+     "firstToolProcessToNextModelObservedMs": 68.2,
+     "repeatModelRequestToToolProcessObservedMs": 79.2,
+     "repeatToolProcessToNextModelObservedMs": 62.8
     },
     "invariantsAllZero": true
    },
@@ -3081,17 +3081,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 44.9,
-     "interactive": 48.3,
-     "admission": 119,
+     "warmFrame": 45.2,
+     "interactive": 48.6,
+     "admission": 121,
      "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 178.8,
-     "firstModelRequestToToolProcessObservedMs": 105.4,
-     "firstToolProcessToNextModelObservedMs": 68.5,
-     "repeatModelRequestToToolProcessObservedMs": 82.4,
-     "repeatToolProcessToNextModelObservedMs": 63.5
+     "sendToModelServerObservedMs": 181.6,
+     "firstModelRequestToToolProcessObservedMs": 106.1,
+     "firstToolProcessToNextModelObservedMs": 67.9,
+     "repeatModelRequestToToolProcessObservedMs": 78.6,
+     "repeatToolProcessToNextModelObservedMs": 64.2
     },
     "invariantsAllZero": true
    },
@@ -3106,44 +3106,44 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 2071.8,
+     "coldFrame": 2208.2,
      "warmFrame": "notApplicable",
-     "interactive": 2079,
-     "admission": 153.8,
+     "interactive": 2215.8,
+     "admission": 157.3,
      "permissionContext": "notOccurred"
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 227.1,
-     "firstModelRequestToToolProcessObservedMs": 132.3,
-     "firstToolProcessToNextModelObservedMs": 83.5,
-     "repeatModelRequestToToolProcessObservedMs": 104.8,
+     "sendToModelServerObservedMs": 230,
+     "firstModelRequestToToolProcessObservedMs": 126.9,
+     "firstToolProcessToNextModelObservedMs": 83.7,
+     "repeatModelRequestToToolProcessObservedMs": 103.5,
+     "repeatToolProcessToNextModelObservedMs": 81.6
+    },
+    "invariantsAllZero": true
+   },
+   {
+    "population": {
+     "plugins": 100,
+     "connectors": 30,
+     "providers": 20
+    },
+    "start": "warm",
+    "runs": 3,
+    "failures": 0,
+    "timeouts": 0,
+    "p50Ms": {
+     "coldFrame": "notApplicable",
+     "warmFrame": 47.8,
+     "interactive": 51.5,
+     "admission": 156.9,
+     "permissionContext": "notOccurred"
+    },
+    "loopbackObservedP50Ms": {
+     "sendToModelServerObservedMs": 226.6,
+     "firstModelRequestToToolProcessObservedMs": 127.9,
+     "firstToolProcessToNextModelObservedMs": 84,
+     "repeatModelRequestToToolProcessObservedMs": 100.8,
      "repeatToolProcessToNextModelObservedMs": 81.9
-    },
-    "invariantsAllZero": true
-   },
-   {
-    "population": {
-     "plugins": 100,
-     "connectors": 30,
-     "providers": 20
-    },
-    "start": "warm",
-    "runs": 3,
-    "failures": 0,
-    "timeouts": 0,
-    "p50Ms": {
-     "coldFrame": "notApplicable",
-     "warmFrame": 47.4,
-     "interactive": 51.3,
-     "admission": 152.9,
-     "permissionContext": "notOccurred"
-    },
-    "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 223.1,
-     "firstModelRequestToToolProcessObservedMs": 127.7,
-     "firstToolProcessToNextModelObservedMs": 83.8,
-     "repeatModelRequestToToolProcessObservedMs": 101.8,
-     "repeatToolProcessToNextModelObservedMs": 82
     },
     "invariantsAllZero": true
    }

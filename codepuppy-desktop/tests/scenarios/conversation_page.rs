@@ -232,9 +232,10 @@ fn a_message_that_did_not_go_out_is_a_text_that_was_not_sent() {
 
 /// The first message of a chat waits for an engine that does not come, the user writes on behind it, and the application
 /// ends. The next run has both in the new chat: the message in its row, as one that was not sent, and the text in the
-/// composer. It goes out from there once and begins the chat, and no later run has it again. So it is too for a user who
-/// was in another chat in between, by which this one had a name already. Red before: then both were kept in a chat that
-/// stood in no list, and the user found neither.
+/// composer. It goes out from there once and begins the chat, and no later run has it again. A user who was in another chat
+/// in between, by which this one had a name already, finds it in the list with both. The engine has no such chat, so once it
+/// was asked the window is in the new chat with both, and all goes on from there in the same way. Red before: then both were
+/// kept in a chat that stood in no list, and the user found neither.
 #[test]
 fn the_first_message_of_a_chat_no_engine_began_is_in_the_new_chat_with_what_was_written_behind_it() {
     for was_elsewhere in [false, true] {
@@ -273,7 +274,17 @@ fn the_first_message_of_a_chat_no_engine_began_is_in_the_new_chat_with_what_was_
         let host = world.start();
         let mut rt = window(&host);
         let has = |rt: &Runtime<WindowShell>| (waiting(rt), value(rt, COMPOSER));
-        assert_eq!(has(&rt), (vec!["the first".to_owned()], "and then".to_owned()), "elsewhere: {was_elsewhere}");
+        let all = (vec!["the first".to_owned()], "and then".to_owned());
+        if was_elsewhere {
+            assert_eq!(has(&rt), (Vec::new(), String::new()), "the new chat is another one");
+            let listed = chats(&rt);
+            assert_eq!(listed.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["the first"]);
+            press_only(&mut rt, &listed[0].1);
+            assert_eq!(has(&rt), all, "it is as the user left it, before any engine is asked");
+            until(&mut rt, "that no engine has it", |rt| host.chat(id_of(rt)).unwrap().session.is_none());
+            assert_eq!(chats(&rt), [], "it is in one place only");
+        }
+        assert_eq!(has(&rt), all, "elsewhere: {was_elsewhere}");
         let menu = queued_menu_key(QUEUE, 0);
         press(&mut rt, &menu);
         press(&mut rt, &menu_item_key(&menu, 0));

@@ -102,7 +102,8 @@ test.if(hasRealWorkspace)("impact --task: T04, T05, T15, T24 match plan.md's two
   expect(t15.applicable_gates.later_joint_tests.wait_on).toEqual(["T11", "T14"])
   expect(t15.applicable_gates.later_joint_tests.awaited_by).toEqual(["T20(join)", "T22(start)"])
   expect(t15.applicable_gates.waits_for_candidate.gates.map(g => g.gate)).toEqual(["G10"])
-  expect(t15.applicable_gates.always_hold.gates).toEqual(["G1", "G2", "G3", "G4", "G5", "G11"])
+  // G12 is about the evidence itself: `check.ts` runs it for every task, and the query was silent about it.
+  expect(t15.applicable_gates.always_hold.gates).toEqual(["G1", "G2", "G3", "G4", "G5", "G11", "G12"])
   expect(t15.evidence.ports.every(p => p.defined && p.consumerFound && p.providerFound)).toBe(true)
   expect(t15.evidence.capabilities.map(c => c.id)).toEqual(["conversation.send"])
   // Missing standalone T15 receipt, pending joint tests, candidate gate, and unchecked active writers are gaps (never a pass).

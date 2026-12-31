@@ -1289,7 +1289,7 @@ export function analyzeTask(workspace: TaskWorkspace, query: string, options: Ta
         where: candidateGates.map(g => g.where).join(", ") || `plan.md:${plan.notes.continuousGatesLine}`,
       },
       always_hold: {
-        gates: ["G1", "G2", "G3", "G4", "G5", "G11"],
+        gates: ["G1", "G2", "G3", "G4", "G5", "G11", "G12"],
         command: "bin/check --static",
         where: `plan.md:${plan.notes.continuousGatesLine}`,
       },

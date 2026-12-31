@@ -1,10 +1,10 @@
 {
   "version": 1,
   "source": "docs/specs/codepuppy-native-upgrade/plan.md",
-  "commit": "6e6716ce9b8494ba50273c295e1b15b4f5081f11",
-  "sourceSha256": "3ba4391eb327e9c1331a5248135c9a369c87fd83ddd768dce24425532a36f9a5",
+  "commit": "f695c4758c41e14c284ac11f570882686c9e0e51",
+  "sourceSha256": "f71328e3420563a89d297b535638676881588e35389ec17e6521e191937e6365",
   "designSource": "docs/specs/codepuppy-native-upgrade/design.md",
-  "designSha256": "4bdead727199bdee4d708d6547a57dc4db3ae62450be241a13a929a8ef4ed785",
+  "designSha256": "014833f9f025f155a54ee067f6f154e08f69f2371cf518d5283dee4349d45524",
   "tables": {
     "tasks": [
       {
@@ -26,7 +26,7 @@
           "AC-19",
           "AC-22"
         ],
-        "line": 203
+        "line": 222
       },
       {
         "id": "T01",
@@ -58,7 +58,7 @@
           "AC-15",
           "AC-16"
         ],
-        "line": 204
+        "line": 223
       },
       {
         "id": "T02",
@@ -84,7 +84,7 @@
           "AC-05",
           "AC-17"
         ],
-        "line": 205
+        "line": 224
       },
       {
         "id": "T03",
@@ -122,7 +122,7 @@
           "AC-18",
           "AC-19"
         ],
-        "line": 206
+        "line": 225
       },
       {
         "id": "T04",
@@ -151,7 +151,7 @@
           "AC-18",
           "AC-19"
         ],
-        "line": 207
+        "line": 226
       },
       {
         "id": "T05",
@@ -181,7 +181,7 @@
           "AC-16",
           "AC-20"
         ],
-        "line": 208
+        "line": 227
       },
       {
         "id": "T06",
@@ -198,7 +198,7 @@
           "AC-01",
           "AC-12"
         ],
-        "line": 209
+        "line": 228
       },
       {
         "id": "T07",
@@ -215,7 +215,7 @@
           "AC-03",
           "AC-17"
         ],
-        "line": 210
+        "line": 229
       },
       {
         "id": "T08",
@@ -232,7 +232,7 @@
           "AC-14",
           "AC-17"
         ],
-        "line": 211
+        "line": 230
       },
       {
         "id": "T09",
@@ -250,7 +250,7 @@
           "AC-16",
           "AC-21"
         ],
-        "line": 212
+        "line": 231
       },
       {
         "id": "T10",
@@ -273,7 +273,7 @@
           "AC-06",
           "AC-15"
         ],
-        "line": 213
+        "line": 232
       },
       {
         "id": "T11",
@@ -300,7 +300,7 @@
           "AC-12",
           "AC-17"
         ],
-        "line": 214
+        "line": 233
       },
       {
         "id": "T12",
@@ -321,7 +321,7 @@
           "AC-12",
           "AC-17"
         ],
-        "line": 215
+        "line": 234
       },
       {
         "id": "T13",
@@ -344,7 +344,7 @@
           "AC-18",
           "AC-19"
         ],
-        "line": 216
+        "line": 235
       },
       {
         "id": "T14",
@@ -368,7 +368,7 @@
           "AC-19",
           "AC-22"
         ],
-        "line": 217
+        "line": 236
       },
       {
         "id": "T15",
@@ -396,7 +396,7 @@
           "AC-17",
           "AC-22"
         ],
-        "line": 218
+        "line": 237
       },
       {
         "id": "T16",
@@ -422,7 +422,7 @@
           "AC-09",
           "AC-15"
         ],
-        "line": 219
+        "line": 238
       },
       {
         "id": "T17",
@@ -445,7 +445,7 @@
           "AC-06",
           "AC-10"
         ],
-        "line": 220
+        "line": 239
       },
       {
         "id": "T18",
@@ -472,7 +472,7 @@
           "AC-10",
           "AC-17"
         ],
-        "line": 221
+        "line": 240
       },
       {
         "id": "T19",
@@ -500,7 +500,7 @@
           "AC-09",
           "AC-14"
         ],
-        "line": 222
+        "line": 241
       },
       {
         "id": "T20",
@@ -525,7 +525,7 @@
           "AC-06",
           "AC-11"
         ],
-        "line": 223
+        "line": 242
       },
       {
         "id": "T21",
@@ -554,7 +554,7 @@
           "AC-13",
           "AC-22"
         ],
-        "line": 224
+        "line": 243
       },
       {
         "id": "T22",
@@ -581,7 +581,7 @@
           "AC-19",
           "AC-20"
         ],
-        "line": 225
+        "line": 244
       },
       {
         "id": "T23",
@@ -608,7 +608,7 @@
           "AC-16",
           "AC-21"
         ],
-        "line": 226
+        "line": 245
       },
       {
         "id": "T24",
@@ -640,7 +640,7 @@
           "AC-20",
           "AC-22"
         ],
-        "line": 227
+        "line": 246
       },
       {
         "id": "T25",
@@ -666,7 +666,7 @@
           "AC-19",
           "AC-21"
         ],
-        "line": 228
+        "line": 247
       },
       {
         "id": "T26",
@@ -685,7 +685,7 @@
           "AC-21",
           "AC-22"
         ],
-        "line": 229
+        "line": 248
       }
     ],
     "batches": [
@@ -699,7 +699,7 @@
           "T22"
         ],
         "ownerHint": "应用负责人",
-        "line": 313
+        "line": 332
       },
       {
         "id": "C2",
@@ -713,7 +713,7 @@
           "T19"
         ],
         "ownerHint": "与 C1 并行",
-        "line": 314
+        "line": 333
       },
       {
         "id": "C3",
@@ -726,7 +726,7 @@
           "T11"
         ],
         "ownerHint": "引擎负责人",
-        "line": 315
+        "line": 334
       },
       {
         "id": "C4",
@@ -744,7 +744,7 @@
           "T22"
         ],
         "ownerHint": "运行时负责人",
-        "line": 316
+        "line": 335
       },
       {
         "id": "C5",
@@ -766,7 +766,7 @@
           "T24"
         ],
         "ownerHint": "先按[完整首场景](#审计后的实施顺序)取得扩面证据，再按功能并",
-        "line": 317
+        "line": 336
       },
       {
         "id": "C6",
@@ -781,7 +781,7 @@
           "T25"
         ],
         "ownerHint": "SDK 与打包负责人",
-        "line": 318
+        "line": 337
       }
     ],
     "gateBatches": [
@@ -792,7 +792,7 @@
           "C2"
         ],
         "summary": "Rust 公共接口与依赖图检查",
-        "line": 326
+        "line": 345
       },
       {
         "gate": "G6",
@@ -801,7 +801,7 @@
           "C5"
         ],
         "summary": "C4 从正式 main 验证 HC-04 的监督器与已接非引擎端口，队满同步执行必须失败",
-        "line": 327
+        "line": 346
       },
       {
         "gate": "G7",
@@ -812,7 +812,7 @@
           "C5"
         ],
         "summary": "对照状态表做可控时钟、计数适配器和竞态回放，再观察实际进程",
-        "line": 328
+        "line": 347
       },
       {
         "gate": "G8",
@@ -821,7 +821,7 @@
           "C5"
         ],
         "summary": "Rune 真窗口验证七个 feature、中文输入、键盘、焦点、读屏、多窗和故障反馈",
-        "line": 329
+        "line": 348
       },
       {
         "gate": "G9",
@@ -830,7 +830,7 @@
           "C6"
         ],
         "summary": "固定上游版本、清点嵌入和 SDK 依赖",
-        "line": 330
+        "line": 349
       },
       {
         "gate": "G10",
@@ -838,7 +838,7 @@
           "C6"
         ],
         "summary": "双平台安装包运行核心旅程和性能矩阵",
-        "line": 331
+        "line": 350
       }
     ],
     "sampleGates": [
@@ -849,7 +849,7 @@
           "T04",
           "T05"
         ],
-        "line": 241
+        "line": 260
       },
       {
         "gate": "G2",
@@ -857,7 +857,7 @@
           "T04",
           "T05"
         ],
-        "line": 242
+        "line": 261
       },
       {
         "gate": "G3",
@@ -866,7 +866,7 @@
           "T04",
           "T05"
         ],
-        "line": 243
+        "line": 262
       },
       {
         "gate": "G4",
@@ -876,7 +876,7 @@
           "T04",
           "T05"
         ],
-        "line": 244
+        "line": 263
       }
     ],
     "acProof": [
@@ -893,7 +893,7 @@
           "R"
         ],
         "tests": [],
-        "line": 280
+        "line": 299
       },
       {
         "ac": "AC-02",
@@ -906,7 +906,7 @@
           "R"
         ],
         "tests": [],
-        "line": 281
+        "line": 300
       },
       {
         "ac": "AC-03",
@@ -921,7 +921,7 @@
           "R"
         ],
         "tests": [],
-        "line": 282
+        "line": 301
       },
       {
         "ac": "AC-04",
@@ -934,7 +934,7 @@
           "S"
         ],
         "tests": [],
-        "line": 283
+        "line": 302
       },
       {
         "ac": "AC-05",
@@ -947,7 +947,7 @@
           "S"
         ],
         "tests": [],
-        "line": 284
+        "line": 303
       },
       {
         "ac": "AC-06",
@@ -964,7 +964,7 @@
         "tests": [
           "native-view-coordinator.test.ts"
         ],
-        "line": 285
+        "line": 304
       },
       {
         "ac": "AC-07",
@@ -980,7 +980,7 @@
         "tests": [
           "model-default-core.test.ts"
         ],
-        "line": 286
+        "line": 305
       },
       {
         "ac": "AC-08",
@@ -999,7 +999,7 @@
           "engine-sync.test.ts",
           "engine-session-turn.test.ts"
         ],
-        "line": 287
+        "line": 306
       },
       {
         "ac": "AC-09",
@@ -1016,7 +1016,7 @@
           "PermissionDialog.test.ts",
           "directory-write-approval.test.ts"
         ],
-        "line": 288
+        "line": 307
       },
       {
         "ac": "AC-10",
@@ -1030,7 +1030,7 @@
           "S"
         ],
         "tests": [],
-        "line": 289
+        "line": 308
       },
       {
         "ac": "AC-11",
@@ -1046,7 +1046,7 @@
         "tests": [
           "automation-run-outcome.test.ts"
         ],
-        "line": 290
+        "line": 309
       },
       {
         "ac": "AC-12",
@@ -1061,7 +1061,7 @@
           "S"
         ],
         "tests": [],
-        "line": 291
+        "line": 310
       },
       {
         "ac": "AC-13",
@@ -1079,7 +1079,7 @@
         "tests": [
           "main-cloud-http-client.test.ts"
         ],
-        "line": 292
+        "line": 311
       },
       {
         "ac": "AC-14",
@@ -1095,7 +1095,7 @@
         "tests": [
           "packages-store/store.scenario.test.ts"
         ],
-        "line": 293
+        "line": 312
       },
       {
         "ac": "AC-15",
@@ -1112,7 +1112,7 @@
           "settings-adapters.test.ts",
           "memory-ipc.test.ts"
         ],
-        "line": 294
+        "line": 313
       },
       {
         "ac": "AC-16",
@@ -1128,7 +1128,7 @@
         "tests": [
           "db-safety.test.ts"
         ],
-        "line": 295
+        "line": 314
       },
       {
         "ac": "AC-17",
@@ -1146,7 +1146,7 @@
           "I"
         ],
         "tests": [],
-        "line": 296
+        "line": 315
       },
       {
         "ac": "AC-18",
@@ -1163,7 +1163,7 @@
           "F"
         ],
         "tests": [],
-        "line": 297
+        "line": 316
       },
       {
         "ac": "AC-19",
@@ -1182,7 +1182,7 @@
           "R"
         ],
         "tests": [],
-        "line": 298
+        "line": 317
       },
       {
         "ac": "AC-20",
@@ -1196,7 +1196,7 @@
           "S"
         ],
         "tests": [],
-        "line": 299
+        "line": 318
       },
       {
         "ac": "AC-21",
@@ -1212,7 +1212,7 @@
           "R"
         ],
         "tests": [],
-        "line": 300
+        "line": 319
       },
       {
         "ac": "AC-22",
@@ -1228,7 +1228,7 @@
           "D"
         ],
         "tests": [],
-        "line": 301
+        "line": 320
       }
     ],
     "moduleCoverage": [
@@ -1760,7 +1760,7 @@
           "T17"
         ],
         "order": "无",
-        "line": 419
+        "line": 438
       },
       {
         "eps": [
@@ -1775,7 +1775,7 @@
           "T19"
         ],
         "order": "无",
-        "line": 420
+        "line": 439
       },
       {
         "eps": [
@@ -1787,7 +1787,7 @@
           "T16"
         ],
         "order": "EP-04 在 EP-01 之后",
-        "line": 421
+        "line": 440
       },
       {
         "eps": [
@@ -1800,7 +1800,7 @@
           "T22"
         ],
         "order": "无沙盒档在 T22 与 EP-09 一起验收",
-        "line": 422
+        "line": 441
       },
       {
         "eps": [
@@ -1813,7 +1813,7 @@
           "T20"
         ],
         "order": "无",
-        "line": 423
+        "line": 442
       },
       {
         "eps": [
@@ -1827,7 +1827,7 @@
           "T25"
         ],
         "order": "无",
-        "line": 424
+        "line": 443
       },
       {
         "eps": [
@@ -1840,7 +1840,7 @@
           "T26"
         ],
         "order": "汇总以上各行",
-        "line": 425
+        "line": 444
       }
     ],
     "designScopes": [
@@ -1851,7 +1851,7 @@
         ],
         "cohesion": "编辑、草稿、引用、排队、提交及结清",
         "handoff": "`session` 的 `EditDraft` 统一追加、删除、替换。模型绑定只传意图，不接收可变会话。区分内容相等、编辑修订、消息身份和每次提交。按正文解析引用，显式附件独立保留。同一草稿只有内容与落点未变才可重用消息 ID，此时仅投递方式和档位取本次值。正文、附件、目标、用户选定的 Agent、模型或推理变体变化属于新提交。[档位派生的执行名](#412-操作身份与恢复裁决)不改变消息身份。原操作结果未明先按原 ID 对账，按步骤核验权限",
-        "line": 826
+        "line": 827
       },
       {
         "group": "Workspace",
@@ -1860,7 +1860,7 @@
         ],
         "cohesion": "目录切换、评论、文件、预览、终端各有入口",
         "handoff": "`workspace` 持文件身份与所见版本。读取、比较、授权写入及冲突恢复关联同一对象，平台在真正提交时核验。若核验与写入间仍有竞态，保留为未证，已复现的数据覆盖按缺陷处理，不能用披露局限代替通过。`preview` 按内容修订、窗口与请求处理授权、异步解析、取消和释放。PTY 持独立实例与租约，未送达尺寸按当前实例最新值重试",
-        "line": 827
+        "line": 828
       },
       {
         "group": "Extensions",
@@ -1869,7 +1869,7 @@
         ],
         "cohesion": "定制中心协调安装、启停、生效与连接",
         "handoff": "`extensions` 判准入、目录、作用域、授权及隔离，执行与持久化分离。见下方快照规则",
-        "line": 828
+        "line": 829
       },
       {
         "group": "Automation",
@@ -1878,7 +1878,7 @@
         ],
         "cohesion": "编辑、提交、页面态和任务结果",
         "handoff": "`automation` 负责计划、领取、运行、取消和恢复。按同一修订一次分组本地与远端历史，为侧栏、计数、详情头输出摘要。只在明细需要时展开历史",
-        "line": 829
+        "line": 830
       },
       {
         "group": "Models",
@@ -1887,7 +1887,7 @@
         ],
         "cohesion": "服务商表单、选择、目录刷新",
         "handoff": "`models` 区分未设置、明确首选、等待、不可用及有依据的回退。绑定不推断可用性。选择、实际提供方、端点修订及费用依据在各入口一致",
-        "line": 830
+        "line": 831
       },
       {
         "group": "Account",
@@ -1896,7 +1896,7 @@
         ],
         "cohesion": "登录、续期、退出与身份变更协调",
         "handoff": "`account` 负责身份、用途、凭据代际与撤销。平台封装密钥，表单按地址与凭据的配对修订提交，失败保留可解释结果。见下方并发语义",
-        "line": 831
+        "line": 832
       },
       {
         "group": "Cloud",
@@ -1905,7 +1905,7 @@
         ],
         "cohesion": "云端受理、原操作查询与产物关联",
         "handoff": "`cloud` 决定路由语义、重试条件和任务归属。保留创建身份与产物冲突信息，切换账号不得移交旧任务。结算归平台",
-        "line": 832
+        "line": 833
       },
       {
         "group": "Approvals",
@@ -1914,7 +1914,7 @@
         ],
         "cohesion": "待办展示、提交选择、回执衔接",
         "handoff": "`permissions` 掌握桌面授权与收据，ext 判执行产品策略，Core 判资源权限。`platform` 分离请求解析、环境与目标事实、连接执行、凭据处理，不凭地址前缀授予权限。记住规则与日志见 §4.11",
-        "line": 833
+        "line": 834
       },
       {
         "group": "Sites（Approvals 子作用域）",
@@ -1923,7 +1923,7 @@
         ],
         "cohesion": "设置页列出并撤销受管联网站点及运行期放行",
         "handoff": "站点规则与撤销归 `codepuppy-permissions`（`egress_documents`、`egress_cua`），运行态连接由 `EgressDesk` 持有，`SitesScope` 只存上次读到的列表（跨项目、跨窗口同一份），无新属主或新包。仅 `codepuppy-storage` 的 `PolicyJsonStores` 独写 `state/egress/sites.json`（及直放日志 `state/egress/passes.jsonl`）。入口与快照为 `follow_sites`、`revoke_site`、`sites_view`（`SitesView`，仅 macOS）。`EgressDesk::listing_mark()` 修订/代理代次变化或撤销回执 `SitesEffect::Changed` 使其过期并重读。不另通知引擎，`EgressDesk`（`forget_site`/`withdraw` → `close_refused`）即时断开被撤销连接；设置页工具分节与运行中出网代理消费。由 `tests/scenarios/tool_rules.rs` 证明",
-        "line": 834
+        "line": 835
       },
       {
         "group": "ToolRules（Approvals 子作用域）",
@@ -1932,7 +1932,7 @@
         ],
         "cohesion": "设置页按全局/项目查看、修改与重置工具规则",
         "handoff": "规则与清单归 `codepuppy-permissions`（`tool_policy`、`tool_inventory`），`ToolRulesScope` 仅记变更标记，每窗 `ToolRulesWindow` 只保留上次读到的结果，无新属主或新包。仅桌面端 `sidecar_answers.rs` 经 `codepuppy-engine::managed::tool_policy::write_tool_policy` 调 `codepuppy-storage::write_durable` 代引擎扩展独写 `opencode/data/opencode/codepuppy-tool-policy/*.json`（损坏重置同步经 `PolicyJsonStores::clear_rules` 清 `state/policy/capability-rules.json` 对应分区）。入口与快照为 `open_tool_rules`、`follow_tool_rules`、`tools_action`、`type_tool_search` 与 `tools_view`（`ToolsView`）。`RulesOf`（账号代次、工作区、全局切换）、`ToolRulesEffect::Changed`、写回执通知、离页或作用域栅栏变化使其过期。宿主经 `codepuppy-engine`（`tool_inventory`、`set_tool_rule`、`remove_tool_rule`、`reset_tool_rules`、`folder_taken_back`）与引擎交互，引擎扩展顺序落盘使双窗修改互不丢失，并在每次工具调用时即时读取以令修改在运行中回合生效；引擎扩展与设置页工具分节消费。由 `tests/scenarios/tool_rules.rs` 证明",
-        "line": 835
+        "line": 836
       },
       {
         "group": "Engine / Server",
@@ -1942,7 +1942,7 @@
         ],
         "cohesion": "本地、远端与 WSL 选择、启动和退出协调",
         "handoff": "`engine` 独占 OpenCode 客户端、协议与连接，runtime 监督代际。见下方窄接口",
-        "line": 836
+        "line": 837
       },
       {
         "group": "Settings",
@@ -1951,7 +1951,7 @@
         ],
         "cohesion": "编辑副本、冲突展示和下游生效",
         "handoff": "`settings` 做合并、版本与单写。确认实际消费者已应用后才能显示为生效。外部编辑、未聚焦与后台触发均检查有效修订",
-        "line": 837
+        "line": 838
       },
       {
         "group": "Shell",
@@ -1960,7 +1960,7 @@
         ],
         "cohesion": "布局、窗口与侧栏交互",
         "handoff": "导航归返回栈，业务域提供只读计数。订阅范围决定刷新",
-        "line": 838
+        "line": 839
       },
       {
         "group": "System",
@@ -1969,7 +1969,7 @@
         ],
         "cohesion": "系统事件、唤醒、通知衔接",
         "handoff": "平台提供事件，业务域决定有效性与去重，按原窗口或任务路由",
-        "line": 839
+        "line": 840
       },
       {
         "group": "DataClear",
@@ -1978,7 +1978,7 @@
         ],
         "cohesion": "暂停、排空、清理及失败恢复顺序",
         "handoff": "各域只处理自有状态，storage 操作持久化介质。失败恢复保留期间新输入，不重新启动已退出的主体",
-        "line": 840
+        "line": 841
       },
       {
         "group": "Palette",
@@ -1987,7 +1987,7 @@
         ],
         "cohesion": "搜索、排序、焦点、命令转发",
         "handoff": "命令入口与原功能共用可用性结果，不复制审批或模型策略",
-        "line": 841
+        "line": 842
       },
       {
         "group": "Runtimes",
@@ -1996,7 +1996,7 @@
         ],
         "cohesion": "随包组件可用性与准备进度",
         "handoff": "单次并发准备、失败后可重取。platform 管进程与磁盘，runtime 按租约释放。与引擎实例、授权分开",
-        "line": 842
+        "line": 843
       }
     ]
   },
@@ -2010,8 +2010,8 @@
       "composition/local.rs",
       "composition/managed_engine.rs"
     ],
-    "conflictLine": 255,
+    "conflictLine": 274,
     "conflictSummary": "根清单、锁文件、公共导出、模块图、规则与装配注册由架构负责人集中合入",
-    "continuousGatesLine": 322
+    "continuousGatesLine": 341
   }
 }

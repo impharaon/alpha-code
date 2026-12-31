@@ -25,7 +25,7 @@ import { subjectOf } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import { ENGINE_DIRECTORY, RUNTIME_MANIFEST } from "./candidate"
 import { detachedFolder, madeFrom, type Opened, openCandidate, sourceProblems, unpack } from "./detached"
-import { isKept, keep, PROGRAM, replay, sceneSummary } from "./permission-scenes"
+import { isKept, keep, type Program, PROGRAMS, replay, sceneSummary } from "./permission-scenes"
 import { EVIDENCE_FILE, EXPECTATIONS, itemsOf, keyOf, MATRIX, missing, type Observation, type Package, type Report, reportOf, reportProblems } from "./permissions"
 import { inAHomeOfItsOwn, player } from "./play"
 import { problems as wentWrong } from "./verify-candidate"
@@ -65,12 +65,16 @@ export function permissionSummary(report: Report) {
   return `diagnostic ${validity}, ${report.run.problems.length} runner problems, ${records.length} records, ${count("compatibility")}; ${count("correctness")}`
 }
 
-/** The scenes `names` of the program, each once. One it does not have is a mistake of whoever asks, and no scene that did not run. */
-export function scenesNamed(names: string[]) {
-  const there = testsOf(PROGRAM)
+/**
+ * The scenes `names`, each once, and the program that has them. One it does not have is a mistake of whoever asks, and no scene that did not
+ * run. So is one of the other program: a run is of one, and what it printed and how it ended are that one's.
+ */
+export function scenesNamed(names: string[]): { program: Program; scenes: string[] } {
+  const program = PROGRAMS.find((one) => testsOf(one).includes(names[0]!)) ?? PROGRAMS[0]
+  const there = testsOf(program)
   const unknown = names.filter((name) => !there.includes(name))
-  if (unknown.length > 0) throw new Error(`${PROGRAM} has no scene ${unknown.join(", ")}`)
-  return [...new Set(names)]
+  if (unknown.length > 0) throw new Error(`${program} has no scene ${unknown.join(", ")}`)
+  return { program, scenes: [...new Set(names)] }
 }
 
 /** The scenes that use something of this computer nobody plays, each with the variable that names it. */
@@ -142,7 +146,7 @@ async function main() {
     if (record.status !== "passed") process.exitCode = 1
     return
   }
-  const scenes = scenesNamed(values.scene ?? [])
+  const { program, scenes } = scenesNamed(values.scene ?? [])
   if (!values.bundle) throw new Error("--bundle names the application the records are of")
   const { opened, subject } = packageAt(values.bundle)
   const without = values.missing ? [] : missing().map((item) => `${keyOf(item)} has no scene`)
@@ -163,10 +167,10 @@ async function main() {
   if (scenes.length > 0) {
     // Said before a run of minutes that could not be written down.
     if (isKept(evidence)) throw new Error(`${evidence} already keeps a run`)
-    const { run, played, observations } = await playOn(opened, evidence, new Map([[PROGRAM, scenes]]))
+    const { run, played, observations } = await playOn(opened, evidence, new Map([[program, scenes]]))
     const { out: stdout, err: stderr, facts } = played[0]!
     const { testProgramSha256, exit } = facts
-    const record = keep(evidence, { candidate: subject, run: { id: run, testProgramSha256, exit, problems: [...wentWrong] }, scenes, observations }, { stdout, stderr })
+    const record = keep(evidence, { program, candidate: subject, run: { id: run, testProgramSha256, exit, problems: [...wentWrong] }, scenes, observations }, { stdout, stderr })
     console.log(sceneSummary(record))
     if (record.status !== "passed") throw new Error(`these scenes did not pass: ${record.status}`)
     return

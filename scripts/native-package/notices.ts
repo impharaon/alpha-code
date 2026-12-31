@@ -409,7 +409,7 @@ export const INSIDE: readonly Filled[] = [
     ],
   },
 ]
-const insideName = ({ part }: Filled, { what }: Built) => `${what}, in ${part}`
+export const insideName = ({ part }: Filled, { what }: Built) => `${what}, in ${part}`
 
 /** Whether the SPDX `expression` can be met by licences that `holds`: of a choice one is enough. What is no expression cannot. */
 function met(expression: string, holds: (licence: string) => boolean) {

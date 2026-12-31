@@ -14,7 +14,7 @@ import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, NOTICE_FILE, RUNTIME_MANIFE
 import { detachedEnvironment, detachedFolder, developerFolders, openCandidate, unpack as unpackOpened } from "./detached"
 import { repository } from "./engine-runtime"
 import { NODE_VERSION } from "./node-runtime"
-import { Texts } from "./notices"
+import { INSIDE, insideName, Texts } from "./notices"
 import { MANIFEST_FILE, RELEASED_VERSION, TRUST_FILE, artifact, publishedTrust, testTrust, writeRelease } from "./release"
 import { billedCrates, billedLocks, buildSbom, type RuntimeManifest } from "./sbom"
 import { linked } from "./verify-candidate"
@@ -118,6 +118,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   const parts = [{ name: "opencode", version: runtime.engine }, ...(runtime.components ?? [])].map((part) => (part.version ? `${part.name}@${part.version}` : part.name))
   const texts = new Texts()
   for (const name of ["The Rust standard library", ...parts, ...billedCrates(billedLocks(runtime, source)).map((crate) => `${crate.name} ${crate.version}`)]) texts.add(name, LICENCE)
+  for (const filled of INSIDE.filter(({ part }) => parts.includes(part))) for (const one of filled.holds) texts.add(insideName(filled, one), one.text ? readFileSync(join(import.meta.dir, one.text.file), "utf8") : LICENCE)
   write(join(bundle, "Contents/Resources", NOTICE_FILE), `node@${runtime.node}: runtimes/engine/node/LICENSE\n${texts}`)
   other.last?.(bundle)
   other.link?.(bundle)
@@ -244,6 +245,7 @@ onMac("a candidate that does not run here or is not all there is refused by name
     ["no assets", { made: (bundle) => rmSync(engineFile("assets")(bundle), { recursive: true }) }, [`${inEngine("assets")}: missing`]],
     ["a notice that is silent about the program", notice((text) => text.replace("The Rust standard library\n", "")), ["Contents/Resources/NOTICE.txt: names no crate of the program"]],
     ["a notice that is silent about what is packed", notice((text) => text.replace("in-cua-mcp-of-native267@1.0.0\n", "")), ["Contents/Resources/NOTICE.txt: does not name in-cua-mcp-of-native267@1.0.0"]],
+    ["a notice that is silent about what a publisher built into a file", notice((text) => text.replace("OpenSSL 3.5.5, in cpython@3.11.15\n", "")), ["Contents/Resources/NOTICE.txt: does not name OpenSSL 3.5.5, in cpython@3.11.15"]],
     ["a notice that has the name of what is packed and no text", notice((text) => `in-cua-mcp-of-native267@1.0.0\n${text.replace("in-cua-mcp-of-native267@1.0.0\n", "")}`), ["Contents/Resources/NOTICE.txt: names in-cua-mcp-of-native267@1.0.0, and has neither the text of its licence nor the place of it"]],
     ["a notice of what is not there", notice((text) => `electron@43.1.0\n${text}`), ["Contents/Resources/NOTICE.txt: names electron@43.1.0, which is not in the application"]],
     ["a notice that names a wrong place", notice((text) => text.replace("engine/node/LICENSE", "engine/node_modules/node/LICENSE")), [`Contents/Resources/NOTICE.txt: says that the licence of node@${NODE_VERSION} lies in runtimes/engine/node_modules/node/LICENSE, and nothing does`]],

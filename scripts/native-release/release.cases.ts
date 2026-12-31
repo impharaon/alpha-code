@@ -593,7 +593,7 @@ onMac("the release steps offer nothing before the source lies there that a licen
   expect(record).toMatchObject({ result: "done", facts: { found: { [SOURCE.file]: SOURCE.sha256 } } })
 
   // A real release wants those the notice speaks of.
-  expect(SOURCES.map(({ file }) => file)).toEqual(["libiconv-1.18.tar.gz", "lxml-6.1.3.tar.gz"])
+  expect(SOURCES.map(({ file }) => file)).toEqual(["libiconv-1.18.tar.gz", "lxml-6.1.3.tar.gz", "libgit2-sys-0.18.7+1.9.6.crate", "fff-0.10.5.tar.gz"])
   await expect(verifyBeside({ release }, one.tools, TRUST)).rejects.toThrow("libiconv-1.18.tar.gz, the source that a licence wants beside the application, is not at")
 }, LIMIT)
 

@@ -2,19 +2,19 @@
 // rustup put theirs. `scripts/native-architecture/gates.test.ts` runs it. The stores of whoever runs it are not read, and no network is asked.
 import { afterAll, expect, test } from "bun:test"
 import { execFileSync, spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { realEnv } from "../test-isolation/env"
 import { asPackedIn, packagesOf, packedByBun, packedByRollup, packedBySources } from "../../packages/ext/scripts/packed"
 import { ENGINE_DIRECTORY } from "./candidate"
-import { applicationNotice, KEPT, noticeProblems, otherCrates, programNotices, WITH_SOURCE, type Crate } from "./notices"
-import type { License } from "./sbom"
+import { applicationNotice, INSIDE, KEPT, noticeProblems, otherCrates, programNotices, WITH_SOURCE, type Crate, type Filled } from "./notices"
+import type { Component, License } from "./sbom"
 import type { Part } from "./services"
 
 const folder = realpathSync(mkdtempSync(join(tmpdir(), "notices-")))
 afterAll(() => rmSync(folder, { recursive: true, force: true }))
-const write = (file: string, text: string) => {
+const write = (file: string, text: string | Uint8Array) => {
   mkdirSync(dirname(file), { recursive: true })
   writeFileSync(file, text)
 }
@@ -114,16 +114,16 @@ test("the notices of the library of Rust end the build when no part of them is f
 })
 
 /** Writes a package of npm with `files` into `at`, in the version 1.0.0 when `more` names no other. */
-const unpack = (at: string, name: string, files: Record<string, string>, more: object = {}) => {
+const unpack = (at: string, name: string, files: Record<string, string | Uint8Array>, more: object = {}) => {
   for (const [file, text] of Object.entries({ "package.json": JSON.stringify({ name, version: "1.0.0", ...more }), ...files })) write(join(at, file), text)
 }
 let stores = 0
 /** Of one that nobody installed there are no files. */
-type Made = [name: string, licence: License | undefined, files: Record<string, string> | null, at?: string, more?: { version?: string; installed?: string; optionalDependencies?: object }]
+type Made = [name: string, licence: License | undefined, files: Record<string, string | Uint8Array> | null, at?: string, more?: { version?: string; installed?: string; optionalDependencies?: object; hashes?: Component["hashes"] }]
 /** An engine, and beside it the store its packed packages came from: `parts` are of the bill, each with what was unpacked of it. */
 const application = (...parts: Made[]) => applicationOf({ kept: {}, withSource: [] }, ...parts)
 /** The same, with what was looked up by hand for some of its parts. */
-function applicationOf(lookedUp: Pick<NonNullable<Parameters<typeof applicationNotice>[4]>, "kept" | "withSource">, ...parts: Made[]) {
+function applicationOf(lookedUp: Pick<NonNullable<Parameters<typeof applicationNotice>[4]>, "kept" | "withSource"> & { inside?: readonly Filled[] }, ...parts: Made[]) {
   const base = join(folder, `application ${stores++}`)
   const [engine, store] = [join(base, "engine"), join(base, "store")]
   write(join(engine, "node/LICENSE"), `Node.js: ${MIT}`)
@@ -132,11 +132,11 @@ function applicationOf(lookedUp: Pick<NonNullable<Parameters<typeof applicationN
     const version = more?.version ?? "1.0.0"
     // As bun names the folder of a package that was installed beside others it wants.
     if (files) unpack(at ? join(engine, at) : join(store, `${name.replace("/", "+")}@${more?.installed ?? version}+0123456789abcdef/node_modules`, name), name, files, more)
-    return { component: { type: "library", "bom-ref": `pkg:npm/${name}@${version}`, name, version, licenses: licence ? [licence] : [] }, ...(at ? { at } : {}), ...(more?.installed ? { installed: more.installed } : {}) }
+    return { component: { type: "library", "bom-ref": `pkg:npm/${name}@${version}`, name, version, licenses: licence ? [licence] : [], ...(more?.hashes ? { hashes: more.hashes } : {}) }, ...(at ? { at } : {}), ...(more?.installed ? { installed: more.installed } : {}) }
   })
   const facts = { node: "24.24.0", engine: "2.6.7", components: made.map(({ component }) => component) }
   const paths = new Set([...new Bun.Glob("**/*").scanSync({ cwd: engine })].map((file) => `${ENGINE_DIRECTORY}/${file}`))
-  const { notice, ...of } = applicationNotice(programNotices([], toolchain), engine, facts, made, { toolchain, store, ...lookedUp })
+  const { notice, ...of } = applicationNotice(programNotices([], toolchain), engine, facts, made, { toolchain, store, inside: [], ...lookedUp })
   const finished = (text = notice, crates: Parameters<typeof noticeProblems>[3] = []) => noticeProblems(text, facts, paths, crates).map((said) => said.replace("Contents/Resources/NOTICE.txt: ", ""))
   return { notice, ...of, finished }
 }
@@ -221,13 +221,14 @@ test("a library without the text of its licence ends the build with its name, an
 
 const keptFor = (...names: string[]) => Object.fromEntries(names.map((name) => [name, KEPT[name]!]))
 test("a package that brings no text has the one that is kept for it, with where that is from, and a text nobody needs ends the build with the name", () => {
-  const system: Made = ["@ff-labs/fff-bin-darwin-arm64", id("MIT"), {}, undefined, { version: "0.10.5" }]
-  const fff = (files: Record<string, string>, version = "0.10.5"): Made => ["@ff-labs/fff-node", id("MIT"), files, undefined, { version, optionalDependencies: { "@ff-labs/fff-bin-darwin-arm64": "0.10.5" } }]
+  // The one for macOS has others in it, which are told of below.
+  const system: Made = ["@ff-labs/fff-bin-linux-arm64", id("MIT"), {}, undefined, { version: "0.10.5" }]
+  const fff = (files: Record<string, string>, version = "0.10.5"): Made => ["@ff-labs/fff-node", id("MIT"), files, undefined, { version, optionalDependencies: { "@ff-labs/fff-bin-linux-arm64": "0.10.5" } }]
   const agent: Made = ["@npmcli/agent", id("ISC"), { "README.md": "# agent" }, undefined, { version: "4.0.2" }]
   const looked = { kept: keptFor("@ff-labs/fff-node@0.10.5", "@npmcli/agent@4.0.2"), withSource: [] }
   const { notice, problems, finished } = applicationOf(looked, fff({}), system, agent)
   expect(problems).toEqual([])
-  expect(told(notice)).toContainEqual([["@ff-labs/fff-bin-darwin-arm64@0.10.5", "@ff-labs/fff-node@0.10.5"], expect.stringMatching(/^From https:\/\/github\.com\/dmtrKovalenko\/fff\/blob\/459ebcdbdba094843fe5339a1a7f7dae4ced2d82\/LICENSE, .*v0\.10\.5\.\n\nMIT License\n\nCopyright \(c\) 2025 Dmitriy Kovalenko\n/)])
+  expect(told(notice)).toContainEqual([["@ff-labs/fff-bin-linux-arm64@0.10.5", "@ff-labs/fff-node@0.10.5"], expect.stringMatching(/^From https:\/\/github\.com\/dmtrKovalenko\/fff\/blob\/459ebcdbdba094843fe5339a1a7f7dae4ced2d82\/LICENSE, .*v0\.10\.5\.\n\nMIT License\n\nCopyright \(c\) 2025 Dmitriy Kovalenko\n/)])
   expect(told(notice)).toContainEqual([["@npmcli/agent@4.0.2"], expect.stringMatching(/^Neither the package nor its repository \(npm\/agent at db7852869c\) has a licence file\. Its package\.json says ISC, author GitHub Inc\. This is\nthe text of that licence in its standard form, with that holder\.\n\nISC License\n\nCopyright GitHub Inc\.\n\nPermission to use/)])
   expect(finished()).toEqual([])
   // One that brings its own is told with that, and what was kept is to go.
@@ -268,7 +269,8 @@ test("what is under the LGPL, the GPL or the MPL stands in the notice with its t
     // It is fetched later, so nothing of it is there.
     ["libreoffice", id("MPL-2.0"), {}, undefined, { version: "26.8.3" }],
   ] satisfies Made[]).map(([name, licence, files, at, more]): Made => [name, licence, Object.fromEntries(Object.entries(files).filter(([file]) => !left.file || !file.endsWith(left.file))), at, more])
-  const looked = { kept: {}, withSource: WITH_SOURCE }
+  // What lies in a file of others is found by a mark, and stands in the next case.
+  const looked = { kept: {}, withSource: WITH_SOURCE.filter(({ mark }) => !mark) }
   const { notice, problems, withSource, finished } = applicationOf(looked, ...parts())
   expect({ problems, withSource }).toEqual({ problems: [], withSource: ["autocommand@2.2.2", "Dark Garden 1.1, in reportlab@5.0.0", "libiconv 1.18, in lxml@6.1.3", "libreoffice@26.8.3"] })
   for (const [name, text] of [["autocommand@2.2.2", `${LGPL} 3`], ["autocommand@2.2.2", `${GPL} 3`], ["Dark Garden 1.1, in reportlab@5.0.0", "This font is free software"], ["Dark Garden 1.1, in reportlab@5.0.0", `${GPL} 2`], ["libiconv 1.18, in lxml@6.1.3", `${LGPL} 2.1`]])
@@ -289,6 +291,84 @@ test("what is under the LGPL, the GPL or the MPL stands in the notice with its t
   expect(applicationOf(looked, ...parts({ file: "ffmpeg-LGPL2.1.txt" })).problems).toEqual(["libiconv 1.18, in lxml@6.1.3: the text of its licence is not at video-mcp/licenses/ffmpeg-LGPL2.1.txt"])
   // Another version may hold another libiconv.
   expect(applicationOf(looked, ...parts({ lxml: "6.1.4" })).problems).toEqual(["libiconv 1.18, in lxml@6.1.3: that part is not in the application, so its source is to be looked up again"])
+})
+
+/** What the files of others hold, and what of that asks for its source. */
+const lookedInto = { kept: {}, withSource: WITH_SOURCE.filter(({ mark }) => mark), inside: INSIDE }
+/** The parts those files are of. Each file says that all is in it, but for the words that are left `out`. */
+function filled({ out, version, archive }: { out?: string; version?: string; archive?: string } = {}): Made[] {
+  const saysAt = (at: string, own: readonly { mark: string }[]) =>
+    [...own, ...lookedInto.withSource.filter((one) => one.at === at)].flatMap(({ mark }) => (mark && mark !== out ? [mark] : [])).join("\n")
+  const packed = (file: string, text: string) => {
+    const at = mkdtempSync(join(folder, "wheel-"))
+    write(join(at, file), text)
+    execFileSync("zip", ["-q", "packed.zip", file], { cwd: at })
+    return readFileSync(join(at, "packed.zip"))
+  }
+  const files = [...Map.groupBy(INSIDE, ({ part }) => part)].map(([part, of], index): Made => {
+    const [, name, its = ""] = part.match(/^(.+?)(?:@([\d.]+))?$/)!
+    const isPython = name === "cpython"
+    const held = of.map((one) => {
+      const text = saysAt(one.at, one.holds)
+      return [`../../${one.at.replace("*", "library")}`, one.packed ? packed(one.packed, text) : text] as const
+    })
+    return [name!, id("MIT"), { LICENSE: MIT, ...Object.fromEntries(held) }, `parts/${index}`, { version: (isPython && version) || its, hashes: isPython ? [{ alg: "SHA-256", content: archive ?? of[0]!.archive! }] : undefined }]
+  })
+  return [...files, ["lgpl", id("MIT"), { LICENSE: MIT, "../../video-mcp/licenses/ffmpeg-LGPL2.1.txt": `${LGPL} 2.1` }, "parts/lgpl"]]
+}
+const named = (part: string) => INSIDE.filter((one) => one.part === part).flatMap(({ holds }) => holds.map(({ what }) => `${what}, in ${part}`))
+
+test("what a publisher built into a file of his stands in the notice with its text, each text once, and what asks for its source with the place of that", () => {
+  const { notice, problems, withSource, finished } = applicationOf(lookedInto, ...filled())
+  expect({ problems, withSource }).toEqual({ problems: [], withSource: ["LibXDiff, in @ff-labs/fff-bin-darwin-arm64@0.10.5", "Eigen 5.0.1, in sherpa-onnx-darwin-arm64@2.0.3"] })
+  const names = new Set(told(notice).flatMap(([names]) => names))
+  for (const part of new Set(INSIDE.map(({ part }) => part))) for (const one of named(part)) expect(names, one).toContain(one)
+  const python = (what: string) => `${what}, in cpython@3.11.15`
+  expect(told(notice).find(([names, text]) => text === APACHE && names!.includes(python("OpenSSL 3.5.5")))?.[0]).toContain("kaldifst 1.9.0, in sherpa-onnx-darwin-arm64@2.0.3")
+  expect(told(notice)).toContainEqual([[python("libffi 3.4.6")], expect.stringMatching(/^From the file LICENSE of https:\/\/github\.com\/libffi\/libffi\/releases\/download\/v3\.4\.6\/libffi-3\.4\.6\.tar\.gz\.\n\nlibffi - Copyright \(c\) 1996-2024 /)])
+  // The documents of CPython say it of six, and the text is there once.
+  expect(told(notice).filter(([, text]) => text!.includes("Copyright (C) 1997 - 2002, Makoto Matsumoto and Takuji Nishimura")).map(([names]) => names)).toEqual([
+    [python("Mersenne Twister"), python("SipHash24"), python("The code of Sun Microsystems in audioop"), python("The interface to kqueue"), python("cfuhash"), python("strtod and dtoa")],
+  ])
+  // The script lies packed in a wheel.
+  expect(told(notice)).toContainEqual([["meriyah 6.1.4, in ejs yt_dlp_ejs-0.8.0.dist-info/licenses/LICENSE"], expect.stringContaining("Copyright (c) 2019 and later, KFlash and others.")])
+  expect(notice).toContain("\nIts source: https://gitlab.com/libeigen/eigen/-/archive/5.0.1/eigen-5.0.1.tar.gz\n")
+  expect(notice).toContain("\nlibgit2-sys-0.18.7+1.9.6.crate, which is from https://static.crates.io/crates/libgit2-sys/")
+  expect(finished()).toEqual([])
+
+  // A finished notice that leaves one out is refused, and so is one that has only its name.
+  const [ssl, ffi] = [python("OpenSSL 3.5.5"), python("libffi 3.4.6")]
+  expect(finished(notice.replace(`\n${ssl}\n`, "\n"))).toEqual([`does not name ${ssl}`])
+  expect(finished(notice.replace(/\n\nFrom the file LICENSE of https:\/\/github\.com\/libffi[^=]*/, "\n\n"))).toEqual([`names ${ffi}, and has neither the text of its licence nor the place of it`])
+  expect(finished(notice.replace("Its source: https://gitlab.com/", "Its source: https://mirror.example/"))).toEqual(["does not say where the source of Eigen 5.0.1, in sherpa-onnx-darwin-arm64@2.0.3 is"])
+})
+
+test("what is no longer in the file of another, or in another version of that than it was looked up for, ends the build with its name", () => {
+  const without = (what: string) => {
+    const mark = [...INSIDE.flatMap(({ holds }) => holds), ...WITH_SOURCE].find((one) => one.what === what)!.mark!
+    return applicationOf(lookedInto, ...filled({ out: mark })).problems
+  }
+  expect(without("OpenSSL 3.5.5")).toEqual(["OpenSSL 3.5.5, in cpython@3.11.15: office-runtime/lib/libpython3.11.dylib says nothing of it any more"])
+  expect(without("itcl 4.3.5")).toEqual(["itcl 4.3.5, in cpython@3.11.15: office-runtime/lib/itcl4.3.5/library.dylib says nothing of it any more"])
+  expect(without("astring 1.9.0")).toEqual(["astring 1.9.0, in ejs yt_dlp_ejs-0.8.0.dist-info/licenses/LICENSE: video-mcp/wheels/yt_dlp_ejs-0.8.0-py3-none-any.whl says nothing of it any more"])
+  expect(without("Eigen 5.0.1")).toEqual(["Eigen 5.0.1, in sherpa-onnx-darwin-arm64@2.0.3: video-mcp/node_modules/sherpa-onnx-darwin-arm64/libsherpa-onnx-c-api.dylib says nothing of it any more"])
+
+  const again = (names: string[]) => names.map((name) => `${name}: that part is not in the application as it was looked into, so what is in it is to be looked up again`)
+  expect(applicationOf(lookedInto, ...filled({ version: "3.11.16" })).problems).toEqual(again(named("cpython@3.11.15")))
+  // The same Python as somebody built it another day may hold other libraries.
+  expect(applicationOf(lookedInto, ...filled({ archive: "0".repeat(64) })).problems).toEqual(again(INSIDE[0]!.holds.map(({ what }) => `${what}, in cpython@3.11.15`)))
+})
+
+test("what lies nowhere, and what is under a licence that asks for more than a notice, cannot be said to be built into a file", () => {
+  const text = KEPT["@ff-labs/fff-node@0.10.5"]!
+  const holder: Made = ["holder", id("MIT"), { LICENSE: MIT, "holder.bin": "the words" }, "holder"]
+  const of = ({ at = "holder/holder.bin", licence = "MIT", packed }: { at?: string; licence?: string; packed?: string }) =>
+    applicationOf({ kept: {}, withSource: [], inside: [{ part: "holder@1.0.0", at, packed, holds: [{ what: "another", mark: "the words", licence, text }] }] }, holder).problems
+  expect(of({})).toEqual([])
+  expect(of({ at: "holder/other.bin" })).toEqual(["another, in holder@1.0.0: nothing lies at holder/other.bin"])
+  expect(of({ packed: "a script.js" })).toEqual(["another, in holder@1.0.0: holder/holder.bin says nothing of it any more"])
+  expect(of({ licence: "LGPL-2.1-or-later" })).toEqual(["another, in holder@1.0.0 is under LGPL-2.1-or-later, which is not known to ask for a notice only"])
+  expect(of({ licence: "ISC" })).toEqual(["another, in holder@1.0.0 is under ISC, and comes without the text of it"])
 })
 
 test("a finished notice is refused when it is silent about a part, names what is not in the application or a place where nothing lies", () => {
